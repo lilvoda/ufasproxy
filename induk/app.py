@@ -9,6 +9,7 @@ import contextlib
 import hashlib
 import hmac
 import io
+import logging
 import os
 import re
 import secrets
@@ -29,6 +30,8 @@ from induk.combo_split import assign_per_vps, clean_combos, split_combos
 from induk.db import IndukDB
 from induk.provisioner import UnsupportedOSError, provision_via_ssh, render_bootstrap_script
 from induk.vpn_pool import build_vpn_tarball, interleave_and_shard, scan_vpn_folders
+
+LOG = logging.getLogger("ufasproxy.induk")
 
 
 class _RateLimiter:
@@ -451,6 +454,7 @@ def create_app(
     revoked_ui_tokens: dict[str, float] = {}
     _ui_sign_key = hashlib.sha256(f"{resolved_user}\0{resolved_pass}\0{resolved_key}\0ufasproxy-ui".encode("utf-8")).digest()
     ssh_tasks: set[asyncio.Task[None]] = set()
+    prov_jobs: dict[str, dict] = {}
     job_locks: dict[str, asyncio.Lock] = {}
 
     def _get_job_lock(jid: str) -> asyncio.Lock:
@@ -1259,7 +1263,7 @@ def create_app(
         await hub.broadcast_ui({"type": "job_output_ready", "job_id": jid, "vps_id": vps_id, "tg_sent": False})
         return {"ok": True, "job_id": jid, "tg_auto_sent": False}
 
-    def _resolve_gw_cfg() -> tuple[str, str]:
+    def _resolve_gw_cfg(loopback: bool = True) -> tuple[str, str]:
         u = (os.environ.get("INDUK_GATEWAY_URL") or os.environ.get("UFASPROXY_URL") or "").strip()
         t = (os.environ.get("INDUK_GATEWAY_TOKEN") or os.environ.get("UFASPROXY_TOKEN") or "").strip()
         tok_env = os.path.join(resolved_repo, "token.env")
@@ -1276,7 +1280,7 @@ def create_app(
                             u = v
                         elif k == "UFASPROXY_TOKEN" and not t:
                             t = v
-        if u:
+        if loopback and u:
             import urllib.parse as _up
             pr = _up.urlsplit(u)
             if pr.port:
@@ -1449,33 +1453,62 @@ def create_app(
             raise HTTPException(status_code=404, detail="Combo chunk not found")
         return FileResponse(fp, media_type="text/plain; charset=utf-8")
 
+    @app.get("/api/v1/vps/provision/{vps_id}/logs", dependencies=[Depends(require_ui_auth)])
+    async def get_provision_logs(vps_id: str):
+        vid = _validate_safe_id(vps_id, "vps_id")
+        st = prov_jobs.get(vid)
+        if st is None:
+            return {"vps_id": vid, "status": "idle", "lines": []}
+        return {"vps_id": vid, "status": st["status"], "lines": list(st["lines"])}
+
     @app.post("/api/v1/vps/provision", dependencies=[Depends(require_ui_auth)])
     async def provision_vps(body: ProvisionBody, request: Request):
         vid = _validate_safe_id(body.vps_id, "vps_id")
         if body.mode != "bootstrap" and not body.host.strip():
             raise HTTPException(status_code=400, detail="Host/IP required for SSH provisioning")
         raw_token = secrets.token_urlsafe(32)
+        gw_pub_url, gw_pub_tok = _resolve_gw_cfg(loopback=False)
+        eff_gw_url = (body.ufasproxy_url or gw_pub_url).strip()
+        eff_gw_tok = (body.ufasproxy_token or gw_pub_tok).strip()
         induk_url = (body.induk_url or str(request.base_url)).rstrip("/")
+        if not body.induk_url and eff_gw_url:
+            import urllib.parse as _up
+            ipr = _up.urlsplit(induk_url)
+            gpr = _up.urlsplit(eff_gw_url)
+            if ipr.hostname in ("127.0.0.1", "localhost", "::1") and gpr.hostname and gpr.hostname not in ("127.0.0.1", "localhost", "::1"):
+                port_s = f":{ipr.port}" if ipr.port else ""
+                induk_url = f"{ipr.scheme}://{gpr.hostname}{port_s}"
         if body.mode == "bootstrap":
             try:
                 script = render_bootstrap_script(
-                    induk_url, vid, raw_token, body.repo_url, body.pointer_url, body.ufasproxy_url, body.ufasproxy_token
+                    induk_url, vid, raw_token, body.repo_url, body.pointer_url, eff_gw_url, eff_gw_tok
                 )
             except ValueError as ve:
                 raise HTTPException(status_code=400, detail=str(ve))
             await db.register_node(vid, body.name.strip() or vid, 4, raw_token)
             return {"ok": True, "vps_id": vid, "agent_token": raw_token, "bootstrap_script": script}
 
+        if len(prov_jobs) >= 64:
+            for k in list(prov_jobs.keys())[:32]:
+                if prov_jobs[k]["status"] != "running":
+                    prov_jobs.pop(k, None)
+        pstate = {"status": "running", "lines": []}
+        prov_jobs[vid] = pstate
+        prev_snap = await db.snapshot_node(vid)
+
         async def _run_ssh_task() -> None:
             pre_created = [False]
             succeeded = [False]
+            err_status = ["error"]
 
             async def _emit(line: str) -> None:
+                pstate["lines"].append(line)
+                if len(pstate["lines"]) > 250:
+                    del pstate["lines"][:-250]
                 await hub.broadcast_ui({"type": "provision_log", "vps_id": vid, "line": line})
 
             async def _pre_register(os_tag: str, bench: dict) -> None:
-                nodes_now, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-                if not any(n["vps_id"] == vid for n in nodes_now):
+                if prev_snap is None:
                     pre_created[0] = True
                 await db.register_node(
                     vid,
@@ -1498,8 +1531,8 @@ def create_app(
                     induk_url=induk_url,
                     repo_url=body.repo_url,
                     pointer_url=body.pointer_url,
-                    ufasproxy_url=body.ufasproxy_url,
-                    ufasproxy_token=body.ufasproxy_token,
+                    ufasproxy_url=eff_gw_url,
+                    ufasproxy_token=eff_gw_tok,
                     on_log=_emit,
                     on_ready=_pre_register,
                 )
@@ -1507,18 +1540,26 @@ def create_app(
                 nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
                 await hub.broadcast_ui({"type": "snapshot", "nodes": nodes, "summary": summary})
                 await _emit(f"[{vid}] Ready")
+                pstate["status"] = "ok"
             except UnsupportedOSError as oe:
+                LOG.warning("Provision %s unsupported OS: %s", vid, oe)
                 await _emit(f"[{vid}] ERROR: {oe}")
             except asyncio.CancelledError:
+                err_status[0] = "error"
                 raise
             except Exception as exc:
+                LOG.warning("Provision %s failed: %s", vid, exc)
                 await _emit(f"[{vid}] ERROR: {exc}")
             finally:
-                if not succeeded[0] and pre_created[0]:
+                if not succeeded[0]:
                     with contextlib.suppress(Exception):
-                        await db.delete_node(vid)
+                        if prev_snap is not None:
+                            await db.restore_node(prev_snap)
+                        elif pre_created[0]:
+                            await db.delete_node(vid)
                         nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
                         await hub.broadcast_ui({"type": "snapshot", "nodes": nodes, "summary": summary})
+                    pstate["status"] = err_status[0]
 
         task = asyncio.create_task(_run_ssh_task())
         ssh_tasks.add(task)

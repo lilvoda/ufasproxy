@@ -132,8 +132,8 @@ if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
   SUDO="sudo"
 fi
 if command -v apt-get >/dev/null 2>&1; then
-  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -y
-  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bash git curl ca-certificates python3 python3-venv python3-pip
+  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 update -y
+  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends bash git curl ca-certificates python3 python3-venv python3-pip
 elif command -v pacman >/dev/null 2>&1; then
   $SUDO pacman -Sy --noconfirm --needed bash git curl ca-certificates python python-pip
 elif command -v dnf >/dev/null 2>&1; then
@@ -149,11 +149,14 @@ else
   exit 1
 fi
 WORK_DIR="/opt/ufasproxy"
+if [ -d "$WORK_DIR" ] && [ ! -d "$WORK_DIR/.git" ]; then
+  $SUDO rm -rf "$WORK_DIR"
+fi
 if [ ! -d "$WORK_DIR/.git" ]; then
   $SUDO git clone {shlex.quote(repo_url)} "$WORK_DIR"
   $SUDO chown -R "$(id -un):$(id -gn)" "$WORK_DIR"
 else
-  git -C "$WORK_DIR" pull --ff-only || true
+  git -c safe.directory="$WORK_DIR" -C "$WORK_DIR" pull --ff-only || true
 fi
 cd "$WORK_DIR"
 ENV_TMP="$(mktemp)"
@@ -192,14 +195,28 @@ async def provision_via_ssh(
         if on_log is not None:
             await on_log(msg)
 
-    conn_kw: dict = {"host": host, "port": int(port or 22), "username": username, "known_hosts": None}
+    host = (host or "").strip()
+    username = (username or "root").strip() or "root"
+    conn_kw: dict = {
+        "host": host,
+        "port": int(port or 22),
+        "username": username,
+        "known_hosts": None,
+        "connect_timeout": 20,
+        "login_timeout": 30,
+    }
     if private_key and private_key.strip():
-        conn_kw["client_keys"] = [asyncssh.import_private_key(private_key.strip())]
+        conn_kw["client_keys"] = [asyncssh.import_private_key(private_key.replace("\r\n", "\n").strip())]
     elif password:
         conn_kw["password"] = password
+        conn_kw["client_keys"] = []
 
     await _log(f"[{vps_id}] Connecting SSH {username}@{host}:{port}...")
     async with asyncssh.connect(**conn_kw) as conn:
+        if username != "root":
+            su_res = await conn.run("[ \"$(id -u)\" -eq 0 ] || sudo -n true", check=False)
+            if su_res.exit_status != 0:
+                raise RuntimeError(f"User '{username}' butuh passwordless sudo (atau pakai user root)")
         os_res = await conn.run("cat /etc/os-release", check=False)
         os_tag, pkg_mgr = validate_supported_os_release(os_res.stdout or "")
         await _log(f"[{vps_id}] OS verified: {os_tag} ({pkg_mgr})")

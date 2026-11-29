@@ -148,10 +148,10 @@ pkg_install() {
   case "$PKG_MGR" in
     apt-get)
       if [[ "$PKG_UPDATED" -eq 0 ]]; then
-        $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -y
+        $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 update -y
         PKG_UPDATED=1
       fi
-      $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
+      $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends "$@"
       ;;
     pacman)
       if [[ "$PKG_UPDATED" -eq 0 ]]; then

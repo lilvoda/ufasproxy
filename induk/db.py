@@ -207,6 +207,29 @@ class IndukDB:
         async with self._lock:
             return await asyncio.to_thread(_op)
 
+    async def snapshot_node(self, vps_id: str) -> dict | None:
+        def _op() -> dict | None:
+            row = self._ensure_conn().execute(
+                "SELECT vps_id, name, os_info, token_hash, default_workers, benchmark_json FROM nodes WHERE vps_id = ?",
+                (vps_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def restore_node(self, snap: dict) -> None:
+        def _op() -> None:
+            conn = self._ensure_conn()
+            conn.execute(
+                "UPDATE nodes SET name=?, os_info=?, token_hash=?, default_workers=?, benchmark_json=? WHERE vps_id=?",
+                (snap["name"], snap["os_info"], snap["token_hash"], snap["default_workers"], snap["benchmark_json"], snap["vps_id"]),
+            )
+            conn.commit()
+
+        async with self._lock:
+            await asyncio.to_thread(_op)
+
     async def delete_node(self, vps_id: str) -> bool:
         def _op() -> bool:
             conn = self._ensure_conn()

@@ -418,27 +418,66 @@ $("dispatch-btn").onclick = async () => {
   } catch (e) { alert(e.message); }
 };
 
+let provPollTimer = null;
+function stopProvPoll() {
+  if (provPollTimer) { clearInterval(provPollTimer); provPollTimer = null; }
+}
+function startProvPoll(vid) {
+  stopProvPoll();
+  const poll = async () => {
+    try {
+      const st = await api(`/api/v1/vps/provision/${encodeURIComponent(vid)}/logs`);
+      if (st.lines && st.lines.length) {
+        $("prov-log").textContent = `Auto-setup client ${vid}...\n` + st.lines.join("\n") + "\n";
+        $("prov-log").scrollTop = $("prov-log").scrollHeight;
+      }
+      if (st.status === "ok" || st.status === "error" || st.status === "idle") {
+        stopProvPoll();
+        $("prov-btn").disabled = false;
+        if (st.status === "ok") await loadVps();
+      }
+    } catch (_) {}
+  };
+  provPollTimer = setInterval(poll, 1500);
+  setTimeout(poll, 350);
+}
+
 $("prov-mode").onchange = (e) => $("ssh-fields").classList.toggle("hidden", e.target.value !== "ssh");
 $("prov-btn").onclick = async () => {
+  const vid = $("prov-id").value.trim();
+  const mode = $("prov-mode").value;
+  const host = $("prov-host").value.trim();
+  if (!vid) { $("prov-log").textContent = "ERROR: VPS ID wajib diisi (mis. vps-4)."; return; }
+  if (mode === "ssh" && !host) { $("prov-log").textContent = "ERROR: IP / Host VPS wajib diisi."; return; }
+  const btn = $("prov-btn");
+  btn.disabled = true;
+  stopProvPoll();
+  $("prov-log").textContent = mode === "ssh" ? `Auto-setup client ${vid} berjalan...\n` : "";
   try {
-    $("prov-log").textContent = "";
     const res = await api("/api/v1/vps/provision", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        vps_id: $("prov-id").value.trim(),
+        vps_id: vid,
         name: $("prov-name").value.trim(),
-        mode: $("prov-mode").value,
-        host: $("prov-host").value.trim(),
+        mode,
+        host,
         port: Number($("prov-port").value || 22),
-        username: $("prov-user").value.trim(),
+        username: $("prov-user").value.trim() || "root",
         password: $("prov-pass").value,
         private_key: $("prov-key").value,
       }),
     });
-    if (res.bootstrap_script) $("prov-log").textContent = res.bootstrap_script;
-    else $("prov-log").textContent = `Auto-setup client ${res.vps_id} berjalan...\n`;
-  } catch (e) { $("prov-log").textContent = `ERROR: ${e.message}`; }
+    if (res.bootstrap_script) {
+      $("prov-log").textContent = res.bootstrap_script;
+      btn.disabled = false;
+    } else {
+      startProvPoll(res.vps_id || vid);
+    }
+  } catch (e) {
+    $("prov-log").textContent = `ERROR: ${e.message}`;
+    btn.disabled = false;
+  }
 };
 
 $("sync-out-btn").onclick = async () => {

@@ -435,3 +435,51 @@ def test_vpn_gateway_proxy_reads_token_env_and_requires_auth(tmp_path, monkeypat
         assert seen_reqs == [("http://127.0.0.1:8080/status", "Bearer secret-gw-tok")]
 
 
+def test_provision_autofills_gateway_preserves_existing_on_failure_and_logs(tmp_path, monkeypatch):
+    import time as _time
+    (tmp_path / "token.env").write_text(
+        "UFASPROXY_URL=http://168.144.36.170:8080\nUFASPROXY_TOKEN='live-gw-tok'\n",
+        encoding="utf-8",
+    )
+    for k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+
+    async def _fail_ssh(**kwargs):
+        await kwargs["on_ready"]("ubuntu-24.04", {"recommended_workers": 6})
+        raise RuntimeError("boom ssh failed")
+
+    monkeypatch.setattr(app_mod, "provision_via_ssh", _fail_ssh)
+    app = create_app(db_path=str(tmp_path / "prov.db"), api_key="k", data_dir=str(tmp_path), repo_dir=str(tmp_path))
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "k"}
+        old_tok = client.post("/api/v1/vps", json={"vps_id": "vps-1"}, headers=hdr).json()["agent_token"]
+
+        boot = client.post(
+            "/api/v1/vps/provision",
+            json={"vps_id": "vps-boot", "mode": "bootstrap"},
+            headers=hdr,
+        )
+        assert boot.status_code == 200
+        script = boot.json()["bootstrap_script"]
+        assert "UFASPROXY_URL=http://168.144.36.170:8080" in script
+        assert "UFASPROXY_TOKEN=live-gw-tok" in script
+        assert "DPkg::Lock::Timeout=120" in script
+
+        r_ssh = client.post(
+            "/api/v1/vps/provision",
+            json={"vps_id": "vps-1", "mode": "ssh", "host": "10.0.0.2", "password": "pw"},
+            headers=hdr,
+        )
+        assert r_ssh.status_code == 200
+        for _ in range(20):
+            lg = client.get("/api/v1/vps/provision/vps-1/logs", headers=hdr).json()
+            if lg["status"] == "error":
+                break
+            _time.sleep(0.05)
+        assert lg["status"] == "error" and any("boom ssh failed" in ln for ln in lg["lines"])
+        # Existing agent token must still work after failed re-provision
+        hb = client.post("/api/v1/agent/register-job", json={"job_id": "manual_j1", "filename": "f.txt"}, headers={"Authorization": f"Bearer {old_tok}"})
+        assert hb.status_code == 200
+
+
+
