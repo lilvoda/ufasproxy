@@ -557,8 +557,14 @@ $("combo-file").onchange = async (e) => {
   state.localPreviewMode = false;
   $("input-num").value = "";
   state.comboFilename = f.name || "";
-  $("combo-fname").textContent = state.comboFilename;
-  $("combo-text").value = await f.text();
+  $("combo-fname").textContent = `Memuat ${state.comboFilename}...`;
+  $("dispatch-btn").disabled = true;
+  try {
+    $("combo-text").value = await f.text();
+    $("combo-fname").textContent = state.comboFilename;
+  } finally {
+    $("dispatch-btn").disabled = false;
+  }
 };
 $("combo-text").oninput = () => {
   state.localPreviewMode = false;

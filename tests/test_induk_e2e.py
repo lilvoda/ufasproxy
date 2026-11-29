@@ -521,6 +521,14 @@ def test_provision_autofills_gateway_preserves_existing_on_failure_and_logs(tmp_
         assert dl_local.status_code == 200
         q_payload = dl_local.json()["queued"][0]["payload"]
         assert q_payload["local_combo_path"] == "input/vps3.txt" and "combo_url" not in q_payload
+        assert q_payload["output_name"] == "vps3"
+        dl_split = client.post(
+            "/api/v1/jobs/dispatch",
+            json={"vps_ids": ["vps-1"], "mode": "split", "combo_text": "u1:p1\n", "filename": "vps31.txt"},
+            headers=hdr,
+        )
+        assert dl_split.status_code == 200
+        assert dl_split.json()["queued"][0]["payload"]["output_name"] == "vps31"
         html_ui = client.get("/").text
         assert "check-input-btn" in html_ui and "input-num" in html_ui
         assert "update-card" in html_ui and "upd-tbody" in html_ui and "update-outdated-btn" in html_ui

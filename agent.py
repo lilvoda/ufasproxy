@@ -141,6 +141,7 @@ class MuseAgent:
         self.state_dir = os.path.join(self.work_dir, ".agent_state")
         os.makedirs(self.state_dir, exist_ok=True)
         self.active_job_path = os.path.join(self.state_dir, "active_job.json")
+        self.last_payload_path = os.path.join(self.state_dir, "last_payload.json")
         self.manual_job_path = os.path.join(self.state_dir, "manual_job.json")
         self.seen_cmds_path = os.path.join(self.state_dir, "seen_cmds.json")
         self.bench_path = os.path.join(self.state_dir, "benchmark.json")
@@ -550,9 +551,14 @@ class MuseAgent:
         if not _SAFE_ID_RE.match(raw_jid) or ".." in raw_jid:
             raise ValueError(f"Invalid job_id: {raw_jid!r}")
         job_id = raw_jid
+        job_dir = os.path.join(self.state_dir, "jobs", job_id)
+        cached_combo_path = os.path.join(job_dir, "combo.txt")
         local_combo = str(payload.get("local_combo_path") or "").strip()
         combo_url = str(payload.get("combo_url") or "")
-        if local_combo and not combo_url:
+        combo_raw: bytes | None = None
+        if not upload_prev and os.path.isfile(cached_combo_path) and os.path.getsize(cached_combo_path) > 0:
+            combo_raw = None  # Reuse existing combo.txt cleanly on RESTART without HTTP fetch
+        elif local_combo and not combo_url:
             norm_lc = local_combo.replace("\\", "/")
             if ".." in norm_lc.split("/"):
                 raise ValueError(f"Unsafe local_combo_path: {local_combo!r}")
@@ -561,7 +567,13 @@ class MuseAgent:
                 raise FileNotFoundError(f"Local input file not found on VPS: {cand}")
             combo_raw = open(cand, "rb").read()
         else:
-            combo_raw = self._http_request("GET", combo_url or f"/api/v1/agent/combo/{job_id}/{self.vps_id}", timeout=30.0)
+            try:
+                combo_raw = self._http_request("GET", combo_url or f"/api/v1/agent/combo/{job_id}/{self.vps_id}", timeout=30.0)
+            except Exception:
+                if os.path.isfile(cached_combo_path) and os.path.getsize(cached_combo_path) > 0:
+                    combo_raw = None
+                else:
+                    raise
         with self._job_lock:
             prev_alive = bool(self.active_job and _is_pid_alive(int(self.active_job.get("pid") or 0)))
             if self.active_job and prev_alive:
@@ -572,13 +584,15 @@ class MuseAgent:
             if upload_prev:
                 self._safe_upload_finished_output(force=True)
         with self._job_lock:
-            job_dir = os.path.join(self.state_dir, "jobs", job_id)
-            out_dir = os.path.join(self.work_dir, "output", job_id)
+            raw_out = str(payload.get("output_name") or "").strip()
+            out_name = raw_out if (raw_out and _SAFE_ID_RE.match(raw_out) and ".." not in raw_out) else job_id
+            out_dir = os.path.join(self.work_dir, "output", out_name)
             os.makedirs(job_dir, exist_ok=True)
             os.makedirs(out_dir, exist_ok=True)
-            combo_path = os.path.join(job_dir, "combo.txt")
-            with open(combo_path, "wb") as f:
-                f.write(combo_raw)
+            combo_path = cached_combo_path
+            if combo_raw is not None:
+                with open(combo_path, "wb") as f:
+                    f.write(combo_raw)
             if payload.get("sync_vpn"):
                 self._sync_vpn_bundle()
 
@@ -591,6 +605,12 @@ class MuseAgent:
                 self.proc = subprocess.Popen(cmd, cwd=self.work_dir, stdout=log_fp, stderr=subprocess.STDOUT)
             finally:
                 log_fp.close()
+            if payload.get("job_id"):
+                with contextlib.suppress(OSError):
+                    tmp_lp = f"{self.last_payload_path}.tmp"
+                    with open(tmp_lp, "w", encoding="utf-8") as lpf:
+                        json.dump(payload, lpf)
+                    os.replace(tmp_lp, self.last_payload_path)
             self.save_active_job(
                 {
                     "pid": self.proc.pid,
@@ -621,6 +641,11 @@ class MuseAgent:
             if ctype == "RESTART":
                 with self._job_lock:
                     prev_payload = (self.active_job or {}).get("payload") or payload
+                    if not prev_payload.get("job_id") and os.path.isfile(self.last_payload_path):
+                        with contextlib.suppress(Exception):
+                            prev_payload = json.loads(open(self.last_payload_path, encoding="utf-8").read())
+                    if not prev_payload.get("job_id"):
+                        return False, "no previous job to restart"
                     self._stop_checker_proc()
                     if self.active_job:
                         self.active_job["output_uploaded"] = False
@@ -887,13 +912,11 @@ class MuseAgent:
             if not job or job.get("output_uploaded"):
                 return
             out_dir = job.get("output_dir") or ""
-            full_fp = os.path.join(out_dir, "full_info_upas_valid.txt")
-            hit_fp = os.path.join(out_dir, "hit_valid.txt")
-            sig = (
-                os.path.getsize(full_fp) if os.path.isfile(full_fp) else 0,
-                os.path.getsize(hit_fp) if os.path.isfile(hit_fp) else 0,
+            sig = tuple(
+                os.path.getsize(os.path.join(out_dir, fn)) if os.path.isfile(os.path.join(out_dir, fn)) else 0
+                for fn in ("full_info_upas_valid.txt", "hit_valid.txt", "hit_2fa.txt", "invalid.txt", "err.txt")
             )
-            if sig == (0, 0) or sig == tuple(job.get("_last_partial_sig") or ()):
+            if not any(sig) or sig == tuple(job.get("_last_partial_sig") or ()):
                 return
             zbytes = self._build_output_zip_bytes(out_dir)
             self._http_request_raw(

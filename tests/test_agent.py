@@ -210,4 +210,30 @@ def test_agent_dead_pid_tar_symlink_and_reap(tmp_path):
     ok_upd_fail, msg_upd_fail = ag5.execute_command({"type": "UPDATE_CODE", "payload": {}})
     assert ok_upd_fail is False and ag5._reload_pending is False and msg_upd_fail
 
+    # RESTART with no prior job returns clean error; START with output_name writes to output/<stem> & STOP->RESTART reuses combo.txt
+    ok_none, msg_none = ag5.execute_command({"type": "RESTART", "payload": {}})
+    assert ok_none is False and "no previous job" in msg_none
+    (git_ws / "old_browser_vpn.py").write_text("import time; time.sleep(10)\n", encoding="utf-8")
+    ag5._build_checker_cmd = lambda cp, od, sj, rt, pl: [sys.executable, "-c", "import time; time.sleep(10)"]
+    http_gets = []
+    ag5._http_request = lambda m, p, body=None, timeout=15.0: (http_gets.append((m, p)) or b"u1:p1\nu2:p2\n")
+    ag5._http_request_raw = lambda *a, **kw: b"{}"
+    ok_st, _ = ag5.execute_command({"type": "START", "payload": {"job_id": "vps31_1_aa", "output_name": "vps31", "combo_url": "/api/v1/agent/combo/vps31_1_aa/vps-5"}})
+    assert ok_st is True and ag5.active_job["output_dir"] == str(git_ws / "output" / "vps31")
+    assert len(http_gets) == 1
+    # Partial sync also uploads hit_2fa.txt / invalid.txt even before hit_valid.txt exists
+    part_posts = []
+    ag5._http_request_raw = lambda m, p, data=None, content_type="", timeout=15.0: part_posts.append(p) or b"{}"
+    (git_ws / "output" / "vps31" / "hit_2fa.txt").write_text("u1:p1|2fa\n", encoding="utf-8")
+    ag5._safe_sync_partial_output()
+    assert any(p == "/api/v1/agent/output/vps31_1_aa?partial=1" for p in part_posts)
+    ag5.execute_command({"type": "STOP", "payload": {}})
+    ok_re, _ = ag5.execute_command({"type": "RESTART", "payload": {}})
+    try:
+        assert ok_re is True and [m for m, _ in http_gets if m == "GET"] == ["GET"]  # zero extra GET on RESTART
+        assert ag5.active_job["output_dir"] == str(git_ws / "output" / "vps31")
+    finally:
+        ag5._stop_checker_proc()
+
+
 

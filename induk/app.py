@@ -1520,6 +1520,7 @@ def create_app(
             if local_path:
                 start_payload = {
                     "job_id": job_id,
+                    "output_name": stem,
                     "local_combo_path": local_path,
                     "sync_vpn": bool(body.distribute_vpn),
                     "args": args_list,
@@ -1529,6 +1530,7 @@ def create_app(
                     f.write("\n".join(chunk) + "\n")
                 start_payload = {
                     "job_id": job_id,
+                    "output_name": stem,
                     "combo_url": f"/api/v1/agent/combo/{job_id}/{vid}",
                     "sync_vpn": bool(body.distribute_vpn),
                     "args": args_list,
