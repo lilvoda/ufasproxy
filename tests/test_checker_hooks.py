@@ -110,3 +110,75 @@ def test_full_upas_info_formatter_and_collector_buckets():
     assert obv._extract_ban_reason(None) is None
     assert obv._extract_ban_reason({"full_data": {"ban_seen": False}}) is None
     assert obv._extract_ban_reason({"full_data": {"ban_seen": True, "ban_info": {"reason_name": "Cheat"}}}) == "Cheat"
+
+
+def test_full_upas_info_accuracy_fixes(monkeypatch):
+    # Official server tier enum takes precedence over linear fallback
+    assert _info.map_collector(2080, 3) == ("Amateur Collector III (2,080)", "08_amateur_collector.txt")
+    assert _info.map_collector(7400, 9) == ("Junior Collector II (7,400)", "07_junior_collector.txt")
+    assert _info.map_collector(10030, 11) == ("Seasoned Collector V (10,030)", "06_seasoned_collector.txt")
+    assert _info.map_collector(110585, 28) == ("Exalted Collector III (110,585)", "03_exalted_collector.txt")
+    assert _info.map_collector(300000, 36) == ("World Collector (300,000)", "01_world_collector.txt")
+    assert _info._safe_rank(None) == "Unknown"
+
+    # Multi-server rd selection matches target zone_id
+    rd_multi = {0: [{0: 1271, 1: 15164, 3: 34, 136: {9: 4085}}, {0: 1271, 1: 57055, 3: 111, 136: {9: 110585}}]}
+    assert _info._select_role_detail(rd_multi, 57055)[3] == 111
+
+    class _FakeDM:
+        devices = ["and_bad", "and_good"]
+        def __init__(self):
+            self.failed = set()
+            self.idx = 0
+        def get_next_device(self, exclude_device=None):
+            d = self.devices[self.idx % len(self.devices)]
+            self.idx += 1
+            return d
+        def mark_device_failure(self, d):
+            self.failed.add(d)
+
+    state = {"ri_calls": 0, "rd_calls": 0}
+    class _FakeConn:
+        def __init__(self, device_id, device_manager=None):
+            self.device_id = device_id
+        def connect(self): pass
+        def cleanup(self): pass
+        def login_to_login_server(self):
+            return self.device_id != "and_bad"
+        def get_game_server(self): return True
+        def connect_to_game_server(self, max_retries=1, deadline=None): return True
+        def send_data(self, cmd, data): pass
+        def recv_data(self):
+            return 10208, {1: [{0: "mt-and_99", 1: {"email": "u@m.com"}}], 2: [{0: 57055, 1: 1271, 2: "T0xicc", 3: 111}], 13: 0}
+        def get_role_info(self, rid, zid, deadline=None):
+            state["ri_calls"] += 1
+            if state["ri_calls"] == 1:
+                return None  # simulate first connection dropping ri even though rd succeeded!
+            return {
+                2: "T0xicc", 3: 111, 6: 80, 9: 39, 10: 23, 15: 113, 20: 109, 22: 1875, 23: 198, 24: 520, 66: 12000, 77: 1980,
+                118: {0: 4, 1: 2400, 4: {1: 22, 2: 1}, 9: 4, 10: 2910}, 136: "id",
+            }
+        def get_role_detail(self, rid, deadline=None):
+            state["rd_calls"] += 1
+            return {0: [{0: 1271, 1: 15164, 4: 105, 15: 25, 49: 40, 66: 12000, 81: 909, 82: 438, 136: {9: 999}},
+                        {0: 1271, 1: 57055, 4: 105, 15: 25, 49: 40, 66: 12000, 81: 909, 82: 438, 136: {9: 2910}}]}
+
+    monkeypatch.setattr(_info, "GameConnection", _FakeConn)
+    dm = _FakeDM()
+    res = _info.get_full_upas_info(99, "sess", dm, upas="u:p")
+    assert res is not None and "and_bad" in dm.failed
+    fd = res["full_data"]
+    assert fd["heroes"] == 39        # NOT p[4]=105!
+    assert fd["skins"] == 23
+    assert fd["followers"] == 198    # NOT p[15]=25!
+    assert fd["credits"] == 109      # prefers ri[20]=109
+    assert fd["bp"] == 0             # NOT weekly cap ri[66]=12000!
+    assert fd["wr"] == "48.18%  (438/909)"  # uses p[81/82], NOT ri[22]/ri[77]
+    assert fd["collector"] == "Amateur Collector II (2,910)"
+
+    # Returns None instead of fabricating fake 0/154 card when both rd & ri fail
+    class _FailConn(_FakeConn):
+        def get_role_info(self, rid, zid, deadline=None): return None
+        def get_role_detail(self, rid, deadline=None): return None
+    monkeypatch.setattr(_info, "GameConnection", _FailConn)
+    assert _info.get_full_upas_info(99, "sess", _FakeDM(), upas="u:p", deadline_s=0.3) is None

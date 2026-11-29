@@ -858,15 +858,26 @@ _BAN_REASONS = {
     "26": "Account Trading / Sale",
 }
 _COLLECTOR_TIERS = (
-    (280000, float("inf"), "World Collector", "01_world_collector.txt"),
-    (160000, 280000, "Mega Collector", "02_mega_collector.txt"),
-    (84000, 160000, "Exalted Collector", "03_exalted_collector.txt"),
-    (44000, 84000, "Renowned Collector", "04_renowned_collector.txt"),
-    (22000, 44000, "Expert Collector", "05_expert_collector.txt"),
-    (10000, 22000, "Seasoned Collector", "06_seasoned_collector.txt"),
-    (4000, 10000, "Junior Collector", "07_junior_collector.txt"),
-    (1000, 4000, "Amateur Collector", "08_amateur_collector.txt"),
+    (280000, float("inf"), "World Collector", "01_world_collector.txt", None),
+    (160000, 280000, "Mega Collector", "02_mega_collector.txt", (160000, 184000, 208000, 232000, 256000)),
+    (84000, 160000, "Exalted Collector", "03_exalted_collector.txt", (84000, 96000, 108000, 124000, 142000)),
+    (44000, 84000, "Renowned Collector", "04_renowned_collector.txt", (44000, 52000, 60000, 68000, 76000)),
+    (22000, 44000, "Expert Collector", "05_expert_collector.txt", (22000, 25500, 30000, 35000, 39500)),
+    (10000, 22000, "Seasoned Collector", "06_seasoned_collector.txt", (10000, 12400, 14500, 16500, 19000)),
+    (4000, 10000, "Junior Collector", "07_junior_collector.txt", (4000, 5200, 6400, 7200, 8500)),
+    (1000, 4000, "Amateur Collector", "08_amateur_collector.txt", (1000, 1400, 1800, 2200, 3200)),
 )
+_COLLECTOR_ENUM_BUCKETS = (
+    ("Amateur Collector", "08_amateur_collector.txt"),
+    ("Junior Collector", "07_junior_collector.txt"),
+    ("Seasoned Collector", "06_seasoned_collector.txt"),
+    ("Expert Collector", "05_expert_collector.txt"),
+    ("Renowned Collector", "04_renowned_collector.txt"),
+    ("Exalted Collector", "03_exalted_collector.txt"),
+    ("Mega Collector", "02_mega_collector.txt"),
+    ("World Collector", "01_world_collector.txt"),
+)
+_ROMAN_SUBTIERS = ("V", "IV", "III", "II", "I")
 
 
 def fmt_wib(ts: Any) -> str:
@@ -880,18 +891,31 @@ def fmt_wib(ts: Any) -> str:
     return f"{dt.day:02d} {_MONTHS_ID[dt.month - 1]} {dt.year} {dt.strftime('%H:%M')} WIB"
 
 
-def map_collector(pt: Any) -> tuple[str, str]:
+def map_collector(pt: Any, tier_enum: Any = None) -> tuple[str, str]:
     try:
         p = int(pt)
     except Exception:
         return "Collector (0)", "09_collector.txt"
-    for lo, hi, name, bucket in _COLLECTOR_TIERS:
+    try:
+        te = int(tier_enum) if tier_enum is not None else 0
+    except Exception:
+        te = 0
+    if te >= 1:
+        major_idx = (te - 1) // 5
+        if major_idx >= len(_COLLECTOR_ENUM_BUCKETS) - 1:
+            return f"World Collector ({p:,})", "01_world_collector.txt"
+        name, bucket = _COLLECTOR_ENUM_BUCKETS[major_idx]
+        roman = _ROMAN_SUBTIERS[(te - 1) % 5]
+        return f"{name} {roman} ({p:,})", bucket
+    for lo, hi, name, bucket, cuts in _COLLECTOR_TIERS:
         if lo <= p < hi:
-            if name == "World Collector":
+            if name == "World Collector" or cuts is None:
                 return f"{name} ({p:,})", bucket
-            lvl = max(0, min(4, int((p - lo) // ((hi - lo) / 5))))
-            roman = ["V", "IV", "III", "II", "I"][lvl]
-            return f"{name} {roman} ({p:,})", bucket
+            lvl = 0
+            for idx, cut in enumerate(cuts):
+                if p >= cut:
+                    lvl = idx
+            return f"{name} {_ROMAN_SUBTIERS[lvl]} ({p:,})", bucket
     return f"Collector ({p:,})", "09_collector.txt"
 
 
@@ -963,11 +987,26 @@ def parse_binds(cand1: Any) -> tuple[Dict[str, str], int]:
 
 def _safe_rank(v: Any) -> str:
     if v is None or v == "":
-        return "Warrior III"
+        return "Unknown"
     try:
         return map_rank(int(v))
     except Exception:
         return str(v)
+
+
+def _select_role_detail(rd: Any, zid: int) -> Dict:
+    if not rd or not isinstance(rd, dict) or not rd.get(0) or not isinstance(rd[0], list):
+        return {}
+    roles = [r for r in rd[0] if isinstance(r, dict)]
+    if not roles:
+        return {}
+    for r in roles:
+        try:
+            if int(r.get(1, -1)) == int(zid):
+                return r
+        except Exception:
+            pass
+    return roles[0]
 
 
 def format_full_card(d: Dict) -> str:
@@ -1074,19 +1113,37 @@ def get_full_upas_info(
     roles_sorted: List = []
     deadline = time.monotonic() + deadline_s
 
+    def _fetch_role_packets(conn: GameConnection) -> None:
+        nonlocal rd, ri
+        if ri is None and time.monotonic() < deadline:
+            ri = conn.get_role_info(rid, zid, deadline=deadline)
+        if rd is None and time.monotonic() < deadline:
+            rd = conn.get_role_detail(rid, deadline=deadline)
+            if rd is None and time.monotonic() < deadline:
+                rd = conn.get_role_detail(rid, deadline=deadline)
+
     resolver_devs = [d for d in device_manager.devices if len(d) >= 88] or [_SESSION_RESOLVER_DEVICE]
-    for rdev in resolver_devs[:2]:
+    tried_resolvers: List[str] = list(resolver_devs[:2])
+    for _ in range(4):
+        d_extra = device_manager.get_next_device(tried_resolvers[-1] if tried_resolvers else None)
+        if d_extra and d_extra not in tried_resolvers:
+            tried_resolvers.append(d_extra)
+
+    for rdev in tried_resolvers:
         if time.monotonic() >= deadline:
             break
         rc = GameConnection(device_id=rdev, device_manager=device_manager)
         try:
             rc.connect()
-            if rc.login_to_login_server() and rc.get_game_server() and rc.connect_to_game_server(max_retries=2, deadline=deadline):
+            if not rc.login_to_login_server():
+                device_manager.mark_device_failure(rdev)
+                continue
+            if rc.get_game_server() and rc.connect_to_game_server(max_retries=1, deadline=deadline):
                 for atype in ("and", "ios"):
                     if time.monotonic() >= deadline:
                         break
                     rc.send_data(10207, SdpStruct({0: f"mt-{atype}_{guid}", 1: f"token={session}&name=&id={guid}&nid=", 2: 0}))
-                    dl = min(deadline, time.monotonic() + 4.5)
+                    dl = min(deadline, time.monotonic() + 4.0)
                     while time.monotonic() < dl:
                         cmd, msg = rc.recv_data()
                         if cmd is None:
@@ -1109,8 +1166,7 @@ def get_full_upas_info(
                             roles_sorted = sorted(roles_raw, key=lambda r: int(r.get(3, 0) or 0), reverse=True)
                             rid = int(roles_sorted[0].get(1))
                             zid = int(roles_sorted[0].get(0, 0))
-                            rd = rc.get_role_detail(rid, deadline=deadline)
-                            ri = rc.get_role_info(rid, zid, deadline=deadline)
+                            _fetch_role_packets(rc)
                         break
         except Exception:
             pass
@@ -1144,25 +1200,32 @@ def get_full_upas_info(
             "collector_bucket": "10_belum_buat_karakter.txt",
         }
 
-    for _ in range(2):
-        if rd or ri or time.monotonic() >= deadline:
+    used_devs: List[str] = []
+    for _ in range(10):
+        if (rd is not None and ri is not None) or time.monotonic() >= deadline:
             break
-        dev = device_manager.get_next_device()
+        dev = device_manager.get_next_device(used_devs[-1] if used_devs else None)
         if not dev:
             break
+        used_devs.append(dev)
         conn = GameConnection(device_id=dev, device_manager=device_manager)
         try:
             conn.connect()
-            if conn.login_to_login_server() and conn.get_game_server() and conn.connect_to_game_server(max_retries=2, deadline=deadline):
-                rd = conn.get_role_detail(rid, deadline=deadline)
-                ri = conn.get_role_info(rid, zid, deadline=deadline)
+            if not conn.login_to_login_server():
+                device_manager.mark_device_failure(dev)
+                continue
+            if conn.get_game_server() and conn.connect_to_game_server(max_retries=1, deadline=deadline):
+                _fetch_role_packets(conn)
         except Exception:
             pass
         finally:
             conn.cleanup()
 
+    if rd is None and ri is None:
+        return None
+
     other_roles = [f"{int(r.get(1))} ({int(r.get(0, 0))}) Lv.{int(r.get(3, 0) or 0)}" for r in roles_sorted[1:]]
-    p = rd[0][0] if (rd and rd.get(0) and isinstance(rd[0], list) and rd[0]) else {}
+    p = _select_role_detail(rd, zid)
     ri = ri or {}
     for src_d in (p, ri):
         b, bi = inspect_ban(src_d)
@@ -1171,7 +1234,7 @@ def get_full_upas_info(
 
     nick = str(ri.get(2) or p.get(2) or roles_sorted[0].get(2) or "Unknown")
     level = int(ri.get(3) or p.get(3) or roles_sorted[0].get(3) or 0)
-    cc_raw = (p.get(97) or (cand.get(23).get(0, "") if isinstance(cand.get(23), dict) else "") or p.get(87) or "").upper()
+    cc_raw = (p.get(97) or ri.get(136) or (cand.get(23).get(0, "") if isinstance(cand.get(23), dict) else "") or p.get(87) or "").upper()
     loc = p.get(71)
     if isinstance(loc, list) and len(loc) >= 1 and any(loc):
         alamat = ", ".join(str(x) for x in loc if x)
@@ -1184,7 +1247,7 @@ def get_full_upas_info(
     sq_name = str(p.get(30) or "").replace("`", "").strip()
     squad = f"{sq_icon} {sq_name}".strip() if sq_name else "-"
 
-    created_ts = p.get(42, 0) or p.get(6, 0) or reg_ts or 0
+    created_ts = p.get(42, 0) or reg_ts or 0
     if int(created_ts or 0) < 1400000000:
         created_ts = reg_ts or 0
     last_on_ts = p.get(5, 0) or roles_sorted[0].get(4, 0) or 0
@@ -1196,14 +1259,14 @@ def get_full_upas_info(
     else:
         flags_pct = 0.0
     risk_lbl = "Low" if flags_pct < 30 else ("Medium" if flags_pct < 60 else "High")
-    credits = int(p.get(80) or ri.get(20) or 100)
+    credits = int(ri.get(20) or p.get(80) or 100)
     if credits > 110:
         credits = 100
 
-    followers = int(ri.get(23) or p.get(15) or 0)
+    followers = int(ri.get(23) or 0)
     likes = int(ri.get(24) or p.get(61) or 0)
 
-    cur111 = ri.get(111) or p.get(111)
+    cur111 = p.get(111) if isinstance(p.get(111), dict) else None
     diamonds = 0
     bp = 0
     if isinstance(cur111, dict):
@@ -1213,24 +1276,23 @@ def get_full_upas_info(
             diamonds = d0
         if d1 < 100_000_000:
             bp = d1
-    if not bp and int(ri.get(66, 0) or p.get(66, 0) or 0) <= 10_000_000:
-        bp = int(ri.get(66, 0) or p.get(66, 0) or 0)
-    tickets = int(ri.get(49, 0) or p.get(49, 0) or 0)
+    tickets = int(p.get(49, 0) or ri.get(49, 0) or 0)
 
     r_now_v = ri.get(6) if ri.get(6) is not None else p.get(8)
     r_max_v = ri.get(15) if ri.get(15) is not None else p.get(95)
     rank_now = _safe_rank(r_now_v)
     rank_max = _safe_rank(r_max_v)
 
-    m1 = int(ri.get(22) or p.get(17) or 0)
-    m2 = int(ri.get(77) or p.get(18) or 0)
-    if m1 > 0 and m2 > 0:
-        wins, total_m = (m1, m2) if m1 <= m2 else (m2, m1)
-        wr_str = f"{(wins / total_m) * 100:.2f}%  ({wins}/{total_m})"
+    total_p = int(p.get(81) or 0)
+    wins_p = int(p.get(82) or 0)
+    if total_p > 0 and 0 <= wins_p <= total_p:
+        wr_str = f"{(wins_p / total_p) * 100:.2f}%  ({wins_p}/{total_p})"
+    elif int(ri.get(22) or 0) > 0:
+        wr_str = f"-  ({int(ri.get(22)):,} match)"
     else:
         wr_str = "0.00%  (0/0)"
 
-    heroes = int(ri.get(9) or p.get(4) or 0)
+    heroes = int(ri.get(9) or 0)
     skins = int(ri.get(10) or p.get(83) or 0)
     t118 = ri.get(118) or {}
     tier_d = t118.get(4) if isinstance(t118.get(4), dict) else {}
@@ -1241,8 +1303,13 @@ def get_full_upas_info(
     exc = int(tier_d.get(2, 0) or 0)
     com = int(tier_d.get(1, 0) or 0)
     t136 = p.get(136) if isinstance(p.get(136), dict) else {}
-    col_pts = int(t118.get(1) or t136.get(9) or 0)
-    col_label, col_bucket = map_collector(col_pts)
+    if t118.get(10) is not None or t136.get(9) is not None:
+        col_pts = int(t118.get(10) if t118.get(10) is not None else t136.get(9) or 0)
+        col_enum = t118.get(9)
+    else:
+        col_pts = int(t118.get(1) or t136.get(1) or 0)
+        col_enum = t118.get(0) or t136.get(0)
+    col_label, col_bucket = map_collector(col_pts, col_enum)
 
     d = {
         "upas": acct_label, "guid": guid, "no_role": False,
