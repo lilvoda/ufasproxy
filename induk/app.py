@@ -1068,16 +1068,56 @@ def create_app(
 
     @app.post("/api/v1/results/collectors", dependencies=[Depends(require_ui_auth)])
     async def collector_tier_counts(body: OutputZipBody):
-        clean_ids, folders, _, folder_cards = await _collect_merged_outputs(body.vps_ids or None)
+        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        known = {n["vps_id"] for n in nodes}
+        if body.vps_ids:
+            clean_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in body.vps_ids))
+            unknown = [v for v in clean_ids if v not in known]
+            if unknown:
+                raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+            target_set = set(clean_ids)
+        else:
+            clean_ids = [n["vps_id"] for n in nodes]
+            target_set = set(clean_ids)
+
+        running_pairs: list[tuple[str, str]] = []
+        for n in nodes:
+            vid = n["vps_id"]
+            if vid not in target_set or n.get("effective_state") not in ("RUNNING", "ROTATING", "STARTING"):
+                continue
+            jid = str((n.get("telemetry") or {}).get("job_id") or "").strip()
+            if jid and _VPS_ID_PAT.match(jid) and ".." not in jid:
+                running_pairs.append((vid, jid))
 
         def _count_tiers() -> dict:
             tier_counts: dict[str, int] = {k: 0 for k, _ in _COLLECTOR_TIERS}
-            for fd in folders:
-                for tkey, cnt in _folder_tier_counts(folder_cards.get(fd) or {}).items():
+            seen_per_job: dict[tuple[str, str], set[str]] = {}
+            jobs_dir = os.path.join(base_data, "jobs")
+            for vid, jid in running_pairs:
+                zp = os.path.join(jobs_dir, jid, "outputs", f"{vid}.zip")
+                if not os.path.isfile(zp):
+                    continue
+                try:
+                    with open(zp, "rb") as f:
+                        parsed = _validate_and_read_output_zip(f.read(), entry_checker=_is_allowed_output_entry)
+                except Exception:
+                    continue
+                fc: dict[str, list[str]] = {}
+                for rel, raw_text in parsed.items():
+                    if rel == "full_info_upas_valid.txt" or rel.startswith("full_info_by_collector/"):
+                        cards = _split_full_cards(raw_text)
+                        if not cards:
+                            continue
+                        seen = seen_per_job.setdefault((jid, rel), set())
+                        uniq = [c for c in cards if c not in seen and not seen.add(c)]
+                        if uniq:
+                            fc[rel] = uniq
+                for tkey, cnt in _folder_tier_counts(fc).items():
                     if tkey in tier_counts:
                         tier_counts[tkey] += cnt
             return {
                 "vps_ids": clean_ids,
+                "running_jobs": sorted({jid for _, jid in running_pairs}),
                 "tiers": [{"key": k, "label": lbl, "count": tier_counts[k]} for k, lbl in _COLLECTOR_TIERS],
                 "total_cards": sum(tier_counts.values()),
             }

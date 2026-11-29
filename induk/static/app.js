@@ -205,7 +205,10 @@ function updateOutNote() {
 function renderTierCounts() {
   const d = state.tierData || {};
   const tiers = d.tiers || [];
-  $("tier-total-note").textContent = `Total Full Info: ${num(d.total_cards).toLocaleString()}`;
+  const rjobs = d.running_jobs || [];
+  $("tier-total-note").textContent = rjobs.length
+    ? `Running Full Info: ${num(d.total_cards).toLocaleString()} (${rjobs.length} job)`
+    : `Running Full Info: ${num(d.total_cards).toLocaleString()} (belum ada job running)`;
   $("tier-kpis").innerHTML = tiers.map((t) =>
     `<div class="kpi"><span class="k-lbl">${esc(t.label)}</span><strong>${num(t.count).toLocaleString()}</strong></div>`
   ).join("");
@@ -414,7 +417,11 @@ $("dispatch-btn").onclick = async () => {
       }),
     });
     $("sys-msg").textContent = `Job ${res.job_id} langsung dijalankan di ${res.queued.length} VPS (${workers}w, 2-tab=${two_tab ? "Y" : "N"}).`;
-    await loadJobs();
+    $("combo-text").value = "";
+    $("combo-file").value = "";
+    $("combo-fname").textContent = "";
+    state.comboFilename = "";
+    await Promise.all([loadJobs(), loadCollectors()]);
   } catch (e) { alert(e.message); }
 };
 
@@ -474,6 +481,11 @@ $("prov-btn").onclick = async () => {
     } else {
       startProvPoll(res.vps_id || vid);
     }
+    $("prov-id").value = "";
+    $("prov-name").value = "";
+    $("prov-host").value = "";
+    $("prov-pass").value = "";
+    $("prov-key").value = "";
   } catch (e) {
     $("prov-log").textContent = `ERROR: ${e.message}`;
     btn.disabled = false;
@@ -563,5 +575,4 @@ $("restore-btn").onclick = async () => {
 
 setAuthUi(Boolean(state.uiToken));
 if (state.uiToken) { loadVps().then(connectWs).catch(() => {}); }
-setInterval(() => { if (state.uiToken) loadCollectors(); }, 15000);
-setInterval(() => { if (state.uiToken) loadGateway(); }, 5000);
+setInterval(() => { if (state.uiToken) { loadCollectors(); loadGateway(); } }, 5000);

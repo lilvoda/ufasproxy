@@ -389,13 +389,39 @@ def test_single_output_zip_aggregation(tmp_path, monkeypatch):
         assert tg_res.status_code == 200 and tg_res.json()["zip_name"] == "output.zip"
         assert tg_calls and tg_calls[-1][0] == "output.zip"
 
-        # Collector tier counts API returns totals across all 10 tiers without preview table bloat
-        col_all = client.post("/api/v1/results/collectors", json={"vps_ids": []}, headers=hdr)
-        assert col_all.status_code == 200
-        cdata = col_all.json()
-        assert cdata["total_cards"] == 1 and len(cdata["tiers"]) == 10
-        by_key = {t["key"]: t["count"] for t in cdata["tiers"]}
-        assert by_key["08_amateur_collector.txt"] == 1 and by_key["01_world_collector.txt"] == 0
+        # Collector tier counts API applies ONLY to currently RUNNING jobs (ignores old finished archives)
+        col_idle = client.post("/api/v1/results/collectors", json={"vps_ids": []}, headers=hdr)
+        assert col_idle.status_code == 200 and col_idle.json()["total_cards"] == 0
+        assert col_idle.json()["running_jobs"] == []
+
+        run_buf = io.BytesIO()
+        with zipfile.ZipFile(run_buf, "w") as zf:
+            zf.writestr("full_info_upas_valid.txt", card_a)
+            zf.writestr("full_info_by_collector/08_amateur_collector.txt", card_a)
+        assert client.post(
+            f"/api/v1/agent/output/{jid_live}?partial=1",
+            content=run_buf.getvalue(),
+            headers={"Authorization": f"Bearer {t1}", "Content-Type": "application/zip"},
+        ).status_code == 200
+
+        with client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t1}"}) as ws_run:
+            ws_run.receive_json()  # drain pending START command queued earlier for vps-1
+            ws_run.send_json({"type": "telemetry", "agent_state": "RUNNING", "job_id": jid_live, "progress": {"checked": 1, "total": 2}})
+            ws_run.send_json({"type": "ping"})
+            assert ws_run.receive_json()["type"] == "pong"
+            col_run = client.post("/api/v1/results/collectors", json={"vps_ids": []}, headers=hdr)
+            assert col_run.status_code == 200
+            cdata = col_run.json()
+            assert cdata["total_cards"] == 1 and len(cdata["tiers"]) == 10
+            assert cdata["running_jobs"] == [jid_live]
+            by_key = {t["key"]: t["count"] for t in cdata["tiers"]}
+            assert by_key["08_amateur_collector.txt"] == 1 and by_key["01_world_collector.txt"] == 0
+
+            ws_run.send_json({"type": "telemetry", "agent_state": "IDLE", "job_id": jid_live, "progress": {"checked": 2, "total": 2}})
+            ws_run.send_json({"type": "ping"})
+            assert ws_run.receive_json()["type"] == "pong"
+            col_done = client.post("/api/v1/results/collectors", json={"vps_ids": []}, headers=hdr)
+            assert col_done.status_code == 200 and col_done.json()["total_cards"] == 0
 
 
 def test_vpn_gateway_proxy_reads_token_env_and_requires_auth(tmp_path, monkeypatch):
