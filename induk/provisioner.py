@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import shlex
 from typing import Awaitable, Callable
 
@@ -74,22 +73,6 @@ def compute_recommended_workers(cpu_cores: int, ram_mb: int, cpu_ops_per_ms: flo
         "cpu_ops_per_ms": round(ops, 2),
         "recommended_workers": rec,
     }
-
-
-_REMOTE_BENCH_PY = (
-    "import hashlib,json,os,time;"
-    "c=os.cpu_count() or 1;"
-    "m=4096;"
-    "try:\n"
-    " for l in open('/proc/meminfo'):\n"
-    "  if l.startswith('MemTotal:'): m=int(l.split()[1])//1024\n"
-    "except Exception: pass\n"
-    "t0=time.perf_counter();ops=0;s=b'b';dl=t0+0.25\n"
-    "while time.perf_counter()<dl:\n"
-    " for _ in range(200): s=hashlib.sha256(s).digest();ops+=1\n"
-    "el=max(1.0,(time.perf_counter()-t0)*1000.0);"
-    "print(json.dumps({'cpu_cores':c,'ram_mb':m,'cpu_ops_per_ms':round(ops/el,2)}))"
-)
 
 
 def render_bootstrap_script(
@@ -220,19 +203,8 @@ async def provision_via_ssh(
         os_res = await conn.run("cat /etc/os-release", check=False)
         os_tag, pkg_mgr = validate_supported_os_release(os_res.stdout or "")
         await _log(f"[{vps_id}] OS verified: {os_tag} ({pkg_mgr})")
-
-        bench_cmd = f"(command -v python3 || command -v python) | head -n1 | xargs -I{{}} {{}} -c {shlex.quote(_REMOTE_BENCH_PY)}"
-        b_res = await conn.run(bench_cmd, check=False)
-        if b_res.exit_status == 0 and (b_res.stdout or "").strip():
-            raw_b = json.loads((b_res.stdout or "").strip().splitlines()[-1])
-        else:
-            raw_b = {"cpu_cores": 2, "ram_mb": 2048, "cpu_ops_per_ms": 150.0}
-        bench = compute_recommended_workers(raw_b["cpu_cores"], raw_b["ram_mb"], raw_b["cpu_ops_per_ms"])
-        await _log(
-            f"[{vps_id}] Auto-benchmark: {bench['cpu_cores']} vCPU, {bench['ram_mb']} MB RAM -> {bench['recommended_workers']} workers"
-        )
         if on_ready is not None:
-            await on_ready(os_tag, bench)
+            await on_ready(os_tag, {})
 
         script = render_bootstrap_script(
             induk_url, vps_id, token, repo_url, pointer_url, ufasproxy_url, ufasproxy_token
@@ -245,4 +217,4 @@ async def provision_via_ssh(
         if res.exit_status != 0:
             raise RuntimeError(f"Provision failed (exit {res.exit_status})")
         await _log(f"[{vps_id}] Provision complete ✓")
-        return {"os_info": os_tag, "benchmark": bench}
+        return {"os_info": os_tag}

@@ -445,7 +445,7 @@ def test_provision_autofills_gateway_preserves_existing_on_failure_and_logs(tmp_
         monkeypatch.delenv(k, raising=False)
 
     async def _fail_ssh(**kwargs):
-        await kwargs["on_ready"]("ubuntu-24.04", {"recommended_workers": 6})
+        await kwargs["on_ready"]("ubuntu-24.04", {})
         raise RuntimeError("boom ssh failed")
 
     monkeypatch.setattr(app_mod, "provision_via_ssh", _fail_ssh)

@@ -1513,10 +1513,10 @@ def create_app(
                 await db.register_node(
                     vid,
                     body.name.strip() or vid,
-                    bench["recommended_workers"],
+                    int((bench or {}).get("recommended_workers") or 4),
                     raw_token,
                     os_info=os_tag,
-                    benchmark=bench,
+                    benchmark=bench or None,
                 )
 
             try:
