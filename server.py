@@ -1563,6 +1563,7 @@ class GatewayServer:
         ("pia", 20),
         ("express", 10),
     )
+    _PROVIDER_ORDER = {"proton": 0, "surfshark": 1, "pia": 2, "express": 3}
 
     @staticmethod
     def _auth_cap_for(auth_path: str, cfg_path: str = "") -> int:
@@ -1574,7 +1575,7 @@ class GatewayServer:
         return 0
 
     def _pick_next_config(self, exclude: set[str], allow_cooldown_fallback: bool) -> str | None:
-        """Select unused .ovpn round-robin from _rr_idx honoring per-auth concurrency caps. Caller holds self._lock."""
+        """Fill Proton to cap first, then distribute remaining slots evenly across Surfshark/PIA/Express."""
         now = time.monotonic()
         used = set(self._reserved_cfgs.values()) | exclude
         n = len(self._configs)
@@ -1585,36 +1586,64 @@ class GatewayServer:
             return self._cfg_auth.get(cfg, self._auth_file) or os.path.dirname(os.path.abspath(cfg))
 
         active_by_auth: dict[str, int] = {}
+        active_by_prov: dict[str, int] = {}
         for rc_cfg in self._reserved_cfgs.values():
+            if not rc_cfg:
+                continue
             ak = _auth_key(rc_cfg)
             active_by_auth[ak] = active_by_auth.get(ak, 0) + 1
+            pr = _provider_label(rc_cfg)
+            active_by_prov[pr] = active_by_prov.get(pr, 0) + 1
 
         def _under_cap(cfg: str) -> bool:
             ak = _auth_key(cfg)
             cap = self._auth_cap_for(ak, cfg)
             return cap <= 0 or active_by_auth.get(ak, 0) < cap
 
-        for enforce_cap in (True, False):
-            for off in range(n):
-                idx = (self._rr_idx + off) % n
-                c = self._configs[idx]
-                if c not in used and self._cooldowns.get(c, 0.0) <= now and (not enforce_cap or _under_cap(c)):
-                    self._rr_idx = (idx + 1) % n
-                    return c
-            if not allow_cooldown_fallback:
-                if enforce_cap:
-                    continue
+        def _pick_from(cands: list[tuple[int, str]], balance_auth: bool = False) -> str | None:
+            fresh = [(idx, c) for idx, c in cands if self._cooldowns.get(c, 0.0) <= now]
+            pool = fresh if fresh else (cands if allow_cooldown_fallback else [])
+            if not pool:
                 return None
-            avail = [
-                ((self._rr_idx + off) % n, self._configs[(self._rr_idx + off) % n])
-                for off in range(n)
-                if self._configs[(self._rr_idx + off) % n] not in used
-                and (not enforce_cap or _under_cap(self._configs[(self._rr_idx + off) % n]))
-            ]
-            if avail:
-                best_i, best_c = min(avail, key=lambda ic: self._cooldowns.get(ic[1], 0.0))
-                self._rr_idx = (best_i + 1) % n
-                return best_c
+            if fresh:
+                chosen_i, chosen_c = (
+                    min(pool, key=lambda ic: active_by_auth.get(_auth_key(ic[1]), 0))
+                    if balance_auth
+                    else pool[0]
+                )
+            else:
+                chosen_i, chosen_c = min(
+                    pool,
+                    key=lambda ic: (
+                        self._cooldowns.get(ic[1], 0.0),
+                        active_by_auth.get(_auth_key(ic[1]), 0) if balance_auth else 0,
+                    ),
+                )
+            self._rr_idx = (chosen_i + 1) % n
+            return chosen_c
+
+        rotated = [((self._rr_idx + off) % n, self._configs[(self._rr_idx + off) % n]) for off in range(n)]
+        for enforce_cap in (True, False):
+            by_prov: dict[str, list[tuple[int, str]]] = {}
+            for idx, c in rotated:
+                if c not in used and (not enforce_cap or _under_cap(c)):
+                    by_prov.setdefault(_provider_label(c), []).append((idx, c))
+            if not by_prov:
+                continue
+            if enforce_cap and "proton" in by_prov:
+                picked = _pick_from(by_prov["proton"], balance_auth=True)
+                if picked is not None:
+                    return picked
+            other_provs = [p for p in by_prov if p != "proton"]
+            other_provs.sort(key=lambda p: (active_by_prov.get(p, 0), self._PROVIDER_ORDER.get(p, 99), p))
+            for prov in other_provs:
+                picked = _pick_from(by_prov[prov])
+                if picked is not None:
+                    return picked
+            if "proton" in by_prov and not enforce_cap:
+                picked = _pick_from(by_prov["proton"], balance_auth=True)
+                if picked is not None:
+                    return picked
         return None
 
     async def _handle_unexpected_exit(self, slot: int, cfg: str) -> None:
@@ -3425,6 +3454,43 @@ async def _selftest_gateway_async() -> None:
                             assert gw_c2._auth_cap_for("/vpns-proton-free/auth.txt") == 1
                             assert gw_c2._auth_cap_for("/vpns-pia/auth.txt") == 20
                             assert gw_c2._auth_cap_for("/vpns-express/auth.txt") == 10
+
+                            # 40-slot allocation: Proton fills 28 first (9+9+9+1), remaining 12 split 4/4/4 across Surfshark/PIA/Express
+                            with tempfile.TemporaryDirectory() as d_bal:
+                                spec = [("vpns-proton", 12), ("vpns-proton-2", 12), ("vpns-proton-3", 12), ("vpns-proton-free", 3),
+                                        ("vpns-surfshark", 10), ("vpns-pia", 10), ("vpns-express", 10)]
+                                dirs_b = []
+                                for dn, cnt in spec:
+                                    dp = os.path.join(d_bal, dn)
+                                    os.makedirs(dp)
+                                    with open(os.path.join(dp, "auth.txt"), "w", encoding="utf-8") as fh:
+                                        fh.write("u\np\n")
+                                    for j in range(cnt):
+                                        with open(os.path.join(dp, f"n_{j:02d}.udp.ovpn"), "w", encoding="utf-8") as fh:
+                                            fh.write("client\n")
+                                    dirs_b.append(dp)
+                                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_b:
+                                    s_b.bind(("127.0.0.1", 0))
+                                    b_port = s_b.getsockname()[1]
+                                gw_b = GatewayServer(
+                                    ovpn_dir=dirs_b,
+                                    host="127.0.0.1",
+                                    port=19992 if b_port != 19992 else 19991,
+                                    token=token,
+                                    base_proxy_port=b_port,
+                                    max_slots=40,
+                                    public_ip="127.0.0.1",
+                                    slot_manager=FakeSlotManager(),
+                                )
+                                try:
+                                    for s_idx in range(1, 41):
+                                        pb = gw_b._pick_next_config(set(), allow_cooldown_fallback=True)
+                                        assert pb is not None
+                                        gw_b._reserved_cfgs[s_idx] = pb
+                                    dist = Counter(_provider_label(v) for v in gw_b._reserved_cfgs.values())
+                                    assert dict(dist) == {"proton": 28, "surfshark": 4, "pia": 4, "express": 4}, dict(dist)
+                                finally:
+                                    await gw_b.stop()
                         finally:
                             await gw_c2.stop()
                 finally:
