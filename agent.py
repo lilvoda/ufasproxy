@@ -533,8 +533,14 @@ class MuseAgent:
         job_id = raw_jid
         local_combo = str(payload.get("local_combo_path") or "").strip()
         combo_url = str(payload.get("combo_url") or "")
-        if local_combo and not combo_url and os.path.isfile(local_combo):
-            combo_raw = open(local_combo, "rb").read()
+        if local_combo and not combo_url:
+            norm_lc = local_combo.replace("\\", "/")
+            if ".." in norm_lc.split("/"):
+                raise ValueError(f"Unsafe local_combo_path: {local_combo!r}")
+            cand = local_combo if os.path.isabs(local_combo) else os.path.join(self.work_dir, local_combo)
+            if not os.path.isfile(cand):
+                raise FileNotFoundError(f"Local input file not found on VPS: {cand}")
+            combo_raw = open(cand, "rb").read()
         else:
             combo_raw = self._http_request("GET", combo_url or f"/api/v1/agent/combo/{job_id}/{self.vps_id}", timeout=30.0)
         with self._job_lock:
@@ -641,6 +647,19 @@ class MuseAgent:
         except Exception as exc:
             return False, str(exc)[:250]
 
+    def _scan_local_inputs(self) -> list[str]:
+        found: list[str] = []
+        in_dir = os.path.join(self.work_dir, "input")
+        if os.path.isdir(in_dir):
+            for fn in sorted(os.listdir(in_dir)):
+                if fn.lower().endswith(".txt") and os.path.isfile(os.path.join(in_dir, fn)):
+                    found.append(f"input/{fn}")
+        for fn in sorted(os.listdir(self.work_dir)):
+            low = fn.lower()
+            if low.endswith(".txt") and low not in ("devices.txt", "requirements.txt", "requirements_induk.txt") and os.path.isfile(os.path.join(self.work_dir, fn)):
+                found.append(fn)
+        return found[:60]
+
     def build_telemetry(self) -> dict:
         with self._job_lock:
             if self.proc is not None:
@@ -675,6 +694,7 @@ class MuseAgent:
             "vpn": snap.get("vpn") or {},
             "top_hits": snap.get("top_hits") or [],
             "log_tail": (snap.get("log_tail") or [])[-50:],
+            "local_inputs": self._scan_local_inputs(),
             "host": self.read_host_metrics(),
             "benchmark": self.benchmark,
         }

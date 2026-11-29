@@ -507,5 +507,21 @@ def test_provision_autofills_gateway_preserves_existing_on_failure_and_logs(tmp_
         hb = client.post("/api/v1/agent/register-job", json={"job_id": "manual_j1", "filename": "f.txt"}, headers={"Authorization": f"Bearer {old_tok}"})
         assert hb.status_code == 200
 
+        # Dispatch using local file already stored on VPS (without combo_text)
+        assert client.post(
+            "/api/v1/jobs/dispatch",
+            json={"vps_ids": ["vps-1"], "mode": "local", "local_combo_path": "../etc/passwd"},
+            headers=hdr,
+        ).status_code == 400
+        dl_local = client.post(
+            "/api/v1/jobs/dispatch",
+            json={"vps_ids": ["vps-1"], "mode": "local", "local_combo_path": "input/vps3.txt", "workers": "auto"},
+            headers=hdr,
+        )
+        assert dl_local.status_code == 200
+        q_payload = dl_local.json()["queued"][0]["payload"]
+        assert q_payload["local_combo_path"] == "input/vps3.txt" and "combo_url" not in q_payload
+        assert "local-input-sel" in client.get("/").text and "local-input-path" in client.get("/").text
+
 
 

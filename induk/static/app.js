@@ -177,6 +177,7 @@ function renderAll() {
       else state.selected.delete(el.dataset.id);
       renderLiveLogs();
       updateOutNote();
+      renderLocalInputs();
       loadCollectors();
     };
   });
@@ -186,6 +187,7 @@ function renderAll() {
   syncLogStream();
   renderLiveLogs();
   updateOutNote();
+  renderLocalInputs();
   const chkAll = $("chk-all");
   if (chkAll) {
     const total = state.nodes.length;
@@ -193,6 +195,17 @@ function renderAll() {
     chkAll.checked = total > 0 && sel === total;
     chkAll.indeterminate = sel > 0 && sel < total;
   }
+}
+
+function renderLocalInputs() {
+  const selEl = $("local-input-sel");
+  if (!selEl) return;
+  const cur = selEl.value;
+  const ids = checkedIds();
+  const pool = ids.length ? state.nodes.filter((n) => ids.includes(n.vps_id)) : state.nodes;
+  const files = [...new Set(pool.flatMap((n) => (n.telemetry && n.telemetry.local_inputs) || []))].sort();
+  selEl.innerHTML = `<option value="">-- File VPS (input/) --</option>` + files.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`).join("");
+  if (cur && files.includes(cur)) selEl.value = cur;
 }
 
 function updateOutNote() {
@@ -384,14 +397,35 @@ $("chk-all").onchange = (e) => {
   loadCollectors();
 };
 
+$("local-input-sel").onchange = (e) => {
+  const v = e.target.value;
+  if (!v) return;
+  $("local-input-path").value = v;
+  $("combo-text").value = "";
+  $("combo-file").value = "";
+  $("combo-fname").textContent = "";
+  state.comboFilename = "";
+};
+$("local-input-path").oninput = () => {
+  if ($("local-input-path").value.trim()) {
+    $("combo-text").value = "";
+    $("combo-file").value = "";
+    $("combo-fname").textContent = "";
+    state.comboFilename = "";
+  }
+};
 $("combo-file").onchange = async (e) => {
   const f = e.target.files[0];
   if (!f) return;
+  $("local-input-sel").value = "";
+  $("local-input-path").value = "";
   state.comboFilename = f.name || "";
   $("combo-fname").textContent = state.comboFilename;
   $("combo-text").value = await f.text();
 };
 $("combo-text").oninput = () => {
+  $("local-input-sel").value = "";
+  $("local-input-path").value = "";
   state.comboFilename = "";
   $("combo-fname").textContent = "";
 };
@@ -402,14 +436,17 @@ $("dispatch-btn").onclick = async () => {
     if (!vps_ids.length) return alert("Centang minimal 1 VPS.");
     const workers = $("run-workers").value || "auto";
     const two_tab = $("run-two-tab").value === "y";
+    const comboText = $("combo-text").value;
+    const localPath = comboText.trim() ? "" : $("local-input-path").value.trim();
     const res = await api("/api/v1/jobs/dispatch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         vps_ids,
-        mode: "split",
+        mode: localPath ? "local" : "split",
         split_strategy: "weighted",
-        combo_text: $("combo-text").value,
+        combo_text: comboText,
+        local_combo_path: localPath,
         workers,
         two_tab,
         filename: state.comboFilename,
@@ -420,6 +457,8 @@ $("dispatch-btn").onclick = async () => {
     $("combo-text").value = "";
     $("combo-file").value = "";
     $("combo-fname").textContent = "";
+    $("local-input-sel").value = "";
+    $("local-input-path").value = "";
     state.comboFilename = "";
     await Promise.all([loadJobs(), loadCollectors()]);
   } catch (e) { alert(e.message); }

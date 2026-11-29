@@ -192,9 +192,10 @@ class VpnDistributeBody(BaseModel):
 
 class JobDispatchBody(BaseModel):
     vps_ids: list[str]
-    mode: str = "split"  # "split" | "per_vps"
+    mode: str = "split"  # "split" | "per_vps" | "local"
     split_strategy: str = "weighted"  # "even" | "weighted"
     combo_text: str = ""
+    local_combo_path: str = ""
     per_vps_combos: dict[str, str] = Field(default_factory=dict)
     args: list[str] = Field(default_factory=list)
     workers: int | str = "auto"  # "auto" (or 0) | 1..30
@@ -1415,10 +1416,21 @@ def create_app(
         if unknown:
             raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
 
-        if body.mode == "per_vps":
+        local_path = (body.local_combo_path or "").strip().replace("\\", "/")
+        if local_path:
+            if (
+                local_path.startswith(("/", "~"))
+                or ".." in local_path.split("/")
+                or any(c in local_path for c in ("\n", "\r", "\x00"))
+            ):
+                raise HTTPException(status_code=400, detail="Invalid local_combo_path")
+            assignments = {vid: [local_path] for vid in body.vps_ids}
+            eff_mode = "local"
+        elif body.mode == "per_vps":
             assignments = assign_per_vps({vid: body.per_vps_combos.get(vid, "") for vid in body.vps_ids})
             if not any(assignments.get(vid) for vid in body.vps_ids):
                 raise HTTPException(status_code=400, detail="Per-VPS combo inputs are empty")
+            eff_mode = body.mode
         else:
             lines = clean_combos(body.combo_text)
             if not lines:
@@ -1428,6 +1440,7 @@ def create_app(
                 for vid in body.vps_ids
             }
             assignments = split_combos(lines, weights)
+            eff_mode = body.mode
 
         if body.distribute_vpn:
             await _distribute_vpn_shards(body.vps_ids, body.vpn_folders, sync_now=False)
@@ -1439,19 +1452,21 @@ def create_app(
             if not w_raw.isdigit() or not (1 <= int(w_raw) <= 30):
                 raise HTTPException(status_code=400, detail="workers must be 'auto' or 1..30")
             w_val = str(int(w_raw))
-        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(body.filename or "")[0]).strip("._-")[:40]
+        stem_src = body.filename or (os.path.basename(local_path) if local_path else "")
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(stem_src)[0]).strip("._-")[:40]
         pfx = stem[:24] if (stem and stem[0].isalnum() and not stem.startswith("manual_")) else "job"
         job_id = f"{pfx}_{int(time.time())}_{secrets.token_hex(3)}"
         assigned_vps = [vid for vid in body.vps_ids if assignments.get(vid)]
         await db.create_job(
             job_id,
-            body.mode,
+            eff_mode,
             {
                 "vps_ids": assigned_vps,
                 "args": validated_args,
                 "workers": w_val,
                 "two_tab": body.two_tab,
                 "filename": stem,
+                "local_combo_path": local_path,
             },
         )
         job_dir = os.path.join(base_data, "jobs", job_id)
@@ -1463,23 +1478,28 @@ def create_app(
             chunk = assignments.get(vid) or []
             if not chunk:
                 continue
-            with open(os.path.join(job_dir, f"{vid}.txt"), "w", encoding="utf-8") as f:
-                f.write("\n".join(chunk) + "\n")
             args_list = list(validated_args)
             if not has_w_arg:
                 args_list.extend(["--workers", w_val])
             if not has_tt_arg and body.two_tab is not None:
                 args_list.append("--two-tab" if body.two_tab else "--no-two-tab")
-            cmd = await _push_command_to_node(
-                vid,
-                "START",
-                {
+            if local_path:
+                start_payload = {
+                    "job_id": job_id,
+                    "local_combo_path": local_path,
+                    "sync_vpn": bool(body.distribute_vpn),
+                    "args": args_list,
+                }
+            else:
+                with open(os.path.join(job_dir, f"{vid}.txt"), "w", encoding="utf-8") as f:
+                    f.write("\n".join(chunk) + "\n")
+                start_payload = {
                     "job_id": job_id,
                     "combo_url": f"/api/v1/agent/combo/{job_id}/{vid}",
                     "sync_vpn": bool(body.distribute_vpn),
                     "args": args_list,
-                },
-            )
+                }
+            cmd = await _push_command_to_node(vid, "START", start_payload)
             queued.append(cmd)
         return {"ok": True, "job_id": job_id, "queued": queued}
 
