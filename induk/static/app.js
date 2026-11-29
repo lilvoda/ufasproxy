@@ -9,6 +9,7 @@ const state = {
   logStream: [],
   logSeen: new Map(),
   tierData: { tiers: [], total_cards: 0 },
+  gwData: null,
   ws: null,
 };
 
@@ -223,6 +224,55 @@ async function loadCollectors() {
   } catch (_) {}
 }
 
+function _fmtSec(sec) {
+  const s = Math.max(0, Math.round(num(sec)));
+  if (s >= 3600) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  if (s >= 60) return `${Math.floor(s / 60)}m`;
+  return `${s}s`;
+}
+
+function renderGateway() {
+  const d = state.gwData;
+  if (!d || !d.ok) {
+    $("gw-meta").textContent = d && d.configured === false ? "Gateway belum dikonfigurasi" : "Gateway offline / tidak terhubung";
+    $("gw-providers").innerHTML = "";
+    $("gw-leases").textContent = "";
+    return;
+  }
+  const act = num(d.active_slots);
+  const mx = num(d.max_slots);
+  const pct = mx > 0 ? Math.round((act / mx) * 100) : 0;
+  const fresh = d.fresh_configs != null ? `${num(d.fresh_configs).toLocaleString()}/${num(d.unique_configs).toLocaleString()} fresh` : "";
+  $("gw-meta").textContent = `Slots ${act}/${mx} (${pct}%) · up ${_fmtSec(d.uptime_s)}${fresh ? " · " + fresh : ""}`;
+  const provs = d.providers || [];
+  $("gw-providers").innerHTML = provs.map((p) => {
+    const cap = num(p.cap);
+    const pa = num(p.active);
+    const w = cap > 0 ? Math.min(100, (pa / cap) * 100) : 0;
+    const sub = num(p.ready) > 0
+      ? `fresh ${num(p.ready).toLocaleString()}/${num(p.total).toLocaleString()}`
+      : (num(p.next_cd_s) > 0 ? `cd ${num(p.total).toLocaleString()} (${_fmtSec(p.next_cd_s)})` : `cd ${num(p.total).toLocaleString()}`);
+    return `<div class="kpi">
+      <span class="k-lbl">${esc(String(p.provider || "").toUpperCase())}</span>
+      <strong>${pa}${cap > 0 ? "/" + cap : ""}</strong>
+      <div class="pbar" style="width:100%;margin:2px 0"><span style="width:${w.toFixed(0)}%"></span></div>
+      <span class="muted">${esc(sub)}</span>
+    </div>`;
+  }).join("");
+  const ls = d.leases || [];
+  $("gw-leases").innerHTML = ls.length
+    ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · slot ${x.slots && x.slots.length ? `${x.slots[0]}-${x.slots[x.slots.length - 1]}` : "-"} · ${num(x.rem_ttl_s)}s`).join("<br>")
+    : "Leases: kosong";
+}
+
+async function loadGateway() {
+  if (!state.uiToken) return;
+  try {
+    state.gwData = await api("/api/v1/vpn/gateway");
+    renderGateway();
+  } catch (_) {}
+}
+
 function renderJobs() {
   updateOutNote();
 }
@@ -262,7 +312,7 @@ async function loadVps() {
   state.nodes = data.nodes || [];
   state.summary = data.summary || {};
   renderAll();
-  await Promise.all([loadJobs(), loadCollectors()]);
+  await Promise.all([loadJobs(), loadCollectors(), loadGateway()]);
 }
 
 async function connectWs() {
@@ -475,3 +525,4 @@ $("restore-btn").onclick = async () => {
 setAuthUi(Boolean(state.uiToken));
 if (state.uiToken) { loadVps().then(connectWs).catch(() => {}); }
 setInterval(() => { if (state.uiToken) loadCollectors(); }, 15000);
+setInterval(() => { if (state.uiToken) loadGateway(); }, 5000);

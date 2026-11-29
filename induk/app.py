@@ -1259,6 +1259,52 @@ def create_app(
         await hub.broadcast_ui({"type": "job_output_ready", "job_id": jid, "vps_id": vps_id, "tg_sent": False})
         return {"ok": True, "job_id": jid, "tg_auto_sent": False}
 
+    def _resolve_gw_cfg() -> tuple[str, str]:
+        u = (os.environ.get("INDUK_GATEWAY_URL") or os.environ.get("UFASPROXY_URL") or "").strip()
+        t = (os.environ.get("INDUK_GATEWAY_TOKEN") or os.environ.get("UFASPROXY_TOKEN") or "").strip()
+        tok_env = os.path.join(resolved_repo, "token.env")
+        if (not u or not t) and os.path.isfile(tok_env):
+            with contextlib.suppress(OSError):
+                with open(tok_env, encoding="utf-8", errors="ignore") as tfh:
+                    for ln in tfh:
+                        if "=" not in ln or ln.lstrip().startswith("#"):
+                            continue
+                        k, v = ln.split("=", 1)
+                        k = k.strip()
+                        v = v.strip().strip('"').strip("'")
+                        if k == "UFASPROXY_URL" and not u:
+                            u = v
+                        elif k == "UFASPROXY_TOKEN" and not t:
+                            t = v
+        if u:
+            import urllib.parse as _up
+            pr = _up.urlsplit(u)
+            if pr.port:
+                u = f"http://127.0.0.1:{pr.port}"
+        return u.rstrip("/"), t
+
+    @app.get("/api/v1/vpn/gateway", dependencies=[Depends(require_ui_auth)])
+    async def get_vpn_gateway_status():
+        gw_url, gw_tok = _resolve_gw_cfg()
+        if not gw_url or not gw_tok:
+            return {"ok": False, "configured": False}
+
+        def _fetch() -> dict:
+            import json as _json
+            req = urllib.request.Request(
+                f"{gw_url}/status",
+                headers={"Authorization": f"Bearer {gw_tok}"},
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as r:
+                return _json.loads(r.read().decode("utf-8", "replace"))
+
+        try:
+            data = await asyncio.to_thread(_fetch)
+            data["configured"] = True
+            return data
+        except Exception as exc:
+            return {"ok": False, "configured": True, "error": str(exc)[:120]}
+
     @app.get("/api/v1/vpn/pool", dependencies=[Depends(require_ui_auth)])
     async def get_vpn_pool():
         pool = scan_vpn_folders(resolved_repo)

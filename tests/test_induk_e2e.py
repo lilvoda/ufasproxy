@@ -17,11 +17,13 @@ def test_static_ui_and_full_dispatch_hit_flow(tmp_path):
         assert "download-zip-btn" in html and "send-tg-btn" in html
         assert "sync-out-btn" in html and "out-scope-note" in html
         assert "tier-kpis" in html and "tier-total-note" in html and "col-tbody" not in html
+        assert "gw-providers" in html and "gw-leases" in html
         assert "prov-induk-url" not in html and "prov-ptr-url" not in html
         assert "smart-panel" not in html and "Rotate VPN" not in html
         assert client.get("/static/app.js").status_code == 200
         assert client.get("/static/styles.css").status_code == 200
         hdr = {"X-API-Key": "k"}
+        assert client.get("/api/v1/vpn/gateway", headers=hdr).status_code == 200
         tok = client.post("/api/v1/vps", json={"vps_id": "vps-1"}, headers=hdr).json()["agent_token"]
 
         with client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {tok}"}) as ws:
@@ -394,4 +396,42 @@ def test_single_output_zip_aggregation(tmp_path, monkeypatch):
         assert cdata["total_cards"] == 1 and len(cdata["tiers"]) == 10
         by_key = {t["key"]: t["count"] for t in cdata["tiers"]}
         assert by_key["08_amateur_collector.txt"] == 1 and by_key["01_world_collector.txt"] == 0
+
+
+def test_vpn_gateway_proxy_reads_token_env_and_requires_auth(tmp_path, monkeypatch):
+    (tmp_path / "token.env").write_text(
+        "UFASPROXY_URL=http://168.144.36.170:8080\nUFASPROXY_TOKEN='secret-gw-tok'\n",
+        encoding="utf-8",
+    )
+    seen_reqs = []
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return (
+                b'{"ok": true, "active_slots": 40, "max_slots": 80, '
+                b'"providers": [{"provider": "proton", "active": 28, "cap": 28, "ready": 100, "total": 200, "next_cd_s": 0}], '
+                b'"leases": []}'
+            )
+
+    def _fake_urlopen(req, timeout=2.0):
+        seen_reqs.append((req.full_url, req.headers.get("Authorization")))
+        return _FakeResp()
+
+    monkeypatch.setattr(app_mod.urllib.request, "urlopen", _fake_urlopen)
+    for k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+    app = create_app(db_path=str(tmp_path / "gw.db"), api_key="k", data_dir=str(tmp_path), repo_dir=str(tmp_path))
+    with TestClient(app) as client:
+        assert client.get("/api/v1/vpn/gateway").status_code == 401
+        r = client.get("/api/v1/vpn/gateway", headers={"X-API-Key": "k"})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["ok"] is True and body["configured"] is True
+        assert body["providers"][0]["provider"] == "proton" and body["providers"][0]["active"] == 28
+        assert seen_reqs == [("http://127.0.0.1:8080/status", "Bearer secret-gw-tok")]
+
 

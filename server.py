@@ -1855,10 +1855,35 @@ class GatewayServer:
         finally:
             await _close_writer(writer)
 
-    async def _api_status(self) -> tuple[int, dict[str, Any]]:
-        now = time.monotonic()
-        async with self._lock:
-            leases = [
+    def _collect_status_locked(self, now: float) -> dict[str, Any]:
+        """Collect consistent slot, per-provider pool/cooldown, and lease snapshot. Caller holds self._lock."""
+        active_by_prov = Counter(_provider_label(cfg) for cfg in self._reserved_cfgs.values() if cfg)
+        providers: list[dict[str, Any]] = []
+        tot_pool = 0
+        tot_ready = 0
+        for prov in sorted(self._prov_unique_cfgs.keys()):
+            bmap = self._prov_unique_cfgs[prov]
+            total_u = len(bmap)
+            ready_u = 0
+            next_cd = float("inf")
+            for cpaths in bmap.values():
+                rem_min = min(max(0.0, self._cooldowns.get(cp, 0.0) - now) for cp in cpaths)
+                if rem_min <= 0.0:
+                    ready_u += 1
+                elif rem_min < next_cd:
+                    next_cd = rem_min
+            tot_pool += total_u
+            tot_ready += ready_u
+            providers.append({
+                "provider": prov,
+                "active": active_by_prov.get(prov, 0),
+                "cap": self._prov_caps.get(prov, 0),
+                "ready": ready_u,
+                "total": total_u,
+                "next_cd_s": round(next_cd, 1) if next_cd < float("inf") else 0.0,
+            })
+        leases = sorted(
+            (
                 {
                     "lease_id": ls.lease_id,
                     "client": ls.client,
@@ -1867,19 +1892,32 @@ class GatewayServer:
                     "slots": sorted(ls.slots.keys()),
                     "ttl_s": ls.ttl_s,
                     "expires_at": ls.expires_at,
+                    "rem_ttl_s": max(0, int(ls.deadline_mono - now)),
                 }
                 for ls in self._leases.values()
                 if not ls.released
-            ]
-            cooldown_cnt = sum(1 for until in self._cooldowns.values() if until > now)
-            return 200, {
-                "ok": True,
-                "active_slots": len(self._slot_owners),
-                "max_slots": self.max_slots,
-                "total_configs": len(self._configs),
-                "cooldown_configs": cooldown_cnt,
-                "leases": leases,
-            }
+            ),
+            key=lambda item: item["slots"][0] if item["slots"] else 9999,
+        )
+        return {
+            "active_slots": len(self._slot_owners),
+            "pending_slots": sum(len(v) for v in self._pending_leases.values()),
+            "max_slots": self.max_slots,
+            "uptime_s": round(max(0.0, now - self._started_mono), 1),
+            "total_configs": len(self._configs),
+            "cooldown_configs": sum(1 for until in self._cooldowns.values() if until > now),
+            "unique_configs": tot_pool,
+            "fresh_configs": tot_ready,
+            "providers": providers,
+            "leases": leases,
+        }
+
+    async def _api_status(self) -> tuple[int, dict[str, Any]]:
+        now = time.monotonic()
+        async with self._lock:
+            snap = self._collect_status_locked(now)
+            snap.pop("pending_slots", None)
+            return 200, {"ok": True, **snap}
 
     async def _rollback_reserved(self, entries: list[_SlotEntry], lease_id: str | None = None) -> None:
         slots = sorted(e.slot for e in entries)
@@ -2332,38 +2370,12 @@ class GatewayServer:
     async def _build_tg_status_text(self, offline: bool = False) -> str:
         now = time.monotonic()
         async with self._lock:
-            active_slots = len(self._slot_owners)
-            pending_slots = sum(len(v) for v in self._pending_leases.values())
-            active_by_prov = Counter(_provider_label(cfg) for cfg in self._reserved_cfgs.values() if cfg)
-            prov_stats: list[tuple[str, int, int, int, int, float]] = []
-            for prov in sorted(self._prov_unique_cfgs.keys()):
-                bmap = self._prov_unique_cfgs[prov]
-                total_u = len(bmap)
-                ready_u = 0
-                next_cd = float("inf")
-                for cpaths in bmap.values():
-                    rem_min = min(max(0.0, self._cooldowns.get(cp, 0.0) - now) for cp in cpaths)
-                    if rem_min <= 0.0:
-                        ready_u += 1
-                    elif rem_min < next_cd:
-                        next_cd = rem_min
-                prov_stats.append(
-                    (prov, active_by_prov.get(prov, 0), self._prov_caps.get(prov, 0), ready_u, total_u, next_cd)
-                )
-            leases_snap = sorted(
-                (
-                    (
-                        sorted(ls.slots.keys()),
-                        ls.client or ls.lease_id[:8],
-                        sum(1 for e in ls.slots.values() if e.alive),
-                        len(ls.slots),
-                        max(0, int(ls.deadline_mono - now)),
-                    )
-                    for ls in self._leases.values()
-                    if not ls.released
-                ),
-                key=lambda item: item[0][0] if item[0] else 9999,
-            )
+            snap = self._collect_status_locked(now)
+
+        active_slots = snap["active_slots"]
+        pending_slots = snap["pending_slots"]
+        prov_rows_data = snap["providers"]
+        leases_snap = snap["leases"]
 
         free_slots = max(0, self.max_slots - active_slots)
         pct = int(round((active_slots / self.max_slots) * 100)) if self.max_slots else 0
@@ -2379,21 +2391,24 @@ class GatewayServer:
         mem_s = f"{mem[0]:.1f}/{mem[1]:.1f} GB" if mem is not None else "-"
 
         badge = "🔴 <b>ufasproxy OFFLINE</b>" if offline else "🟢 <b>ufasproxy LIVE</b>"
-        up_s = _fmt_duration(now - self._started_mono)
+        up_s = _fmt_duration(snap["uptime_s"])
         slot_line = f"Slots: <b>{active_slots}/{self.max_slots}</b> (bebas <b>{free_slots}</b>) <code>[{bar}] {pct}%</code>"
         if pending_slots:
             slot_line += f" · pending {pending_slots}"
 
         prov_rows = []
-        tot_pool = sum(t for _, _, _, _, t, _ in prov_stats)
-        tot_ready = sum(r for _, _, _, r, _, _ in prov_stats)
-        for prov, act, cap, rdy, tot, next_cd in prov_stats:
+        tot_pool = snap["unique_configs"]
+        tot_ready = snap["fresh_configs"]
+        for pr in prov_rows_data:
+            prov, act, cap, rdy, tot, next_cd = (
+                pr["provider"], pr["active"], pr["cap"], pr["ready"], pr["total"], pr["next_cd_s"]
+            )
             cap_s = f"{act}/{cap}" if cap > 0 else f"{act}"
             p_fill = min(6, max(0, round((act / cap) * 6))) if cap > 0 else 0
             p_bar = ("█" * p_fill + "░" * (6 - p_fill)) if cap > 0 else "------"
             if rdy > 0:
                 pool_s = f"fresh {rdy:,}/{tot:,}"
-            elif next_cd < float("inf"):
+            elif next_cd > 0.0:
                 pool_s = f"cd {tot:,} ({_fmt_duration(next_cd)})"
             else:
                 pool_s = f"cd {tot:,}"
@@ -2411,10 +2426,11 @@ class GatewayServer:
 
         if leases_snap:
             lines.append(f"<b>📋 Leases ({len(leases_snap)}):</b>")
-            for idx, (slots_list, client_name, alive_cnt, total_cnt, rem_ttl) in enumerate(leases_snap):
+            for idx, ls in enumerate(leases_snap):
+                client_name = ls["client"] or ls["lease_id"][:8]
                 entry_line = (
                     f"• <code>{html.escape(client_name)}</code>: "
-                    f"<b>{alive_cnt}/{total_cnt}</b> · slot {_fmt_slot_ranges(slots_list)} · {rem_ttl}s"
+                    f"<b>{ls['active_proxies']}/{ls['count']}</b> · slot {_fmt_slot_ranges(ls['slots'])} · {ls['rem_ttl_s']}s"
                 )
                 projected = "\n".join(lines + [entry_line, "", "<i>Updated: 0000-00-00 00:00:00 UTC</i>"])
                 if len(projected) > MAX_TG_MSG_CHARS - 80:
@@ -3578,6 +3594,8 @@ async def _selftest_gateway_async() -> None:
                 assert os.path.isfile(tg_state) and gw_tg._tg_msg_id == 101
                 st_l, res_l = await gw_tg._api_lease({"count": 1, "client": "<bad&client>"})
                 assert st_l == 200, (st_l, res_l)
+                st_s, res_s = await gw_tg._api_status()
+                assert st_s == 200 and res_s["providers"] == [{"provider": "pia", "active": 1, "cap": 20, "ready": 1, "total": 1, "next_cd_s": 0.0}], res_s
                 assert await gw_tg._push_tg_status() is True
                 assert tg_calls[-1][0] == "editMessageText", tg_calls[-1]
                 txt_edit = tg_calls[-1][1]["text"]
