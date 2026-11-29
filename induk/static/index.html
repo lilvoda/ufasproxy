@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ufasproxy Induk Controller</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
 </head>
 <body>
   <header class="topbar">
@@ -166,8 +166,34 @@
         <div id="sys-msg" class="muted"></div>
       </div>
     </section>
+
+    <section class="card" id="update-card">
+      <div class="card-head">
+        <h2>Update &amp; Versi Agent VPS</h2>
+        <div class="bulk-bar">
+          <span class="muted" id="latest-ver-note">Latest: -</span>
+          <button id="update-outdated-btn">Update Outdated</button>
+          <button class="primary" id="update-all-btn">Update Semua VPS</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>VPS</th>
+              <th>Status</th>
+              <th>Versi Agent</th>
+              <th>Status Update</th>
+              <th>Aksi</th>
+            </tr>
+          </thead>
+          <tbody id="upd-tbody"></tbody>
+        </table>
+      </div>
+      <div id="upd-msg" class="muted"></div>
+    </section>
   </main>
 
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>

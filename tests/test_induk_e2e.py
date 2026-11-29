@@ -521,7 +521,55 @@ def test_provision_autofills_gateway_preserves_existing_on_failure_and_logs(tmp_
         assert dl_local.status_code == 200
         q_payload = dl_local.json()["queued"][0]["payload"]
         assert q_payload["local_combo_path"] == "input/vps3.txt" and "combo_url" not in q_payload
-        assert "check-input-btn" in client.get("/").text and "input-num" in client.get("/").text
+        html_ui = client.get("/").text
+        assert "check-input-btn" in html_ui and "input-num" in html_ui
+        assert "update-card" in html_ui and "upd-tbody" in html_ui and "update-outdated-btn" in html_ui
+        vps_res = client.get("/api/v1/vps", headers=hdr)
+        assert vps_res.status_code == 200 and "latest_version" in vps_res.json()
+
+
+def test_update_dashboard_version_snapshot_and_cmd_type_ack(tmp_path):
+    import subprocess as _sp
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _sp.run(["git", "init", str(repo)], check=True, capture_output=True)
+    _sp.run(["git", "-C", str(repo), "config", "user.email", "t@t.local"], check=True, capture_output=True)
+    _sp.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True, capture_output=True)
+    (repo / "x.txt").write_text("hi\n", encoding="utf-8")
+    _sp.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    _sp.run(["git", "-C", str(repo), "commit", "-m", "chore: release — utf8 ✓"], check=True, capture_output=True)
+
+    app = create_app(db_path=str(tmp_path / "u.db"), api_key="k", data_dir=str(tmp_path), repo_dir=str(repo))
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "k"}
+        tok = client.post("/api/v1/vps", json={"vps_id": "vps-1"}, headers=hdr).json()["agent_token"]
+        vps_json = client.get("/api/v1/vps", headers=hdr).json()
+        lv = vps_json["latest_version"]
+        assert len(lv["commit"]) == 7 and lv["subject"] == "chore: release — utf8 ✓"
+
+        with client.websocket_connect("/ws/ui", headers=hdr) as ws_ui:
+            init_snap = ws_ui.receive_json()
+            assert init_snap["type"] == "snapshot" and init_snap["latest_version"]["commit"] == lv["commit"]
+            bulk = client.post(
+                "/api/v1/commands/bulk",
+                json={"vps_ids": ["vps-1"], "type": "UPDATE_CODE", "payload": {}},
+                headers=hdr,
+            )
+            assert bulk.status_code == 200
+            cmd_id = bulk.json()["queued"][0]["cmd_id"]
+
+            with client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {tok}"}) as ws_ag:
+                ws_ag.receive_json()  # UPDATE_CODE command
+                ws_ag.send_json({"type": "cmd_ack", "cmd_id": cmd_id, "ok": True, "message": "Already up to date. (reloading)"})
+                got_ack = None
+                for _ in range(6):
+                    m = ws_ui.receive_json()
+                    if m.get("type") == "cmd_ack":
+                        got_ack = m
+                        break
+                assert got_ack is not None
+                assert got_ack["cmd_type"] == "UPDATE_CODE" and got_ack["vps_id"] == "vps-1" and got_ack["ok"] is True
+
 
 
 

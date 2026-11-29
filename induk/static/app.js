@@ -2,6 +2,10 @@ const state = {
   uiToken: sessionStorage.getItem("muse_ui_token") || "",
   username: sessionStorage.getItem("muse_ui_user") || "",
   nodes: [],
+  latestVersion: null,
+  updBatch: new Map(),
+  lastUpdRenderKey: "",
+  vpsRefreshTimer: null,
   jobs: [],
   summary: {},
   selected: new Set(),
@@ -188,6 +192,7 @@ function renderAll() {
   syncLogStream();
   renderLiveLogs();
   updateOutNote();
+  renderUpdateBoard();
   const chkAll = $("chk-all");
   if (chkAll) {
     const total = state.nodes.length;
@@ -202,6 +207,102 @@ function updateOutNote() {
   $("out-scope-note").textContent = ids.length
     ? `Target output.zip: ${ids.length} VPS tercentang (${ids.join(", ")}) — semua folder di output/`
     : "Target output.zip: Semua VPS terdaftar — semua folder di output/";
+}
+
+function _nodeVerStatus(n, latestCommit) {
+  const av = (n.telemetry && n.telemetry.agent_version) || null;
+  const commit = av && av.commit ? String(av.commit).slice(0, 7) : "";
+  const latest = latestCommit ? String(latestCommit).slice(0, 7) : "";
+  if (n.effective_state === "OFFLINE") return { code: "OFFLINE", label: "OFFLINE", verTxt: commit || "legacy" };
+  if (!commit || commit === "unknown") return { code: "OUTDATED", label: "OUTDATED", verTxt: "legacy (belum lapor versi)" };
+  const body = `${commit}${av.subject ? " · " + av.subject : ""}`;
+  if (latest && commit === latest) return { code: "UP_TO_DATE", label: "UP-TO-DATE", verTxt: body };
+  if (latest && commit !== latest) return { code: "OUTDATED", label: "OUTDATED", verTxt: body };
+  return { code: "UP_TO_DATE", label: "ACTIVE", verTxt: body };
+}
+
+function scheduleVpsRefresh(delayMs = 2500) {
+  if (state.vpsRefreshTimer) clearTimeout(state.vpsRefreshTimer);
+  state.vpsRefreshTimer = setTimeout(() => {
+    state.vpsRefreshTimer = null;
+    if (state.uiToken) loadVps();
+  }, delayMs);
+}
+
+function _renderUpdBatchSummary() {
+  const el = $("upd-msg");
+  if (!el || !state.updBatch.size) return;
+  const entries = [...state.updBatch.entries()];
+  const errs = entries.filter(([, v]) => v.state === "err");
+  const oks = entries.filter(([, v]) => v.state === "ok");
+  const pend = entries.filter(([, v]) => v.state === "pending");
+  if (errs.length) {
+    el.textContent = `Update: ${oks.length} ok, ${pend.length} pending, GAGAL (${errs.map(([k, v]) => `${k}: ${v.msg}`).join("; ")})`;
+    if (!pend.length) state.updBatch.clear();
+  } else if (pend.length) {
+    el.textContent = `Update: ${oks.length}/${entries.length} selesai, menunggu ${pend.map(([k]) => k).join(", ")}...`;
+  } else {
+    el.textContent = `Update selesai (${oks.length} VPS): ${oks.map(([k, v]) => `${k} [${v.msg}]`).join(" · ")}`;
+    state.updBatch.clear();
+  }
+}
+
+async function triggerAgentUpdate(targetIds) {
+  if (!targetIds.length) {
+    if ($("upd-msg")) $("upd-msg").textContent = "Semua VPS sudah up-to-date atau sedang offline.";
+    return;
+  }
+  state.updBatch = new Map(targetIds.map((id) => [id, { state: "pending", msg: "queued" }]));
+  try {
+    if ($("upd-msg")) $("upd-msg").textContent = `Mengirim update (UPDATE_CODE) ke: ${targetIds.join(", ")}...`;
+    const res = await api("/api/v1/commands/bulk", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ vps_ids: targetIds, type: "UPDATE_CODE", payload: {} }),
+    });
+    const anyAcked = [...state.updBatch.values()].some((v) => v.state !== "pending");
+    if (!anyAcked && state.updBatch.size && $("upd-msg")) {
+      $("upd-msg").textContent = `Update dikirim ke ${res.queued.length} VPS, menunggu reload agent...`;
+    }
+    scheduleVpsRefresh(3500);
+  } catch (e) {
+    state.updBatch.clear();
+    if ($("upd-msg")) $("upd-msg").textContent = `Update gagal: ${e.message}`;
+    alert(e.message);
+  }
+}
+
+function renderUpdateBoard() {
+  const tbody = $("upd-tbody");
+  if (!tbody) return;
+  const lv = state.latestVersion || {};
+  const latestCommit = lv.commit || "";
+  if ($("latest-ver-note")) {
+    $("latest-ver-note").textContent = latestCommit
+      ? `Latest: ${latestCommit}${lv.subject ? " — " + lv.subject : ""}`
+      : "Latest: -";
+  }
+  const rows = state.nodes.map((n) => ({ n, vs: _nodeVerStatus(n, latestCommit) }));
+  const key = latestCommit + "|" + rows.map(({ n, vs }) => `${n.vps_id}:${n.effective_state}:${n.os_info}:${vs.code}:${vs.verTxt}`).join("|");
+  if (key === state.lastUpdRenderKey) return;
+  state.lastUpdRenderKey = key;
+  tbody.innerHTML = rows.map(({ n, vs }) => {
+    const dis = n.effective_state === "OFFLINE" ? "disabled" : "";
+    return `<tr>
+      <td><strong>${esc(n.vps_id)}</strong><div class="muted">${esc(n.os_info || "linux")}</div></td>
+      <td><span class="badge ${esc(n.effective_state)}">${esc(n.effective_state)}</span></td>
+      <td class="ver-cell"><code>${esc(vs.verTxt)}</code></td>
+      <td><span class="badge ${esc(vs.code)}">${esc(vs.label)}</span></td>
+      <td><button class="upd-one-btn" data-id="${esc(n.vps_id)}" ${dis}>Update</button></td>
+    </tr>`;
+  }).join("");
+}
+
+if ($("upd-tbody")) {
+  $("upd-tbody").onclick = (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest(".upd-one-btn") : null;
+    if (btn && !btn.disabled && btn.dataset.id) triggerAgentUpdate([btn.dataset.id]);
+  };
 }
 
 function renderTierCounts() {
@@ -316,6 +417,7 @@ async function loadVps() {
   const data = await api("/api/v1/vps");
   state.nodes = data.nodes || [];
   state.summary = data.summary || {};
+  state.latestVersion = data.latest_version || null;
   renderAll();
   await Promise.all([loadJobs(), loadCollectors(), loadGateway()]);
 }
@@ -340,7 +442,12 @@ async function connectWs() {
   };
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
-    if (msg.type === "snapshot") { state.nodes = msg.nodes || []; state.summary = msg.summary || {}; renderAll(); }
+    if (msg.type === "snapshot") {
+      state.nodes = msg.nodes || [];
+      state.summary = msg.summary || {};
+      if (msg.latest_version !== undefined) state.latestVersion = msg.latest_version;
+      renderAll();
+    }
     else if (msg.type === "hits_added") { loadJobs(); }
     else if (msg.type === "job_output_ready") {
       if (msg.job_id === "output.zip" && msg.vps_id) $("sys-msg").textContent = `Archive output/ VPS ${msg.vps_id} tersinkron ✓`;
@@ -348,6 +455,16 @@ async function connectWs() {
       loadCollectors();
     }
     else if (msg.type === "provision_log") { $("prov-log").textContent += msg.line + "\n"; $("prov-log").scrollTop = $("prov-log").scrollHeight; }
+    else if (msg.type === "cmd_ack" && msg.cmd_type === "UPDATE_CODE") {
+      const m = msg.message || (msg.ok ? "OK" : "GAGAL");
+      if (state.updBatch.has(msg.vps_id)) {
+        state.updBatch.set(msg.vps_id, { state: msg.ok ? "ok" : "err", msg: m });
+        _renderUpdBatchSummary();
+      } else if ($("upd-msg")) {
+        $("upd-msg").textContent = `${msg.vps_id}: ${m}`;
+      }
+      if (msg.ok) scheduleVpsRefresh(2500);
+    }
   };
 }
 
@@ -641,6 +758,18 @@ $("restore-btn").onclick = async () => {
     $("sys-msg").textContent = `Restore sukses (${res.restored_nodes} VPS).`;
     await loadVps();
   } catch (e) { alert(e.message); }
+};
+
+$("update-outdated-btn").onclick = () => {
+  const latestCommit = (state.latestVersion && state.latestVersion.commit) || "";
+  const ids = state.nodes
+    .filter((n) => n.effective_state !== "OFFLINE" && _nodeVerStatus(n, latestCommit).code === "OUTDATED")
+    .map((n) => n.vps_id);
+  triggerAgentUpdate(ids);
+};
+$("update-all-btn").onclick = () => {
+  const ids = state.nodes.filter((n) => n.effective_state !== "OFFLINE").map((n) => n.vps_id);
+  triggerAgentUpdate(ids);
 };
 
 setAuthUi(Boolean(state.uiToken));

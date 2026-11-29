@@ -460,6 +460,17 @@ class IndukDB:
         async with self._lock:
             return await asyncio.to_thread(_op)
 
+    async def get_command_type(self, vps_id: str, cmd_id: str) -> str:
+        def _op() -> str:
+            row = self._ensure_conn().execute(
+                "SELECT type FROM commands WHERE cmd_id = ? AND vps_id = ?",
+                (cmd_id, vps_id),
+            ).fetchone()
+            return str(row["type"]) if row is not None else ""
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
     async def create_job(self, job_id: str, mode: str, config: dict | None = None) -> None:
         now = time.time()
 

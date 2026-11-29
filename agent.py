@@ -76,6 +76,24 @@ def _read_os_info() -> str:
     return sys.platform
 
 
+def _read_git_version(work_dir: str) -> dict:
+    try:
+        rc = subprocess.run(
+            ["git", "-c", f"safe.directory={work_dir}", "-C", work_dir, "log", "-1", "--abbrev=7", "--format=%h|%ct|%s"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2.0,
+        )
+        if rc.returncode == 0 and "|" in (rc.stdout or ""):
+            h, ts_s, subj = (rc.stdout.strip().split("|", 2) + ["", "", ""])[:3]
+            return {"commit": h.strip()[:7], "ts": int(ts_s) if ts_s.isdigit() else 0, "subject": subj.strip()[:80]}
+    except Exception:
+        pass
+    return {"commit": "unknown", "ts": 0, "subject": ""}
+
+
 def _read_mem_mb() -> tuple[int, float]:
     if os.path.isfile("/proc/meminfo"):
         info: dict[str, int] = {}
@@ -132,6 +150,7 @@ class MuseAgent:
         self.proc: subprocess.Popen | None = None
         self.active_job: dict | None = None
         self.os_info = _read_os_info()
+        self.agent_version = _read_git_version(self.work_dir)
         self.benchmark: dict | None = self._load_benchmark()
         self._prev_cpu: tuple[int, int] | None = None
         self._reconnect_needed = False
@@ -627,12 +646,17 @@ class MuseAgent:
                     ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "pull", "--ff-only"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                    timeout=30.0,
                 )
-                out = (rc.stdout or rc.stderr).strip()[:200]
                 if rc.returncode == 0:
+                    out = (rc.stdout or rc.stderr).strip()[:200]
                     self._reload_pending = True
                     return True, f"{out} (reloading)"
-                return False, out
+                err_out = "\n".join(p for p in ((rc.stderr or "").strip(), (rc.stdout or "").strip()) if p).strip()[:200]
+                return False, err_out or f"git pull failed (rc={rc.returncode})"
             if ctype == "BENCHMARK":
                 b = self.run_benchmark()
                 return True, f"workers={b['recommended_workers']}"
@@ -686,6 +710,7 @@ class MuseAgent:
             "type": "telemetry",
             "agent_state": agent_state,
             "os_info": self.os_info,
+            "agent_version": self.agent_version,
             "job_id": (job or {}).get("job_id", ""),
             "progress": stats_s,
             "smart": snap.get("smart") or {},
@@ -766,9 +791,12 @@ class MuseAgent:
                                     ok, detail = await asyncio.to_thread(self.execute_command, cmd)
                                     if ok and cmd_id:
                                         self.mark_cmd_seen(cmd_id)
-                                await ws.send(json.dumps({"type": "cmd_ack", "cmd_id": cmd_id, "ok": ok, "message": detail}))
+                                with contextlib.suppress(Exception):
+                                    await ws.send(json.dumps({"type": "cmd_ack", "cmd_id": cmd_id, "ok": ok, "message": detail}))
                                 if self._reload_pending:
-                                    await ws.close()
+                                    self._reload_pending = False
+                                    with contextlib.suppress(Exception):
+                                        await ws.close()
                                     os.execv(sys.executable, [sys.executable, *sys.argv])
 
                     t_send = asyncio.create_task(_sender())

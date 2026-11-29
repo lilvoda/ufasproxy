@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import secrets
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -614,10 +615,43 @@ def create_app(
         ws_tickets[ticket] = now + 30.0
         return {"ticket": ticket}
 
+    _latest_ver_cache: dict = {"ts": 0.0, "val": None}
+
+    def _read_latest_repo_version() -> dict:
+        now_m = time.monotonic()
+        if _latest_ver_cache["val"] is not None and (now_m - _latest_ver_cache["ts"]) < 15.0:
+            return dict(_latest_ver_cache["val"])
+        res = {"commit": "", "ts": 0, "subject": ""}
+        try:
+            rc = subprocess.run(
+                ["git", "-c", f"safe.directory={resolved_repo}", "-C", resolved_repo, "log", "-1", "--abbrev=7", "--format=%h|%ct|%s"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2.0,
+            )
+            if rc.returncode == 0 and "|" in (rc.stdout or ""):
+                h, ts_s, subj = (rc.stdout.strip().split("|", 2) + ["", "", ""])[:3]
+                res = {"commit": h.strip()[:7], "ts": int(ts_s) if ts_s.isdigit() else 0, "subject": subj.strip()[:80]}
+        except Exception:
+            pass
+        _latest_ver_cache["ts"] = now_m
+        _latest_ver_cache["val"] = res
+        return dict(res)
+
+    async def _build_snapshot() -> dict:
+        nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        latest = await asyncio.to_thread(_read_latest_repo_version)
+        return {"type": "snapshot", "nodes": nodes, "summary": summary, "latest_version": latest}
+
+    async def _broadcast_snapshot() -> None:
+        await hub.broadcast_ui(await _build_snapshot())
+
     @app.get("/api/v1/vps", dependencies=[Depends(require_ui_auth)])
     async def list_vps():
-        nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-        return {"nodes": nodes, "summary": summary}
+        snap = await _build_snapshot()
+        return {"nodes": snap["nodes"], "summary": snap["summary"], "latest_version": snap["latest_version"]}
 
     @app.post("/api/v1/vps", status_code=201, dependencies=[Depends(require_ui_auth)])
     async def register_vps(body: RegisterNodeBody):
@@ -1597,8 +1631,7 @@ def create_app(
                     on_ready=_pre_register,
                 )
                 succeeded[0] = True
-                nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-                await hub.broadcast_ui({"type": "snapshot", "nodes": nodes, "summary": summary})
+                await _broadcast_snapshot()
                 await _emit(f"[{vid}] Ready")
                 pstate["status"] = "ok"
             except UnsupportedOSError as oe:
@@ -1617,8 +1650,7 @@ def create_app(
                             await db.restore_node(prev_snap)
                         elif pre_created[0]:
                             await db.delete_node(vid)
-                        nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-                        await hub.broadcast_ui({"type": "snapshot", "nodes": nodes, "summary": summary})
+                        await _broadcast_snapshot()
                     pstate["status"] = err_status[0]
 
         task = asyncio.create_task(_run_ssh_task())
@@ -1642,8 +1674,7 @@ def create_app(
             res = await restore_induk_bundle(raw, base_data, db)
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
-        nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-        await hub.broadcast_ui({"type": "snapshot", "nodes": nodes, "summary": summary})
+        await _broadcast_snapshot()
         return res
 
     @app.post("/api/v1/system/migrate-induk", dependencies=[Depends(require_ui_auth)])
@@ -1697,8 +1728,7 @@ def create_app(
                 delivered_ids.append(cmd["cmd_id"])
             await db.mark_delivered(delivered_ids)
 
-            nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-            await hub.broadcast_ui({"type": "snapshot", "nodes": nodes, "summary": summary})
+            await _broadcast_snapshot()
 
             while True:
                 data = await ws.receive_json()
@@ -1707,15 +1737,15 @@ def create_app(
                 mtype = str(data.get("type") or "")
                 if mtype == "telemetry":
                     await db.update_telemetry(vps_id, data)
-                    nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-                    await hub.broadcast_ui({"type": "snapshot", "nodes": nodes, "summary": summary})
+                    await _broadcast_snapshot()
                 elif mtype == "cmd_ack":
                     cmd_id = str(data.get("cmd_id") or "")
                     ok = bool(data.get("ok", True))
                     msg = str(data.get("message") or "")
                     await db.ack_command(vps_id, cmd_id, ok=ok, message=msg)
+                    cmd_type = await db.get_command_type(vps_id, cmd_id)
                     await db.touch_seen(vps_id)
-                    await hub.broadcast_ui({"type": "cmd_ack", "vps_id": vps_id, "cmd_id": cmd_id, "ok": ok, "message": msg})
+                    await hub.broadcast_ui({"type": "cmd_ack", "vps_id": vps_id, "cmd_id": cmd_id, "cmd_type": cmd_type, "ok": ok, "message": msg})
                 elif mtype == "ping":
                     await db.touch_seen(vps_id)
                     await ws.send_json({"type": "pong", "ts": time.time()})
@@ -1725,8 +1755,7 @@ def create_app(
             if hub.agent_sockets.get(vps_id) is ws:
                 hub.agent_sockets.pop(vps_id, None)
             with contextlib.suppress(RuntimeError, Exception):
-                nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-                await hub.broadcast_ui({"type": "snapshot", "nodes": nodes, "summary": summary})
+                await _broadcast_snapshot()
 
     @app.websocket("/ws/ui")
     async def ws_ui(ws: WebSocket):
@@ -1748,8 +1777,7 @@ def create_app(
         await ws.accept()
         hub.ui_sockets.add(ws)
         try:
-            nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-            await ws.send_json({"type": "snapshot", "nodes": nodes, "summary": summary})
+            await ws.send_json(await _build_snapshot())
             while True:
                 msg = await ws.receive_text()
                 if msg == "ping":

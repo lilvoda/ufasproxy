@@ -193,3 +193,21 @@ def test_agent_dead_pid_tar_symlink_and_reap(tmp_path):
     ok_col, msg_col = ag4.execute_command({"type": "COLLECT_OUTPUTS", "payload": {}})
     assert ok_col is True and "synced" in msg_col and len(arc_uploads) == 2
 
+    # agent_version handles UTF-8 commit subjects & UPDATE_CODE sets/guards _reload_pending
+    git_ws = tmp_path / "git_ws"
+    (git_ws / "input").mkdir(parents=True)
+    (git_ws / "input" / "a.txt").write_text("u1:p1\n", encoding="utf-8")
+    subprocess.run(["git", "init", str(git_ws)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(git_ws), "config", "user.email", "t@t.local"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(git_ws), "config", "user.name", "Tester"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(git_ws), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(git_ws), "commit", "-m", "feat: ui ✓ — ok"], check=True, capture_output=True)
+    ag5 = MuseAgent(vps_id="vps-5", induk_url="http://127.0.0.1:8000", token="t", work_dir=str(git_ws))
+    assert len(ag5.agent_version["commit"]) == 7 and ag5.agent_version["subject"] == "feat: ui ✓ — ok"
+    tel5 = ag5.build_telemetry()
+    assert tel5["agent_version"] == ag5.agent_version
+    assert tel5["local_inputs"] and tel5["local_inputs"][0]["path"] == "input/a.txt"
+    ok_upd_fail, msg_upd_fail = ag5.execute_command({"type": "UPDATE_CODE", "payload": {}})
+    assert ok_upd_fail is False and ag5._reload_pending is False and msg_upd_fail
+
+
