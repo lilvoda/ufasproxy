@@ -2306,15 +2306,21 @@ class GatewayServer:
             active_slots = len(self._slot_owners)
             pending_slots = sum(len(v) for v in self._pending_leases.values())
             active_by_prov = Counter(_provider_label(cfg) for cfg in self._reserved_cfgs.values() if cfg)
-            prov_stats: list[tuple[str, int, int, int, int]] = []
+            prov_stats: list[tuple[str, int, int, int, int, float]] = []
             for prov in sorted(self._prov_unique_cfgs.keys()):
                 bmap = self._prov_unique_cfgs[prov]
                 total_u = len(bmap)
-                ready_u = sum(
-                    1 for cpaths in bmap.values()
-                    if any(self._cooldowns.get(cp, 0.0) <= now for cp in cpaths)
+                ready_u = 0
+                next_cd = float("inf")
+                for cpaths in bmap.values():
+                    rem_min = min(max(0.0, self._cooldowns.get(cp, 0.0) - now) for cp in cpaths)
+                    if rem_min <= 0.0:
+                        ready_u += 1
+                    elif rem_min < next_cd:
+                        next_cd = rem_min
+                prov_stats.append(
+                    (prov, active_by_prov.get(prov, 0), self._prov_caps.get(prov, 0), ready_u, total_u, next_cd)
                 )
-                prov_stats.append((prov, active_by_prov.get(prov, 0), self._prov_caps.get(prov, 0), ready_u, total_u))
             leases_snap = sorted(
                 (
                     (
@@ -2345,25 +2351,33 @@ class GatewayServer:
 
         badge = "🔴 <b>ufasproxy OFFLINE</b>" if offline else "🟢 <b>ufasproxy LIVE</b>"
         up_s = _fmt_duration(now - self._started_mono)
-        slot_line = f"Slots: <b>{active_slots}/{self.max_slots}</b> (sisa <b>{free_slots}</b>) <code>[{bar}] {pct}%</code>"
+        slot_line = f"Slots: <b>{active_slots}/{self.max_slots}</b> (bebas <b>{free_slots}</b>) <code>[{bar}] {pct}%</code>"
         if pending_slots:
             slot_line += f" · pending {pending_slots}"
 
         prov_rows = []
-        tot_pool = sum(t for _, _, _, _, t in prov_stats)
-        tot_ready = sum(r for _, _, _, r, _ in prov_stats)
-        for prov, act, cap, rdy, tot in prov_stats:
+        tot_pool = sum(t for _, _, _, _, t, _ in prov_stats)
+        tot_ready = sum(r for _, _, _, r, _, _ in prov_stats)
+        for prov, act, cap, rdy, tot, next_cd in prov_stats:
             cap_s = f"{act}/{cap}" if cap > 0 else f"{act}"
-            prov_rows.append(f"<code>{html.escape(prov):<9} {cap_s:>6} | siap {rdy:>4,}/{tot:,}</code>")
+            p_fill = min(6, max(0, round((act / cap) * 6))) if cap > 0 else 0
+            p_bar = ("█" * p_fill + "░" * (6 - p_fill)) if cap > 0 else "------"
+            if rdy > 0:
+                pool_s = f"fresh {rdy:,}/{tot:,}"
+            elif next_cd < float("inf"):
+                pool_s = f"cd {tot:,} ({_fmt_duration(next_cd)})"
+            else:
+                pool_s = f"cd {tot:,}"
+            prov_rows.append(f"<code>{html.escape(prov):<9} {cap_s:>5} [{p_bar}] {pool_s}</code>")
 
         lines = [
             f"{badge} · <code>{html.escape(self.public_ip)}:{self.port}</code> · up {up_s}",
             slot_line,
             "",
-            f"<b>📡 Tunnel &amp; Pool</b> (siap <b>{tot_ready:,}/{tot_pool:,}</b>)",
+            f"<b>📡 Tunnel &amp; Pool</b> (fresh <b>{tot_ready:,}/{tot_pool:,}</b>)",
             *prov_rows,
             "",
-            f"⚙️ Host: load {load_s} · RAM {mem_s}",
+            f"⚙️ <b>Host:</b> load {load_s} · RAM {mem_s}",
         ]
 
         if leases_snap:
@@ -2382,7 +2396,7 @@ class GatewayServer:
             lines.append("📋 Leases: <i>kosong</i>")
 
         tz_name = time.strftime("%Z") or "local"
-        lines.extend(["", f"<i>Updated: {time.strftime('%Y-%m-%d %H:%M:%S')} {html.escape(tz_name)}</i>"])
+        lines.extend(["", f"🕒 <i>{time.strftime('%Y-%m-%d %H:%M:%S')} {html.escape(tz_name)}</i>"])
         msg = "\n".join(lines)
         if len(msg) > MAX_TG_MSG_CHARS:
             msg = msg[: MAX_TG_MSG_CHARS - 20].rsplit("\n", 1)[0] + "\n<i>...(truncated)</i>"
@@ -3501,7 +3515,7 @@ async def _selftest_gateway_async() -> None:
                 assert await gw_tg._push_tg_status() is True
                 assert tg_calls[-1][0] == "editMessageText", tg_calls[-1]
                 txt_edit = tg_calls[-1][1]["text"]
-                assert "&lt;bad&amp;client&gt;" in txt_edit and "<b>1/2</b>" in txt_edit and "pia" in txt_edit and "1/20" in txt_edit, txt_edit
+                assert "&lt;bad&amp;client&gt;" in txt_edit and "<b>1/2</b>" in txt_edit and "pia" in txt_edit and "1/20" in txt_edit and "fresh 1/1" in txt_edit, txt_edit
                 assert _provider_label("/x/vpns-proton-2/us.ovpn") == "proton"
                 assert _provider_label("/x/vpns-proton-free/us.ovpn") == "proton"
 
