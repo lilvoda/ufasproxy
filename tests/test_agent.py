@@ -235,5 +235,21 @@ def test_agent_dead_pid_tar_symlink_and_reap(tmp_path):
     finally:
         ag5._stop_checker_proc()
 
+    # Legacy timestamped folders (output/vps31_<ts>_<hex>/) auto-merge into output/vps31/ for seamless resume
+    ag5.execute_command({"type": "STOP", "payload": {}})
+    leg1 = git_ws / "output" / "vps31_1795922354_b4f611"
+    leg1.mkdir(parents=True)
+    (leg1 / "hit_valid.txt").write_text("v1:p1|t|1|n|2026\n", encoding="utf-8")
+    (leg1 / "invalid.txt").write_text("bad1:p1|2026\n", encoding="utf-8")
+    (git_ws / "output" / "vps31" / "hit_2fa.txt").write_text("u1:p1|2fa\n", encoding="utf-8")
+    ok_m, _ = ag5.execute_command({"type": "START", "payload": {"job_id": "vps31_1795999999_abcdef", "output_name": "vps31", "combo_url": "/api/v1/agent/combo/vps31_1795999999_abcdef/vps-5"}})
+    try:
+        assert ok_m is True and not leg1.exists()
+        assert (git_ws / "output" / "vps31" / "hit_valid.txt").read_text(encoding="utf-8").strip() == "v1:p1|t|1|n|2026"
+        assert (git_ws / "output" / "vps31" / "invalid.txt").read_text(encoding="utf-8").strip() == "bad1:p1|2026"
+        assert (git_ws / "output" / "vps31" / "hit_2fa.txt").read_text(encoding="utf-8").strip() == "u1:p1|2fa"
+    finally:
+        ag5._stop_checker_proc()
+
 
 

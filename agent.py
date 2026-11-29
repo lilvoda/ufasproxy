@@ -546,6 +546,56 @@ class MuseAgent:
         cmd.extend(args)
         return cmd
 
+    def _merge_legacy_outputs(self, out_name: str, out_dir: str) -> None:
+        base_out = os.path.join(self.work_dir, "output")
+        if not os.path.isdir(base_out):
+            return
+        pat = re.compile(rf"^{re.escape(out_name)}_\d+_[0-9a-f]+\Z")
+        for dname in sorted(os.listdir(base_out)):
+            if not pat.match(dname):
+                continue
+            src_dir = os.path.join(base_out, dname)
+            if not os.path.isdir(src_dir) or os.path.islink(src_dir) or os.path.abspath(src_dir) == os.path.abspath(out_dir):
+                continue
+            for root, _dirs, files in os.walk(src_dir):
+                rel_root = os.path.relpath(root, src_dir)
+                for fn in files:
+                    src_f = os.path.join(root, fn)
+                    if os.path.islink(src_f):
+                        continue
+                    dst_f = os.path.join(out_dir, fn) if rel_root == "." else os.path.join(out_dir, rel_root, fn)
+                    os.makedirs(os.path.dirname(dst_f), exist_ok=True)
+                    if not os.path.exists(dst_f):
+                        shutil.move(src_f, dst_f)
+                        continue
+                    with open(src_f, encoding="utf-8", errors="ignore") as sfh:
+                        src_txt = sfh.read()
+                    with open(dst_f, encoding="utf-8", errors="ignore") as dfh:
+                        dst_txt = dfh.read()
+                    if fn.startswith("full_info"):
+                        sep = "\n\n" + ("-" * 60) + "\n\n"
+                        d_cards = [c.strip() for c in re.split(r"\r?\n-{20,}\r?\n", dst_txt.strip()) if c.strip()]
+                        seen_c = set(d_cards)
+                        added = False
+                        for c in [b.strip() for b in re.split(r"\r?\n-{20,}\r?\n", src_txt.strip()) if b.strip()]:
+                            if c not in seen_c:
+                                seen_c.add(c)
+                                d_cards.append(c)
+                                added = True
+                        if added:
+                            with open(dst_f, "w", encoding="utf-8") as fh:
+                                fh.write(sep.join(d_cards) + f"\n\n{'-' * 60}\n")
+                    else:
+                        d_lines = [ln for ln in dst_txt.splitlines() if ln.strip()]
+                        seen_l = set(d_lines)
+                        add_l = [ln for ln in src_txt.splitlines() if ln.strip() and ln not in seen_l and not seen_l.add(ln)]
+                        if add_l:
+                            with open(dst_f, "a", encoding="utf-8") as fh:
+                                if dst_txt and not dst_txt.endswith("\n"):
+                                    fh.write("\n")
+                                fh.write("\n".join(add_l) + "\n")
+            shutil.rmtree(src_dir, ignore_errors=True)
+
     def _start_checker(self, payload: dict, upload_prev: bool = True) -> str:
         raw_jid = str(payload.get("job_id") or f"job_{int(time.time())}").strip()
         if not _SAFE_ID_RE.match(raw_jid) or ".." in raw_jid:
@@ -589,6 +639,8 @@ class MuseAgent:
             out_dir = os.path.join(self.work_dir, "output", out_name)
             os.makedirs(job_dir, exist_ok=True)
             os.makedirs(out_dir, exist_ok=True)
+            if raw_out and out_name == raw_out:
+                self._merge_legacy_outputs(out_name, out_dir)
             combo_path = cached_combo_path
             if combo_raw is not None:
                 with open(combo_path, "wb") as f:
