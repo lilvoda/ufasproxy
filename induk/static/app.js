@@ -6,6 +6,8 @@ const state = {
   summary: {},
   selected: new Set(),
   comboFilename: "",
+  localInputFiles: [],
+  localPreviewMode: false,
   logStream: [],
   logSeen: new Map(),
   tierData: { tiers: [], total_cards: 0 },
@@ -177,7 +179,6 @@ function renderAll() {
       else state.selected.delete(el.dataset.id);
       renderLiveLogs();
       updateOutNote();
-      renderLocalInputs();
       loadCollectors();
     };
   });
@@ -187,7 +188,6 @@ function renderAll() {
   syncLogStream();
   renderLiveLogs();
   updateOutNote();
-  renderLocalInputs();
   const chkAll = $("chk-all");
   if (chkAll) {
     const total = state.nodes.length;
@@ -195,17 +195,6 @@ function renderAll() {
     chkAll.checked = total > 0 && sel === total;
     chkAll.indeterminate = sel > 0 && sel < total;
   }
-}
-
-function renderLocalInputs() {
-  const selEl = $("local-input-sel");
-  if (!selEl) return;
-  const cur = selEl.value;
-  const ids = checkedIds();
-  const pool = ids.length ? state.nodes.filter((n) => ids.includes(n.vps_id)) : state.nodes;
-  const files = [...new Set(pool.flatMap((n) => (n.telemetry && n.telemetry.local_inputs) || []))].sort();
-  selEl.innerHTML = `<option value="">-- File VPS (input/) --</option>` + files.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`).join("");
-  if (cur && files.includes(cur)) selEl.value = cur;
 }
 
 function updateOutNote() {
@@ -397,35 +386,66 @@ $("chk-all").onchange = (e) => {
   loadCollectors();
 };
 
-$("local-input-sel").onchange = (e) => {
-  const v = e.target.value;
-  if (!v) return;
-  $("local-input-path").value = v;
-  $("combo-text").value = "";
-  $("combo-file").value = "";
-  $("combo-fname").textContent = "";
-  state.comboFilename = "";
-};
-$("local-input-path").oninput = () => {
-  if ($("local-input-path").value.trim()) {
-    $("combo-text").value = "";
-    $("combo-file").value = "";
-    $("combo-fname").textContent = "";
+function _fmtBytes(b) {
+  const n = num(b);
+  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
+
+$("check-input-btn").onclick = async () => {
+  const btn = $("check-input-btn");
+  btn.disabled = true;
+  try {
+    await loadVps();
+    const ids = checkedIds();
+    const pool = ids.length ? state.nodes.filter((n) => ids.includes(n.vps_id)) : state.nodes;
+    const map = new Map();
+    for (const n of pool) {
+      for (const raw of ((n.telemetry && n.telemetry.local_inputs) || [])) {
+        const path = typeof raw === "string" ? raw : String((raw && raw.path) || "");
+        const size = typeof raw === "object" && raw ? num(raw.size) : 0;
+        if (!path) continue;
+        if (!map.has(path)) map.set(path, { path, size, vps: [n.vps_id] });
+        else map.get(path).vps.push(n.vps_id);
+      }
+    }
+    const list = [...map.values()].sort((a, b) => a.path.localeCompare(b.path));
+    state.localInputFiles = list;
+    state.localPreviewMode = true;
     state.comboFilename = "";
+    $("combo-file").value = "";
+    $("combo-fname").textContent = list.length ? `${list.length} file di input/` : "";
+    $("input-num").value = "";
+    if (!list.length) {
+      $("combo-text").value = "Belum ada file .txt di folder input/ VPS (atau klik Git Pull dulu pada VPS target).";
+    } else {
+      const hdrTxt = ids.length ? ids.join(", ") : "semua VPS";
+      $("combo-text").value = `=== Daftar input/ (${hdrTxt}) ===\n` +
+        list.map((it, i) => `${i + 1}. ${it.path}${it.size ? ` (${_fmtBytes(it.size)})` : ""} [${it.vps.join(",")}]`).join("\n");
+      $("input-num").focus();
+    }
+  } catch (e) { alert(e.message); }
+  finally { btn.disabled = false; }
+};
+$("input-num").oninput = () => {
+  const n = parseInt($("input-num").value, 10);
+  if (n >= 1 && state.localInputFiles[n - 1]) {
+    $("combo-fname").textContent = `Terpilih #${n}: ${state.localInputFiles[n - 1].path}`;
   }
 };
 $("combo-file").onchange = async (e) => {
   const f = e.target.files[0];
   if (!f) return;
-  $("local-input-sel").value = "";
-  $("local-input-path").value = "";
+  state.localPreviewMode = false;
+  $("input-num").value = "";
   state.comboFilename = f.name || "";
   $("combo-fname").textContent = state.comboFilename;
   $("combo-text").value = await f.text();
 };
 $("combo-text").oninput = () => {
-  $("local-input-sel").value = "";
-  $("local-input-path").value = "";
+  state.localPreviewMode = false;
+  $("input-num").value = "";
   state.comboFilename = "";
   $("combo-fname").textContent = "";
 };
@@ -436,8 +456,19 @@ $("dispatch-btn").onclick = async () => {
     if (!vps_ids.length) return alert("Centang minimal 1 VPS.");
     const workers = $("run-workers").value || "auto";
     const two_tab = $("run-two-tab").value === "y";
-    const comboText = $("combo-text").value;
-    const localPath = comboText.trim() ? "" : $("local-input-path").value.trim();
+    const pickNum = parseInt($("input-num").value, 10);
+    let localPath = "";
+    let comboText = "";
+    if ($("input-num").value.trim() !== "") {
+      if (!Number.isFinite(pickNum) || pickNum < 1 || pickNum > state.localInputFiles.length) {
+        return alert("Nomor list tidak valid. Klik 'Cek input/' lalu isi nomor yang sesuai.");
+      }
+      localPath = state.localInputFiles[pickNum - 1].path;
+    } else if (state.localPreviewMode) {
+      return alert("Isi nomor dari list di kolom kanan 'Cek input/' (atau paste/upload combo dulu).");
+    } else {
+      comboText = $("combo-text").value;
+    }
     const res = await api("/api/v1/jobs/dispatch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -457,9 +488,9 @@ $("dispatch-btn").onclick = async () => {
     $("combo-text").value = "";
     $("combo-file").value = "";
     $("combo-fname").textContent = "";
-    $("local-input-sel").value = "";
-    $("local-input-path").value = "";
+    $("input-num").value = "";
     state.comboFilename = "";
+    state.localPreviewMode = false;
     await Promise.all([loadJobs(), loadCollectors()]);
   } catch (e) { alert(e.message); }
 };

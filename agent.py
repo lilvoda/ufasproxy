@@ -647,17 +647,15 @@ class MuseAgent:
         except Exception as exc:
             return False, str(exc)[:250]
 
-    def _scan_local_inputs(self) -> list[str]:
-        found: list[str] = []
+    def _scan_local_inputs(self) -> list[dict]:
+        found: list[dict] = []
         in_dir = os.path.join(self.work_dir, "input")
         if os.path.isdir(in_dir):
             for fn in sorted(os.listdir(in_dir)):
-                if fn.lower().endswith(".txt") and os.path.isfile(os.path.join(in_dir, fn)):
-                    found.append(f"input/{fn}")
-        for fn in sorted(os.listdir(self.work_dir)):
-            low = fn.lower()
-            if low.endswith(".txt") and low not in ("devices.txt", "requirements.txt", "requirements_induk.txt") and os.path.isfile(os.path.join(self.work_dir, fn)):
-                found.append(fn)
+                fp = os.path.join(in_dir, fn)
+                if fn.lower().endswith(".txt") and os.path.isfile(fp):
+                    with contextlib.suppress(OSError):
+                        found.append({"path": f"input/{fn}", "size": os.path.getsize(fp)})
         return found[:60]
 
     def build_telemetry(self) -> dict:

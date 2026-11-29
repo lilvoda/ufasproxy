@@ -521,7 +521,7 @@ def test_provision_autofills_gateway_preserves_existing_on_failure_and_logs(tmp_
         assert dl_local.status_code == 200
         q_payload = dl_local.json()["queued"][0]["payload"]
         assert q_payload["local_combo_path"] == "input/vps3.txt" and "combo_url" not in q_payload
-        assert "local-input-sel" in client.get("/").text and "local-input-path" in client.get("/").text
+        assert "check-input-btn" in client.get("/").text and "input-num" in client.get("/").text
 
 
 

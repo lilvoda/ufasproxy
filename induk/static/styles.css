@@ -65,6 +65,9 @@ hr { border: none; border-top: 1px solid var(--border); width: 100%; margin: 4px
   .grid-2 { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   input, select, textarea { font-size: 16px; }
   .row > input, .row > select, .row > button, .row > label { flex: 1 1 100%; width: 100%; }
+  .row-inline { flex-wrap: nowrap; }
+  .row-inline > button { flex: 0 0 auto; width: auto; }
+  .row-inline > input { flex: 1 1 0; width: auto; }
   .bulk-bar > button { flex: 1 1 auto; }
   .pbar { width: 72px; }
 }
