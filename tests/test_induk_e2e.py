@@ -627,13 +627,20 @@ def test_clear_client_and_server_outputs(tmp_path):
         assert len(client.get("/api/v1/vps", headers=hdr).json()["nodes"]) == 1
         assert "clear-out-btn" in client.get("/").text
 
-        # Restore progress bundle endpoint serves zip to matching authenticated agent only
+        # Restore progress bundle endpoint serves zip and agent RESTORE_OUTPUTS merges progress without overwriting
         rdir = tmp_path / "data" / "restore_bundles"
         rdir.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(rdir / "vps-1.zip", "w") as zf:
-            zf.writestr("a/invalid.txt", "bad2:2\n")
-        assert client.get("/api/v1/agent/restore-progress/vps-1", headers=ahdr).status_code == 200
+            zf.writestr("vps3/invalid.txt", "bad1:p1\nbad2:p2\n")
+            zf.writestr("vps3/hit_valid.txt", "should_ignore_valid\n")
+        resp_dl = client.get("/api/v1/agent/restore-progress/vps-1", headers=ahdr)
+        assert resp_dl.status_code == 200
         assert client.get("/api/v1/agent/restore-progress/vps-2", headers=ahdr).status_code == 403
+        ag._http_request = lambda method, path_or_url, **kw: resp_dl.content
+        ok_r, msg_r = ag.execute_command({"type": "RESTORE_OUTPUTS", "payload": {"restore_url": "/api/v1/agent/restore-progress/vps-1"}})
+        assert ok_r is True and "restored 1" in msg_r
+        assert (wdir / "output" / "vps3" / "invalid.txt").read_text(encoding="utf-8").splitlines() == ["bad1:p1", "bad2:p2"]
+        assert not (wdir / "output" / "vps3" / "hit_valid.txt").exists()
 
 
 

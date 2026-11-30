@@ -769,7 +769,7 @@ class MuseAgent:
                 rurl = str(payload.get("restore_url") or "").strip()
                 if not rurl:
                     return False, "missing restore_url"
-                raw = self._http_download(rurl)
+                raw = self._http_request("GET", rurl, timeout=60.0)
                 out_root = os.path.join(self.work_dir, "output")
                 restored_files = 0
                 with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
@@ -788,17 +788,19 @@ class MuseAgent:
                         if not new_lines:
                             continue
                         existing: list[str] = []
+                        need_nl = False
                         if os.path.isfile(dst):
                             with open(dst, "r", encoding="utf-8", errors="ignore") as f_ex:
-                                existing = [ln for ln in f_ex.read().splitlines() if ln.strip()]
+                                raw_ex = f_ex.read()
+                            need_nl = bool(raw_ex and not raw_ex.endswith("\n"))
+                            existing = [ln for ln in raw_ex.splitlines() if ln.strip()]
                         seen = set(existing)
                         add = [ln for ln in new_lines if ln not in seen and not seen.add(ln)]
                         if add:
                             with open(dst, "a", encoding="utf-8") as f_out:
-                                if existing:
-                                    f_out.write("\n".join(add) + "\n")
-                                else:
-                                    f_out.write("\n".join(add) + "\n")
+                                if need_nl:
+                                    f_out.write("\n")
+                                f_out.write("\n".join(add) + "\n")
                             restored_files += 1
                 self._last_output_sig = ""
                 return True, f"restored {restored_files} progress files"
