@@ -207,6 +207,7 @@ class JobDispatchBody(BaseModel):
     combo_text: str = ""
     local_combo_path: str = ""
     per_vps_combos: dict[str, str] = Field(default_factory=dict)
+    per_vps_filenames: dict[str, str] = Field(default_factory=dict)
     args: list[str] = Field(default_factory=list)
     workers: int | str = "auto"  # "auto" (or 0) | 1..30
     two_tab: bool | None = None
@@ -1192,10 +1193,10 @@ def create_app(
         if clr_mode not in ("valid", "all"):
             raise HTTPException(status_code=400, detail="mode must be 'valid' or 'all'")
         nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-        known = {n["vps_id"] for n in nodes}
+        by_id = {n["vps_id"]: n for n in nodes}
         if body.vps_ids:
             clean_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in body.vps_ids))
-            unknown = [v for v in clean_ids if v not in known]
+            unknown = [v for v in clean_ids if v not in by_id]
             if unknown:
                 raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
             scoped = True
@@ -1204,13 +1205,25 @@ def create_app(
             scoped = False
 
         stop_req = bool(body.stop_running) or clr_mode == "all"
+        skipped_running: list[str] = []
+        target_ids: list[str] = []
+        for vid in clean_ids:
+            eff_st = (by_id.get(vid) or {}).get("effective_state")
+            if clr_mode == "valid" and not stop_req and eff_st in ("RUNNING", "ROTATING", "STARTING"):
+                skipped_running.append(vid)
+            else:
+                target_ids.append(vid)
+        clean_ids = target_ids
+        if skipped_running:
+            scoped = True
+
         queued = [
             await _push_command_to_node(vid, "CLEAR_OUTPUTS", {"stop_first": stop_req, "mode": clr_mode})
             for vid in clean_ids
         ]
 
         server_stats = {"vps_zips": 0, "job_dirs": 0, "hits": 0, "jobs": 0, "commands": 0, "mode": clr_mode}
-        if body.clear_server:
+        if body.clear_server and (clean_ids or not scoped):
             def _is_valid_entry(rel_name: str) -> bool:
                 bn = rel_name.split("/", 1)[-1] if "/" in rel_name else rel_name
                 return bn == "hit_valid.txt" or bn == "full_info_upas_valid.txt" or bn.startswith("full_info_by_collector/")
@@ -1280,7 +1293,7 @@ def create_app(
             server_stats = {"vps_zips": vps_del, "job_dirs": job_del, **db_res, "mode": clr_mode}
 
         await _broadcast_snapshot()
-        return {"ok": True, "queued": queued, "server": server_stats, "scoped": scoped}
+        return {"ok": True, "queued": queued, "server": server_stats, "scoped": scoped, "skipped_running": skipped_running}
 
     @app.post("/api/v1/results/checked/zip", dependencies=[Depends(require_ui_auth)])
     async def download_checked_results_zip(body: CheckedResultsBody):
@@ -1637,9 +1650,11 @@ def create_app(
             else:
                 with open(os.path.join(job_dir, f"{vid}.txt"), "w", encoding="utf-8") as f:
                     f.write("\n".join(chunk) + "\n")
+                vid_fn = str(body.per_vps_filenames.get(vid) or "").strip()
+                vid_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(vid_fn)[0]).strip("._-")[:40] if vid_fn else ""
                 start_payload = {
                     "job_id": job_id,
-                    "output_name": stem,
+                    "output_name": vid_stem or stem,
                     "combo_url": f"/api/v1/agent/combo/{job_id}/{vid}",
                     "sync_vpn": bool(body.distribute_vpn),
                     "args": args_list,

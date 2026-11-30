@@ -652,6 +652,34 @@ def test_clear_client_and_server_outputs(tmp_path):
         assert client.get("/api/v1/jobs", headers=hdr).json()["jobs"] == []
         assert len(client.get("/api/v1/vps", headers=hdr).json()["nodes"]) == 1
 
+        # per_vps batch dispatch respects per_vps_filenames for output_name
+        t2 = client.post("/api/v1/vps", json={"vps_id": "vps-2"}, headers=hdr).json()["agent_token"]
+        bp_res = client.post(
+            "/api/v1/jobs/dispatch",
+            json={
+                "vps_ids": ["vps-1", "vps-2"],
+                "mode": "per_vps",
+                "per_vps_combos": {"vps-1": "a:1\n", "vps-2": "b:2\n"},
+                "per_vps_filenames": {"vps-1": "vps1.txt", "vps-2": "vps2.txt"},
+                "filename": "batch_2_files",
+            },
+            headers=hdr,
+        )
+        assert bp_res.status_code == 200
+        by_v = {q["vps_id"]: q["payload"]["output_name"] for q in bp_res.json()["queued"]}
+        assert by_v == {"vps-1": "vps1", "vps-2": "vps2"}
+        assert 'id="combo-file" accept=".txt" multiple' in client.get("/").text
+
+        # Clear Valid skips RUNNING nodes so client & server stay aligned
+        with client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t2}"}) as ws2:
+            ws2.send_json({"type": "telemetry", "agent_state": "RUNNING", "job_id": "jrun", "progress": {"checked": 1, "total": 2}})
+            ws2.send_json({"type": "ping"})
+            for _ in range(4):
+                if ws2.receive_json().get("type") == "pong":
+                    break
+            clr_skip = client.post("/api/v1/results/clear", json={"vps_ids": [], "clear_server": True, "mode": "valid"}, headers=hdr)
+            assert clr_skip.status_code == 200 and clr_skip.json()["skipped_running"] == ["vps-2"]
+
 
 
 
