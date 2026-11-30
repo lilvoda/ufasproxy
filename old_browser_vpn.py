@@ -1313,7 +1313,7 @@ def _norm_combo_key(u: str, p: str) -> str:
 def load_done() -> set[str]:
     """Resume: kumpulkan pasangan user:pass yang sudah selesai dari output files."""
     done = set()
-    for fn in (FILES['VALID'], FILES['OTP'], FILES['INVALID']):
+    for fn in (FILES['VALID'], FILES['OTP'], FILES['INVALID'], '.done_valid.txt'):
         fp = os.path.join(OUTPUT_DIR, fn)
         if os.path.exists(fp):
             try:

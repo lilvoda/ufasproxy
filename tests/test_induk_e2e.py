@@ -595,10 +595,11 @@ def test_clear_client_and_server_outputs(tmp_path):
     (wdir / ".agent_state" / "jobs").mkdir(parents=True, exist_ok=True)
     (wdir / ".agent_state" / "jobs" / "j1.json").write_text("{}", encoding="utf-8")
     (wdir / ".agent_state" / "last_payload.json").write_text("{}", encoding="utf-8")
-    ok, msg = ag.execute_command({"type": "CLEAR_OUTPUTS", "payload": {"stop_first": True}})
+    ok, msg = ag.execute_command({"type": "CLEAR_OUTPUTS", "payload": {"stop_first": True, "mode": "valid"}})
     assert ok is True and "progress preserved" in msg
     rem = set(os.listdir(wdir / "output" / "vps3"))
-    assert rem == {"invalid.txt", "hit_2fa.txt", "err.txt"}
+    assert rem == {"invalid.txt", "hit_2fa.txt", "err.txt", ".done_valid.txt"}
+    assert (wdir / "output" / "vps3" / ".done_valid.txt").read_text(encoding="utf-8").splitlines() == ["u1:p1"]
     assert os.path.exists(ag.last_payload_path)
 
     # Server POST /api/v1/results/clear removes ONLY valid hits/entries while keeping progress, OTP hits & jobs
@@ -641,6 +642,15 @@ def test_clear_client_and_server_outputs(tmp_path):
         assert ok_r is True and "restored 1" in msg_r
         assert (wdir / "output" / "vps3" / "invalid.txt").read_text(encoding="utf-8").splitlines() == ["bad1:p1", "bad2:p2"]
         assert not (wdir / "output" / "vps3" / "hit_valid.txt").exists()
+        assert "reset-all-btn" in client.get("/").text
+
+        # mode="all" wipes everything on client + server while preserving nodes
+        ok_all, _ = ag.execute_command({"type": "CLEAR_OUTPUTS", "payload": {"mode": "all"}})
+        assert ok_all is True and os.listdir(wdir / "output") == []
+        res_all = client.post("/api/v1/results/clear", json={"vps_ids": [], "clear_server": True, "mode": "all"}, headers=hdr)
+        assert res_all.status_code == 200 and os.listdir(tmp_path / "data" / "vps_outputs") == []
+        assert client.get("/api/v1/jobs", headers=hdr).json()["jobs"] == []
+        assert len(client.get("/api/v1/vps", headers=hdr).json()["nodes"]) == 1
 
 
 

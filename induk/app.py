@@ -163,6 +163,7 @@ class ClearOutputsBody(BaseModel):
     vps_ids: list[str] = Field(default_factory=list)
     clear_server: bool = True
     stop_running: bool = False
+    mode: str = "valid"  # "valid" | "all"
 
 
 _COLLECTOR_TIERS = (
@@ -1187,6 +1188,9 @@ def create_app(
 
     @app.post("/api/v1/results/clear", dependencies=[Depends(require_ui_auth)])
     async def clear_client_and_server_outputs(body: ClearOutputsBody):
+        clr_mode = (body.mode or "valid").strip().lower()
+        if clr_mode not in ("valid", "all"):
+            raise HTTPException(status_code=400, detail="mode must be 'valid' or 'all'")
         nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
         known = {n["vps_id"] for n in nodes}
         if body.vps_ids:
@@ -1199,12 +1203,13 @@ def create_app(
             clean_ids = [n["vps_id"] for n in nodes]
             scoped = False
 
+        stop_req = bool(body.stop_running) or clr_mode == "all"
         queued = [
-            await _push_command_to_node(vid, "CLEAR_OUTPUTS", {"stop_first": bool(body.stop_running)})
+            await _push_command_to_node(vid, "CLEAR_OUTPUTS", {"stop_first": stop_req, "mode": clr_mode})
             for vid in clean_ids
         ]
 
-        server_stats = {"vps_zips": 0, "job_dirs": 0, "hits": 0, "jobs": 0, "commands": 0}
+        server_stats = {"vps_zips": 0, "job_dirs": 0, "hits": 0, "jobs": 0, "commands": 0, "mode": clr_mode}
         if body.clear_server:
             def _is_valid_entry(rel_name: str) -> bool:
                 bn = rel_name.split("/", 1)[-1] if "/" in rel_name else rel_name
@@ -1231,12 +1236,34 @@ def create_app(
                 vps_mod = 0
                 job_mod = 0
                 vdir = os.path.join(base_data, "vps_outputs")
+                jroot = os.path.join(base_data, "jobs")
+                if clr_mode == "all":
+                    if os.path.isdir(vdir):
+                        for fn in os.listdir(vdir):
+                            if not scoped or fn[:-4] in clean_ids:
+                                with contextlib.suppress(OSError):
+                                    os.remove(os.path.join(vdir, fn))
+                                    vps_mod += 1
+                    if os.path.isdir(jroot):
+                        for jid in os.listdir(jroot):
+                            jp = os.path.join(jroot, jid)
+                            if not scoped:
+                                shutil.rmtree(jp, ignore_errors=True)
+                                job_mod += 1
+                            else:
+                                od = os.path.join(jp, "outputs")
+                                if os.path.isdir(od):
+                                    for vid in clean_ids:
+                                        for ext in (".zip", ".done"):
+                                            with contextlib.suppress(OSError):
+                                                os.remove(os.path.join(od, f"{vid}{ext}"))
+                                                job_mod += 1
+                    return vps_mod, job_mod
                 if os.path.isdir(vdir):
                     for fn in os.listdir(vdir):
                         if fn.endswith(".zip") and (not scoped or fn[:-4] in clean_ids):
                             if _strip_valid_from_zip(os.path.join(vdir, fn), archive_mode=True):
                                 vps_mod += 1
-                jroot = os.path.join(base_data, "jobs")
                 if os.path.isdir(jroot):
                     for jid in os.listdir(jroot):
                         od = os.path.join(jroot, jid, "outputs")
@@ -1249,8 +1276,8 @@ def create_app(
                 return vps_mod, job_mod
 
             vps_del, job_del = await asyncio.to_thread(_wipe_server_files)
-            db_res = await db.clear_outputs_and_history(clean_ids if scoped else None, valid_only=True)
-            server_stats = {"vps_zips": vps_del, "job_dirs": job_del, **db_res}
+            db_res = await db.clear_outputs_and_history(clean_ids if scoped else None, valid_only=(clr_mode == "valid"))
+            server_stats = {"vps_zips": vps_del, "job_dirs": job_del, **db_res, "mode": clr_mode}
 
         await _broadcast_snapshot()
         return {"ok": True, "queued": queued, "server": server_stats, "scoped": scoped}

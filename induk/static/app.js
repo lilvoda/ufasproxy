@@ -742,16 +742,34 @@ $("send-tg-btn").onclick = async () => {
 $("clear-out-btn").onclick = async () => {
   const ids = checkedIds();
   const scopeTxt = ids.length ? `${ids.length} VPS tercentang (${ids.join(", ")})` : "SEMUA VPS & Server";
-  if (!confirm(`Hapus HANYA hasil valid (hit_valid & full_info) di Client & Server (${scopeTxt})?\n\nProgres checked (invalid, 2FA, err) TETAP AMAN.`)) return;
+  if (!confirm(`Hapus HANYA hasil valid (hit_valid & full_info) di Client & Server (${scopeTxt})?\n\nProgres checked (invalid, 2FA, err) + daftar valid yang sudah dicek tetap tersimpan agar tidak ke-cek ulang.`)) return;
   const btn = $("clear-out-btn");
   btn.disabled = true;
   try {
     const res = await api("/api/v1/results/clear", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ vps_ids: ids, clear_server: true, stop_running: false }),
+      body: JSON.stringify({ vps_ids: ids, clear_server: true, stop_running: false, mode: "valid" }),
     });
     $("sys-msg").textContent = `Clear Valid OK ✓ Client: ${res.queued.length} VPS | Server zip updated: ${res.server.vps_zips}, valid hits removed: ${res.server.hits}`;
+    loadCollectorTiers();
+  } catch (e) { alert(e.message); }
+  finally { btn.disabled = false; }
+};
+
+$("reset-all-btn").onclick = async () => {
+  const ids = checkedIds();
+  const scopeTxt = ids.length ? `${ids.length} VPS tercentang (${ids.join(", ")})` : "SEMUA VPS & Server";
+  if (!confirm(`RESET BATCH (${scopeTxt})?\n\nIni akan STOP job berjalan lalu menghapus SEMUA output/, progres (invalid/2FA/err), cache job, dan database hits untuk mulai batch baru dari nol!`)) return;
+  const btn = $("reset-all-btn");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/v1/results/clear", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ vps_ids: ids, clear_server: true, stop_running: true, mode: "all" }),
+    });
+    $("sys-msg").textContent = `Reset Batch OK ✓ Client: ${res.queued.length} VPS | Server zip: ${res.server.vps_zips}, jobs: ${res.server.job_dirs}`;
     loadCollectorTiers();
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }

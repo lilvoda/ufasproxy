@@ -182,3 +182,10 @@ def test_full_upas_info_accuracy_fixes(monkeypatch):
         def get_role_detail(self, rid, deadline=None): return None
     monkeypatch.setattr(_info, "GameConnection", _FailConn)
     assert _info.get_full_upas_info(99, "sess", _FakeDM(), upas="u:p", deadline_s=0.3) is None
+
+
+def test_load_done_skips_cleared_valid_tracker(tmp_path, monkeypatch):
+    monkeypatch.setattr(obv, "OUTPUT_DIR", str(tmp_path))
+    (tmp_path / ".done_valid.txt").write_text("UserOne:Pass1\n", encoding="utf-8")
+    done = obv.load_done()
+    assert obv._norm_combo_key("UserOne", "Pass1") in done
