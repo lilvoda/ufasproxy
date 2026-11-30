@@ -575,7 +575,7 @@ function _pairBatchFiles(filesList, targets, allNodes = state.nodes) {
 
   const matchFileToVid = (fname) => {
     const stem = String(fname || "").replace(/\.[^.]+$/, "").trim().toLowerCase();
-    const mDate = stem.match(/^\d{4,8}(?:[-_]\d{1,4})*[-_\s]+(.+)$/);
+    const mDate = stem.match(/^\d{1,8}(?:[-_]\d{1,4})*[-_\s]+(.+)$/);
     const afterDate = mDate ? mDate[1] : stem;
     const afterDateNorm = norm(afterDate);
     const stemNorm = norm(stem);
