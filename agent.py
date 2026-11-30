@@ -157,6 +157,7 @@ class MuseAgent:
         self._prev_cpu: tuple[int, int] | None = None
         self._reconnect_needed = False
         self._reload_pending = False
+        self._dead_crash_logs: list[str] = []
 
     def _resolve_checker_python(self) -> str:
         cands = (
@@ -314,6 +315,102 @@ class MuseAgent:
         except Exception:
             pass
 
+    @staticmethod
+    def _ensure_agent_killmode_process(unit_path: str = "/etc/systemd/system/ufasproxy-agent.service") -> bool:
+        """Ensure systemd unit uses KillMode=process so agent restarts/needrestart never kill running checker."""
+        if os.name == "nt":
+            return False
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is None or geteuid() != 0 or not os.path.isfile(unit_path):
+            return False
+        try:
+            txt = open(unit_path, "r", encoding="utf-8", errors="ignore").read()
+            if re.search(r"^\s*KillMode\s*=", txt, flags=re.MULTILINE):
+                return False
+            lines = txt.splitlines()
+            out: list[str] = []
+            patched = False
+            for ln in lines:
+                out.append(ln)
+                if not patched and ln.strip() == "[Service]":
+                    out.append("KillMode=process")
+                    patched = True
+            if not patched:
+                return False
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(unit_path), prefix=".ag_unit_")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(out) + "\n")
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, unit_path)
+            finally:
+                if os.path.exists(tmp):
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp)
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=5)
+            return True
+        except Exception:
+            return False
+
+    def _read_checker_log_tail(self, job_id: str, max_lines: int = 20) -> list[str]:
+        if not job_id or not _SAFE_ID_RE.match(job_id):
+            return []
+        lp = os.path.join(self.state_dir, "jobs", job_id, "checker.log")
+        if not os.path.isfile(lp):
+            return []
+        try:
+            with open(lp, "r", encoding="utf-8", errors="ignore") as fh:
+                lines = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", ln).strip() for ln in fh]
+            return [ln for ln in lines if ln][-max_lines:]
+        except OSError:
+            return []
+
+    def _can_auto_resume(self, job: dict) -> tuple[bool, dict, int]:
+        payload = job.get("payload") if isinstance(job.get("payload"), dict) else None
+        jid = str((payload or {}).get("job_id") or "").strip()
+        if not jid or job.get("output_uploaded"):
+            return False, {}, 0
+        resumes = int(job.get("auto_resumes") or 0)
+        if resumes >= 2:
+            return False, {}, resumes
+        snap = {}
+        st_p = str(job.get("status_json") or "")
+        if st_p and os.path.isfile(st_p):
+            with contextlib.suppress(Exception):
+                snap = json.loads(open(st_p, "r", encoding="utf-8").read())
+        st_s = snap.get("stats") or {}
+        st_str = str(st_s.get("status") or "").upper()
+        total = int(st_s.get("total") or 0)
+        checked = int(st_s.get("checked") or 0)
+        if st_str == "DONE" or (total > 0 and checked >= total):
+            return False, {}, resumes
+        combo_p = os.path.join(self.state_dir, "jobs", jid, "combo.txt")
+        if not (os.path.isfile(combo_p) and os.path.getsize(combo_p) > 0) and not payload.get("local_combo_path"):
+            return False, {}, resumes
+        return True, payload, resumes
+
+    def _maybe_auto_resume_dead_job(self) -> bool:
+        with self._job_lock:
+            if self.proc is not None:
+                self.proc.poll()
+            job = dict(self.active_job) if self.active_job else None
+            if not job:
+                return False
+            pid = int(job.get("pid") or 0)
+            if pid and _is_pid_alive(pid):
+                return False
+            can_res, payload, prev_resumes = self._can_auto_resume(job)
+            if not can_res:
+                return False
+            self.active_job["auto_resumes"] = prev_resumes + 1
+            self.save_active_job(self.active_job)
+        try:
+            self._safe_flush_hits()
+            self._start_checker(payload, upload_prev=False, auto_resumes=prev_resumes + 1)
+            return True
+        except Exception:
+            return False
+
     def load_or_reattach_job(self) -> dict | None:
         if not os.path.isfile(self.active_job_path):
             self.adopt_manual_job_sync()
@@ -327,6 +424,11 @@ class MuseAgent:
             self.active_job = info
             return info
         self.active_job = info
+        if self._maybe_auto_resume_dead_job():
+            return self.active_job
+        tail = self._read_checker_log_tail(str(info.get("job_id") or ""))
+        if tail:
+            self._dead_crash_logs = tail
         try:
             self.flush_hits_sync()
             self.upload_finished_output_sync(force=True)
@@ -514,6 +616,11 @@ class MuseAgent:
         if _is_pid_alive(pid):
             try:
                 sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+                if os.name != "nt" and hasattr(os, "killpg") and hasattr(os, "getpgid"):
+                    with contextlib.suppress(Exception):
+                        pgid = os.getpgid(pid)
+                        if pgid != os.getpgrp():
+                            os.killpg(pgid, sig)
                 os.kill(pid, sig)
             except Exception:
                 pass
@@ -640,7 +747,8 @@ class MuseAgent:
                                 fh.write("\n".join(add_l) + "\n")
             shutil.rmtree(src_dir, ignore_errors=True)
 
-    def _start_checker(self, payload: dict, upload_prev: bool = True) -> str:
+    def _start_checker(self, payload: dict, upload_prev: bool = True, auto_resumes: int = 0) -> str:
+        self._dead_crash_logs = []
         raw_jid = str(payload.get("job_id") or f"job_{int(time.time())}").strip()
         if not _SAFE_ID_RE.match(raw_jid) or ".." in raw_jid:
             raise ValueError(f"Invalid job_id: {raw_jid!r}")
@@ -699,7 +807,14 @@ class MuseAgent:
             log_fp = open(os.path.join(job_dir, "checker.log"), "a", encoding="utf-8")
             try:
                 proc_env = {**os.environ, "INDUK_VPS_ID": self.vps_id}
-                self.proc = subprocess.Popen(cmd, cwd=self.work_dir, stdout=log_fp, stderr=subprocess.STDOUT, env=proc_env)
+                self.proc = subprocess.Popen(
+                    cmd,
+                    cwd=self.work_dir,
+                    stdout=log_fp,
+                    stderr=subprocess.STDOUT,
+                    env=proc_env,
+                    start_new_session=(os.name != "nt"),
+                )
             finally:
                 log_fp.close()
             if payload.get("job_id"):
@@ -717,6 +832,7 @@ class MuseAgent:
                     "rotate_trigger": rotate_trig,
                     "offsets": {},
                     "payload": payload,
+                    "auto_resumes": int(auto_resumes),
                 }
             )
             return f"started pid={self.proc.pid}"
@@ -954,8 +1070,13 @@ class MuseAgent:
             stats_s["workers_live"] = 0
             if st in ("", "RUNNING"):
                 stats_s["status"] = "STOPPED"
+            if not (snap.get("log_tail") or []):
+                crash_tail = self._read_checker_log_tail(str(job.get("job_id") or ""))
+                if crash_tail:
+                    snap["log_tail"] = crash_tail
         else:
             agent_state = "IDLE"
+        log_tail_out = (snap.get("log_tail") or self._dead_crash_logs or [])[-50:]
         return {
             "type": "telemetry",
             "agent_state": agent_state,
@@ -966,7 +1087,7 @@ class MuseAgent:
             "smart": snap.get("smart") or {},
             "vpn": snap.get("vpn") or {},
             "top_hits": snap.get("top_hits") or [],
-            "log_tail": (snap.get("log_tail") or [])[-50:],
+            "log_tail": log_tail_out,
             "local_inputs": self._scan_local_inputs(),
             "host": self.read_host_metrics(),
             "benchmark": self.benchmark,
@@ -999,6 +1120,7 @@ class MuseAgent:
     async def run_forever(self) -> None:
         import websockets
 
+        self._ensure_agent_killmode_process()
         if self.benchmark is None:
             self.run_benchmark()
         self.load_or_reattach_job()
@@ -1021,7 +1143,8 @@ class MuseAgent:
                             await asyncio.to_thread(self._safe_sync_manual_job)
                             await asyncio.to_thread(self._safe_flush_hits)
                             await asyncio.to_thread(self._safe_sync_partial_output)
-                            await asyncio.to_thread(self._safe_upload_finished_output)
+                            if not await asyncio.to_thread(self._maybe_auto_resume_dead_job):
+                                await asyncio.to_thread(self._safe_upload_finished_output)
                             await ws.send(json.dumps(self.build_telemetry()))
                             for _ in range(30):
                                 if self._reconnect_needed:

@@ -317,4 +317,69 @@ def test_pointer_config_and_set_induk_updates_both_urls(tmp_path, monkeypatch):
     assert (out_p / ".done_valid.txt").read_text(encoding="utf-8").splitlines() == ["UserP:pa|ss"]
 
 
+def test_auto_resume_and_crash_log_telemetry(tmp_path):
+    ag = MuseAgent(vps_id="vps-r", induk_url="http://127.0.0.1:8000", token="t", work_dir=str(tmp_path))
+    jdir = tmp_path / ".agent_state" / "jobs" / "job_r1"
+    odir = tmp_path / "output" / "r1"
+    jdir.mkdir(parents=True)
+    odir.mkdir(parents=True)
+    (jdir / "combo.txt").write_text("a:1\nb:2\n", encoding="utf-8")
+    (jdir / "checker.log").write_text("\x1b[31m[!] Lease 404 expired\x1b[0m\n", encoding="utf-8")
+    st_p = jdir / "status.json"
+    st_p.write_text(json.dumps({"stats": {"status": "RUNNING", "checked": 1, "total": 100}}), encoding="utf-8")
+
+    started: list[tuple[bool, int]] = []
+
+    def _fake_start(payload, upload_prev=True, auto_resumes=0):
+        started.append((upload_prev, auto_resumes))
+        ag.active_job = {
+            "pid": 9999999,
+            "job_id": payload["job_id"],
+            "output_dir": str(odir),
+            "status_json": str(st_p),
+            "offsets": {},
+            "payload": payload,
+            "auto_resumes": auto_resumes,
+        }
+        ag.save_active_job(ag.active_job)
+        return "ok"
+
+    ag._start_checker = _fake_start
+    ag._http_request = lambda *a, **kw: b"{}"
+    ag._http_request_raw = lambda *a, **kw: b"{}"
+    ag.save_active_job({
+        "pid": 9999999,
+        "job_id": "job_r1",
+        "output_dir": str(odir),
+        "status_json": str(st_p),
+        "offsets": {},
+        "payload": {"job_id": "job_r1", "output_name": "r1"},
+        "auto_resumes": 0,
+    })
+
+    # First & second unexpected PID exits auto-resume without uploading premature done output
+    assert ag.load_or_reattach_job() is not None and started == [(False, 1)]
+    assert ag.load_or_reattach_job() is not None and started == [(False, 1), (False, 2)]
+
+    # Third exit reaches cap (2) -> uploads finished, clears active_job, and keeps crash log in telemetry
+    assert ag.load_or_reattach_job() is None
+    assert len(started) == 2
+    tel = ag.build_telemetry()
+    assert "[!] Lease 404 expired" in "\n".join(tel["log_tail"])
+
+    # DONE job must NOT auto-resume even if auto_resumes == 0
+    started.clear()
+    st_p.write_text(json.dumps({"stats": {"status": "DONE", "checked": 100, "total": 100}}), encoding="utf-8")
+    ag.save_active_job({
+        "pid": 9999999,
+        "job_id": "job_r1",
+        "output_dir": str(odir),
+        "status_json": str(st_p),
+        "offsets": {},
+        "payload": {"job_id": "job_r1", "output_name": "r1"},
+        "auto_resumes": 0,
+    })
+    assert ag.load_or_reattach_job() is None and started == []
+
+
 
