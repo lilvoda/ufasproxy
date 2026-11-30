@@ -1,0 +1,10 @@
+[Unit]
+Description=ufasproxy Induk State Backup (Telegram + Optional Git)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ufasproxy-backup.sh --state-only
+Nice=10
+IOSchedulingClass=idle

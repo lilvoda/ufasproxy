@@ -252,4 +252,69 @@ def test_agent_dead_pid_tar_symlink_and_reap(tmp_path):
         ag5._stop_checker_proc()
 
 
+def test_pointer_config_and_set_induk_updates_both_urls(tmp_path, monkeypatch):
+    import http.server
+    import threading
+
+    env_file = tmp_path / "agent.env"
+    env_file.write_text(
+        "VPS_ID=vps-9\nINDUK_URL=http://1.1.1.1:8000\nUFASPROXY_URL=http://1.1.1.1:8080\nAGENT_TOKEN=t\n",
+        encoding="utf-8",
+    )
+    ag = MuseAgent(
+        vps_id="vps-9",
+        induk_url="http://1.1.1.1:8000",
+        token="t",
+        work_dir=str(tmp_path),
+        env_file=str(env_file),
+        ufasproxy_url="http://1.1.1.1:8080",
+    )
+
+    class _Ptr(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"induk_url":"http://9.9.9.9:8000/","ufasproxy_url":"http://8.8.8.8:8080/"}')
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Ptr)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = ag.resolve_pointer_config(f"http://127.0.0.1:{srv.server_port}/ptr.json")
+        assert cfg == {"induk_url": "http://9.9.9.9:8000", "ufasproxy_url": "http://8.8.8.8:8080"}
+        assert ag.resolve_pointer_url(f"http://127.0.0.1:{srv.server_port}/ptr.json") == "http://9.9.9.9:8000"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    ok, msg = ag.execute_command({
+        "type": "SET_INDUK",
+        "payload": {"new_induk_url": "http://3.3.3.3:8000/", "new_ufasproxy_url": "http://4.4.4.4:8080/"},
+    })
+    assert ok is True and "induk=http://3.3.3.3:8000" in msg and "gw=http://4.4.4.4:8080" in msg
+    assert ag.induk_url == "http://3.3.3.3:8000" and ag.ufasproxy_url == "http://4.4.4.4:8080"
+    env_txt = env_file.read_text(encoding="utf-8")
+    assert "INDUK_URL=http://3.3.3.3:8000" in env_txt and "UFASPROXY_URL=http://4.4.4.4:8080" in env_txt
+
+    ok_gw_only, _ = ag.execute_command({"type": "SET_INDUK", "payload": {"new_ufasproxy_url": "http://5.5.5.5:8080"}})
+    assert ok_gw_only is True and ag.induk_url == "http://3.3.3.3:8000" and ag.ufasproxy_url == "http://5.5.5.5:8080"
+    ok_empty, _ = ag.execute_command({"type": "SET_INDUK", "payload": {}})
+    assert ok_empty is False
+    ok_inj, _ = ag.execute_command({"type": "SET_INDUK", "payload": {"new_induk_url": "http://6.6.6.6:8000\nEVIL=1"}})
+    assert ok_inj is False and ag.induk_url == "http://3.3.3.3:8000"
+    ok_bad_gw, _ = ag.execute_command({"type": "SET_INDUK", "payload": {"new_ufasproxy_url": "ftp://bad"}})
+    assert ok_bad_gw is False and ag.ufasproxy_url == "http://5.5.5.5:8080"
+
+    # CLEAR_OUTPUTS mode=valid preserves pipe-passwords & base64 sessions into .done_valid.txt
+    out_p = tmp_path / "output" / "b1"
+    out_p.mkdir(parents=True)
+    (out_p / "hit_valid.txt").write_text("UserP:pa|ss|Ycp9gjrgV8D4u0vmkMfXMg==|55413587|Nick|2026-11-30 01:00:00|ID:1(2)\n", encoding="utf-8")
+    ok_clr, _ = ag.execute_command({"type": "CLEAR_OUTPUTS", "payload": {"mode": "valid"}})
+    assert ok_clr is True
+    assert (out_p / ".done_valid.txt").read_text(encoding="utf-8").splitlines() == ["UserP:pa|ss"]
+
+
 

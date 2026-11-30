@@ -144,3 +144,86 @@ def test_vpn_gateway_release_single_and_all(tmp_path, monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_remaining_combo_recover_and_done_valid_excluded_from_zip(tmp_path):
+    import io
+    import os
+    import zipfile
+
+    app = create_app(db_path=str(tmp_path / "rec.db"), api_key="admin-key", data_dir=str(tmp_path / "data"), repo_dir=str(tmp_path))
+    hdr = {"X-API-Key": "admin-key"}
+    with TestClient(app) as client:
+        tok = client.post("/api/v1/vps", json={"vps_id": "vps-dead"}, headers=hdr).json()["agent_token"]
+        ahdr = {"Authorization": f"Bearer {tok}"}
+
+        assert client.get("/api/v1/vps/vps-dead/remaining-combo", headers=hdr).status_code == 404
+
+        disp = client.post(
+            "/api/v1/jobs/dispatch",
+            json={
+                "vps_ids": ["vps-dead"],
+                "mode": "per_vps",
+                "per_vps_combos": {"vps-dead": "UserA:pass1\nuserb:p|b2\nuserc:pass3\nuserd:pass4\nusere:pass5\nuserf:pass6\n"},
+                "per_vps_filenames": {"vps-dead": "30_vpsdead.txt"},
+            },
+            headers=hdr,
+        )
+        assert disp.status_code == 200
+        jid = disp.json()["job_id"]
+
+        # Simulate partial progress zip (invalid + BANNED + err + hit_valid with pipe/base64 + .done_valid) plus OTP hit in DB
+        pbuf = io.BytesIO()
+        with zipfile.ZipFile(pbuf, "w") as zf:
+            zf.writestr(
+                "invalid.txt",
+                "usera:pass1|2026-11-30 01:00:00\nuserf:pass6|BANNED:Cheat|2026-11-30 01:00:01\n",
+            )
+            zf.writestr("err.txt", "userd:pass4|timeout|2026-11-30 01:00:01\n")  # err must be retried!
+            zf.writestr("hit_valid.txt", "userb:p|b2|Ycp9gjrgV8D4u0vmkMfXMg==|55413587|Nick|2026-11-30 01:00:02|ID:1(2)\n")
+        assert client.post(f"/api/v1/agent/output/{jid}?partial=1", content=pbuf.getvalue(), headers=ahdr).status_code == 200
+        assert client.post(
+            "/api/v1/agent/hits",
+            json={"job_id": jid, "hit_type": "OTP", "lines": ["userc:pass3|mail@x.com|2026-11-30 01:00:02"]},
+            headers=ahdr,
+        ).status_code == 200
+
+        # Recover remaining combos: userd (err) and usere (unchecked) remain; usera/userb/userc/userf(BANNED) skipped
+        rec = client.get("/api/v1/vps/vps-dead/remaining-combo", headers=hdr)
+        assert rec.status_code == 200
+        rj = rec.json()
+        assert rj["job_id"] == jid and rj["total"] == 6 and rj["checked_known"] == 4 and rj["remaining_count"] == 2
+        assert rj["combo_text"].splitlines() == ["userd:pass4", "usere:pass5"]
+
+        # Clear Valid must preserve userb:p|b2 in server zip's .done_valid.txt so remaining-combo still skips it
+        clr = client.post("/api/v1/results/clear", json={"vps_ids": ["vps-dead"], "clear_server": True, "mode": "valid"}, headers=hdr)
+        assert clr.status_code == 200
+        rec2 = client.get("/api/v1/vps/vps-dead/remaining-combo", headers=hdr)
+        assert rec2.status_code == 200 and rec2.json()["combo_text"].splitlines() == ["userd:pass4", "usere:pass5"]
+
+        # Job zip and output.zip must NOT include internal .done_valid.txt
+        jz = client.get(f"/api/v1/results/{jid}/zip", headers=hdr)
+        assert jz.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(jz.content), "r") as zf:
+            assert ".done_valid.txt" not in zf.namelist()
+            assert "invalid.txt" in zf.namelist() and "hit_2fa.txt" in zf.namelist()
+        oz = client.post("/api/v1/results/output.zip", json={"vps_ids": ["vps-dead"]}, headers=hdr)
+        assert oz.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(oz.content), "r") as zf:
+            assert not any(n.endswith(".done_valid.txt") for n in zf.namelist())
+
+        # Migrate endpoint validates control chars & unknown VPS IDs, and allows ufasproxy_url
+        assert client.post("/api/v1/system/migrate-induk", json={"new_induk_url": "http://1.1.1.1\nEVIL=1"}, headers=hdr).status_code == 400
+        assert client.post("/api/v1/system/migrate-induk", json={"new_induk_url": "http://1.1.1.1", "vps_ids": ["nope"]}, headers=hdr).status_code == 404
+        mig = client.post(
+            "/api/v1/system/migrate-induk",
+            json={"new_ufasproxy_url": "http://10.0.0.2:8080", "vps_ids": ["vps-dead"]},
+            headers=hdr,
+        )
+        assert mig.status_code == 200 and mig.json()["new_ufasproxy_url"] == "http://10.0.0.2:8080"
+
+        # If a newer job for the VPS ran in manual/local mode without an Induk combo file,
+        # remaining-combo must NOT silently fall back to the stale previous job.
+        assert client.post("/api/v1/agent/register-job", json={"job_id": "manual_newer_1", "filename": "x.txt"}, headers=ahdr).status_code == 200
+        rec_stale = client.get("/api/v1/vps/vps-dead/remaining-combo", headers=hdr)
+        assert rec_stale.status_code == 404 and "manual_newer_1" in rec_stale.json()["detail"]

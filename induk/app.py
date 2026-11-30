@@ -28,7 +28,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from induk.backup import export_induk_bundle, restore_induk_bundle
-from induk.combo_split import assign_per_vps, clean_combos, split_combos
+from induk.combo_split import assign_per_vps, clean_combos, extract_done_keys_from_texts, filter_remaining_combos, split_combos
 from induk.db import IndukDB
 from induk.provisioner import UnsupportedOSError, provision_via_ssh, render_bootstrap_script
 from induk.vpn_pool import build_vpn_tarball, interleave_and_shard, scan_vpn_folders
@@ -322,7 +322,8 @@ def _validate_checker_args(raw_args: list[str]) -> list[str]:
 
 
 class MigrateIndukBody(BaseModel):
-    new_induk_url: str
+    new_induk_url: str = ""
+    new_ufasproxy_url: str = ""
     vps_ids: list[str] = Field(default_factory=list)
 
 
@@ -345,6 +346,7 @@ def _bearer_token(auth_header: str | None) -> str:
 
 
 _OUTPUT_RESULT_FILES = ("hit_valid.txt", "hit_2fa.txt", "invalid.txt", "err.txt", "full_info_upas_valid.txt")
+_OUTPUT_ALLOWED_FILES = _OUTPUT_RESULT_FILES + (".done_valid.txt",)
 _SAFE_COLLECTOR_TXT_RE = re.compile(r"^full_info_by_collector/[A-Za-z0-9._-]{1,64}\.txt\Z")
 
 
@@ -352,7 +354,7 @@ def _is_allowed_output_entry(name: str) -> bool:
     norm = (name or "").replace("\\", "/")
     if norm != name or ".." in norm or norm.startswith("/"):
         return False
-    return norm in _OUTPUT_RESULT_FILES or bool(_SAFE_COLLECTOR_TXT_RE.match(norm))
+    return norm in _OUTPUT_ALLOWED_FILES or bool(_SAFE_COLLECTOR_TXT_RE.match(norm))
 
 
 def _is_allowed_archive_entry(name: str) -> bool:
@@ -766,6 +768,8 @@ def create_app(
                 with open(zpath, "rb") as f:
                     parsed = _validate_and_read_output_zip(f.read())
                 for entry_name, raw_text in parsed.items():
+                    if entry_name == ".done_valid.txt":
+                        continue
                     if entry_name == "full_info_upas_valid.txt" or entry_name.startswith("full_info_by_collector/"):
                         bucket_list = merged_cards.setdefault(entry_name, [])
                         bucket_seen = seen_cards.setdefault(entry_name, set())
@@ -988,6 +992,8 @@ def create_app(
             folder_cards_seen: dict[str, dict[str, set[str]]] = {}
 
             def _ingest(folder: str, rel: str, raw_text: str) -> None:
+                if rel == ".done_valid.txt":
+                    return
                 fd = _canon_folder(folder)
                 if rel == "full_info_upas_valid.txt" or rel.startswith("full_info_by_collector/"):
                     cards = _split_full_cards(raw_text)
@@ -1240,9 +1246,27 @@ def create_app(
                         parsed = _validate_and_read_output_zip(f.read(), entry_checker=checker)
                 except Exception:
                     return False
-                kept = {k: v for k, v in parsed.items() if not _is_valid_entry(k)}
-                if len(kept) == len(parsed):
+                kept: dict[str, str] = {}
+                changed = False
+                done_to_add: dict[str, set[str]] = {}
+                for k, v in parsed.items():
+                    if k.endswith("/hit_valid.txt") or k == "hit_valid.txt":
+                        pfx = k.rsplit("/", 1)[0] + "/" if "/" in k else ""
+                        keys = extract_done_keys_from_texts({"hit_valid.txt": v})
+                        if keys:
+                            done_to_add.setdefault(f"{pfx}.done_valid.txt", set()).update(keys)
+                        changed = True
+                    elif _is_valid_entry(k):
+                        changed = True
+                    else:
+                        kept[k] = v
+                if not changed:
                     return False
+                for dk_path, new_keys in done_to_add.items():
+                    cur_keys = extract_done_keys_from_texts({".done_valid.txt": kept.get(dk_path, "")})
+                    merged_keys = sorted(cur_keys | new_keys)
+                    if merged_keys:
+                        kept[dk_path] = "\n".join(merged_keys) + "\n"
                 tmp = f"{zp}.tmp"
                 with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                     for rel, content in kept.items():
@@ -1882,17 +1906,108 @@ def create_app(
         await _broadcast_snapshot()
         return res
 
+    @app.get("/api/v1/vps/{vps_id}/remaining-combo", dependencies=[Depends(require_ui_auth)])
+    async def get_vps_remaining_combo(vps_id: str, job_id: str = Query(default="")):
+        vid = _validate_safe_id(vps_id, "vps_id")
+        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        if not any(n["vps_id"] == vid for n in nodes):
+            raise HTTPException(status_code=404, detail=f"Unknown VPS: {vid}")
+
+        req_jid = _validate_safe_id(job_id, "job_id") if job_id.strip() else ""
+        jobs = await db.list_jobs(limit=100)
+        jobs_dir = os.path.join(base_data, "jobs")
+        target_jid = ""
+        if req_jid:
+            if os.path.isfile(os.path.join(jobs_dir, req_jid, f"{vid}.txt")):
+                target_jid = req_jid
+        else:
+            for j in jobs:
+                cand_jid = str(j.get("job_id") or "")
+                assigned = j.get("vps_ids") or []
+                has_txt = bool(cand_jid and os.path.isfile(os.path.join(jobs_dir, cand_jid, f"{vid}.txt")))
+                if has_txt:
+                    target_jid = cand_jid
+                    break
+                if vid in assigned:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Job terbaru {vid} ({cand_jid}) pakai mode {j.get('mode') or 'lokal'} tanpa file combo di Induk",
+                    )
+        if not target_jid:
+            raise HTTPException(status_code=404, detail=f"No uploaded job combo found for {vid}")
+
+        valid_rows = [r for r in await db.export_hits(target_jid, hit_type="VALID", dedup="none") if r.get("vps_id") == vid]
+        otp_rows = [r for r in await db.export_hits(target_jid, hit_type="OTP", dedup="none") if r.get("vps_id") == vid]
+
+        ozip = os.path.join(jobs_dir, target_jid, "outputs", f"{vid}.zip")
+        async with _get_job_lock(target_jid):
+            def _read_inputs() -> tuple[str, bytes | None]:
+                with open(os.path.join(jobs_dir, target_jid, f"{vid}.txt"), "r", encoding="utf-8", errors="ignore") as fh:
+                    c_raw = fh.read()
+                z_raw = open(ozip, "rb").read() if os.path.isfile(ozip) else None
+                return c_raw, z_raw
+
+            combo_raw, zip_raw = await asyncio.to_thread(_read_inputs)
+
+        def _compute() -> dict:
+            done_texts: dict[str, str] = {}
+            if zip_raw is not None:
+                parsed = _validate_and_read_output_zip(zip_raw, entry_checker=_is_allowed_output_entry)
+                for rel, txt in parsed.items():
+                    if rel in ("hit_valid.txt", "hit_2fa.txt", "invalid.txt", ".done_valid.txt"):
+                        done_texts[rel] = txt
+            if valid_rows:
+                db_v = "\n".join(str(r.get("raw_line") or "") for r in valid_rows if r.get("raw_line"))
+                done_texts["hit_valid.txt"] = (done_texts.get("hit_valid.txt", "") + "\n" + db_v).strip()
+            if otp_rows:
+                db_o = "\n".join(str(r.get("raw_line") or "") for r in otp_rows if r.get("raw_line"))
+                done_texts["hit_2fa.txt"] = (done_texts.get("hit_2fa.txt", "") + "\n" + db_o).strip()
+
+            done_keys = extract_done_keys_from_texts(done_texts)
+            all_lines, remaining = filter_remaining_combos(combo_raw, done_keys)
+            return {
+                "ok": True,
+                "vps_id": vid,
+                "job_id": target_jid,
+                "filename": f"sisa_{vid}.txt",
+                "total": len(all_lines),
+                "checked_known": len(all_lines) - len(remaining),
+                "remaining_count": len(remaining),
+                "combo_text": ("\n".join(remaining) + "\n") if remaining else "",
+            }
+
+        try:
+            return await asyncio.to_thread(_compute)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Gagal membaca output {target_jid}/{vid}: {exc}") from exc
+
     @app.post("/api/v1/system/migrate-induk", dependencies=[Depends(require_ui_auth)])
     async def migrate_induk(body: MigrateIndukBody):
         new_url = body.new_induk_url.strip().rstrip("/")
-        if not new_url.startswith(("http://", "https://")):
-            raise HTTPException(status_code=400, detail="new_induk_url must start with http:// or https://")
-        targets = body.vps_ids
-        if not targets:
-            nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        new_gw = body.new_ufasproxy_url.strip().rstrip("/")
+        if not new_url and not new_gw:
+            raise HTTPException(status_code=400, detail="new_induk_url or new_ufasproxy_url is required")
+        for label, val in (("new_induk_url", new_url), ("new_ufasproxy_url", new_gw)):
+            if not val:
+                continue
+            if any(ch.isspace() or ord(ch) < 32 for ch in val) or not val.startswith(("http://", "https://")):
+                raise HTTPException(status_code=400, detail=f"{label} must be a valid http:// or https:// URL")
+        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        known = {n["vps_id"] for n in nodes}
+        if body.vps_ids:
+            targets = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in body.vps_ids))
+            unknown = [v for v in targets if v not in known]
+            if unknown:
+                raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+        else:
             targets = [n["vps_id"] for n in nodes]
-        queued = [await _push_command_to_node(vid, "SET_INDUK", {"new_induk_url": new_url}) for vid in targets]
-        return {"ok": True, "new_induk_url": new_url, "queued": queued}
+        payload = {}
+        if new_url:
+            payload["new_induk_url"] = new_url
+        if new_gw:
+            payload["new_ufasproxy_url"] = new_gw
+        queued = [await _push_command_to_node(vid, "SET_INDUK", payload) for vid in targets]
+        return {"ok": True, "new_induk_url": new_url, "new_ufasproxy_url": new_gw, "queued": queued}
 
     static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
     if os.path.isdir(static_dir):

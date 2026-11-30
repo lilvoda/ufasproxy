@@ -1321,21 +1321,26 @@ def load_done() -> set[str]:
                     for line in f:
                         line = line.strip()
                         if line and not line.startswith('#'):
-                            m_ts = re.search(r'\|\d{4}-\d{2}-\d{2}[T ]', line)
-                            if m_ts:
-                                prefix = line[:m_ts.start()]
-                                if fn == FILES['VALID']:
-                                    m_val = re.search(r'\|[A-Za-z0-9_-]{8,}\|\d+\|', prefix)
-                                    if m_val:
-                                        up = prefix[:m_val.start()].strip()
-                                    else:
-                                        up = prefix.rsplit('|', 3)[0].strip() if prefix.count('|') >= 3 else prefix.split('|', 1)[0].strip()
-                                elif fn == FILES['OTP']:
-                                    up = prefix.rsplit('|', 1)[0].strip()
-                                else:
-                                    up = prefix.strip()
+                            if fn == '.done_valid.txt':
+                                up = line
                             else:
-                                up = line.split('|', 1)[0].strip()
+                                m_ts = re.search(r'\|\d{4}-\d{2}-\d{2}[T ]', line)
+                                if m_ts:
+                                    prefix = line[:m_ts.start()]
+                                    if fn == FILES['VALID']:
+                                        m_val = re.search(r'\|[A-Za-z0-9+/=_-]{8,}\|\d+\|', prefix)
+                                        if m_val:
+                                            up = prefix[:m_val.start()].strip()
+                                        else:
+                                            up = prefix.rsplit('|', 3)[0].strip() if prefix.count('|') >= 3 else prefix.split('|', 1)[0].strip()
+                                    elif fn == FILES['OTP']:
+                                        up = prefix.rsplit('|', 1)[0].strip()
+                                    else:
+                                        if '|BANNED:' in prefix:
+                                            prefix = prefix.rsplit('|BANNED:', 1)[0]
+                                        up = prefix.strip()
+                                else:
+                                    up = line.split('|', 1)[0].strip()
                             if ':' in up:
                                 cu, cp = up.split(':', 1)
                                 done.add(_norm_combo_key(cu, cp))

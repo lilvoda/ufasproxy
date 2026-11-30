@@ -34,5 +34,86 @@ def split_combos(lines: list[str], vps_weights: dict[str, int]) -> dict[str, lis
     return out
 
 
+import re
+
+
+def _norm_combo_key(u: str, p: str) -> str:
+    return f"{u.strip().lower()}:{p}"
+
+
+_DONE_TS_RE = re.compile(r"\|\d{4}-\d{2}-\d{2}[T ]")
+_DONE_VALID_RE = re.compile(r"\|[A-Za-z0-9+/=_-]{8,}\|\d+\|")
+
+
+def extract_done_key_from_line(fname: str, raw_line: str) -> str:
+    """Extract normalized user:pass key from one output/hit line matching old_browser_vpn.load_done."""
+    line = (raw_line or "").strip()
+    if not line or line.startswith("#"):
+        return ""
+    base = fname.rsplit("/", 1)[-1]
+    if base == ".done_valid.txt":
+        up = line
+    else:
+        m_ts = _DONE_TS_RE.search(line)
+        if m_ts:
+            prefix = line[: m_ts.start()]
+            if base == "hit_valid.txt":
+                m_val = _DONE_VALID_RE.search(prefix)
+                if m_val:
+                    up = prefix[: m_val.start()].strip()
+                else:
+                    up = prefix.rsplit("|", 3)[0].strip() if prefix.count("|") >= 3 else prefix.split("|", 1)[0].strip()
+            elif base == "hit_2fa.txt":
+                up = prefix.rsplit("|", 1)[0].strip()
+            else:
+                if "|BANNED:" in prefix:
+                    prefix = prefix.rsplit("|BANNED:", 1)[0]
+                up = prefix.strip()
+        else:
+            up = line.split("|", 1)[0].strip()
+    if ":" in up:
+        cu, cp = up.split(":", 1)
+        return _norm_combo_key(cu, cp)
+    return up.lower() if up else ""
+
+
+def extract_done_keys_from_texts(named_texts: dict[str, str]) -> set[str]:
+    """Extract normalized user:pass keys completed in result files matching old_browser_vpn.load_done."""
+    done: set[str] = set()
+    for fname, raw_text in (named_texts or {}).items():
+        base = fname.rsplit("/", 1)[-1]
+        if base not in ("hit_valid.txt", "hit_2fa.txt", "invalid.txt", ".done_valid.txt"):
+            continue
+        for raw_ln in (raw_text or "").splitlines():
+            key = extract_done_key_from_line(base, raw_ln)
+            if key:
+                done.add(key)
+    return done
+
+
+def filter_remaining_combos(combo_text: str, done_keys: set[str]) -> tuple[list[str], list[str]]:
+    """Return (deduped_input_lines, remaining_unchecked_lines) matching checker normalization."""
+    all_lines: list[str] = []
+    remaining: list[str] = []
+    seen: set[str] = set()
+    for raw_ln in (combo_text or "").splitlines():
+        s = raw_ln.strip()
+        if not s or s.startswith("#") or ":" not in s:
+            continue
+        u, p = s.split(":", 1)
+        u_s, p_s = u.strip(), p.strip()
+        if not u_s or not p_s:
+            continue
+        k = _norm_combo_key(u_s, p_s)
+        if k in seen:
+            continue
+        seen.add(k)
+        canon = f"{u_s}:{p_s}"
+        all_lines.append(canon)
+        if k not in done_keys:
+            remaining.append(canon)
+    return all_lines, remaining
+
+
 def assign_per_vps(per_vps_text: dict[str, str]) -> dict[str, list[str]]:
     return {vid: clean_combos(txt) for vid, txt in per_vps_text.items() if vid}

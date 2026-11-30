@@ -621,7 +621,8 @@ def test_clear_client_and_server_outputs(tmp_path):
         assert res.status_code == 200 and res.json()["ok"] is True
         assert res.json()["server"]["vps_zips"] == 1 and res.json()["server"]["hits"] == 1
         with zipfile.ZipFile(vz, "r") as zf:
-            assert set(zf.namelist()) == {"a/invalid.txt"}
+            assert set(zf.namelist()) == {"a/invalid.txt", "a/.done_valid.txt"}
+            assert zf.read("a/.done_valid.txt").decode("utf-8").strip() == "u:p"
         assert len(client.get("/api/v1/jobs", headers=hdr).json()["jobs"]) == 1
         assert client.get("/api/v1/results/manual_j1?hit_type=VALID", headers=hdr).json()["count"] == 0
         assert client.get("/api/v1/results/manual_j1?hit_type=OTP", headers=hdr).json()["count"] == 1

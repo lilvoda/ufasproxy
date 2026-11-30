@@ -12,16 +12,16 @@ import time
 import uuid
 
 
+from induk.combo_split import extract_done_key_from_line
+
+
 def _hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
-def _extract_account_key(raw_line: str) -> str:
-    prefix = raw_line.strip().split("|", 1)[0].strip()
-    if ":" in prefix:
-        u, p = prefix.split(":", 1)
-        return f"{u.strip().lower()}:{p}"
-    return prefix.lower()
+def _extract_account_key(raw_line: str, hit_type: str = "") -> str:
+    fname = "hit_valid.txt" if hit_type == "VALID" else ("hit_2fa.txt" if hit_type == "OTP" else "")
+    return extract_done_key_from_line(fname, raw_line)
 
 
 class IndukDB:
@@ -571,7 +571,7 @@ class IndukDB:
             )
             inserted = 0
             for ln in cleaned:
-                key = _extract_account_key(ln)
+                key = _extract_account_key(ln, hit_type=ht)
                 cur = conn.execute(
                     "INSERT OR IGNORE INTO hits(job_id, hit_type, account_key, raw_line, vps_id, created_at) VALUES(?, ?, ?, ?, ?, ?)",
                     (job_id, ht, key, ln, vps_id, now),

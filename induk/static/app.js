@@ -174,7 +174,7 @@ function renderAll() {
       <td>${num(p.waf_solved)}/${num(p.waf)}</td>
       <td>${num(p.workers_live)}/${num(p.workers_total, defW)}</td>
       <td>${vpnTxt}</td>
-      <td><button class="del-vps-btn" data-id="${esc(n.vps_id)}">Hapus</button></td>
+      <td><button class="rec-vps-btn" data-id="${esc(n.vps_id)}" title="Ambil sisa combo belum tercek dari job terakhir">Sisa</button> <button class="del-vps-btn" data-id="${esc(n.vps_id)}">Hapus</button></td>
     </tr>`;
   }).join("");
 
@@ -186,6 +186,9 @@ function renderAll() {
       updateOutNote();
       loadCollectors();
     };
+  });
+  document.querySelectorAll(".rec-vps-btn").forEach((el) => {
+    el.onclick = () => window.recoverVpsCombo(el.dataset.id);
   });
   document.querySelectorAll(".del-vps-btn").forEach((el) => {
     el.onclick = () => window.delVps(el.dataset.id);
@@ -419,6 +422,41 @@ function renderJobs() {
   updateOutNote();
 }
 
+window.recoverVpsCombo = async (vid) => {
+  const seq = (state.recoverSeq = (state.recoverSeq || 0) + 1);
+  try {
+    const res = await api(`/api/v1/vps/${encodeURIComponent(vid)}/remaining-combo`);
+    if (seq !== state.recoverSeq) return;
+    if (!res.remaining_count) {
+      return alert(`${vid} (${res.job_id}): semua ${num(res.total).toLocaleString()} akun sudah tercek.`);
+    }
+    state.localPreviewMode = false;
+    state.batchPerVps = null;
+    state.comboFilename = res.filename || `sisa_${vid}.txt`;
+    $("combo-file").value = "";
+    $("input-num").value = "";
+    $("combo-text").value = res.combo_text || "";
+    $("combo-fname").textContent = `${state.comboFilename} · ${num(res.remaining_count).toLocaleString()}/${num(res.total).toLocaleString()} sisa (${num(res.checked_known).toLocaleString()} tercek)`;
+    if ($("dl-combo-btn")) $("dl-combo-btn").classList.remove("hidden");
+    $("sys-msg").textContent = `Sisa combo ${vid} dimuat (${num(res.remaining_count).toLocaleString()} baris). Centang 1 VPS target lalu klik Send Input & Jalankan, atau Download .txt.`;
+    $("combo-text").scrollIntoView({ behavior: "smooth", block: "center" });
+  } catch (e) { if (seq === state.recoverSeq) alert(e.message); }
+};
+
+if ($("dl-combo-btn")) {
+  $("dl-combo-btn").onclick = () => {
+    const txt = $("combo-text").value || "";
+    if (!txt.trim()) return alert("Combo kosong.");
+    const blob = new Blob([txt], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = state.comboFilename || "sisa_combo.txt";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+}
+
 window.delVps = async (vid) => {
   if (!confirm(`Hapus ${vid}?`)) return;
   try {
@@ -566,9 +604,11 @@ $("check-input-btn").onclick = async () => {
     const list = [...map.values()].sort((a, b) => a.path.localeCompare(b.path));
     state.localInputFiles = list;
     state.localPreviewMode = true;
+    state.batchPerVps = null;
     state.comboFilename = "";
     $("combo-file").value = "";
     $("combo-fname").textContent = list.length ? `${list.length} file di input/` : "";
+    if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
     $("input-num").value = "";
     if (!list.length) {
       $("combo-text").value = "Belum ada file .txt di folder input/ VPS (atau klik Git Pull dulu pada VPS target).";
@@ -667,10 +707,10 @@ function _pairBatchFiles(filesList, targets, allNodes = state.nodes) {
 $("combo-file").onchange = async (e) => {
   const files = Array.from(e.target.files || []);
   if (!files.length) return;
-  state.localPreviewMode = false;
-  state.batchPerVps = null;
-  $("input-num").value = "";
   if (files.length === 1) {
+    state.localPreviewMode = false;
+    state.batchPerVps = null;
+    $("input-num").value = "";
     const f = files[0];
     state.comboFilename = f.name || "";
     $("combo-fname").textContent = `Memuat ${state.comboFilename}...`;
@@ -678,6 +718,7 @@ $("combo-file").onchange = async (e) => {
     try {
       $("combo-text").value = await f.text();
       $("combo-fname").textContent = `${state.comboFilename} (1 file -> 1 VPS)`;
+      if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
     } finally {
       $("dispatch-btn").disabled = false;
     }
@@ -691,7 +732,7 @@ $("combo-file").onchange = async (e) => {
     const matchedVids = Object.keys(probe.combos).filter((v) => probe.viaMap[v] !== "urut");
     if (!probe.error && matchedVids.length === files.length) {
       matchedVids.forEach((v) => state.selected.add(v));
-      renderVpsTable();
+      renderAll();
       targets = checkedIds();
     }
   }
@@ -710,9 +751,12 @@ $("combo-file").onchange = async (e) => {
       $("combo-fname").textContent = "";
       return alert(paired.error);
     }
+    state.localPreviewMode = false;
+    $("input-num").value = "";
     const { combos, names, viaMap } = paired;
     state.batchPerVps = { files: filesList, combos, names };
     state.comboFilename = `batch_${files.length}_files`;
+    if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
     const preview = targets.map((vid, i) => {
       const lc = (combos[vid] || "").split(/\r?\n/).filter((x) => x.trim()).length;
       return `${i + 1}. ${vid} <- ${names[vid]} (${lc} baris) [${viaMap[vid]}]`;
@@ -729,6 +773,7 @@ $("combo-text").oninput = () => {
   $("input-num").value = "";
   state.comboFilename = "";
   $("combo-fname").textContent = "";
+  if ($("dl-combo-btn")) $("dl-combo-btn").classList.toggle("hidden", !$("combo-text").value.trim());
 };
 
 $("dispatch-btn").onclick = async () => {
@@ -801,6 +846,7 @@ $("dispatch-btn").onclick = async () => {
     state.comboFilename = "";
     state.localPreviewMode = false;
     state.batchPerVps = null;
+    if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
     await Promise.all([loadJobs(), loadCollectors()]);
   } catch (e) { alert(e.message); }
 };
@@ -940,7 +986,7 @@ $("clear-out-btn").onclick = async () => {
     });
     const sk = (res.skipped_running && res.skipped_running.length) ? ` | Skipped running: ${res.skipped_running.join(", ")}` : "";
     $("sys-msg").textContent = `Clear Valid OK ✓ Client: ${res.queued.length} VPS | Server zip updated: ${res.server.vps_zips}, valid hits removed: ${res.server.hits}${sk}`;
-    loadCollectorTiers();
+    loadCollectors();
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
@@ -958,7 +1004,7 @@ $("reset-all-btn").onclick = async () => {
       body: JSON.stringify({ vps_ids: ids, clear_server: true, stop_running: true, mode: "all" }),
     });
     $("sys-msg").textContent = `Reset Batch OK ✓ Client: ${res.queued.length} VPS | Server zip: ${res.server.vps_zips}, jobs: ${res.server.job_dirs}`;
-    loadCollectorTiers();
+    loadCollectors();
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
