@@ -6592,11 +6592,13 @@ async def async_main():
         if vpn_api_url:
             need_slots = _calc_multi_vpn_slots(spawn_w)
             lease_timeout = max(195.0, need_slots * 8.0)
+            _lease_client = (os.environ.get('INDUK_VPS_ID') or socket.gethostname())[:32]
+            _replace_client = bool(os.environ.get('INDUK_VPS_ID'))
             p_out(f"{c(CYAN)}[*] Menyewa {need_slots} slot VPN dari ufasproxy ({vpn_api_url})...{W}")
             try:
                 st_l, res_l = await _gw_api_call(
                     vpn_api_url, vpn_api_token, 'POST', '/lease',
-                    {'count': need_slots, 'ttl_s': 180, 'client': (os.environ.get('INDUK_VPS_ID') or socket.gethostname())[:32]},
+                    {'count': need_slots, 'ttl_s': 180, 'client': _lease_client, 'replace_client': _replace_client},
                     timeout_s=lease_timeout,
                 )
                 if st_l == 409 and auto_workers and need_slots > 1:
@@ -6613,7 +6615,7 @@ async def async_main():
                             p_out(f"{c(GOLD)}[*] Slot gateway tersisa {avail_slots} -> menyesuaikan {spawn_w} worker & {need_slots} slot...{W}")
                             st_l, res_l = await _gw_api_call(
                                 vpn_api_url, vpn_api_token, 'POST', '/lease',
-                                {'count': need_slots, 'ttl_s': 180, 'client': (os.environ.get('INDUK_VPS_ID') or socket.gethostname())[:32]},
+                                {'count': need_slots, 'ttl_s': 180, 'client': _lease_client, 'replace_client': _replace_client},
                                 timeout_s=lease_timeout,
                             )
             except Exception as e_l:
@@ -6918,8 +6920,8 @@ async def async_main():
                 sys.stdout.flush()
             p_out(f"\n{Y}[*] Menghentikan worker...{W}")
     finally:
-        # Cancel heartbeats & rotations + release gateway lease BEFORE slow Playwright/browser teardown
-        # so SIGTERM from agent STOP frees slots in <2s instead of hitting SIGKILL timeout.
+        # Cancel tasks non-blocking and release gateway lease FIRST (before awaiting joins/browser teardown)
+        # so SIGTERM/STOP frees VPN slots immediately instead of losing up to 5s+ and hitting SIGKILL timeout.
         for _t_bg in (_hb_task, _api_hb_task):
             if _t_bg is not None and not _t_bg.done():
                 _t_bg.cancel()
@@ -6928,9 +6930,22 @@ async def async_main():
             if not _rt.done():
                 _rt.cancel()
         _pending_w = [t for t in tasks if not t.done()]
+        for t in _pending_w:
+            t.cancel()
+        _lid_rel = _VPNPOOL_CFG.pop('api_lease_id', '')
+        _VPNPOOL_CFG['api_lease_id'] = ''
+        if _lid_rel:
+            _url_rel = _VPNPOOL_CFG.get('api_url', '')
+            _tok_rel = _VPNPOOL_CFG.get('api_token', '')
+            _VPNPOOL_CFG['api_token'] = ''
+            _VPNPOOL_CFG['proxy_urls'].clear()
+            _LEASED_PROXIES_MEM.clear()
+            if _url_rel:
+                try:
+                    await _gw_api_call(_url_rel, _tok_rel, 'POST', '/release', {'lease_id': _lid_rel}, timeout_s=4.0)
+                except BaseException:
+                    pass
         if _pending_w:
-            for t in _pending_w:
-                t.cancel()
             try:
                 await asyncio.wait_for(asyncio.gather(*_pending_w, return_exceptions=True), timeout=2.0)
             except BaseException:
@@ -6947,19 +6962,6 @@ async def async_main():
                 await asyncio.wait_for(asyncio.gather(*_rot_tasks, return_exceptions=True), timeout=1.0)
             except BaseException:
                 pass
-        _lid_rel = _VPNPOOL_CFG.pop('api_lease_id', '')
-        _VPNPOOL_CFG['api_lease_id'] = ''
-        if _lid_rel:
-            _url_rel = _VPNPOOL_CFG.get('api_url', '')
-            _tok_rel = _VPNPOOL_CFG.get('api_token', '')
-            _VPNPOOL_CFG['api_token'] = ''
-            _VPNPOOL_CFG['proxy_urls'].clear()
-            _LEASED_PROXIES_MEM.clear()
-            if _url_rel:
-                try:
-                    await _gw_api_call(_url_rel, _tok_rel, 'POST', '/release', {'lease_id': _lid_rel}, timeout_s=3.5)
-                except BaseException:
-                    pass
         if _CACHE_DIRTY:
             _save_static_cache()
         stats['status'] = 'ABORTED' if (aborted_on_errors or (not interrupted and not work_finished)) else 'DONE'

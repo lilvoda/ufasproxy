@@ -91,3 +91,49 @@ def test_dispatch_validates_args_ufasproxy_flags_and_ghost_provision(tmp_path):
             headers=hdr,
         )
         assert r_unk_cmd.status_code == 404
+
+
+def test_gateway_replace_client_reclaims_stale_lease(tmp_path):
+    import asyncio
+    from pathlib import Path
+    import server as _srv
+
+    for n in ("a.ovpn", "b.ovpn"):
+        (tmp_path / n).write_text("remote 1.2.3.4 1194\nproto udp\n", encoding="utf-8")
+
+    class _FakeSlotMgr:
+        async def start_slot(self, slot, cfg, auth_file="", expected_remote="", on_exit=None):
+            return ("127.0.0.1", 1080)
+        async def stop_slot(self, slot): pass
+        async def stop_slots_batch(self, slots): pass
+
+    class _NoopBridge:
+        def __init__(self, *a, **kw): self.socks_port = 1080
+        async def start(self, *a, **kw): pass
+        async def stop(self): pass
+
+    gw = _srv.GatewayServer(
+        ovpn_dir=str(tmp_path), max_slots=2, public_ip="127.0.0.1", slot_manager=_FakeSlotMgr()
+    )
+
+    orig_br = _srv.HttpToSocksBridge
+    _srv.HttpToSocksBridge = _NoopBridge
+    try:
+        async def _run():
+            st1, d1 = await gw._api_lease({"count": 2, "client": "ct-1"})
+            assert st1 == 200
+            st_409, _ = await gw._api_lease({"count": 2, "client": "ct-1"})
+            assert st_409 == 409
+            st2, d2 = await gw._api_lease({"count": 2, "client": "ct-1", "replace_client": True})
+            assert st2 == 200 and d2["lease_id"] != d1["lease_id"]
+            assert d1["lease_id"] not in gw._leases
+            assert await gw._release_lease(d2["lease_id"]) == 2
+        asyncio.run(_run())
+    finally:
+        _srv.HttpToSocksBridge = orig_br
+
+    obv_src = Path(_srv.__file__).with_name("old_browser_vpn.py").read_text(encoding="utf-8")
+    fin_idx = obv_src.index("    finally:\n        # Cancel tasks non-blocking")
+    rel_idx = obv_src.index("await _gw_api_call(_url_rel, _tok_rel, 'POST', '/release'", fin_idx)
+    pend_idx = obv_src.index("await asyncio.wait_for(asyncio.gather(*_pending_w", fin_idx)
+    assert rel_idx < pend_idx

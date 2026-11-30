@@ -1955,6 +1955,16 @@ class GatewayServer:
         if not math.isfinite(ttl_s) or ttl_s <= 0 or ttl_s > MAX_TTL_S:
             return 400, {"ok": False, "error": f"ttl_s must be in (0, {MAX_TTL_S:g}]"}
         client = str(body.get("client", ""))[:64]
+        if body.get("replace_client") and client:
+            async with self._lock:
+                stale_lids = [
+                    lid
+                    for lid, ls in self._leases.items()
+                    if not ls.released and ls.client == client
+                ]
+            for stale_lid in stale_lids:
+                with contextlib.suppress(Exception):
+                    await self._release_lease(stale_lid)
 
         lease_id = secrets.token_hex(12)
         async with self._lock:
