@@ -43,7 +43,10 @@
     <section class="card" id="gw-card">
       <div class="card-head">
         <h2>Monitor Slot VPN Gateway</h2>
-        <span class="muted" id="gw-meta">Memuat status gateway...</span>
+        <div class="bulk-bar">
+          <span class="muted" id="gw-meta">Memuat status gateway...</span>
+          <button id="gw-rel-all-btn" class="hidden danger" type="button">Release Semua Lease</button>
+        </div>
       </div>
       <div class="kpis tier-kpis" id="gw-providers"></div>
       <div id="gw-leases" class="muted"></div>
@@ -196,6 +199,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=16"></script>
 </body>
 </html>

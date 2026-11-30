@@ -464,7 +464,7 @@ class MuseAgent:
             os.kill(pid, signal.SIGTERM)
         except Exception:
             pass
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + 12.0
         while time.monotonic() < deadline and _is_pid_alive(pid):
             time.sleep(0.25)
         if _is_pid_alive(pid):
@@ -654,7 +654,8 @@ class MuseAgent:
 
             log_fp = open(os.path.join(job_dir, "checker.log"), "a", encoding="utf-8")
             try:
-                self.proc = subprocess.Popen(cmd, cwd=self.work_dir, stdout=log_fp, stderr=subprocess.STDOUT)
+                proc_env = {**os.environ, "INDUK_VPS_ID": self.vps_id}
+                self.proc = subprocess.Popen(cmd, cwd=self.work_dir, stdout=log_fp, stderr=subprocess.STDOUT, env=proc_env)
             finally:
                 log_fp.close()
             if payload.get("job_id"):

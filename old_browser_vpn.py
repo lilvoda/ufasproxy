@@ -6588,7 +6588,7 @@ async def async_main():
             try:
                 st_l, res_l = await _gw_api_call(
                     vpn_api_url, vpn_api_token, 'POST', '/lease',
-                    {'count': need_slots, 'ttl_s': 180, 'client': socket.gethostname()[:32]},
+                    {'count': need_slots, 'ttl_s': 180, 'client': (os.environ.get('INDUK_VPS_ID') or socket.gethostname())[:32]},
                     timeout_s=lease_timeout,
                 )
                 if st_l == 409 and auto_workers and need_slots > 1:
@@ -6605,7 +6605,7 @@ async def async_main():
                             p_out(f"{c(GOLD)}[*] Slot gateway tersisa {avail_slots} -> menyesuaikan {spawn_w} worker & {need_slots} slot...{W}")
                             st_l, res_l = await _gw_api_call(
                                 vpn_api_url, vpn_api_token, 'POST', '/lease',
-                                {'count': need_slots, 'ttl_s': 180, 'client': socket.gethostname()[:32]},
+                                {'count': need_slots, 'ttl_s': 180, 'client': (os.environ.get('INDUK_VPS_ID') or socket.gethostname())[:32]},
                                 timeout_s=lease_timeout,
                             )
             except Exception as e_l:
@@ -6910,24 +6910,48 @@ async def async_main():
                 sys.stdout.flush()
             p_out(f"\n{Y}[*] Menghentikan worker...{W}")
     finally:
+        # Cancel heartbeats & rotations + release gateway lease BEFORE slow Playwright/browser teardown
+        # so SIGTERM from agent STOP frees slots in <2s instead of hitting SIGKILL timeout.
+        for _t_bg in (_hb_task, _api_hb_task):
+            if _t_bg is not None and not _t_bg.done():
+                _t_bg.cancel()
+        _rot_tasks = list(_VPNPOOL_CFG['tasks'])
+        for _rt in _rot_tasks:
+            if not _rt.done():
+                _rt.cancel()
         _pending_w = [t for t in tasks if not t.done()]
         if _pending_w:
             for t in _pending_w:
                 t.cancel()
-            await asyncio.gather(*_pending_w, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(*_pending_w, return_exceptions=True), timeout=2.0)
+            except BaseException:
+                pass
         tasks = []
-        if _hb_task is not None:
-            _hb_task.cancel()
+        for _t_bg in (_hb_task, _api_hb_task):
+            if _t_bg is not None:
+                try:
+                    await asyncio.wait_for(_t_bg, timeout=1.0)
+                except BaseException:
+                    pass
+        if _rot_tasks:
             try:
-                await _hb_task
+                await asyncio.wait_for(asyncio.gather(*_rot_tasks, return_exceptions=True), timeout=1.0)
             except BaseException:
                 pass
-        if _api_hb_task is not None:
-            _api_hb_task.cancel()
-            try:
-                await _api_hb_task
-            except BaseException:
-                pass
+        _lid_rel = _VPNPOOL_CFG.pop('api_lease_id', '')
+        _VPNPOOL_CFG['api_lease_id'] = ''
+        if _lid_rel:
+            _url_rel = _VPNPOOL_CFG.get('api_url', '')
+            _tok_rel = _VPNPOOL_CFG.get('api_token', '')
+            _VPNPOOL_CFG['api_token'] = ''
+            _VPNPOOL_CFG['proxy_urls'].clear()
+            _LEASED_PROXIES_MEM.clear()
+            if _url_rel:
+                try:
+                    await _gw_api_call(_url_rel, _tok_rel, 'POST', '/release', {'lease_id': _lid_rel}, timeout_s=3.5)
+                except BaseException:
+                    pass
         if _CACHE_DIRTY:
             _save_static_cache()
         stats['status'] = 'ABORTED' if (aborted_on_errors or (not interrupted and not work_finished)) else 'DONE'
@@ -6937,14 +6961,16 @@ async def async_main():
             _TUI_ACTIVE = False
             sys.stdout.write("\033[?1049l\033[?25h\n")
             sys.stdout.flush()
+        _br_close_to = 2.0 if interrupted else 5.0
+        _pw_stop_to = 1.5 if interrupted else 3.0
         if browser_ref[0]:
             try:
-                await asyncio.wait_for(browser_ref[0].close(), timeout=5.0)
+                await asyncio.wait_for(browser_ref[0].close(), timeout=_br_close_to)
             except BaseException:
                 _kill_driver_tree()
         if _pw_instance:
             try:
-                await asyncio.wait_for(_pw_instance.stop(), timeout=3.0)
+                await asyncio.wait_for(_pw_instance.stop(), timeout=_pw_stop_to)
             except BaseException:
                 _kill_driver_tree()
             _pw_instance = None
@@ -6958,27 +6984,8 @@ async def async_main():
         if _LICENSE_SESSION_ACTIVE:
             withdraw_cloak_license()
             p_out(f"{c(GRAY)}[*] License key CloakBrowser ditarik dari device ✓{W}")
-        _rot_tasks = list(_VPNPOOL_CFG['tasks'])
-        for _rt in _rot_tasks:
-            if not _rt.done():
-                _rt.cancel()
-        if _rot_tasks:
-            await asyncio.gather(*_rot_tasks, return_exceptions=True)
         _VPNPOOL_CFG['started'] = False
         _VPNPOOL_CFG['sh'] = ''
-        _lid_rel = _VPNPOOL_CFG.pop('api_lease_id', '')
-        _VPNPOOL_CFG['api_lease_id'] = ''
-        if _lid_rel:
-            _url_rel = _VPNPOOL_CFG.get('api_url', '')
-            _tok_rel = _VPNPOOL_CFG.get('api_token', '')
-            _VPNPOOL_CFG['api_token'] = ''
-            _VPNPOOL_CFG['proxy_urls'].clear()
-            _LEASED_PROXIES_MEM.clear()
-            if _url_rel:
-                try:
-                    await _gw_api_call(_url_rel, _tok_rel, 'POST', '/release', {'lease_id': _lid_rel}, timeout_s=8.0)
-                except BaseException:
-                    pass
         if multi_vpn_started and multi_vpn_sh:
             _sp = None
             try:

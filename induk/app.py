@@ -166,6 +166,11 @@ class ClearOutputsBody(BaseModel):
     mode: str = "valid"  # "valid" | "all"
 
 
+class GatewayReleaseBody(BaseModel):
+    lease_id: str = ""
+    all: bool = False
+
+
 _COLLECTOR_TIERS = (
     ("01_world_collector.txt", "World Collector"),
     ("02_mega_collector.txt", "Mega Collector"),
@@ -1505,6 +1510,70 @@ def create_app(
             return data
         except Exception as exc:
             return {"ok": False, "configured": True, "error": str(exc)[:120]}
+
+    @app.post("/api/v1/vpn/gateway/release", dependencies=[Depends(require_ui_auth)])
+    async def release_vpn_gateway_lease(body: GatewayReleaseBody):
+        gw_url, gw_tok = _resolve_gw_cfg()
+        if not gw_url or not gw_tok:
+            raise HTTPException(status_code=400, detail="Gateway not configured")
+        lid = (body.lease_id or "").strip()
+        if not body.all and not lid:
+            raise HTTPException(status_code=422, detail="lease_id or all=true is required")
+        if lid and (not _VPS_ID_PAT.match(lid) or ".." in lid):
+            raise HTTPException(status_code=422, detail=f"Invalid lease_id: {lid!r}")
+
+        def _gw_req(method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+            import json as _json
+            raw = _json.dumps(payload).encode("utf-8") if payload is not None else None
+            hdrs = {"Authorization": f"Bearer {gw_tok}"}
+            if raw is not None:
+                hdrs["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"{gw_url}{path}", data=raw, headers=hdrs, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=5.0) as r:
+                    return r.status, _json.loads(r.read().decode("utf-8", "replace"))
+            except urllib.error.HTTPError as he:
+                txt = he.read().decode("utf-8", "replace")
+                try:
+                    return he.code, _json.loads(txt)
+                except Exception:
+                    return he.code, {"ok": False, "error": txt[:120]}
+
+        def _release_sync() -> dict:
+            targets: list[str] = []
+            if body.all:
+                sc, st = _gw_req("GET", "/status")
+                if sc != 200 or not isinstance(st, dict):
+                    raise RuntimeError(f"Gateway /status HTTP {sc}")
+                targets = [str(ls.get("lease_id") or "").strip() for ls in (st.get("leases") or []) if ls.get("lease_id")]
+            else:
+                targets = [lid]
+            released_leases: list[str] = []
+            released_slots = 0
+            errors: list[str] = []
+            for tid in targets:
+                code, res = _gw_req("POST", "/release", {"lease_id": tid})
+                if code == 200 and isinstance(res, dict) and res.get("ok"):
+                    released_leases.append(tid)
+                    released_slots += int(res.get("released") or 0)
+                elif not body.all and code == 404:
+                    raise KeyError(f"Unknown lease: {tid}")
+                else:
+                    err = res.get("error", f"HTTP {code}") if isinstance(res, dict) else f"HTTP {code}"
+                    errors.append(f"{tid[:8]}: {err}")
+            return {
+                "ok": not errors or bool(released_leases),
+                "released_leases": released_leases,
+                "released_slots": released_slots,
+                "errors": errors,
+            }
+
+        try:
+            return await asyncio.to_thread(_release_sync)
+        except KeyError as ke:
+            raise HTTPException(status_code=404, detail=str(ke)) from ke
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)[:160]) from exc
 
     @app.get("/api/v1/vpn/pool", dependencies=[Depends(require_ui_auth)])
     async def get_vpn_pool():

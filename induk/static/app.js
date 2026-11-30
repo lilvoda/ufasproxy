@@ -340,17 +340,22 @@ function _fmtSec(sec) {
 
 function renderGateway() {
   const d = state.gwData;
+  const relAllBtn = $("gw-rel-all-btn");
   if (!d || !d.ok) {
     $("gw-meta").textContent = d && d.configured === false ? "Gateway belum dikonfigurasi" : "Gateway offline / tidak terhubung";
     $("gw-providers").innerHTML = "";
     $("gw-leases").textContent = "";
+    if (relAllBtn) relAllBtn.classList.add("hidden");
     return;
   }
   const act = num(d.active_slots);
   const mx = num(d.max_slots);
   const pct = mx > 0 ? Math.round((act / mx) * 100) : 0;
   const fresh = d.fresh_configs != null ? `${num(d.fresh_configs).toLocaleString()}/${num(d.unique_configs).toLocaleString()} fresh` : "";
-  $("gw-meta").textContent = `Slots ${act}/${mx} (${pct}%) · up ${_fmtSec(d.uptime_s)}${fresh ? " · " + fresh : ""}`;
+  const nodes = state.nodes || [];
+  const anyActiveNode = nodes.some((n) => ["RUNNING", "STARTING", "ROTATING"].includes(String(n.effective_state || "").toUpperCase()));
+  const orphanWarn = act > 0 && nodes.length > 0 && !anyActiveNode ? " · ⚠ Semua VPS IDLE (lease nyangkut?)" : "";
+  $("gw-meta").textContent = `Slots ${act}/${mx} (${pct}%) · up ${_fmtSec(d.uptime_s)}${fresh ? " · " + fresh : ""}${orphanWarn}`;
   const provs = d.providers || [];
   $("gw-providers").innerHTML = provs.map((p) => {
     const cap = num(p.cap);
@@ -367,10 +372,40 @@ function renderGateway() {
     </div>`;
   }).join("");
   const ls = d.leases || [];
+  if (relAllBtn) relAllBtn.classList.toggle("hidden", !ls.length);
   $("gw-leases").innerHTML = ls.length
-    ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · slot ${x.slots && x.slots.length ? `${x.slots[0]}-${x.slots[x.slots.length - 1]}` : "-"} · ${num(x.rem_ttl_s)}s`).join("<br>")
+    ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · slot ${x.slots && x.slots.length ? `${x.slots[0]}-${x.slots[x.slots.length - 1]}` : "-"} · ${num(x.rem_ttl_s)}s <button type="button" onclick="releaseGwLease('${esc(x.lease_id)}')" style="padding:1px 6px;font-size:11px;margin-left:6px">Release</button>`).join("<br>")
     : "Leases: kosong";
 }
+
+window.releaseGwLease = async (leaseId) => {
+  if (!leaseId || !confirm(`Release lease VPN ${leaseId.slice(0, 8)}..?`)) return;
+  try {
+    const res = await api("/api/v1/vpn/gateway/release", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lease_id: leaseId }),
+    });
+    $("sys-msg").textContent = `Lease ${leaseId.slice(0, 8)} released (${res.released_slots} slot).`;
+    await loadGateway();
+  } catch (e) { alert(e.message); }
+};
+
+$("gw-rel-all-btn").onclick = async () => {
+  if (!confirm("Release SEMUA lease VPN aktif di gateway?")) return;
+  const btn = $("gw-rel-all-btn");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/v1/vpn/gateway/release", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ all: true }),
+    });
+    $("sys-msg").textContent = `Released ${res.released_leases.length} lease (${res.released_slots} slot).`;
+    await loadGateway();
+  } catch (e) { alert(e.message); }
+  finally { btn.disabled = false; }
+};
 
 async function loadGateway() {
   if (!state.uiToken) return;
