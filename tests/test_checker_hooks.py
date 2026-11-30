@@ -189,3 +189,82 @@ def test_load_done_skips_cleared_valid_tracker(tmp_path, monkeypatch):
     (tmp_path / ".done_valid.txt").write_text("UserOne:Pass1\n", encoding="utf-8")
     done = obv.load_done()
     assert obv._norm_combo_key("UserOne", "Pass1") in done
+
+
+def test_role_packets_abort_immediately_on_disconnect():
+    import info as _info
+
+    class _DisconnectConn(_info.GameConnection):
+        def __init__(self):
+            self.sent = []
+            self.recv_calls = 0
+
+        def send_data(self, cmd, data):
+            self.sent.append(cmd)
+
+        def recv_data(self):
+            self.recv_calls += 1
+            return 20002, None
+
+    conn = _DisconnectConn()
+    assert conn.get_role_detail(123) is None
+    assert conn.recv_calls == 1
+    assert conn.get_role_info(123, 456) is None
+    assert conn.recv_calls == 2
+
+
+def test_full_upas_info_resolver_rotation_20002_and_compact_token_retry(monkeypatch):
+    import info as _info
+
+    class _FakeDM:
+        def __init__(self):
+            self.devs = ["dev_sg_1", "dev_sg_2", "dev_sg_3", "dev_sg_4", "dev_sg_5"]
+            self.i = 0
+
+        def get_next_device(self, exclude=None):
+            d = self.devs[self.i % len(self.devs)]
+            self.i += 1
+            return d
+
+        def mark_device_failure(self, d):
+            pass
+
+    seen_devs = []
+    seen_queries = []
+
+    class _StubConn:
+        def __init__(self, device_id=None, device_manager=None):
+            self.device_id = device_id
+            seen_devs.append(device_id)
+            self._last_q = None
+            self._recv_count = 0
+
+        def connect(self): pass
+        def cleanup(self): pass
+        def login_to_login_server(self): return True
+        def get_game_server(self): return True
+        def connect_to_game_server(self, max_retries=1, deadline=None): return True
+
+        def send_data(self, cmd, data):
+            if cmd == 10207:
+                self._last_q = (data.get(0), data.get(1))
+                seen_queries.append((self.device_id, data.get(0), data.get(1)))
+
+        def recv_data(self):
+            self._recv_count += 1
+            if self.device_id == _info._SESSION_RESOLVER_DEVICE and self._last_q == ("mt-and_99", "token=sess"):
+                return 10208, {1: [{0: "mt-and_99", 1: "u@x"}], 2: [{0: 1001, 1: 777, 3: 10}], 13: 0, 23: {0: "ID"}}
+            return 20002, None
+
+        def get_role_info(self, rid, zid, deadline=None):
+            return {1: 5, 2: "Hero", 3: 30, 8: 20, 9: 5, 21: 12, 22: 20, 25: 15, 27: 5000}
+
+        def get_role_detail(self, rid, deadline=None):
+            return {1: {2: 25, 3: 5, 4: 4, 8: 3}}
+
+    monkeypatch.setattr(_info, "GameConnection", _StubConn)
+    res = _info.get_full_upas_info(99, "sess", _FakeDM(), upas="u:p", deadline_s=2.0)
+    assert res is not None
+    assert res["data"]["basic_info"]["nickname"] == "Hero"
+    assert seen_devs == ["dev_sg_1", "dev_sg_2", _info._SESSION_RESOLVER_DEVICE]
+    assert (_info._SESSION_RESOLVER_DEVICE, "mt-and_99", "token=sess") in seen_queries

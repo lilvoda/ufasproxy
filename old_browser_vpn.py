@@ -4831,22 +4831,25 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
         try:
             if _lookup_exec is None:
                 from concurrent.futures import ThreadPoolExecutor
-                _lookup_exec = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mlbb_info")
+                _lookup_exec = ThreadPoolExecutor(max_workers=8, thread_name_prefix="mlbb_info")
             loop = asyncio.get_running_loop()
             _tlk = time.monotonic()
             if get_full_upas_info is not None:
                 _res_info = await asyncio.wait_for(
                     loop.run_in_executor(_lookup_exec, get_full_upas_info, guid_int, sess, dm, upas),
-                    timeout=15.0,
+                    timeout=24.0,
                 )
             else:
                 _res_info = await asyncio.wait_for(
                     loop.run_in_executor(_lookup_exec, get_player_info, guid_int, sess, dm, 5),
-                    timeout=15.0,
+                    timeout=24.0,
                 )
             _PERF.record_stall('lookup', time.monotonic() - _tlk)
+            if _res_info is None:
+                _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}Full info gagal/kosong untuk GUID {guid_int} ({upas.split(':',1)[0]}){W}")
             return _res_info
         except Exception as ie:
+            _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}Full info timeout/err GUID {guid_int}: {type(ie).__name__}{W}")
             dbg(f"w{wid} lookup err ({guid_int}): {ie}")
             return None
 

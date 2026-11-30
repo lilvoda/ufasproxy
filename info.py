@@ -700,7 +700,7 @@ class GameConnection(BaseConnection):
                 if deadline is not None and time.monotonic() >= deadline:
                     break
                 cmd, res = self.recv_data()
-                if cmd is None:
+                if cmd is None or cmd == 20002:
                     break
                 if cmd == -1:
                     timeout_count += 1
@@ -719,7 +719,7 @@ class GameConnection(BaseConnection):
                 if deadline is not None and time.monotonic() >= deadline:
                     break
                 cmd, res = self.recv_data()
-                if cmd is None:
+                if cmd is None or cmd == 20002:
                     break
                 if cmd == -1:
                     timeout_count += 1
@@ -1100,7 +1100,7 @@ def get_full_upas_info(
     session: str,
     device_manager: DeviceManager,
     upas: str = "",
-    deadline_s: float = 13.5,
+    deadline_s: float = 20.0,
 ) -> Optional[Dict]:
     """Fetch complete UPAS card (binds, status, identity, wallet, rank, skins, collector) for a valid login."""
     cand = None
@@ -1122,14 +1122,17 @@ def get_full_upas_info(
             if rd is None and time.monotonic() < deadline:
                 rd = conn.get_role_detail(rid, deadline=deadline)
 
-    resolver_devs = [d for d in device_manager.devices if len(d) >= 88] or [_SESSION_RESOLVER_DEVICE]
-    tried_resolvers: List[str] = list(resolver_devs[:2])
-    for _ in range(4):
+    # Rotate diverse devices from devices.txt (low-latency SG game servers) first,
+    # keeping _SESSION_RESOLVER_DEVICE in reserve rather than bottlenecking 100% on one US host.
+    tried_resolvers: List[str] = []
+    for _ in range(5):
         d_extra = device_manager.get_next_device(tried_resolvers[-1] if tried_resolvers else None)
         if d_extra and d_extra not in tried_resolvers:
             tried_resolvers.append(d_extra)
+    if _SESSION_RESOLVER_DEVICE not in tried_resolvers:
+        tried_resolvers.insert(min(2, len(tried_resolvers)), _SESSION_RESOLVER_DEVICE)
 
-    for rdev in tried_resolvers:
+    for attempt_idx, rdev in enumerate(tried_resolvers):
         if time.monotonic() >= deadline:
             break
         rc = GameConnection(device_id=rdev, device_manager=device_manager)
@@ -1139,27 +1142,34 @@ def get_full_upas_info(
                 device_manager.mark_device_failure(rdev)
                 continue
             if rc.get_game_server() and rc.connect_to_game_server(max_retries=1, deadline=deadline):
+                tok_variants = (
+                    (f"token={session}&name=&id={guid}&nid=", 2.8),
+                    (f"token={session}", 2.2),
+                ) if attempt_idx >= 1 else ((f"token={session}&name=&id={guid}&nid=", 3.2),)
                 for atype in ("and", "ios"):
-                    if time.monotonic() >= deadline:
-                        break
-                    rc.send_data(10207, SdpStruct({0: f"mt-{atype}_{guid}", 1: f"token={session}&name=&id={guid}&nid=", 2: 0}))
-                    dl = min(deadline, time.monotonic() + 4.0)
-                    while time.monotonic() < dl:
-                        cmd, msg = rc.recv_data()
-                        if cmd is None:
+                    for tok_q, wait_s in tok_variants:
+                        if time.monotonic() >= deadline or cand is not None:
                             break
-                        if cmd in (20001, -1, 20313):
-                            continue
-                        if cmd == 10208 and msg:
-                            b, bi = inspect_ban(msg)
-                            if b:
-                                ban_seen, ban_info = True, bi
-                            if any(str(guid) in str(x.get(0, "")) for x in (msg.get(1) or []) if isinstance(x, dict)):
-                                cand = msg
+                        rc.send_data(10207, SdpStruct({0: f"mt-{atype}_{guid}", 1: tok_q, 2: 0}))
+                        dl = min(deadline, time.monotonic() + wait_s)
+                        while time.monotonic() < dl:
+                            cmd, msg = rc.recv_data()
+                            if cmd is None or cmd == 20002:
                                 break
-                            if not msg.get(1) and msg.get(2):
-                                cand = msg
-                                break
+                            if cmd in (20001, -1, 20313):
+                                continue
+                            if cmd == 10208 and msg:
+                                b, bi = inspect_ban(msg)
+                                if b:
+                                    ban_seen, ban_info = True, bi
+                                if any(str(guid) in str(x.get(0, "")) for x in (msg.get(1) or []) if isinstance(x, dict)):
+                                    cand = msg
+                                    break
+                                if not msg.get(1) and msg.get(2):
+                                    cand = msg
+                                    break
+                        if cand is not None:
+                            break
                     if cand is not None:
                         roles_raw = [r for r in (cand.get(2) or []) if isinstance(r, dict) and r.get(1)]
                         if roles_raw:
