@@ -12,6 +12,7 @@ const state = {
   comboFilename: "",
   localInputFiles: [],
   localPreviewMode: false,
+  batchPerVps: null,
   logStream: [],
   logSeen: new Map(),
   tierData: { tiers: [], total_cards: 0 },
@@ -165,7 +166,7 @@ function renderAll() {
     }
     return `<tr>
       <td><input type="checkbox" class="row-chk" data-id="${esc(n.vps_id)}" ${chk} /></td>
-      <td><strong>${esc(n.vps_id)}</strong><div class="muted">${esc(n.os_info || "linux")} · ${esc(benchTxt)}</div></td>
+      <td><strong>${esc(n.vps_id)}</strong>${n.name && n.name !== n.vps_id ? ` <span class="muted">(${esc(n.name)})</span>` : ""}<div class="muted">${esc(n.os_info || "linux")} · ${esc(benchTxt)}</div></td>
       <td><span class="badge ${esc(n.effective_state)}">${esc(n.effective_state)}</span><div class="muted">CPU ${num(host.cpu_pct)}% · RAM ${num(host.ram_pct)}%</div></td>
       <td><div class="pbar"><span style="width:${pct.toFixed(1)}%"></span></div>${pChecked}/${pTotal} (${pct.toFixed(1)}%)</td>
       <td>${num(p.rate_per_sec).toFixed(1)}/s<div class="muted">ETA ${num(p.eta_sec)}s</div></td>
@@ -551,28 +552,81 @@ $("input-num").oninput = () => {
     $("combo-fname").textContent = `Terpilih #${n}: ${state.localInputFiles[n - 1].path}`;
   }
 };
-function _pairBatchFiles(filesList, targets) {
+function _pairBatchFiles(filesList, targets, allNodes = state.nodes) {
+  const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const nodeKeys = [];
+  for (const n of (allNodes || [])) {
+    const vid = String(n.vps_id || "").trim();
+    const lbl = String(n.name || "").trim();
+    for (const rawK of [vid, lbl]) {
+      const rl = rawK.toLowerCase();
+      const nk = norm(rawK);
+      if (rl) nodeKeys.push({ vid, label: lbl, raw: rl, normK: nk, len: Math.max(rl.length, nk.length) });
+    }
+  }
+  for (const vid of targets) {
+    if (!nodeKeys.some((x) => x.vid === vid)) {
+      const rl = String(vid).toLowerCase();
+      nodeKeys.push({ vid, label: vid, raw: rl, normK: norm(vid), len: rl.length });
+    }
+  }
+  nodeKeys.sort((a, b) => b.len - a.len);
+
+  const matchFileToVid = (fname) => {
+    const stem = String(fname || "").replace(/\.[^.]+$/, "").trim().toLowerCase();
+    const mDate = stem.match(/^\d{4,8}(?:[-_]\d{1,4})*[-_\s]+(.+)$/);
+    const afterDate = mDate ? mDate[1] : stem;
+    const afterDateNorm = norm(afterDate);
+    const stemNorm = norm(stem);
+    const tokens = stem.split(/[_\s.]+/).filter(Boolean);
+    const afterTokens = afterDate.split(/[_\s.]+/).filter(Boolean);
+    for (const k of nodeKeys) {
+      if (afterDateNorm === k.normK || stemNorm === k.normK) return { vid: k.vid, via: k.raw };
+    }
+    for (const k of nodeKeys) {
+      if (tokens.includes(k.raw) || afterTokens.includes(k.raw)) return { vid: k.vid, via: k.raw };
+    }
+    for (const k of nodeKeys) {
+      const reRaw = new RegExp(`(^|[^a-z0-9])${escRe(k.raw)}([^a-z0-9]|$)`);
+      if (reRaw.test(afterDate) || reRaw.test(stem)) return { vid: k.vid, via: k.raw };
+      if (k.normK && k.normK !== k.raw) {
+        const reNorm = new RegExp(`(^|[^a-z0-9])${escRe(k.normK)}([^a-z0-9]|$)`);
+        if (reNorm.test(afterDate) || reNorm.test(stem)) return { vid: k.vid, via: k.raw };
+      }
+    }
+    return null;
+  };
+
   const combos = {};
   const names = {};
+  const viaMap = {};
   const unmatched = [];
-  const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-  filesList.forEach((f) => {
-    const stemN = norm(f.name.replace(/\.[^.]+$/, ""));
-    const hitVid = targets.find((vid) => !combos[vid] && stemN && (stemN === norm(vid) || stemN.startsWith(norm(vid)) || norm(vid).startsWith(stemN)));
-    if (hitVid) {
-      combos[hitVid] = f.text;
-      names[hitVid] = f.name;
-    } else {
+  const targetSet = new Set(targets);
+  for (const f of filesList) {
+    const hit = matchFileToVid(f.name);
+    if (!hit) {
       unmatched.push(f);
+      continue;
     }
-  });
+    if (!targetSet.has(hit.vid)) {
+      return { error: `File "${f.name}" cocok ke "${hit.vid}" (${hit.via}) yang belum dicentang.` };
+    }
+    if (combos[hit.vid]) {
+      return { error: `Dua file ("${names[hit.vid]}" dan "${f.name}") sama-sama cocok ke "${hit.vid}".` };
+    }
+    combos[hit.vid] = f.text;
+    names[hit.vid] = f.name;
+    viaMap[hit.vid] = hit.via;
+  }
   for (const u of unmatched) {
     const freeVid = targets.find((vid) => !combos[vid]);
     if (!freeVid) break;
     combos[freeVid] = u.text;
     names[freeVid] = u.name;
+    viaMap[freeVid] = "urut";
   }
-  return { combos, names };
+  return { combos, names, viaMap, error: "" };
 }
 
 $("combo-file").onchange = async (e) => {
@@ -594,7 +648,18 @@ $("combo-file").onchange = async (e) => {
     }
     return;
   }
-  const targets = checkedIds();
+  let targets = checkedIds();
+  if (targets.length === 0 && (state.nodes || []).length >= files.length) {
+    const allIds = state.nodes.map((n) => n.vps_id);
+    const dummy = files.map((f) => ({ name: f.name, text: "" }));
+    const probe = _pairBatchFiles(dummy, allIds, state.nodes);
+    const matchedVids = Object.keys(probe.combos).filter((v) => probe.viaMap[v] !== "urut");
+    if (!probe.error && matchedVids.length === files.length) {
+      matchedVids.forEach((v) => state.selected.add(v));
+      renderVpsTable();
+      targets = checkedIds();
+    }
+  }
   if (targets.length !== files.length) {
     e.target.value = "";
     return alert(`Mode multi-file harus 1 file per 1 VPS (tanpa split).\nTerpilih ${files.length} file, VPS tercentang: ${targets.length}. Centang tepat ${files.length} VPS dulu.`);
@@ -604,12 +669,18 @@ $("combo-file").onchange = async (e) => {
   try {
     const texts = await Promise.all(files.map((f) => f.text()));
     const filesList = files.map((f, idx) => ({ name: f.name, text: texts[idx] }));
-    const { combos, names } = _pairBatchFiles(filesList, targets);
+    const paired = _pairBatchFiles(filesList, targets);
+    if (paired.error) {
+      e.target.value = "";
+      $("combo-fname").textContent = "";
+      return alert(paired.error);
+    }
+    const { combos, names, viaMap } = paired;
     state.batchPerVps = { files: filesList, combos, names };
     state.comboFilename = `batch_${files.length}_files`;
     const preview = targets.map((vid, i) => {
       const lc = (combos[vid] || "").split(/\r?\n/).filter((x) => x.trim()).length;
-      return `${i + 1}. ${vid} <- ${names[vid]} (${lc} baris)`;
+      return `${i + 1}. ${vid} <- ${names[vid]} (${lc} baris) [${viaMap[vid]}]`;
     });
     $("combo-text").value = `Batch multi-file siap (${preview.length} file -> ${preview.length} VPS):\n` + preview.join("\n");
     $("combo-fname").textContent = `${preview.length} file -> ${preview.length} VPS ✓`;
@@ -652,12 +723,13 @@ $("dispatch-btn").onclick = async () => {
       if (vps_ids.length !== filesList.length) {
         return alert(`Mode multi-file butuh jumlah VPS tercentang sama dengan jumlah file (${filesList.length} file, tercentang ${vps_ids.length} VPS). Tidak ada split.`);
       }
-      const { combos, names } = _pairBatchFiles(filesList, vps_ids);
+      const paired = _pairBatchFiles(filesList, vps_ids);
+      if (paired.error) return alert(paired.error);
       body = {
         vps_ids,
         mode: "per_vps",
-        per_vps_combos: combos,
-        per_vps_filenames: names,
+        per_vps_combos: paired.combos,
+        per_vps_filenames: paired.names,
         workers,
         two_tab,
         filename: state.comboFilename,
