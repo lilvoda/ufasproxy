@@ -579,5 +579,41 @@ def test_update_dashboard_version_snapshot_and_cmd_type_ack(tmp_path):
                 assert got_ack["cmd_type"] == "UPDATE_CODE" and got_ack["vps_id"] == "vps-1" and got_ack["ok"] is True
 
 
+def test_clear_client_and_server_outputs(tmp_path):
+    import os
+    from agent import MuseAgent
+    # Agent CLEAR_OUTPUTS clears output/ and .agent_state/jobs/ + last_payload.json
+    wdir = tmp_path / "worker"
+    (wdir / "output" / "vps3").mkdir(parents=True)
+    (wdir / "output" / "vps3" / "hit_valid.txt").write_text("u1:p1\n", encoding="utf-8")
+    ag = MuseAgent(vps_id="vps-1", work_dir=str(wdir), induk_url="http://127.0.0.1:9000", token="t")
+    (wdir / ".agent_state" / "jobs").mkdir(parents=True, exist_ok=True)
+    (wdir / ".agent_state" / "jobs" / "j1.json").write_text("{}", encoding="utf-8")
+    (wdir / ".agent_state" / "last_payload.json").write_text("{}", encoding="utf-8")
+    ok, msg = ag.execute_command({"type": "CLEAR_OUTPUTS", "payload": {"stop_first": True}})
+    assert ok is True and "cleared" in msg
+    assert os.listdir(wdir / "output") == []
+    assert os.listdir(wdir / ".agent_state" / "jobs") == []
+    assert not os.path.exists(ag.last_payload_path)
+
+    # Server POST /api/v1/results/clear removes vps_outputs, jobs, hits while preserving registered nodes
+    app = create_app(db_path=str(tmp_path / "clr.db"), api_key="k", data_dir=str(tmp_path / "data"), repo_dir=str(tmp_path))
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "k"}
+        tok = client.post("/api/v1/vps", json={"vps_id": "vps-1"}, headers=hdr).json()["agent_token"]
+        ahdr = {"Authorization": f"Bearer {tok}"}
+        assert client.post("/api/v1/agent/register-job", json={"job_id": "manual_j1", "filename": "a.txt"}, headers=ahdr).status_code == 200
+        assert client.post("/api/v1/agent/hits", json={"job_id": "manual_j1", "hit_type": "VALID", "lines": ["u:p"]}, headers=ahdr).status_code == 200
+        os.makedirs(tmp_path / "data" / "vps_outputs", exist_ok=True)
+        (tmp_path / "data" / "vps_outputs" / "vps-1.zip").write_bytes(b"zip")
+        res = client.post("/api/v1/results/clear", json={"vps_ids": [], "clear_server": True, "stop_running": True}, headers=hdr)
+        assert res.status_code == 200 and res.json()["ok"] is True
+        assert res.json()["server"]["vps_zips"] == 1 and res.json()["server"]["hits"] == 1
+        assert os.listdir(tmp_path / "data" / "vps_outputs") == []
+        assert client.get("/api/v1/jobs", headers=hdr).json()["jobs"] == []
+        assert len(client.get("/api/v1/vps", headers=hdr).json()["nodes"]) == 1
+        assert "clear-out-btn" in client.get("/").text
+
+
 
 

@@ -739,6 +739,24 @@ $("send-tg-btn").onclick = async () => {
   finally { btn.disabled = false; }
 };
 
+$("clear-out-btn").onclick = async () => {
+  const ids = checkedIds();
+  const scopeTxt = ids.length ? `${ids.length} VPS tercentang (${ids.join(", ")})` : "SEMUA VPS & Server";
+  if (!confirm(`Hapus semua output lama di Client & Server (${scopeTxt})? Pastikan sudah download/collect UPAS sebelum lanjut.`)) return;
+  const btn = $("clear-out-btn");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/v1/results/clear", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ vps_ids: ids, clear_server: true, stop_running: true }),
+    });
+    $("sys-msg").textContent = `Clear OK ✓ Client: ${res.queued.length} VPS | Server zip: ${res.server.vps_zips}, jobs: ${res.server.job_dirs}`;
+    loadCollectorTiers();
+  } catch (e) { alert(e.message); }
+  finally { btn.disabled = false; }
+};
+
 $("backup-btn").onclick = async () => {
   try {
     const res = await fetch("/api/v1/system/backup", { headers: headers() });

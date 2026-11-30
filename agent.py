@@ -740,6 +740,26 @@ class MuseAgent:
             if ctype == "COLLECT_OUTPUTS":
                 ok = self.collect_all_outputs_sync()
                 return True, "outputs synced" if ok else "no outputs"
+            if ctype == "CLEAR_OUTPUTS":
+                with self._job_lock:
+                    if payload.get("stop_first"):
+                        self._stop_checker_proc()
+                        self.save_active_job(None)
+                    elif self.active_job and _is_pid_alive(int(self.active_job.get("pid") or 0)):
+                        return False, "cannot clear outputs while job running"
+                    for dpath in (os.path.join(self.work_dir, "output"), os.path.join(self.state_dir, "jobs")):
+                        if os.path.isdir(dpath):
+                            for ent in os.listdir(dpath):
+                                ep = os.path.join(dpath, ent)
+                                if os.path.isdir(ep):
+                                    shutil.rmtree(ep, ignore_errors=True)
+                                else:
+                                    with contextlib.suppress(OSError):
+                                        os.remove(ep)
+                    with contextlib.suppress(OSError):
+                        os.remove(self.last_payload_path)
+                    self._last_output_sig = ""
+                return True, "client outputs cleared"
             if ctype == "SET_INDUK":
                 new_url = str(payload.get("new_induk_url") or "")
                 self.apply_new_induk(new_url)

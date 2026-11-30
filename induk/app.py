@@ -113,7 +113,7 @@ class Hub:
 _VPS_ID_PAT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _VPS_ID_RE = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 _ALLOWED_COMMANDS = {
-    "START", "STOP", "RESTART", "ROTATE_VPN", "SYNC_VPN", "UPDATE_CODE", "BENCHMARK", "SET_INDUK", "COLLECT_OUTPUTS"
+    "START", "STOP", "RESTART", "ROTATE_VPN", "SYNC_VPN", "UPDATE_CODE", "BENCHMARK", "SET_INDUK", "COLLECT_OUTPUTS", "CLEAR_OUTPUTS"
 }
 
 
@@ -155,6 +155,12 @@ class CheckedResultsBody(BaseModel):
 
 class OutputZipBody(BaseModel):
     vps_ids: list[str] = Field(default_factory=list)
+
+
+class ClearOutputsBody(BaseModel):
+    vps_ids: list[str] = Field(default_factory=list)
+    clear_server: bool = True
+    stop_running: bool = False
 
 
 _COLLECTOR_TIERS = (
@@ -1172,6 +1178,61 @@ def create_app(
     async def send_single_output_zip_telegram(body: OutputZipBody):
         zip_name, zbytes, counts = await _build_single_output_zip(body.vps_ids or None)
         return await _send_zip_to_telegram(zip_name, zbytes, counts)
+
+    @app.post("/api/v1/results/clear", dependencies=[Depends(require_ui_auth)])
+    async def clear_client_and_server_outputs(body: ClearOutputsBody):
+        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        known = {n["vps_id"] for n in nodes}
+        if body.vps_ids:
+            clean_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in body.vps_ids))
+            unknown = [v for v in clean_ids if v not in known]
+            if unknown:
+                raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+            scoped = True
+        else:
+            clean_ids = [n["vps_id"] for n in nodes]
+            scoped = False
+
+        queued = [
+            await _push_command_to_node(vid, "CLEAR_OUTPUTS", {"stop_first": bool(body.stop_running)})
+            for vid in clean_ids
+        ]
+
+        server_stats = {"vps_zips": 0, "job_dirs": 0, "hits": 0, "jobs": 0, "commands": 0}
+        if body.clear_server:
+            def _wipe_server_files() -> tuple[int, int]:
+                vps_del = 0
+                job_del = 0
+                vdir = os.path.join(base_data, "vps_outputs")
+                if os.path.isdir(vdir):
+                    for fn in os.listdir(vdir):
+                        if not scoped or fn[:-4] in clean_ids:
+                            with contextlib.suppress(OSError):
+                                os.remove(os.path.join(vdir, fn))
+                                vps_del += 1
+                jroot = os.path.join(base_data, "jobs")
+                if os.path.isdir(jroot):
+                    for jid in os.listdir(jroot):
+                        jp = os.path.join(jroot, jid)
+                        if not scoped:
+                            shutil.rmtree(jp, ignore_errors=True)
+                            job_del += 1
+                        else:
+                            od = os.path.join(jp, "outputs")
+                            if os.path.isdir(od):
+                                for vid in clean_ids:
+                                    for ext in (".zip", ".done"):
+                                        with contextlib.suppress(OSError):
+                                            os.remove(os.path.join(od, f"{vid}{ext}"))
+                                            job_del += 1
+                return vps_del, job_del
+
+            vps_del, job_del = await asyncio.to_thread(_wipe_server_files)
+            db_res = await db.clear_outputs_and_history(clean_ids if scoped else None)
+            server_stats = {"vps_zips": vps_del, "job_dirs": job_del, **db_res}
+
+        await _broadcast_snapshot()
+        return {"ok": True, "queued": queued, "server": server_stats, "scoped": scoped}
 
     @app.post("/api/v1/results/checked/zip", dependencies=[Depends(require_ui_auth)])
     async def download_checked_results_zip(body: CheckedResultsBody):

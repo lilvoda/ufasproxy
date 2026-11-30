@@ -654,3 +654,21 @@ class IndukDB:
 
         async with self._lock:
             await asyncio.to_thread(_op)
+
+    async def clear_outputs_and_history(self, vps_ids: list[str] | None = None) -> dict:
+        def _op() -> dict:
+            conn = self._ensure_conn()
+            if vps_ids:
+                vp = ",".join("?" for _ in vps_ids)
+                del_hits = conn.execute(f"DELETE FROM hits WHERE vps_id IN ({vp})", vps_ids).rowcount
+                del_cmds = conn.execute(f"DELETE FROM commands WHERE vps_id IN ({vp})", vps_ids).rowcount
+                del_jobs = 0
+            else:
+                del_hits = conn.execute("DELETE FROM hits").rowcount
+                del_jobs = conn.execute("DELETE FROM jobs").rowcount
+                del_cmds = conn.execute("DELETE FROM commands").rowcount
+            conn.commit()
+            return {"hits": int(del_hits or 0), "jobs": int(del_jobs or 0), "commands": int(del_cmds or 0)}
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
