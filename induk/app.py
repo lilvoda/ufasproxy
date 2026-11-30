@@ -114,7 +114,8 @@ class Hub:
 _VPS_ID_PAT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _VPS_ID_RE = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 _ALLOWED_COMMANDS = {
-    "START", "STOP", "RESTART", "ROTATE_VPN", "SYNC_VPN", "UPDATE_CODE", "BENCHMARK", "SET_INDUK", "COLLECT_OUTPUTS", "CLEAR_OUTPUTS"
+    "START", "STOP", "RESTART", "ROTATE_VPN", "SYNC_VPN", "UPDATE_CODE", "BENCHMARK", "SET_INDUK",
+    "COLLECT_OUTPUTS", "CLEAR_OUTPUTS", "RESTORE_OUTPUTS",
 }
 
 
@@ -1065,16 +1066,20 @@ def create_app(
             tot_i = sum(len((folder_lines.get(fd) or {}).get("invalid.txt") or []) for fd in folders)
             tot_e = sum(len((folder_lines.get(fd) or {}).get("err.txt") or []) for fd in folders)
 
+            valid_folders = [
+                fd for fd in folders
+                if ((folder_lines.get(fd) or {}).get("hit_valid.txt") or (folder_cards.get(fd) or {}))
+            ]
             summary_rows = [
                 f"VPS      : {', '.join(clean_ids) or '-'}",
-                f"Folders  : {len(folders)}",
+                f"Folders  : {len(valid_folders)}",
                 f"Valid    : {tot_v} (Full Info: {tot_f})",
                 f"2FA/OTP  : {tot_o}",
                 f"Invalid  : {tot_i}",
                 f"Error    : {tot_e}",
                 "",
             ]
-            for fd in folders:
+            for fd in valid_folders:
                 fl = folder_lines.get(fd) or {}
                 fc = folder_cards.get(fd) or {}
                 summary_rows.append(
@@ -1087,10 +1092,10 @@ def create_app(
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("summary.txt", ("\n".join(summary_rows) + "\n").encode("utf-8"))
-                for fd in folders:
-                    for rel, lines in sorted((folder_lines.get(fd) or {}).items()):
-                        if lines:
-                            zf.writestr(f"{fd}/{rel}", ("\n".join(lines) + "\n").encode("utf-8"))
+                for fd in valid_folders:
+                    vlines = (folder_lines.get(fd) or {}).get("hit_valid.txt") or []
+                    if vlines:
+                        zf.writestr(f"{fd}/hit_valid.txt", ("\n".join(vlines) + "\n").encode("utf-8"))
                     for rel, cards in sorted((folder_cards.get(fd) or {}).items()):
                         if cards:
                             body = f"\n\n{_CARD_SEP}\n\n".join(cards) + f"\n\n{_CARD_SEP}\n"
@@ -1102,7 +1107,7 @@ def create_app(
                 "invalid.txt": tot_i,
                 "err.txt": tot_e,
                 "full_info": tot_f,
-                "folders": len(folders),
+                "folders": len(valid_folders),
             }
             return "output.zip", buf.getvalue(), counts
 
@@ -1201,35 +1206,50 @@ def create_app(
 
         server_stats = {"vps_zips": 0, "job_dirs": 0, "hits": 0, "jobs": 0, "commands": 0}
         if body.clear_server:
+            def _is_valid_entry(rel_name: str) -> bool:
+                bn = rel_name.split("/", 1)[-1] if "/" in rel_name else rel_name
+                return bn == "hit_valid.txt" or bn == "full_info_upas_valid.txt" or bn.startswith("full_info_by_collector/")
+
+            def _strip_valid_from_zip(zp: str, archive_mode: bool) -> bool:
+                try:
+                    with open(zp, "rb") as f:
+                        checker = _is_allowed_archive_entry if archive_mode else _is_allowed_output_entry
+                        parsed = _validate_and_read_output_zip(f.read(), entry_checker=checker)
+                except Exception:
+                    return False
+                kept = {k: v for k, v in parsed.items() if not _is_valid_entry(k)}
+                if len(kept) == len(parsed):
+                    return False
+                tmp = f"{zp}.tmp"
+                with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for rel, content in kept.items():
+                        zf.writestr(rel, content.encode("utf-8"))
+                os.replace(tmp, zp)
+                return True
+
             def _wipe_server_files() -> tuple[int, int]:
-                vps_del = 0
-                job_del = 0
+                vps_mod = 0
+                job_mod = 0
                 vdir = os.path.join(base_data, "vps_outputs")
                 if os.path.isdir(vdir):
                     for fn in os.listdir(vdir):
-                        if not scoped or fn[:-4] in clean_ids:
-                            with contextlib.suppress(OSError):
-                                os.remove(os.path.join(vdir, fn))
-                                vps_del += 1
+                        if fn.endswith(".zip") and (not scoped or fn[:-4] in clean_ids):
+                            if _strip_valid_from_zip(os.path.join(vdir, fn), archive_mode=True):
+                                vps_mod += 1
                 jroot = os.path.join(base_data, "jobs")
                 if os.path.isdir(jroot):
                     for jid in os.listdir(jroot):
-                        jp = os.path.join(jroot, jid)
-                        if not scoped:
-                            shutil.rmtree(jp, ignore_errors=True)
-                            job_del += 1
-                        else:
-                            od = os.path.join(jp, "outputs")
-                            if os.path.isdir(od):
-                                for vid in clean_ids:
-                                    for ext in (".zip", ".done"):
-                                        with contextlib.suppress(OSError):
-                                            os.remove(os.path.join(od, f"{vid}{ext}"))
-                                            job_del += 1
-                return vps_del, job_del
+                        od = os.path.join(jroot, jid, "outputs")
+                        if not os.path.isdir(od):
+                            continue
+                        for fn in os.listdir(od):
+                            if fn.endswith(".zip") and (not scoped or fn[:-4] in clean_ids):
+                                if _strip_valid_from_zip(os.path.join(od, fn), archive_mode=False):
+                                    job_mod += 1
+                return vps_mod, job_mod
 
             vps_del, job_del = await asyncio.to_thread(_wipe_server_files)
-            db_res = await db.clear_outputs_and_history(clean_ids if scoped else None)
+            db_res = await db.clear_outputs_and_history(clean_ids if scoped else None, valid_only=True)
             server_stats = {"vps_zips": vps_del, "job_dirs": job_del, **db_res}
 
         await _broadcast_snapshot()
@@ -1610,6 +1630,16 @@ def create_app(
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="Combo chunk not found")
         return FileResponse(fp, media_type="text/plain; charset=utf-8")
+
+    @app.get("/api/v1/agent/restore-progress/{target_vps_id}")
+    async def download_restore_progress(target_vps_id: str, vps_id: str = Depends(require_agent_auth)):
+        _validate_safe_id(target_vps_id, "vps_id")
+        if target_vps_id != vps_id:
+            raise HTTPException(status_code=403, detail="Forbidden")
+        fp = os.path.join(base_data, "restore_bundles", f"{vps_id}.zip")
+        if not os.path.isfile(fp):
+            raise HTTPException(status_code=404, detail="Restore bundle not found")
+        return FileResponse(fp, media_type="application/zip")
 
     @app.get("/api/v1/vps/provision/{vps_id}/logs", dependencies=[Depends(require_ui_auth)])
     async def get_provision_logs(vps_id: str):

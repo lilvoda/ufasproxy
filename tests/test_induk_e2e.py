@@ -358,8 +358,8 @@ def test_single_output_zip_aggregation(tmp_path, monkeypatch):
                 "combo_a/full_info_upas_valid.txt",
                 "combo_a/full_info_by_collector/08_amateur_collector.txt",
                 "combo_old/hit_valid.txt",
-                "combo_b/hit_2fa.txt",
             }.issubset(names_all)
+            assert "combo_b/hit_2fa.txt" not in names_all
             assert f"{jid_live}/hit_valid.txt" not in names_all
             assert zf.read("arch_live/hit_valid.txt").decode("utf-8").splitlines() == ["d1:p1|t|1|DL|2026"]
             lines_a = zf.read("combo_a/hit_valid.txt").decode("utf-8").splitlines()
@@ -582,21 +582,26 @@ def test_update_dashboard_version_snapshot_and_cmd_type_ack(tmp_path):
 def test_clear_client_and_server_outputs(tmp_path):
     import os
     from agent import MuseAgent
-    # Agent CLEAR_OUTPUTS clears output/ and .agent_state/jobs/ + last_payload.json
+    # Agent CLEAR_OUTPUTS deletes ONLY valid outputs while keeping invalid/2FA/err and .agent_state
     wdir = tmp_path / "worker"
-    (wdir / "output" / "vps3").mkdir(parents=True)
+    (wdir / "output" / "vps3" / "full_info_by_collector").mkdir(parents=True)
     (wdir / "output" / "vps3" / "hit_valid.txt").write_text("u1:p1\n", encoding="utf-8")
+    (wdir / "output" / "vps3" / "full_info_upas_valid.txt").write_text("card\n", encoding="utf-8")
+    (wdir / "output" / "vps3" / "full_info_by_collector" / "08_amateur_collector.txt").write_text("card\n", encoding="utf-8")
+    (wdir / "output" / "vps3" / "invalid.txt").write_text("bad1:p1\n", encoding="utf-8")
+    (wdir / "output" / "vps3" / "hit_2fa.txt").write_text("otp1:p1\n", encoding="utf-8")
+    (wdir / "output" / "vps3" / "err.txt").write_text("err1:p1\n", encoding="utf-8")
     ag = MuseAgent(vps_id="vps-1", work_dir=str(wdir), induk_url="http://127.0.0.1:9000", token="t")
     (wdir / ".agent_state" / "jobs").mkdir(parents=True, exist_ok=True)
     (wdir / ".agent_state" / "jobs" / "j1.json").write_text("{}", encoding="utf-8")
     (wdir / ".agent_state" / "last_payload.json").write_text("{}", encoding="utf-8")
     ok, msg = ag.execute_command({"type": "CLEAR_OUTPUTS", "payload": {"stop_first": True}})
-    assert ok is True and "cleared" in msg
-    assert os.listdir(wdir / "output") == []
-    assert os.listdir(wdir / ".agent_state" / "jobs") == []
-    assert not os.path.exists(ag.last_payload_path)
+    assert ok is True and "progress preserved" in msg
+    rem = set(os.listdir(wdir / "output" / "vps3"))
+    assert rem == {"invalid.txt", "hit_2fa.txt", "err.txt"}
+    assert os.path.exists(ag.last_payload_path)
 
-    # Server POST /api/v1/results/clear removes vps_outputs, jobs, hits while preserving registered nodes
+    # Server POST /api/v1/results/clear removes ONLY valid hits/entries while keeping progress, OTP hits & jobs
     app = create_app(db_path=str(tmp_path / "clr.db"), api_key="k", data_dir=str(tmp_path / "data"), repo_dir=str(tmp_path))
     with TestClient(app) as client:
         hdr = {"X-API-Key": "k"}
@@ -604,18 +609,31 @@ def test_clear_client_and_server_outputs(tmp_path):
         ahdr = {"Authorization": f"Bearer {tok}"}
         assert client.post("/api/v1/agent/register-job", json={"job_id": "manual_j1", "filename": "a.txt"}, headers=ahdr).status_code == 200
         assert client.post("/api/v1/agent/hits", json={"job_id": "manual_j1", "hit_type": "VALID", "lines": ["u:p"]}, headers=ahdr).status_code == 200
+        assert client.post("/api/v1/agent/hits", json={"job_id": "manual_j1", "hit_type": "OTP", "lines": ["o:p"]}, headers=ahdr).status_code == 200
         os.makedirs(tmp_path / "data" / "vps_outputs", exist_ok=True)
-        (tmp_path / "data" / "vps_outputs" / "vps-1.zip").write_bytes(b"zip")
-        (tmp_path / "data" / "jobs" / "manual_j1").mkdir(parents=True, exist_ok=True)
-        (tmp_path / "data" / "jobs" / "manual_j1" / "dummy.txt").write_text("x", encoding="utf-8")
-        res = client.post("/api/v1/results/clear", json={"vps_ids": [], "clear_server": True, "stop_running": True}, headers=hdr)
+        vz = tmp_path / "data" / "vps_outputs" / "vps-1.zip"
+        with zipfile.ZipFile(vz, "w") as zf:
+            zf.writestr("a/hit_valid.txt", "u:p\n")
+            zf.writestr("a/full_info_upas_valid.txt", "card\n")
+            zf.writestr("a/invalid.txt", "bad:1\n")
+        res = client.post("/api/v1/results/clear", json={"vps_ids": [], "clear_server": True, "stop_running": False}, headers=hdr)
         assert res.status_code == 200 and res.json()["ok"] is True
-        assert res.json()["server"]["vps_zips"] == 1 and res.json()["server"]["job_dirs"] == 1 and res.json()["server"]["hits"] == 1
-        assert os.listdir(tmp_path / "data" / "vps_outputs") == []
-        assert os.listdir(tmp_path / "data" / "jobs") == []
-        assert client.get("/api/v1/jobs", headers=hdr).json()["jobs"] == []
+        assert res.json()["server"]["vps_zips"] == 1 and res.json()["server"]["hits"] == 1
+        with zipfile.ZipFile(vz, "r") as zf:
+            assert set(zf.namelist()) == {"a/invalid.txt"}
+        assert len(client.get("/api/v1/jobs", headers=hdr).json()["jobs"]) == 1
+        assert client.get("/api/v1/results/manual_j1?hit_type=VALID", headers=hdr).json()["count"] == 0
+        assert client.get("/api/v1/results/manual_j1?hit_type=OTP", headers=hdr).json()["count"] == 1
         assert len(client.get("/api/v1/vps", headers=hdr).json()["nodes"]) == 1
         assert "clear-out-btn" in client.get("/").text
+
+        # Restore progress bundle endpoint serves zip to matching authenticated agent only
+        rdir = tmp_path / "data" / "restore_bundles"
+        rdir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(rdir / "vps-1.zip", "w") as zf:
+            zf.writestr("a/invalid.txt", "bad2:2\n")
+        assert client.get("/api/v1/agent/restore-progress/vps-1", headers=ahdr).status_code == 200
+        assert client.get("/api/v1/agent/restore-progress/vps-2", headers=ahdr).status_code == 403
 
 
 

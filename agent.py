@@ -747,19 +747,61 @@ class MuseAgent:
                         self.save_active_job(None)
                     elif self.active_job and _is_pid_alive(int(self.active_job.get("pid") or 0)):
                         return False, "cannot clear outputs while job running"
-                    for dpath in (os.path.join(self.work_dir, "output"), os.path.join(self.state_dir, "jobs")):
-                        if os.path.isdir(dpath):
-                            for ent in os.listdir(dpath):
-                                ep = os.path.join(dpath, ent)
-                                if os.path.isdir(ep):
-                                    shutil.rmtree(ep, ignore_errors=True)
-                                else:
+                    out_root = os.path.join(self.work_dir, "output")
+                    cleared_dirs = 0
+                    if os.path.isdir(out_root):
+                        for ent in os.listdir(out_root):
+                            fd = os.path.join(out_root, ent)
+                            if not os.path.isdir(fd) or os.path.islink(fd):
+                                continue
+                            cleared_dirs += 1
+                            for fn in ("hit_valid.txt", "full_info_upas_valid.txt"):
+                                fp = os.path.join(fd, fn)
+                                if os.path.isfile(fp):
                                     with contextlib.suppress(OSError):
-                                        os.remove(ep)
-                    with contextlib.suppress(OSError):
-                        os.remove(self.last_payload_path)
+                                        os.remove(fp)
+                            cdir = os.path.join(fd, "full_info_by_collector")
+                            if os.path.isdir(cdir):
+                                shutil.rmtree(cdir, ignore_errors=True)
                     self._last_output_sig = ""
-                return True, "client outputs cleared"
+                return True, f"valid outputs cleared ({cleared_dirs} folders, progress preserved)"
+            if ctype == "RESTORE_OUTPUTS":
+                rurl = str(payload.get("restore_url") or "").strip()
+                if not rurl:
+                    return False, "missing restore_url"
+                raw = self._http_download(rurl)
+                out_root = os.path.join(self.work_dir, "output")
+                restored_files = 0
+                with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        norm = info.filename.replace("\\", "/")
+                        if ".." in norm.split("/") or "/" not in norm:
+                            continue
+                        folder, rel = norm.split("/", 1)
+                        if not _SAFE_ID_RE.match(folder) or rel not in ("invalid.txt", "hit_2fa.txt", "err.txt"):
+                            continue
+                        dst = os.path.join(out_root, folder, rel)
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        new_lines = [ln for ln in zf.read(info).decode("utf-8", "ignore").splitlines() if ln.strip()]
+                        if not new_lines:
+                            continue
+                        existing: list[str] = []
+                        if os.path.isfile(dst):
+                            with open(dst, "r", encoding="utf-8", errors="ignore") as f_ex:
+                                existing = [ln for ln in f_ex.read().splitlines() if ln.strip()]
+                        seen = set(existing)
+                        add = [ln for ln in new_lines if ln not in seen and not seen.add(ln)]
+                        if add:
+                            with open(dst, "a", encoding="utf-8") as f_out:
+                                if existing:
+                                    f_out.write("\n".join(add) + "\n")
+                                else:
+                                    f_out.write("\n".join(add) + "\n")
+                            restored_files += 1
+                self._last_output_sig = ""
+                return True, f"restored {restored_files} progress files"
             if ctype == "SET_INDUK":
                 new_url = str(payload.get("new_induk_url") or "")
                 self.apply_new_induk(new_url)
