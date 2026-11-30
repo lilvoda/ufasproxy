@@ -669,6 +669,9 @@ def test_clear_client_and_server_outputs(tmp_path):
         by_v = {q["vps_id"]: q["payload"]["output_name"] for q in bp_res.json()["queued"]}
         assert by_v == {"vps-1": "vps1", "vps-2": "vps2"}
         assert 'id="combo-file" accept=".txt" multiple' in client.get("/").text
+        assert "1 File -&gt; 1 VPS | Multi File -&gt; Multi VPS" in client.get("/").text
+        app_js = client.get("/static/app.js").text
+        assert 'mode: "split"' not in app_js and "Mode 1 file hanya untuk 1 VPS" in app_js
 
         # Clear Valid skips RUNNING nodes so client & server stay aligned
         with client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t2}"}) as ws2:

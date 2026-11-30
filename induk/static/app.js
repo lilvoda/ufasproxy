@@ -551,6 +551,30 @@ $("input-num").oninput = () => {
     $("combo-fname").textContent = `Terpilih #${n}: ${state.localInputFiles[n - 1].path}`;
   }
 };
+function _pairBatchFiles(filesList, targets) {
+  const combos = {};
+  const names = {};
+  const unmatched = [];
+  const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  filesList.forEach((f) => {
+    const stemN = norm(f.name.replace(/\.[^.]+$/, ""));
+    const hitVid = targets.find((vid) => !combos[vid] && stemN && (stemN === norm(vid) || stemN.startsWith(norm(vid)) || norm(vid).startsWith(stemN)));
+    if (hitVid) {
+      combos[hitVid] = f.text;
+      names[hitVid] = f.name;
+    } else {
+      unmatched.push(f);
+    }
+  });
+  for (const u of unmatched) {
+    const freeVid = targets.find((vid) => !combos[vid]);
+    if (!freeVid) break;
+    combos[freeVid] = u.text;
+    names[freeVid] = u.name;
+  }
+  return { combos, names };
+}
+
 $("combo-file").onchange = async (e) => {
   const files = Array.from(e.target.files || []);
   if (!files.length) return;
@@ -564,49 +588,31 @@ $("combo-file").onchange = async (e) => {
     $("dispatch-btn").disabled = true;
     try {
       $("combo-text").value = await f.text();
-      $("combo-fname").textContent = state.comboFilename;
+      $("combo-fname").textContent = `${state.comboFilename} (1 file -> 1 VPS)`;
     } finally {
       $("dispatch-btn").disabled = false;
     }
     return;
   }
   const targets = checkedIds();
-  if (!targets.length) {
+  if (targets.length !== files.length) {
     e.target.value = "";
-    return alert("Centang dulu target VPS untuk batch multi-file.");
+    return alert(`Mode multi-file harus 1 file per 1 VPS (tanpa split).\nTerpilih ${files.length} file, VPS tercentang: ${targets.length}. Centang tepat ${files.length} VPS dulu.`);
   }
   $("dispatch-btn").disabled = true;
   $("combo-fname").textContent = `Memuat ${files.length} file batch...`;
   try {
     const texts = await Promise.all(files.map((f) => f.text()));
-    const combos = {};
-    const names = {};
-    const unmatched = [];
-    const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-    files.forEach((f, idx) => {
-      const stemN = norm(f.name.replace(/\.[^.]+$/, ""));
-      const hitVid = targets.find((vid) => !combos[vid] && stemN && (stemN === norm(vid) || stemN.startsWith(norm(vid)) || norm(vid).startsWith(stemN)));
-      if (hitVid) {
-        combos[hitVid] = texts[idx];
-        names[hitVid] = f.name;
-      } else {
-        unmatched.push({ name: f.name, text: texts[idx] });
-      }
-    });
-    for (const u of unmatched) {
-      const freeVid = targets.find((vid) => !combos[vid]);
-      if (!freeVid) break;
-      combos[freeVid] = u.text;
-      names[freeVid] = u.name;
-    }
-    state.batchPerVps = { combos, names };
+    const filesList = files.map((f, idx) => ({ name: f.name, text: texts[idx] }));
+    const { combos, names } = _pairBatchFiles(filesList, targets);
+    state.batchPerVps = { files: filesList, combos, names };
     state.comboFilename = `batch_${files.length}_files`;
-    const preview = targets.filter((v) => combos[v]).map((vid, i) => {
-      const lc = combos[vid].split(/\r?\n/).filter((x) => x.trim()).length;
+    const preview = targets.map((vid, i) => {
+      const lc = (combos[vid] || "").split(/\r?\n/).filter((x) => x.trim()).length;
       return `${i + 1}. ${vid} <- ${names[vid]} (${lc} baris)`;
     });
-    $("combo-text").value = `Batch multi-file siap (${preview.length} VPS):\n` + preview.join("\n");
-    $("combo-fname").textContent = `${preview.length} file batch dipasangkan ✓`;
+    $("combo-text").value = `Batch multi-file siap (${preview.length} file -> ${preview.length} VPS):\n` + preview.join("\n");
+    $("combo-fname").textContent = `${preview.length} file -> ${preview.length} VPS ✓`;
   } finally {
     $("dispatch-btn").disabled = false;
   }
@@ -642,13 +648,16 @@ $("dispatch-btn").onclick = async () => {
         args: [],
       };
     } else if (state.batchPerVps) {
-      const activeIds = vps_ids.filter((v) => (state.batchPerVps.combos[v] || "").trim());
-      if (!activeIds.length) return alert("Tidak ada file batch yang cocok dengan VPS tercentang.");
+      const filesList = state.batchPerVps.files || [];
+      if (vps_ids.length !== filesList.length) {
+        return alert(`Mode multi-file butuh jumlah VPS tercentang sama dengan jumlah file (${filesList.length} file, tercentang ${vps_ids.length} VPS). Tidak ada split.`);
+      }
+      const { combos, names } = _pairBatchFiles(filesList, vps_ids);
       body = {
-        vps_ids: activeIds,
+        vps_ids,
         mode: "per_vps",
-        per_vps_combos: state.batchPerVps.combos,
-        per_vps_filenames: state.batchPerVps.names,
+        per_vps_combos: combos,
+        per_vps_filenames: names,
         workers,
         two_tab,
         filename: state.comboFilename,
@@ -657,11 +666,15 @@ $("dispatch-btn").onclick = async () => {
     } else if (state.localPreviewMode) {
       return alert("Isi nomor dari list di kolom kanan 'Cek input/' (atau paste/upload combo dulu).");
     } else {
+      if (vps_ids.length !== 1) {
+        return alert("Mode 1 file hanya untuk 1 VPS (tidak ada split). Centang tepat 1 VPS, atau upload beberapa file sekaligus untuk multi VPS.");
+      }
+      const singleVid = vps_ids[0];
       body = {
-        vps_ids,
-        mode: "split",
-        split_strategy: "weighted",
-        combo_text: $("combo-text").value,
+        vps_ids: [singleVid],
+        mode: "per_vps",
+        per_vps_combos: { [singleVid]: $("combo-text").value },
+        per_vps_filenames: state.comboFilename ? { [singleVid]: state.comboFilename } : {},
         workers,
         two_tab,
         filename: state.comboFilename,
