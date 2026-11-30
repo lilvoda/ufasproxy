@@ -606,10 +606,13 @@ def test_clear_client_and_server_outputs(tmp_path):
         assert client.post("/api/v1/agent/hits", json={"job_id": "manual_j1", "hit_type": "VALID", "lines": ["u:p"]}, headers=ahdr).status_code == 200
         os.makedirs(tmp_path / "data" / "vps_outputs", exist_ok=True)
         (tmp_path / "data" / "vps_outputs" / "vps-1.zip").write_bytes(b"zip")
+        (tmp_path / "data" / "jobs" / "manual_j1").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "data" / "jobs" / "manual_j1" / "dummy.txt").write_text("x", encoding="utf-8")
         res = client.post("/api/v1/results/clear", json={"vps_ids": [], "clear_server": True, "stop_running": True}, headers=hdr)
         assert res.status_code == 200 and res.json()["ok"] is True
-        assert res.json()["server"]["vps_zips"] == 1 and res.json()["server"]["hits"] == 1
+        assert res.json()["server"]["vps_zips"] == 1 and res.json()["server"]["job_dirs"] == 1 and res.json()["server"]["hits"] == 1
         assert os.listdir(tmp_path / "data" / "vps_outputs") == []
+        assert os.listdir(tmp_path / "data" / "jobs") == []
         assert client.get("/api/v1/jobs", headers=hdr).json()["jobs"] == []
         assert len(client.get("/api/v1/vps", headers=hdr).json()["nodes"]) == 1
         assert "clear-out-btn" in client.get("/").text
