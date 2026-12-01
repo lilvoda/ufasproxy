@@ -174,7 +174,7 @@ function renderAll() {
       <td>${num(p.waf_solved)}/${num(p.waf)}</td>
       <td>${num(p.workers_live)}/${num(p.workers_total, defW)}</td>
       <td>${vpnTxt}</td>
-      <td><button class="rep-vps-btn" data-id="${esc(n.vps_id)}" title="Ganti VPS baru sambil memulihkan state, output/, & job terakhir">Replace</button> <button class="rec-vps-btn" data-id="${esc(n.vps_id)}" title="Ambil sisa combo belum tercek dari job terakhir">Sisa</button> <button class="del-vps-btn" data-id="${esc(n.vps_id)}">Hapus</button></td>
+      <td><button class="rep-vps-btn" data-id="${esc(n.vps_id)}" title="Ganti VPS baru sambil memulihkan state, output/, & job terakhir">Replace</button> <button class="del-vps-btn" data-id="${esc(n.vps_id)}">Hapus</button></td>
     </tr>`;
   }).join("");
 
@@ -189,9 +189,6 @@ function renderAll() {
   });
   document.querySelectorAll(".rep-vps-btn").forEach((el) => {
     el.onclick = () => window.startReplaceVps(el.dataset.id);
-  });
-  document.querySelectorAll(".rec-vps-btn").forEach((el) => {
-    el.onclick = () => window.recoverVpsCombo(el.dataset.id);
   });
   document.querySelectorAll(".del-vps-btn").forEach((el) => {
     el.onclick = () => window.delVps(el.dataset.id);
@@ -424,27 +421,6 @@ async function loadGateway() {
 function renderJobs() {
   updateOutNote();
 }
-
-window.recoverVpsCombo = async (vid) => {
-  const seq = (state.recoverSeq = (state.recoverSeq || 0) + 1);
-  try {
-    const res = await api(`/api/v1/vps/${encodeURIComponent(vid)}/remaining-combo`);
-    if (seq !== state.recoverSeq) return;
-    if (!res.remaining_count) {
-      return alert(`${vid} (${res.job_id}): semua ${num(res.total).toLocaleString()} akun sudah tercek.`);
-    }
-    state.localPreviewMode = false;
-    state.batchPerVps = null;
-    state.comboFilename = res.filename || `sisa_${vid}.txt`;
-    $("combo-file").value = "";
-    $("input-num").value = "";
-    $("combo-text").value = res.combo_text || "";
-    $("combo-fname").textContent = `${state.comboFilename} · ${num(res.remaining_count).toLocaleString()}/${num(res.total).toLocaleString()} sisa (${num(res.checked_known).toLocaleString()} tercek)`;
-    if ($("dl-combo-btn")) $("dl-combo-btn").classList.remove("hidden");
-    $("sys-msg").textContent = `Sisa combo ${vid} dimuat (${num(res.remaining_count).toLocaleString()} baris). Centang 1 VPS target lalu klik Send Input & Jalankan, atau Download .txt.`;
-    $("combo-text").scrollIntoView({ behavior: "smooth", block: "center" });
-  } catch (e) { if (seq === state.recoverSeq) alert(e.message); }
-};
 
 if ($("dl-combo-btn")) {
   $("dl-combo-btn").onclick = () => {
