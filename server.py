@@ -2444,11 +2444,11 @@ class GatewayServer:
                 )
                 projected = "\n".join(lines + [entry_line, "", "<i>Updated: 0000-00-00 00:00:00 UTC</i>"])
                 if len(projected) > MAX_TG_MSG_CHARS - 80:
-                    lines.append(f"<i>... +{len(leases_snap) - idx} lease lain</i>")
+                    lines.append(f"<i>... +{len(leases_snap) - idx} more leases</i>")
                     break
                 lines.append(entry_line)
         else:
-            lines.append("📋 Leases: <i>kosong</i>")
+            lines.append("📋 Leases: <i>empty</i>")
 
         tz_name = time.strftime("%Z") or "local"
         lines.extend(["", f"🕒 <i>{time.strftime('%Y-%m-%d %H:%M:%S')} {html.escape(tz_name)}</i>"])

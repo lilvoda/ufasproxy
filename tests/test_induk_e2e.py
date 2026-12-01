@@ -212,11 +212,11 @@ def test_job_output_zip_and_telegram_auto_and_manual_send(tmp_path, monkeypatch)
         # Full info upas card format + collector buckets + partial snapshot vs final upload
         full_card = "\n".join([
             "STATUS       : [NOT BANNED]  (Normal)",
-            "IDENTITAS",
+            "IDENTITY",
             "  Account    : Badria02:Badria02",
             "  GUID       : 38189909",
             "  Nickname   : mhineq03",
-            "BIND (NO SENSOR)",
+            "BINDS (UNMASKED)",
             "  Collector  : Amateur Collector V (1,100)",
             "",
             "-" * 60,
@@ -672,7 +672,7 @@ def test_clear_client_and_server_outputs(tmp_path):
         assert 'id="combo-file" accept=".txt" multiple' in client.get("/").text
         assert "1 File -&gt; 1 VPS | Multi File -&gt; Multi VPS" in client.get("/").text
         app_js = client.get("/static/app.js").text
-        assert 'mode: "split"' not in app_js and "Mode 1 file hanya untuk 1 VPS" in app_js
+        assert 'mode: "split"' not in app_js and "1-file mode only supports 1 VPS" in app_js
 
         # Clear Valid skips RUNNING nodes so client & server stay aligned
         with client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t2}"}) as ws2:

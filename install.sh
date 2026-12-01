@@ -92,20 +92,20 @@ done
 
 if [[ "$DO_CLIENT$DO_SERVER$DO_INDUK" == "000" ]]; then
   if [[ -t 0 ]]; then
-    echo "Pilih mode install ufasproxy:"
-    echo "  [1] Client Checker (old_browser_vpn.py + opsional agent Induk)"
+    echo "Select ufasproxy install mode:"
+    echo "  [1] Client Checker (old_browser_vpn.py + optional Induk agent)"
     echo "  [2] Server VPN Gateway (server.py :8080)"
-    echo "  [3] Server Induk Controller (induk.app:app :8000 - kontrol multi-VPS)"
+    echo "  [3] Server Induk Controller (induk.app:app :8000 - multi-VPS control)"
     echo "  [4] Server VPN + Server Induk (1 VPS)"
-    echo "  [5] Semua (Server VPN + Server Induk + Client)"
-    read -r -p "Pilihan (1-5) [1]: " _sel || true
+    echo "  [5] All (Server VPN + Server Induk + Client)"
+    read -r -p "Choice (1-5) [1]: " _sel || true
     case "${_sel:-1}" in
       1|client) DO_CLIENT=1 ;;
       2|server) DO_SERVER=1 ;;
       3|induk)  DO_INDUK=1 ;;
       4)        DO_SERVER=1; DO_INDUK=1 ;;
       5|all)    DO_SERVER=1; DO_INDUK=1; DO_CLIENT=1 ;;
-      *) echo "Error: pilihan tidak valid: $_sel" >&2; exit 1 ;;
+      *) echo "Error: invalid choice: $_sel" >&2; exit 1 ;;
     esac
   else
     echo "Error: non-interactive shell requires --client, --server, --induk, or --all" >&2
@@ -114,7 +114,7 @@ if [[ "$DO_CLIENT$DO_SERVER$DO_INDUK" == "000" ]]; then
 fi
 
 if [[ -n "$INDUK_URL" || -n "$AGENT_TOKEN" ]] && [[ -z "$INDUK_URL" || -z "$AGENT_TOKEN" ]]; then
-  echo "Error: --induk-url dan --agent-token harus diisi bersama" >&2
+  echo "Error: --induk-url and --agent-token must be provided together" >&2
   exit 1
 fi
 
@@ -138,7 +138,7 @@ done
 PKG_UPDATED=0
 pkg_install() {
   if [[ -z "$PKG_MGR" ]]; then
-    echo "Error: package manager tidak dikenali (butuh apt-get, pacman, dnf, yum, apk, atau zypper) untuk install: $*" >&2
+    echo "Error: unrecognized package manager (requires apt-get, pacman, dnf, yum, apk, or zypper) to install: $*" >&2
     exit 1
   fi
   if [[ "$SUDO" == "__NEED_ROOT__" ]]; then
@@ -188,12 +188,12 @@ pkg_install_group() {
     pacman:server)    pkg_install python openvpn microsocks iproute2 iptables procps-ng util-linux ca-certificates ;;
     dnf:server|yum:server)
       pkg_install python3 openvpn iproute iptables procps-ng util-linux ca-certificates
-      pkg_install microsocks || echo "[!] Paket microsocks tidak ada di repo default; install manual atau pakai EPEL/source." >&2
+      pkg_install microsocks || echo "[!] Package microsocks is not in the default repo; install manually or via EPEL/source." >&2
       ;;
     apk:server)       pkg_install python3 openvpn microsocks iproute2 iptables procps util-linux ca-certificates ;;
     zypper:server)
       pkg_install python3 openvpn iproute2 iptables procps util-linux ca-certificates
-      pkg_install microsocks || echo "[!] Paket microsocks tidak ada di repo default; install manual jika dibutuhkan server." >&2
+      pkg_install microsocks || echo "[!] Package microsocks is not in the default repo; install manually if needed on the server." >&2
       ;;
 
     pacman:chromium)
@@ -344,13 +344,13 @@ sync_systemd_env() {
   local unit_file="/etc/systemd/system/ufasproxy.service"
   if [[ ! -f "$unit_file" || "$SUDO" == "__NEED_ROOT__" ]]; then
     if [[ "$DO_RESTART" -eq 1 ]]; then
-      echo "[!] --restart diabaikan ($unit_file tidak ditemukan atau bukan root)" >&2
+      echo "[!] --restart ignored ($unit_file not found or not running as root)" >&2
     fi
     return 0
   fi
   if ! command -v systemctl >/dev/null 2>&1 || [[ ! -d /run/systemd/system ]]; then
     if [[ "$DO_RESTART" -eq 1 ]]; then
-      echo "[!] --restart diabaikan (systemd belum aktif di host/container ini)" >&2
+      echo "[!] --restart ignored (systemd is not active in this host/container)" >&2
     fi
     return 0
   fi
@@ -423,7 +423,7 @@ PY
 
   [[ "$NO_GIT_PUSH" -eq 0 ]] || return 0
   if ! command -v git >/dev/null 2>&1 || ! git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    echo "[*] Default URL/token diperbarui di $target_sh (bukan repo git, lewati push)"
+    echo "[*] Default URL/token updated in $target_sh (not a git repo, skipping push)"
     return 0
   fi
 
@@ -452,9 +452,9 @@ PY
   fi
 
   if [[ "$push_ok" -eq 1 ]]; then
-    echo "[*] Default URL & token di install.sh berhasil di-push ke GitHub ✓"
+    echo "[*] Default URL & token in install.sh successfully pushed to GitHub ✓"
   else
-    echo "[!] Auto-push install.sh ke GitHub gagal (butuh SSH key / git credential / GH_TOKEN) — token.env lokal tetap aktif, jalankan 'git push' manual." >&2
+    echo "[!] Auto-push install.sh to GitHub failed (requires SSH key / git credential / GH_TOKEN) — local token.env remains active, run 'git push' manually." >&2
   fi
 }
 
@@ -512,17 +512,17 @@ install_server() {
   if [[ -t 0 ]]; then
     if [[ -z "$ARG_TG_TOKEN" ]]; then
       local _tgt_hint=""
-      [[ -n "$cur_tgt" ]] && _tgt_hint=" [tersimpan, Enter untuk pertahankan]"
+      [[ -n "$cur_tgt" ]] && _tgt_hint=" [saved, Enter to keep]"
       read -r -s -p "Telegram Bot Token live status${_tgt_hint}: " _in_tgt || true
       echo ""
       [[ -n "${_in_tgt:-}" ]] && tg_tok="$_in_tgt"
     fi
     if [[ -n "$tg_tok" && -z "$ARG_TG_CHAT_ID" ]]; then
-      read -r -p "Telegram Chat ID [${tg_chat:-wajib jika pakai bot}]: " _in_tgc || true
+      read -r -p "Telegram Chat ID [${tg_chat:-required if using bot}]: " _in_tgc || true
       [[ -n "${_in_tgc:-}" ]] && tg_chat="$_in_tgc"
     fi
     if [[ -n "$tg_tok" && -z "$ARG_TG_INTERVAL" ]]; then
-      read -r -p "Interval update live status detik [${tg_int:-15}]: " _in_tgi || true
+      read -r -p "Live status update interval in seconds [${tg_int:-15}]: " _in_tgi || true
       [[ -n "${_in_tgi:-}" ]] && tg_int="$_in_tgi"
     fi
   fi
@@ -531,7 +531,7 @@ install_server() {
   fi
   if [[ -n "$tg_int" ]]; then
     if ! python3 -c "import math,sys; v=float(sys.argv[1]); raise SystemExit(0 if math.isfinite(v) and 3.0 <= v <= 3600.0 else 1)" "$tg_int" 2>/dev/null; then
-      echo "Error: --tg-interval harus angka 3..3600 detik (dapat: $tg_int)" >&2
+      echo "Error: --tg-interval must be a number between 3..3600 seconds (got: $tg_int)" >&2
       exit 1
     fi
   fi
@@ -546,11 +546,11 @@ install_server() {
   sync_defaults_to_github "$ARG_URL" "$ARG_TOKEN"
   sync_systemd_env
 
-  local tg_note="nonaktif (isi --tg-token & --tg-chat-id untuk aktifkan)"
+  local tg_note="disabled (provide --tg-token & --tg-chat-id to enable)"
   if [[ -n "$tg_tok" && -n "$tg_chat" ]]; then
-    tg_note="AKTIF (chat_id=$tg_chat, interval=${tg_int:-15}s)"
+    tg_note="ACTIVE (chat_id=$tg_chat, interval=${tg_int:-15}s)"
   elif [[ -n "$tg_tok" || -n "$tg_chat" ]]; then
-    tg_note="BELUM LENGKAP (butuh --tg-token dan --tg-chat-id)"
+    tg_note="INCOMPLETE (requires both --tg-token and --tg-chat-id)"
   fi
 
   cat <<EOF
@@ -711,9 +711,9 @@ EOF
     $SUDO systemctl daemon-reload
     $SUDO systemctl enable ufasproxy-induk.service >/dev/null 2>&1 || true
     $SUDO systemctl restart ufasproxy-induk.service
-    echo "[OK] ufasproxy-induk.service aktif di port $INDUK_PORT ✓"
+    echo "[OK] ufasproxy-induk.service active on port $INDUK_PORT ✓"
   else
-    echo "[OK] ufasproxy INDUK ready (systemd tidak aktif; jalankan manual):"
+    echo "[OK] ufasproxy INDUK ready (systemd not active; run manually):"
     echo "  set -a && source \"$env_file\" && set +a && \"$SCRIPT_DIR/.venv_induk/bin/uvicorn\" induk.app:app --host 0.0.0.0 --port $INDUK_PORT"
   fi
   echo "INDUK env saved -> $env_file (chmod 600, user=$induk_user)"
@@ -757,7 +757,7 @@ install_client() {
     elif [[ -n "$PKG_MGR" ]]; then
       pkg_install_group chromium
     else
-      echo "[!] Package manager tidak dikenali; lewati instalasi library OS Chromium (install manual jika gagal launch)." >&2
+      echo "[!] Unrecognized package manager; skipping Chromium OS library install (install manually if launch fails)." >&2
     fi
   fi
   CLOAKBROWSER_CACHE_DIR="$SCRIPT_DIR/.cloak_old_cache" \
@@ -779,26 +779,26 @@ install_client() {
   if [[ -n "$cli_url" ]]; then
     write_token_env "$cli_url" "$cli_tok"
     cli_url="$(_read_env_val UFASPROXY_URL)"
-    echo "[*] Konfigurasi API disimpan -> $TOKEN_FILE"
+    echo "[*] API config saved -> $TOKEN_FILE"
   fi
 
   if [[ -t 0 && -z "$INDUK_URL" && -z "$AGENT_TOKEN" ]]; then
-    read -r -p "Hubungkan worker ke Server Induk? INDUK_URL (Enter untuk lewati): " _in_induk_url || true
+    read -r -p "Connect worker to Induk Server? INDUK_URL (Enter to skip): " _in_induk_url || true
     if [[ -n "${_in_induk_url:-}" ]]; then
       INDUK_URL="$_in_induk_url"
-      read -r -s -p "Agent Token dari Induk: " _in_ag_tok || true
+      read -r -s -p "Agent Token from Induk: " _in_ag_tok || true
       echo ""
       AGENT_TOKEN="${_in_ag_tok:-}"
       read -r -p "VPS ID [$(hostname 2>/dev/null || echo worker-1)]: " _in_vid || true
       [[ -n "${_in_vid:-}" ]] && VPS_ID="$_in_vid"
-      read -r -p "INDUK_POINTER_URL (opsional): " _in_ptr || true
+      read -r -p "INDUK_POINTER_URL (optional): " _in_ptr || true
       [[ -n "${_in_ptr:-}" ]] && INDUK_POINTER_URL="$_in_ptr"
     fi
   fi
 
   if [[ -n "$INDUK_URL" || -n "$AGENT_TOKEN" ]]; then
     if [[ -z "$INDUK_URL" || -z "$AGENT_TOKEN" ]]; then
-      echo "Error: --induk-url dan --agent-token harus diisi bersama" >&2
+      echo "Error: --induk-url and --agent-token must be provided together" >&2
       exit 1
     fi
     INDUK_URL="${INDUK_URL//$'\r'/}"; INDUK_URL="${INDUK_URL//$'\n'/}"
@@ -853,9 +853,9 @@ EOF
       $SUDO systemctl daemon-reload
       $SUDO systemctl enable ufasproxy-agent.service >/dev/null 2>&1 || true
       $SUDO systemctl restart ufasproxy-agent.service
-      echo "[OK] ufasproxy-agent.service aktif ($vid -> $INDUK_URL) ✓"
+      echo "[OK] ufasproxy-agent.service active ($vid -> $INDUK_URL) ✓"
     else
-      echo "[OK] Agent config saved -> $ag_env (systemd tidak aktif; jalankan manual):"
+      echo "[OK] Agent config saved -> $ag_env (systemd not active; run manually):"
       echo "  set -a && source \"$ag_env\" && set +a && \"$vpy\" \"$SCRIPT_DIR/agent.py\""
     fi
   fi
@@ -866,8 +866,8 @@ EOF
 API config ready in $TOKEN_FILE; run:
   source "$SCRIPT_DIR/.venv/bin/activate"
   python "$SCRIPT_DIR/old_browser_vpn.py" -c "$SCRIPT_DIR/input/<combo>.txt" -w auto
-Tip: jika pindah server/token nanti, jalankan:
-  bash install.sh --client --url http://<IP_BARU>:8080 --token <TOKEN_BARU>
+Tip: if you move server/token later, run:
+  bash install.sh --client --url http://<NEW_IP>:8080 --token <NEW_TOKEN>
 EOF
 }
 

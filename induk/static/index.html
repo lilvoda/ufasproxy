@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -22,7 +22,7 @@
   </header>
 
   <main class="container">
-    <section class="kpis" id="kpi-strip" title="Ringkasan gabungan semua VPS terdaftar">
+    <section class="kpis" id="kpi-strip" title="Combined summary across all registered VPS nodes">
       <div class="kpi"><span class="k-lbl">PROCESSED (ALL VPS)</span><strong id="k-proc">0 / 0</strong></div>
       <div class="kpi"><span class="k-lbl">VALID</span><strong class="ok" id="k-valid">0</strong></div>
       <div class="kpi"><span class="k-lbl">2FA / OTP</span><strong class="warn" id="k-otp">0</strong></div>
@@ -34,7 +34,7 @@
 
     <section class="card">
       <div class="card-head">
-        <h2>Akun by Tier Collector (Job Running)</h2>
+        <h2>Accounts by Collector Tier (Running Jobs)</h2>
         <span class="muted" id="tier-total-note">Running Full Info: 0</span>
       </div>
       <div class="kpis tier-kpis" id="tier-kpis"></div>
@@ -42,10 +42,10 @@
 
     <section class="card" id="gw-card">
       <div class="card-head">
-        <h2>Monitor Slot VPN Gateway</h2>
+        <h2>VPN Gateway Slot Monitor</h2>
         <div class="bulk-bar">
-          <span class="muted" id="gw-meta">Memuat status gateway...</span>
-          <button id="gw-rel-all-btn" class="hidden danger" type="button">Release Semua Lease</button>
+          <span class="muted" id="gw-meta">Loading gateway status...</span>
+          <button id="gw-rel-all-btn" class="hidden danger" type="button">Release All Leases</button>
         </div>
       </div>
       <div class="kpis tier-kpis" id="gw-providers"></div>
@@ -54,7 +54,7 @@
 
     <section class="card">
       <div class="card-head">
-        <h2>List Progress VPS</h2>
+        <h2>VPS Progress List</h2>
         <div class="bulk-bar">
           <button onclick="bulkCmd('STOP')">Stop Checked</button>
           <button onclick="bulkCmd('RESTART')">Restart Checked</button>
@@ -74,7 +74,7 @@
               <th>WAF</th>
               <th>Workers</th>
               <th>VPN / Gateway</th>
-              <th>Aksi</th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody id="vps-tbody"></tbody>
@@ -85,7 +85,7 @@
     <section class="grid-2">
       <div class="card">
         <div class="card-head">
-          <h2>Live Log (Gabungan VPS Tercentang)</h2>
+          <h2>Live Log (Checked VPS)</h2>
           <span class="muted" id="live-log-hint"></span>
         </div>
         <pre id="live-logs" class="log-box"></pre>
@@ -93,19 +93,19 @@
 
       <div class="card">
         <div class="card-head">
-          <h2>Send Input &amp; Jalankan</h2>
+          <h2>Send Input &amp; Run</h2>
           <span class="muted">1 File -&gt; 1 VPS | Multi File -&gt; Multi VPS</span>
         </div>
         <div class="row row-inline">
-          <button type="button" id="check-input-btn">Cek input/</button>
-          <input type="number" id="input-num" min="1" placeholder="Isi no. list (mis. 1)" />
+          <button type="button" id="check-input-btn">Check input/</button>
+          <input type="number" id="input-num" min="1" placeholder="List no. (e.g. 1)" />
         </div>
         <div class="row">
-          <label>Upload .txt (bisa multi batch): <input type="file" id="combo-file" accept=".txt" multiple /></label>
+          <label>Upload .txt (multi-batch supported): <input type="file" id="combo-file" accept=".txt" multiple /></label>
           <span class="muted" id="combo-fname"></span>
           <button type="button" id="dl-combo-btn" class="hidden">Download .txt</button>
         </div>
-        <textarea id="combo-text" rows="5" placeholder="Preview file upload / list input/ atau paste combo user:pass per baris..."></textarea>
+        <textarea id="combo-text" rows="5" placeholder="Preview uploaded file / input/ list or paste user:pass combos per line..."></textarea>
         <div class="row">
           <label>Workers:
             <select id="run-workers">
@@ -119,38 +119,38 @@
             </select>
           </label>
         </div>
-        <button class="primary" id="dispatch-btn">Send Input &amp; Jalankan</button>
+        <button class="primary" id="dispatch-btn">Send Input &amp; Run</button>
       </div>
     </section>
 
     <section class="grid-2">
       <div class="card">
         <div class="card-head">
-          <h2>Setup VPS Client (Auto-Setup Siap Combo)</h2>
+          <h2>Setup Client VPS (Auto-Setup Ready)</h2>
           <select id="prov-mode">
             <option value="ssh">Auto-SSH Install</option>
             <option value="bootstrap">One-Line Bootstrap</option>
           </select>
         </div>
         <div id="replace-bar" class="row hidden" style="align-items:center;justify-content:space-between;padding:6px 8px;border:1px solid #d97706;border-radius:6px;margin-bottom:8px">
-          <span id="replace-label" class="warn">Replace VPS: state, output/, &amp; job terakhir dipulihkan ke VPS baru</span>
-          <label class="chk" style="margin:0"><input type="checkbox" id="prov-auto-resume" checked /> Auto-lanjut job</label>
-          <button type="button" id="replace-cancel-btn">Batal</button>
+          <span id="replace-label" class="warn">Replace VPS: restores saved state, output/, &amp; last job to new VPS</span>
+          <label class="chk" style="margin:0"><input type="checkbox" id="prov-auto-resume" checked /> Auto-resume job</label>
+          <button type="button" id="replace-cancel-btn">Cancel</button>
         </div>
         <div class="row">
-          <input type="text" id="prov-id" placeholder="VPS ID (mis. vps-4)" />
-          <input type="text" id="prov-name" placeholder="Nama Label" />
+          <input type="text" id="prov-id" placeholder="VPS ID (e.g. vps-4)" />
+          <input type="text" id="prov-name" placeholder="Display Label" />
         </div>
         <div id="ssh-fields">
           <div class="row">
-            <input type="text" id="prov-host" placeholder="IP / Host VPS" />
+            <input type="text" id="prov-host" placeholder="VPS IP / Host" />
             <input type="number" id="prov-port" value="22" placeholder="Port" />
             <input type="text" id="prov-user" value="root" placeholder="User" />
           </div>
           <div class="row">
-            <input type="password" id="prov-pass" placeholder="SSH Password (opsional jika pakai key)" />
+            <input type="password" id="prov-pass" placeholder="SSH Password (optional if using key)" />
           </div>
-          <textarea id="prov-key" rows="2" placeholder="SSH Private Key (opsional)"></textarea>
+          <textarea id="prov-key" rows="2" placeholder="SSH Private Key (optional)"></textarea>
         </div>
         <button class="primary" id="prov-btn">Setup Client VPS</button>
         <pre id="prov-log" class="log-box"></pre>
@@ -158,15 +158,15 @@
 
       <div class="card">
         <div class="card-head">
-          <h2>Hasil Output (output.zip) &amp; Telegram</h2>
-          <button id="sync-out-btn">Sync Output VPS</button>
+          <h2>Output Results (output.zip) &amp; Telegram</h2>
+          <button id="sync-out-btn">Sync VPS Output</button>
         </div>
-        <div class="muted" id="out-scope-note">Menggabungkan semua folder di direktori output/ VPS ke dalam 1 file output.zip</div>
+        <div class="muted" id="out-scope-note">Merging all folders under VPS output/ directory into 1 output.zip</div>
         <div class="row">
           <button class="primary" id="download-zip-btn">Download output.zip</button>
-          <button id="send-tg-btn">Kirim output.zip ke Telegram</button>
-          <button id="clear-out-btn">Clear Valid (Simpan Progres)</button>
-          <button id="reset-all-btn" class="danger">Reset Batch (Hapus Semua)</button>
+          <button id="send-tg-btn">Send output.zip to Telegram</button>
+          <button id="clear-out-btn">Clear Valid (Keep Progress)</button>
+          <button id="reset-all-btn" class="danger">Reset Batch (Delete All)</button>
         </div>
         <hr />
         <div class="row">
@@ -180,11 +180,11 @@
 
     <section class="card" id="update-card">
       <div class="card-head">
-        <h2>Update &amp; Versi Agent VPS</h2>
+        <h2>VPS Agent Version &amp; Updates</h2>
         <div class="bulk-bar">
           <span class="muted" id="latest-ver-note">Latest: -</span>
           <button id="update-outdated-btn">Update Outdated</button>
-          <button class="primary" id="update-all-btn">Update Semua VPS</button>
+          <button class="primary" id="update-all-btn">Update All VPS</button>
         </div>
       </div>
       <div class="table-wrap">
@@ -193,9 +193,9 @@
             <tr>
               <th>VPS</th>
               <th>Status</th>
-              <th>Versi Agent</th>
-              <th>Status Update</th>
-              <th>Aksi</th>
+              <th>Agent Version</th>
+              <th>Update Status</th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody id="upd-tbody"></tbody>
@@ -205,6 +205,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=20"></script>
+  <script src="/static/app.js?v=21"></script>
 </body>
 </html>

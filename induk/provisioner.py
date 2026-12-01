@@ -128,7 +128,7 @@ elif command -v apk >/dev/null 2>&1; then
 elif command -v zypper >/dev/null 2>&1; then
   $SUDO zypper --non-interactive install -y bash git curl ca-certificates python3 python3-pip
 else
-  echo "[!] Package manager tidak dikenali" >&2
+  echo "[!] Unrecognized package manager" >&2
   exit 1
 fi
 WORK_DIR="/opt/ufasproxy"
@@ -199,7 +199,7 @@ async def provision_via_ssh(
         if username != "root":
             su_res = await conn.run("[ \"$(id -u)\" -eq 0 ] || sudo -n true", check=False)
             if su_res.exit_status != 0:
-                raise RuntimeError(f"User '{username}' butuh passwordless sudo (atau pakai user root)")
+                raise RuntimeError(f"User '{username}' requires passwordless sudo (or use root)")
         os_res = await conn.run("cat /etc/os-release", check=False)
         os_tag, pkg_mgr = validate_supported_os_release(os_res.stdout or "")
         await _log(f"[{vps_id}] OS verified: {os_tag} ({pkg_mgr})")

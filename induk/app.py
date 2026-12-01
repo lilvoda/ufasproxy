@@ -181,7 +181,7 @@ _COLLECTOR_TIERS = (
     ("07_junior_collector.txt", "Junior Collector"),
     ("08_amateur_collector.txt", "Amateur Collector"),
     ("09_collector.txt", "Collector (<1k)"),
-    ("10_belum_buat_karakter.txt", "Belum Buat Karakter"),
+    ("10_belum_buat_karakter.txt", "No Character"),
 )
 
 
@@ -191,7 +191,8 @@ def _infer_tier_bucket(card: str) -> str:
         if ln.lstrip().lower().startswith("collector"):
             low = ln.lower()
             break
-    if "no role" in low or "belum" in low:
+    chk = low or card.lower()
+    if "no role" in chk or "no character" in chk or "belum" in chk:
         return "10_belum_buat_karakter.txt"
     for fname, label in _COLLECTOR_TIERS[:8]:
         if label.lower() in low:
@@ -865,7 +866,7 @@ def create_app(
     async def _build_checked_vps_zip(vps_ids: list[str], scope: str = "latest") -> tuple[str, bytes, dict]:
         clean_ids = [_validate_safe_id(v, "vps_id") for v in vps_ids]
         if not clean_ids:
-            raise HTTPException(status_code=400, detail="Centang minimal 1 VPS")
+            raise HTTPException(status_code=400, detail="Check at least 1 VPS")
         nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
         by_id = {n["vps_id"]: n for n in nodes}
         unknown = [v for v in clean_ids if v not in by_id]
@@ -937,9 +938,9 @@ def create_app(
 
     async def _send_zip_to_telegram(zip_name: str, zbytes: bytes, counts: dict) -> dict:
         if not (resolved_tg_tok and resolved_tg_chat):
-            raise HTTPException(status_code=400, detail="Telegram token/chat_id belum dikonfigurasi")
+            raise HTTPException(status_code=400, detail="Telegram token/chat_id not configured")
         if len(zbytes) > 49 * 1024 * 1024:
-            raise HTTPException(status_code=400, detail="output.zip > 49 MB (batas upload Telegram Bot API)")
+            raise HTTPException(status_code=400, detail="output.zip > 49 MB (Telegram Bot API upload limit)")
         caption = (
             f"📦 Output {zip_name}\n"
             f"VALID: {counts['hit_valid.txt']} | 2FA: {counts['hit_2fa.txt']} | "
@@ -2053,7 +2054,7 @@ def create_app(
                 if vid in assigned:
                     raise HTTPException(
                         status_code=404,
-                        detail=f"Job terbaru {vid} ({cand_jid}) pakai mode {j.get('mode') or 'lokal'} tanpa file combo di Induk",
+                        detail=f"Latest job for {vid} ({cand_jid}) uses {j.get('mode') or 'local'} mode without an Induk combo file",
                     )
         if not target_jid:
             raise HTTPException(status_code=404, detail=f"No uploaded job combo found for {vid}")
@@ -2091,7 +2092,7 @@ def create_app(
                 "ok": True,
                 "vps_id": vid,
                 "job_id": target_jid,
-                "filename": f"sisa_{vid}.txt",
+                "filename": f"remaining_{vid}.txt",
                 "total": len(all_lines),
                 "checked_known": len(all_lines) - len(remaining),
                 "remaining_count": len(remaining),
@@ -2101,7 +2102,7 @@ def create_app(
         try:
             return await asyncio.to_thread(_compute)
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Gagal membaca output {target_jid}/{vid}: {exc}") from exc
+            raise HTTPException(status_code=500, detail=f"Failed to read output {target_jid}/{vid}: {exc}") from exc
 
     @app.post("/api/v1/system/migrate-induk", dependencies=[Depends(require_ui_auth)])
     async def migrate_induk(body: MigrateIndukBody):

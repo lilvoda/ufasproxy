@@ -3,15 +3,15 @@ setlocal
 cd /d "%~dp0"
 
 if not exist "input\" (
-    echo [!] Folder input\ tidak ditemukan.
+    echo [!] Folder input\ not found.
     goto :err
 )
 git rev-parse --is-inside-work-tree >nul 2>&1 || (
-    echo [!] Direktori ini bukan git repo.
+    echo [!] This directory is not a git repo.
     goto :err
 )
 git remote get-url origin >nul 2>&1 || (
-    echo [!] Remote origin belum diset ^(jalankan: git remote add origin ^<url^>^).
+    echo [!] Remote origin is not configured ^(run: git remote add origin ^<url^>^).
     goto :err
 )
 
@@ -22,22 +22,22 @@ git add -A -- input/ || goto :err
 git diff --cached --quiet -- input/
 if errorlevel 2 goto :err
 if not errorlevel 1 (
-    echo [*] Tidak ada perubahan baru di folder input/.
+    echo [*] No new changes in input/ folder.
     goto :end
 )
 
-echo [*] Commit ^& push folder input/ ke origin/%CUR_BR%...
+echo [*] Committing ^& pushing input/ folder to origin/%CUR_BR%...
 git commit -m "sync input combos" -- input/ || goto :err
 git pull --rebase --autostash origin "%CUR_BR%" || (
     git rebase --abort >nul 2>&1
     goto :err
 )
 git push origin "%CUR_BR%" || goto :err
-echo [OK] Folder input/ berhasil di-push ke origin/%CUR_BR%.
+echo [OK] input/ folder pushed to origin/%CUR_BR%.
 goto :end
 
 :err
-echo [!] Sinkronisasi input/ gagal.
+echo [!] Syncing input/ failed.
 if "%~1"=="" pause
 exit /b 1
 

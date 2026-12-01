@@ -101,12 +101,12 @@ def test_full_upas_info_formatter_and_collector_buckets():
         "wr": "55.00%  (11/20)", "heroes": 19, "skins": 8,
         "sup": 0, "grd": 0, "exq": 0, "dlx": 1, "exc": 0, "com": 7, "collector": lbl,
     })
-    assert "STATUS       : [NOT BANNED]  (Normal)" in card and "BIND (NO SENSOR)" in card and "WALLET" in card
+    assert "STATUS       : [NOT BANNED]  (Normal)" in card and "BINDS (UNMASKED)" in card and "WALLET" in card
     norole_card = _info.format_full_card({
         "upas": "x:y", "guid": 456, "no_role": True, "ban_seen": False, "ban_info": {},
         "binds": binds, "v2l": True, "country": "ID",
     })
-    assert "Belum Buat Karakter" in norole_card and "2FA        : AKTIF" in norole_card
+    assert "No Character Created" in norole_card and "2FA        : ACTIVE" in norole_card
     assert obv._extract_ban_reason(None) is None
     assert obv._extract_ban_reason({"full_data": {"ban_seen": False}}) is None
     assert obv._extract_ban_reason({"full_data": {"ban_seen": True, "ban_info": {"reason_name": "Cheat"}}}) == "Cheat"

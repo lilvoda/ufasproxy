@@ -1,38 +1,38 @@
 # ufasproxy
 
-On-demand OpenVPN-to-Proxy API Gateway (`http://user:pass@host:port`) untuk worker checker seperti `ufasvpn` — langsung memakai folder `.ovpn` (`vpns-surfshark` / `vpns-proton`) yang sudah ada tanpa download WireGuard key manual.
+On-demand OpenVPN-to-Proxy API Gateway (`http://user:pass@host:port`) for checker workers such as `ufasvpn` — uses existing `.ovpn` folders (`vpns-surfshark` / `vpns-proton`) directly without manually downloading WireGuard keys.
 
-## Konsep Singkat
-- Client mengirim request HTTP `POST /lease` dengan jumlah proxy yang dibutuhkan (`count = workers + 50%` backup).
-- Gateway menyalakan `openvpn` + `microsocks` terisolasi di `ip netns` per slot (routing host & SSH `port 22` VPS 100% aman/tidak berubah), **menguji tiap slot ke API Moonton (`accountmtapi.mobilelegends.com`) sebelum dikirim**, lalu mengembalikan daftar `http://user:pass@GATEWAY_IP:PORT`.
-- Flagged IP di-rotasi per slot lewat `POST /rotate`, lease mati otomatis dibersihkan TTL reaper, dan dilepas saat client memanggil `POST /release`.
+## Overview
+- Clients send `POST /lease` with the required proxy count (`count = workers + 50%` backup).
+- The gateway launches isolated `openvpn` + `microsocks` instances inside per-slot `ip netns` namespaces (host routing & SSH `port 22` remain 100% untouched), **tests each slot against the Moonton API (`accountmtapi.mobilelegends.com`) before returning**, and returns `http://user:pass@GATEWAY_IP:PORT` URLs.
+- Flagged IPs rotate per slot via `POST /rotate`, dead leases are reaped automatically by the TTL reaper, and active leases are released via `POST /release`.
 
 ## Quick Start
 ### 1. Gateway Server (Linux / VPS)
 ```bash
 sudo bash install.sh --server --tg-token "<BOT_TOKEN>" --tg-chat-id "<CHAT_ID>"
-# Buka firewall port 8080/tcp (API) dan 20001:20045/tcp (proxy slots)
+# Open firewall ports 8080/tcp (API) and 20001:20045/tcp (proxy slots)
 sudo python3 server.py --ovpn-dir /path/to/vpns-surfshark --udp-only --port 8080
 ```
-*(Kredensial `UFASPROXY_TOKEN`, `UFASPROXY_TG_TOKEN`, `UFASPROXY_TG_CHAT_ID`, dan `UFASPROXY_TG_INTERVAL` tersimpan di `token.env` `chmod 600` dan otomatis dibaca `server.py` / `systemd EnvironmentFile`.)*
+*(Credentials `UFASPROXY_TOKEN`, `UFASPROXY_TG_TOKEN`, `UFASPROXY_TG_CHAT_ID`, and `UFASPROXY_TG_INTERVAL` are stored in `token.env` `chmod 600` and loaded automatically by `server.py` / `systemd EnvironmentFile`.)*
 
-### 2. Server Induk Controller (Multi-VPS Control Plane, Opsional)
-Bisa dipasang di VPS terpisah **atau** di VPS yang sama dengan Gateway VPN (`--server --induk` memakai service & port berbeda: `:8000` vs `:8080`):
+### 2. Induk Controller Server (Multi-VPS Control Plane, Optional)
+Can be installed on a separate VPS **or** alongside the VPN Gateway (`--server --induk` use separate services & ports: `:8000` vs `:8080`):
 ```bash
 sudo bash install.sh --induk --induk-port 8000
-# Buka Web UI Dashboard di http://<INDUK_IP>:8000 (login dengan username/password di /etc/ufasproxy-induk/env)
+# Open the Web UI Dashboard at http://<INDUK_IP>:8000 (log in with username/password from /etc/ufasproxy-induk/env)
 ```
 
-### 3. Client Checker (`old_browser_vpn.py` & Opsional Agent Induk di CT / Worker)
+### 3. Client Checker (`old_browser_vpn.py` & Optional Worker Induk Agent)
 ```bash
 bash install.sh --client
-# Atau sekalian daftarkan worker agent 2-arah ke Induk:
+# Or register a 2-way worker agent with Induk at the same time:
 bash install.sh --client --induk-url http://<INDUK_IP>:8000 --agent-token "<TOKEN>" --vps-id vps-1
 
 source .venv/bin/activate
 python old_browser_vpn.py -c input/koi.txt -w auto --vpn-api-url http://<GATEWAY_IP>:8080 --vpn-api-token "<SECRET>" --no-prompt
 ```
-*(Jalankan `bash install.sh` tanpa flag untuk memilih mode `[1] Client`, `[2] Server VPN`, `[3] Server Induk`, `[4] Server VPN + Induk`, atau `[5] Semua`. Simpan `UFASPROXY_URL` & `UFASPROXY_TOKEN` di env / `.env` / `token.env` untuk auto-connect.)*
+*(Run `bash install.sh` without flags to pick `[1] Client`, `[2] Server VPN`, `[3] Induk Server`, `[4] Server VPN + Induk`, or `[5] All`. Save `UFASPROXY_URL` & `UFASPROXY_TOKEN` in env / `.env` / `token.env` for auto-connect.)*
 
-## Mapping File & Plan
-Lihat [docs/PLAN.md](docs/PLAN.md) untuk arsitektur gateway dan [docs/superpowers/plans/2026-11-28-induk-controller.md](docs/superpowers/plans/2026-11-28-induk-controller.md) untuk controller Induk multi-VPS.
+## Files & Architecture Plan
+See [docs/PLAN.md](docs/PLAN.md) for the gateway architecture and [docs/superpowers/plans/2026-11-28-induk-controller.md](docs/superpowers/plans/2026-11-28-induk-controller.md) for the multi-VPS Induk controller.

@@ -842,7 +842,7 @@ def get_player_info(
 
 
 _WIB = datetime.timezone(datetime.timedelta(hours=7))
-_MONTHS_ID = ("Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des")
+_MONTHS_EN = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _COUNTRY_NAMES = {
     "ID": "Indonesia", "MY": "Malaysia", "PH": "Philippines", "SG": "Singapore",
     "BR": "Brazil", "US": "United States", "VN": "Vietnam", "TH": "Thailand",
@@ -888,7 +888,7 @@ def fmt_wib(ts: Any) -> str:
     if t < 1400000000 or t > 2000000000:
         return "-"
     dt = datetime.datetime.fromtimestamp(t, datetime.timezone.utc).astimezone(_WIB)
-    return f"{dt.day:02d} {_MONTHS_ID[dt.month - 1]} {dt.year} {dt.strftime('%H:%M')} WIB"
+    return f"{dt.day:02d} {_MONTHS_EN[dt.month - 1]} {dt.year} {dt.strftime('%H:%M')} WIB"
 
 
 def map_collector(pt: Any, tier_enum: Any = None) -> tuple[str, str]:
@@ -946,7 +946,7 @@ def inspect_ban(obj: Any, out: Optional[Dict] = None, depth: int = 0) -> tuple[b
 
 def parse_binds(cand1: Any) -> tuple[Dict[str, str], int]:
     res = {
-        "Moonton": "Terhubung (Akun Moonton Aktif)",
+        "Moonton": "Connected (Active Moonton Account)",
         "Google": "Unbind",
         "Facebook": "Unbind",
         "Vk": "Unbind",
@@ -965,9 +965,9 @@ def parse_binds(cand1: Any) -> tuple[Dict[str, str], int]:
         if not reg_ts and str(meta.get("register_time", "")).isdigit():
             reg_ts = int(meta["register_time"])
         detail = meta.get("email") or meta.get("name") or meta.get("nick") or ""
-        lbl = f"Terhubung ({detail})" if detail else "Terhubung"
+        lbl = f"Connected ({detail})" if detail else "Connected"
         if low.startswith(("mt-", "mt_")):
-            res["Moonton"] = f"Terhubung ({detail})" if detail else "Terhubung (Akun Moonton Aktif)"
+            res["Moonton"] = f"Connected ({detail})" if detail else "Connected (Active Moonton Account)"
         elif low.startswith(("gg_", "gp_", "google_")):
             res["Google"] = lbl
         elif low.startswith(("fb-", "fb_")):
@@ -1016,17 +1016,17 @@ def format_full_card(d: Dict) -> str:
     else:
         st_str = "[NOT BANNED]  (Normal)"
     b = d["binds"]
-    fa_str = "AKTIF" if d["v2l"] else "TIDAK AKTIF"
+    fa_str = "ACTIVE" if d["v2l"] else "INACTIVE"
     if d.get("no_role"):
         return "\n".join([
             f"STATUS       : {st_str}",
-            "IDENTITAS",
+            "IDENTITY",
             f"  Account    : {d['upas']}",
             f"  GUID       : {d['guid']}",
-            "  Nickname   : - (Belum Buat Karakter)",
-            f"  Negara     : {d['country'] or '-'}",
+            "  Nickname   : - (No Character Created)",
+            f"  Country    : {d['country'] or '-'}",
             "",
-            "BIND (NO SENSOR)",
+            "BINDS (UNMASKED)",
             f"  Moonton    : {b['Moonton']}",
             f"  Google     : {b['Google']}",
             f"  Facebook   : {b['Facebook']}",
@@ -1044,21 +1044,21 @@ def format_full_card(d: Dict) -> str:
     srv_lain = ", ".join(d["other_roles"]) if d["other_roles"] else "-"
     return "\n".join([
         f"STATUS       : {st_str}",
-        "IDENTITAS",
+        "IDENTITY",
         f"  Account    : {d['upas']}",
         f"  GUID       : {d['guid']}",
         f"  Nickname   : {d['nick']}",
         f"  Role ID    : {d['rid']} ({d['zid']})",
-        f"  Server Lain: {srv_lain}",
+        f"  Other Srv  : {srv_lain}",
         f"  Level      : {d['level']}",
-        f"  Negara     : {d['country']}",
-        f"  Alamat     : {d['alamat']}",
+        f"  Country    : {d['country']}",
+        f"  Location   : {d['alamat']}",
         f"  Squad      : {d['squad']}",
-        f"  Dibuat     : {d['dibuat']}",
+        f"  Created    : {d['dibuat']}",
         f"  Last On    : {d['last_on']}",
         f"  Last Match : {d['last_match']}",
         "",
-        "BIND (NO SENSOR)",
+        "BINDS (UNMASKED)",
         f"  Moonton    : {b['Moonton']}",
         f"  Google     : {b['Google']}",
         f"  Facebook   : {b['Facebook']}",
@@ -1069,7 +1069,7 @@ def format_full_card(d: Dict) -> str:
         f"  Telegram   : {b['Telegram']}",
         f"  2FA        : {fa_str}",
         "",
-        f"RISIKO       : {d['risk']}  -  Flags {d['flags_pct']:.1f}%  -  Credits {d['credits']}",
+        f"RISK         : {d['risk']}  -  Flags {d['flags_pct']:.1f}%  -  Credits {d['credits']}",
         f"Followers    : {d['followers']}  -  Likes {d['likes']}",
         "",
         "WALLET",
@@ -1201,7 +1201,7 @@ def get_full_upas_info(
         return {
             "status": "success",
             "data": {
-                "basic_info": {"nickname": "BelumBuatKarakter", "player_id": "Unknown", "server": "Unknown", "level": 0, "skin_count": 0},
+                "basic_info": {"nickname": "NoCharacter", "player_id": "Unknown", "server": "Unknown", "level": 0, "skin_count": 0},
                 "game_info": {"current_rank": "Unknown", "high_rank": "Unknown"},
                 "collector_info": {"collector_tier": "No Role", "collector_point": 0},
             },

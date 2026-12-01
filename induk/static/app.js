@@ -74,7 +74,7 @@ function checkedIds() {
   return [...state.selected].filter((id) => state.nodes.some((n) => n.vps_id === id));
 }
 
-const _HIDE_LOG_RE = /\b(?:rotat(?:e|ed|ing|i|asi)|openvpn|ovpn|ganti\s+vpn|vpn\b|api\s*slot|lease\b.*ufasproxy|ufasproxy\s+lease|smart\b|sistem\s+pintar|aimd|bottleneck|node\s*score)\b|\b(?:DROP\s+-?\d+%|Scale\s+[+-]\d+)/i;
+const _HIDE_LOG_RE = /\b(?:rotat(?:e|ed|ing|i|asi)|openvpn|ovpn|(?:ganti|switch)\s+vpn|vpn\b|api\s*slot|lease\b.*ufasproxy|ufasproxy\s+lease|smart\b|(?:sistem\s+pintar|smart\s+controller)|aimd|bottleneck|node\s*score)\b|\b(?:DROP\s+-?\d+%|Scale\s+[+-]\d+)/i;
 const _ANSI_RE = /\x1b\[[0-9;]*m/g;
 
 function _diffTail(prev, cur) {
@@ -121,12 +121,12 @@ function renderLiveLogs() {
   const hint = $("live-log-hint");
   const logBox = $("live-logs");
   if (!ids.length) {
-    hint.textContent = "Centang VPS untuk lihat log";
+    hint.textContent = "Check a VPS to view logs";
     logBox.textContent = "";
     return;
   }
   const allow = new Set(ids);
-  hint.textContent = `${ids.length} VPS tercentang (${ids.join(", ")})`;
+  hint.textContent = `${ids.length} VPS checked (${ids.join(", ")})`;
   const lines = state.logStream
     .filter((entry) => allow.has(entry.vid))
     .slice(-150)
@@ -174,7 +174,7 @@ function renderAll() {
       <td>${num(p.waf_solved)}/${num(p.waf)}</td>
       <td>${num(p.workers_live)}/${num(p.workers_total, defW)}</td>
       <td>${vpnTxt}</td>
-      <td><button class="rep-vps-btn" data-id="${esc(n.vps_id)}" title="Ganti VPS baru sambil memulihkan state, output/, & job terakhir">Replace</button> <button class="del-vps-btn" data-id="${esc(n.vps_id)}">Hapus</button></td>
+      <td><button class="rep-vps-btn" data-id="${esc(n.vps_id)}" title="Replace with a new VPS while restoring saved state, output/, &amp; last job">Replace</button> <button class="del-vps-btn" data-id="${esc(n.vps_id)}">Delete</button></td>
     </tr>`;
   }).join("");
 
@@ -209,8 +209,8 @@ function renderAll() {
 function updateOutNote() {
   const ids = checkedIds();
   $("out-scope-note").textContent = ids.length
-    ? `Target output.zip: ${ids.length} VPS tercentang (${ids.join(", ")}) — semua folder di output/`
-    : "Target output.zip: Semua VPS terdaftar — semua folder di output/";
+    ? `Target output.zip: ${ids.length} checked VPS (${ids.join(", ")}) — all folders under output/`
+    : "Target output.zip: All registered VPS — all folders under output/";
 }
 
 function _nodeVerStatus(n, latestCommit) {
@@ -218,7 +218,7 @@ function _nodeVerStatus(n, latestCommit) {
   const commit = av && av.commit ? String(av.commit).slice(0, 7) : "";
   const latest = latestCommit ? String(latestCommit).slice(0, 7) : "";
   if (n.effective_state === "OFFLINE") return { code: "OFFLINE", label: "OFFLINE", verTxt: commit || "legacy" };
-  if (!commit || commit === "unknown") return { code: "OUTDATED", label: "OUTDATED", verTxt: "legacy (belum lapor versi)" };
+  if (!commit || commit === "unknown") return { code: "OUTDATED", label: "OUTDATED", verTxt: "legacy (version not reported)" };
   const body = `${commit}${av.subject ? " · " + av.subject : ""}`;
   if (latest && commit === latest) return { code: "UP_TO_DATE", label: "UP-TO-DATE", verTxt: body };
   if (latest && commit !== latest) return { code: "OUTDATED", label: "OUTDATED", verTxt: body };
@@ -241,24 +241,24 @@ function _renderUpdBatchSummary() {
   const oks = entries.filter(([, v]) => v.state === "ok");
   const pend = entries.filter(([, v]) => v.state === "pending");
   if (errs.length) {
-    el.textContent = `Update: ${oks.length} ok, ${pend.length} pending, GAGAL (${errs.map(([k, v]) => `${k}: ${v.msg}`).join("; ")})`;
+    el.textContent = `Update: ${oks.length} ok, ${pend.length} pending, FAILED (${errs.map(([k, v]) => `${k}: ${v.msg}`).join("; ")})`;
     if (!pend.length) state.updBatch.clear();
   } else if (pend.length) {
-    el.textContent = `Update: ${oks.length}/${entries.length} selesai, menunggu ${pend.map(([k]) => k).join(", ")}...`;
+    el.textContent = `Update: ${oks.length}/${entries.length} done, waiting for ${pend.map(([k]) => k).join(", ")}...`;
   } else {
-    el.textContent = `Update selesai (${oks.length} VPS): ${oks.map(([k, v]) => `${k} [${v.msg}]`).join(" · ")}`;
+    el.textContent = `Update complete (${oks.length} VPS): ${oks.map(([k, v]) => `${k} [${v.msg}]`).join(" · ")}`;
     state.updBatch.clear();
   }
 }
 
 async function triggerAgentUpdate(targetIds) {
   if (!targetIds.length) {
-    if ($("upd-msg")) $("upd-msg").textContent = "Semua VPS sudah up-to-date atau sedang offline.";
+    if ($("upd-msg")) $("upd-msg").textContent = "All VPS nodes are already up-to-date or offline.";
     return;
   }
   state.updBatch = new Map(targetIds.map((id) => [id, { state: "pending", msg: "queued" }]));
   try {
-    if ($("upd-msg")) $("upd-msg").textContent = `Mengirim update (UPDATE_CODE) ke: ${targetIds.join(", ")}...`;
+    if ($("upd-msg")) $("upd-msg").textContent = `Sending update (UPDATE_CODE) to: ${targetIds.join(", ")}...`;
     const res = await api("/api/v1/commands/bulk", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -266,12 +266,12 @@ async function triggerAgentUpdate(targetIds) {
     });
     const anyAcked = [...state.updBatch.values()].some((v) => v.state !== "pending");
     if (!anyAcked && state.updBatch.size && $("upd-msg")) {
-      $("upd-msg").textContent = `Update dikirim ke ${res.queued.length} VPS, menunggu reload agent...`;
+      $("upd-msg").textContent = `Update sent to ${res.queued.length} VPS, waiting for agent reload...`;
     }
     scheduleVpsRefresh(3500);
   } catch (e) {
     state.updBatch.clear();
-    if ($("upd-msg")) $("upd-msg").textContent = `Update gagal: ${e.message}`;
+    if ($("upd-msg")) $("upd-msg").textContent = `Update failed: ${e.message}`;
     alert(e.message);
   }
 }
@@ -314,8 +314,8 @@ function renderTierCounts() {
   const tiers = d.tiers || [];
   const rjobs = d.running_jobs || [];
   $("tier-total-note").textContent = rjobs.length
-    ? `Running Full Info: ${num(d.total_cards).toLocaleString()} (${rjobs.length} job)`
-    : `Running Full Info: ${num(d.total_cards).toLocaleString()} (belum ada job running)`;
+    ? `Running Full Info: ${num(d.total_cards).toLocaleString()} (${rjobs.length} jobs)`
+    : `Running Full Info: ${num(d.total_cards).toLocaleString()} (no running jobs)`;
   $("tier-kpis").innerHTML = tiers.map((t) =>
     `<div class="kpi"><span class="k-lbl">${esc(t.label)}</span><strong>${num(t.count).toLocaleString()}</strong></div>`
   ).join("");
@@ -345,7 +345,7 @@ function renderGateway() {
   const d = state.gwData;
   const relAllBtn = $("gw-rel-all-btn");
   if (!d || !d.ok) {
-    $("gw-meta").textContent = d && d.configured === false ? "Gateway belum dikonfigurasi" : "Gateway offline / tidak terhubung";
+    $("gw-meta").textContent = d && d.configured === false ? "Gateway not configured" : "Gateway offline / disconnected";
     $("gw-providers").innerHTML = "";
     $("gw-leases").textContent = "";
     if (relAllBtn) relAllBtn.classList.add("hidden");
@@ -357,7 +357,7 @@ function renderGateway() {
   const fresh = d.fresh_configs != null ? `${num(d.fresh_configs).toLocaleString()}/${num(d.unique_configs).toLocaleString()} fresh` : "";
   const nodes = state.nodes || [];
   const anyActiveNode = nodes.some((n) => ["RUNNING", "STARTING", "ROTATING"].includes(String(n.effective_state || "").toUpperCase()));
-  const orphanWarn = act > 0 && nodes.length > 0 && !anyActiveNode ? " · ⚠ Semua VPS IDLE (lease nyangkut?)" : "";
+  const orphanWarn = act > 0 && nodes.length > 0 && !anyActiveNode ? " · ⚠ All VPS IDLE (stuck lease?)" : "";
   $("gw-meta").textContent = `Slots ${act}/${mx} (${pct}%) · up ${_fmtSec(d.uptime_s)}${fresh ? " · " + fresh : ""}${orphanWarn}`;
   const provs = d.providers || [];
   $("gw-providers").innerHTML = provs.map((p) => {
@@ -378,24 +378,24 @@ function renderGateway() {
   if (relAllBtn) relAllBtn.classList.toggle("hidden", !ls.length);
   $("gw-leases").innerHTML = ls.length
     ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · slot ${x.slots && x.slots.length ? `${x.slots[0]}-${x.slots[x.slots.length - 1]}` : "-"} · ${num(x.rem_ttl_s)}s <button type="button" onclick="releaseGwLease('${esc(x.lease_id)}')" style="padding:1px 6px;font-size:11px;margin-left:6px">Release</button>`).join("<br>")
-    : "Leases: kosong";
+    : "Leases: empty";
 }
 
 window.releaseGwLease = async (leaseId) => {
-  if (!leaseId || !confirm(`Release lease VPN ${leaseId.slice(0, 8)}..?`)) return;
+  if (!leaseId || !confirm(`Release VPN lease ${leaseId.slice(0, 8)}..?`)) return;
   try {
     const res = await api("/api/v1/vpn/gateway/release", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ lease_id: leaseId }),
     });
-    $("sys-msg").textContent = `Lease ${leaseId.slice(0, 8)} released (${res.released_slots} slot).`;
+    $("sys-msg").textContent = `Lease ${leaseId.slice(0, 8)} released (${res.released_slots} slots).`;
     await loadGateway();
   } catch (e) { alert(e.message); }
 };
 
 $("gw-rel-all-btn").onclick = async () => {
-  if (!confirm("Release SEMUA lease VPN aktif di gateway?")) return;
+  if (!confirm("Release ALL active VPN leases on the gateway?")) return;
   const btn = $("gw-rel-all-btn");
   btn.disabled = true;
   try {
@@ -404,7 +404,7 @@ $("gw-rel-all-btn").onclick = async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ all: true }),
     });
-    $("sys-msg").textContent = `Released ${res.released_leases.length} lease (${res.released_slots} slot).`;
+    $("sys-msg").textContent = `Released ${res.released_leases.length} leases (${res.released_slots} slots).`;
     await loadGateway();
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
@@ -425,19 +425,19 @@ function renderJobs() {
 if ($("dl-combo-btn")) {
   $("dl-combo-btn").onclick = () => {
     const txt = $("combo-text").value || "";
-    if (!txt.trim()) return alert("Combo kosong.");
+    if (!txt.trim()) return alert("Combo is empty.");
     const blob = new Blob([txt], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = state.comboFilename || "sisa_combo.txt";
+    a.download = state.comboFilename || "combo.txt";
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 }
 
 window.delVps = async (vid) => {
-  if (!confirm(`Hapus ${vid}?`)) return;
+  if (!confirm(`Delete ${vid}?`)) return;
   try {
     await api(`/api/v1/vps/${encodeURIComponent(vid)}`, { method: "DELETE" });
     state.selected.delete(vid);
@@ -447,14 +447,14 @@ window.delVps = async (vid) => {
 
 window.bulkCmd = async (type) => {
   const vps_ids = checkedIds();
-  if (!vps_ids.length) return alert("Centang minimal 1 VPS.");
+  if (!vps_ids.length) return alert("Check at least 1 VPS.");
   try {
     const res = await api("/api/v1/commands/bulk", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ vps_ids, type, payload: {} }),
     });
-    $("sys-msg").textContent = `Command ${type} dikirim ke ${res.queued.length} VPS.`;
+    $("sys-msg").textContent = `Command ${type} sent to ${res.queued.length} VPS.`;
   } catch (e) { alert(e.message); }
 };
 
@@ -503,13 +503,13 @@ async function connectWs() {
     }
     else if (msg.type === "hits_added") { loadJobs(); }
     else if (msg.type === "job_output_ready") {
-      if (msg.job_id === "output.zip" && msg.vps_id) $("sys-msg").textContent = `Archive output/ VPS ${msg.vps_id} tersinkron ✓`;
+      if (msg.job_id === "output.zip" && msg.vps_id) $("sys-msg").textContent = `Archive output/ for VPS ${msg.vps_id} synced ✓`;
       loadJobs();
       loadCollectors();
     }
     else if (msg.type === "provision_log") { $("prov-log").textContent += msg.line + "\n"; $("prov-log").scrollTop = $("prov-log").scrollHeight; }
     else if (msg.type === "cmd_ack" && msg.cmd_type === "UPDATE_CODE") {
-      const m = msg.message || (msg.ok ? "OK" : "GAGAL");
+      const m = msg.message || (msg.ok ? "OK" : "FAILED");
       if (state.updBatch.has(msg.vps_id)) {
         state.updBatch.set(msg.vps_id, { state: msg.ok ? "ok" : "err", msg: m });
         _renderUpdBatchSummary();
@@ -543,7 +543,7 @@ $("auth-form").onsubmit = async (e) => {
     setAuthUi(true);
     await loadVps();
     await connectWs();
-  } catch (err) { $("sys-msg").textContent = `Login gagal: ${err.message}`; }
+  } catch (err) { $("sys-msg").textContent = `Login failed: ${err.message}`; }
 };
 $("logout-btn").onclick = async () => {
   await fetch("/api/v1/auth/logout", { method: "POST", headers: headers() }).catch(() => {});
@@ -586,14 +586,14 @@ $("check-input-btn").onclick = async () => {
     state.batchPerVps = null;
     state.comboFilename = "";
     $("combo-file").value = "";
-    $("combo-fname").textContent = list.length ? `${list.length} file di input/` : "";
+    $("combo-fname").textContent = list.length ? `${list.length} files in input/` : "";
     if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
     $("input-num").value = "";
     if (!list.length) {
-      $("combo-text").value = "Belum ada file .txt di folder input/ VPS (atau klik Git Pull dulu pada VPS target).";
+      $("combo-text").value = "No .txt files in VPS input/ folder yet (or run Git Pull on the target VPS first).";
     } else {
-      const hdrTxt = ids.length ? ids.join(", ") : "semua VPS";
-      $("combo-text").value = `=== Daftar input/ (${hdrTxt}) ===\n` +
+      const hdrTxt = ids.length ? ids.join(", ") : "all VPS";
+      $("combo-text").value = `=== input/ List (${hdrTxt}) ===\n` +
         list.map((it, i) => `${i + 1}. ${it.path}${it.size ? ` (${_fmtBytes(it.size)})` : ""} [${it.vps.join(",")}]`).join("\n");
       $("input-num").focus();
     }
@@ -603,7 +603,7 @@ $("check-input-btn").onclick = async () => {
 $("input-num").oninput = () => {
   const n = parseInt($("input-num").value, 10);
   if (n >= 1 && state.localInputFiles[n - 1]) {
-    $("combo-fname").textContent = `Terpilih #${n}: ${state.localInputFiles[n - 1].path}`;
+    $("combo-fname").textContent = `Selected #${n}: ${state.localInputFiles[n - 1].path}`;
   }
 };
 function _pairBatchFiles(filesList, targets, allNodes = state.nodes) {
@@ -664,10 +664,10 @@ function _pairBatchFiles(filesList, targets, allNodes = state.nodes) {
       continue;
     }
     if (!targetSet.has(hit.vid)) {
-      return { error: `File "${f.name}" cocok ke "${hit.vid}" (${hit.via}) yang belum dicentang.` };
+      return { error: `File "${f.name}" matches "${hit.vid}" (${hit.via}), which is not checked.` };
     }
     if (combos[hit.vid]) {
-      return { error: `Dua file ("${names[hit.vid]}" dan "${f.name}") sama-sama cocok ke "${hit.vid}".` };
+      return { error: `Two files ("${names[hit.vid]}" and "${f.name}") both match "${hit.vid}".` };
     }
     combos[hit.vid] = f.text;
     names[hit.vid] = f.name;
@@ -678,7 +678,7 @@ function _pairBatchFiles(filesList, targets, allNodes = state.nodes) {
     if (!freeVid) break;
     combos[freeVid] = u.text;
     names[freeVid] = u.name;
-    viaMap[freeVid] = "urut";
+    viaMap[freeVid] = "order";
   }
   return { combos, names, viaMap, error: "" };
 }
@@ -692,7 +692,7 @@ $("combo-file").onchange = async (e) => {
     $("input-num").value = "";
     const f = files[0];
     state.comboFilename = f.name || "";
-    $("combo-fname").textContent = `Memuat ${state.comboFilename}...`;
+    $("combo-fname").textContent = `Loading ${state.comboFilename}...`;
     $("dispatch-btn").disabled = true;
     try {
       $("combo-text").value = await f.text();
@@ -708,7 +708,7 @@ $("combo-file").onchange = async (e) => {
     const allIds = state.nodes.map((n) => n.vps_id);
     const dummy = files.map((f) => ({ name: f.name, text: "" }));
     const probe = _pairBatchFiles(dummy, allIds, state.nodes);
-    const matchedVids = Object.keys(probe.combos).filter((v) => probe.viaMap[v] !== "urut");
+    const matchedVids = Object.keys(probe.combos).filter((v) => probe.viaMap[v] !== "order");
     if (!probe.error && matchedVids.length === files.length) {
       matchedVids.forEach((v) => state.selected.add(v));
       renderAll();
@@ -717,10 +717,10 @@ $("combo-file").onchange = async (e) => {
   }
   if (targets.length !== files.length) {
     e.target.value = "";
-    return alert(`Mode multi-file harus 1 file per 1 VPS (tanpa split).\nTerpilih ${files.length} file, VPS tercentang: ${targets.length}. Centang tepat ${files.length} VPS dulu.`);
+    return alert(`Multi-file mode requires 1 file per 1 VPS (no splitting).\nSelected ${files.length} files, checked VPS: ${targets.length}. Check exactly ${files.length} VPS first.`);
   }
   $("dispatch-btn").disabled = true;
-  $("combo-fname").textContent = `Memuat ${files.length} file batch...`;
+  $("combo-fname").textContent = `Loading ${files.length} batch files...`;
   try {
     const texts = await Promise.all(files.map((f) => f.text()));
     const filesList = files.map((f, idx) => ({ name: f.name, text: texts[idx] }));
@@ -738,10 +738,10 @@ $("combo-file").onchange = async (e) => {
     if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
     const preview = targets.map((vid, i) => {
       const lc = (combos[vid] || "").split(/\r?\n/).filter((x) => x.trim()).length;
-      return `${i + 1}. ${vid} <- ${names[vid]} (${lc} baris) [${viaMap[vid]}]`;
+      return `${i + 1}. ${vid} <- ${names[vid]} (${lc} lines) [${viaMap[vid]}]`;
     });
-    $("combo-text").value = `Batch multi-file siap (${preview.length} file -> ${preview.length} VPS):\n` + preview.join("\n");
-    $("combo-fname").textContent = `${preview.length} file -> ${preview.length} VPS ✓`;
+    $("combo-text").value = `Multi-file batch ready (${preview.length} files -> ${preview.length} VPS):\n` + preview.join("\n");
+    $("combo-fname").textContent = `${preview.length} files -> ${preview.length} VPS ✓`;
   } finally {
     $("dispatch-btn").disabled = false;
   }
@@ -758,14 +758,14 @@ $("combo-text").oninput = () => {
 $("dispatch-btn").onclick = async () => {
   try {
     const vps_ids = checkedIds();
-    if (!vps_ids.length) return alert("Centang minimal 1 VPS.");
+    if (!vps_ids.length) return alert("Check at least 1 VPS.");
     const workers = $("run-workers").value || "auto";
     const two_tab = $("run-two-tab").value === "y";
     const pickNum = parseInt($("input-num").value, 10);
     let body;
     if ($("input-num").value.trim() !== "") {
       if (!Number.isFinite(pickNum) || pickNum < 1 || pickNum > state.localInputFiles.length) {
-        return alert("Nomor list tidak valid. Klik 'Cek input/' lalu isi nomor yang sesuai.");
+        return alert("Invalid list number. Click 'Check input/' and enter a matching number.");
       }
       body = {
         vps_ids,
@@ -780,7 +780,7 @@ $("dispatch-btn").onclick = async () => {
     } else if (state.batchPerVps) {
       const filesList = state.batchPerVps.files || [];
       if (vps_ids.length !== filesList.length) {
-        return alert(`Mode multi-file butuh jumlah VPS tercentang sama dengan jumlah file (${filesList.length} file, tercentang ${vps_ids.length} VPS). Tidak ada split.`);
+        return alert(`Multi-file mode requires checked VPS count to match file count (${filesList.length} files, ${vps_ids.length} VPS checked). Splitting is disabled.`);
       }
       const paired = _pairBatchFiles(filesList, vps_ids);
       if (paired.error) return alert(paired.error);
@@ -795,10 +795,10 @@ $("dispatch-btn").onclick = async () => {
         args: [],
       };
     } else if (state.localPreviewMode) {
-      return alert("Isi nomor dari list di kolom kanan 'Cek input/' (atau paste/upload combo dulu).");
+      return alert("Enter a list number from the 'Check input/' field (or paste/upload a combo first).");
     } else {
       if (vps_ids.length !== 1) {
-        return alert("Mode 1 file hanya untuk 1 VPS (tidak ada split). Centang tepat 1 VPS, atau upload beberapa file sekaligus untuk multi VPS.");
+        return alert("1-file mode only supports 1 VPS (no splitting). Check exactly 1 VPS, or upload multiple files for multi-VPS.");
       }
       const singleVid = vps_ids[0];
       body = {
@@ -817,7 +817,7 @@ $("dispatch-btn").onclick = async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    $("sys-msg").textContent = `Job ${res.job_id} langsung dijalankan di ${res.queued.length} VPS (${workers}w, 2-tab=${two_tab ? "Y" : "N"}).`;
+    $("sys-msg").textContent = `Job ${res.job_id} started on ${res.queued.length} VPS (${workers}w, 2-tab=${two_tab ? "Y" : "N"}).`;
     $("combo-text").value = "";
     $("combo-file").value = "";
     $("combo-fname").textContent = "";
@@ -867,7 +867,7 @@ function setReplaceMode(vid) {
     modeEl.value = "ssh";
     modeEl.disabled = true;
     $("ssh-fields").classList.remove("hidden");
-    if ($("replace-label")) $("replace-label").textContent = `Replace ${state.replaceTarget}: state, output/, & job terakhir dipulihkan ke VPS baru`;
+    if ($("replace-label")) $("replace-label").textContent = `Replace ${state.replaceTarget}: restores saved state, output/, & last job to new VPS`;
     if (bar) bar.classList.remove("hidden");
     $("prov-btn").textContent = `Replace VPS (${state.replaceTarget})`;
     $("prov-host").scrollIntoView({ behavior: "smooth", block: "center" });
@@ -888,12 +888,12 @@ $("prov-btn").onclick = async () => {
   const vid = repVid || $("prov-id").value.trim();
   const mode = repVid ? "ssh" : $("prov-mode").value;
   const host = $("prov-host").value.trim();
-  if (!vid) { $("prov-log").textContent = "ERROR: VPS ID wajib diisi (mis. vps-4)."; return; }
-  if (mode === "ssh" && !host) { $("prov-log").textContent = "ERROR: IP / Host VPS wajib diisi."; return; }
+  if (!vid) { $("prov-log").textContent = "ERROR: VPS ID is required (e.g. vps-4)."; return; }
+  if (mode === "ssh" && !host) { $("prov-log").textContent = "ERROR: VPS IP / Host is required."; return; }
   const btn = $("prov-btn");
   btn.disabled = true;
   stopProvPoll();
-  $("prov-log").textContent = mode === "ssh" ? `${repVid ? "Replace" : "Auto-setup client"} ${vid} berjalan...\n` : "";
+  $("prov-log").textContent = mode === "ssh" ? `${repVid ? "Replacing" : "Auto-setup client"} ${vid} running...\n` : "";
   try {
     const url = repVid ? `/api/v1/vps/${encodeURIComponent(repVid)}/replace` : "/api/v1/vps/provision";
     const payload = repVid ? {
@@ -943,13 +943,13 @@ $("sync-out-btn").onclick = async () => {
   try {
     const ids = checkedIds();
     const target = ids.length ? ids : state.nodes.map((n) => n.vps_id);
-    if (!target.length) return alert("Belum ada VPS terdaftar.");
+    if (!target.length) return alert("No VPS registered yet.");
     const res = await api("/api/v1/commands/bulk", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ vps_ids: target, type: "COLLECT_OUTPUTS", payload: {} }),
     });
-    $("sys-msg").textContent = `Sync folder output/ diminta ke ${res.queued.length} VPS...`;
+    $("sys-msg").textContent = `Sync output/ requested for ${res.queued.length} VPS...`;
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
@@ -985,16 +985,16 @@ $("send-tg-btn").onclick = async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ vps_ids: checkedIds() }),
     });
-    if (!res.ok) throw new Error("Telegram API gagal");
-    $("sys-msg").textContent = `output.zip (${res.counts.folders} folder) terkirim ke Telegram ✓`;
+    if (!res.ok) throw new Error("Telegram API failed");
+    $("sys-msg").textContent = `output.zip (${res.counts.folders} folders) sent to Telegram ✓`;
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
 
 $("clear-out-btn").onclick = async () => {
   const ids = checkedIds();
-  const scopeTxt = ids.length ? `${ids.length} VPS tercentang (${ids.join(", ")})` : "SEMUA VPS & Server";
-  if (!confirm(`Hapus HANYA hasil valid (hit_valid & full_info) di Client & Server (${scopeTxt})?\n\nProgres checked (invalid, 2FA, err) + daftar valid yang sudah dicek tetap tersimpan agar tidak ke-cek ulang.`)) return;
+  const scopeTxt = ids.length ? `${ids.length} checked VPS (${ids.join(", ")})` : "ALL VPS & Server";
+  if (!confirm(`Delete ONLY valid results (hit_valid & full_info) on Client & Server (${scopeTxt})?\n\nChecked progress (invalid, 2FA, err) and checked valid history stay saved so they are not re-checked.`)) return;
   const btn = $("clear-out-btn");
   btn.disabled = true;
   try {
@@ -1012,8 +1012,8 @@ $("clear-out-btn").onclick = async () => {
 
 $("reset-all-btn").onclick = async () => {
   const ids = checkedIds();
-  const scopeTxt = ids.length ? `${ids.length} VPS tercentang (${ids.join(", ")})` : "SEMUA VPS & Server";
-  if (!confirm(`RESET BATCH (${scopeTxt})?\n\nIni akan STOP job berjalan lalu menghapus SEMUA output/, progres (invalid/2FA/err), cache job, dan database hits untuk mulai batch baru dari nol!`)) return;
+  const scopeTxt = ids.length ? `${ids.length} checked VPS (${ids.join(", ")})` : "ALL VPS & Server";
+  if (!confirm(`RESET BATCH (${scopeTxt})?\n\nThis will STOP running jobs and delete ALL output/, progress (invalid/2FA/err), job cache, and hits database to start fresh from zero!`)) return;
   const btn = $("reset-all-btn");
   btn.disabled = true;
   try {
@@ -1046,11 +1046,11 @@ $("backup-btn").onclick = async () => {
 $("restore-btn").onclick = async () => {
   try {
     const f = $("restore-file").files[0];
-    if (!f) return alert("Pilih file backup .tar.gz dulu.");
+    if (!f) return alert("Select a backup .tar.gz file first.");
     const fd = new FormData();
     fd.append("bundle", f);
     const res = await api("/api/v1/system/restore", { method: "POST", body: fd });
-    $("sys-msg").textContent = `Restore sukses (${res.restored_nodes} VPS).`;
+    $("sys-msg").textContent = `Restore succeeded (${res.restored_nodes} VPS).`;
     await loadVps();
   } catch (e) { alert(e.message); }
 };
