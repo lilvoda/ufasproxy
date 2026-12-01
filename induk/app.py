@@ -235,6 +235,23 @@ class ProvisionBody(BaseModel):
     pointer_url: str = ""
     ufasproxy_url: str = ""
     ufasproxy_token: str = ""
+    replace_state: bool = False
+    auto_resume: bool = True
+
+
+class ReplaceVpsBody(BaseModel):
+    name: str = ""
+    host: str = ""
+    port: int = Field(default=22, ge=1, le=65535)
+    username: str = "root"
+    password: str = ""
+    private_key: str = ""
+    induk_url: str = ""
+    repo_url: str = "https://github.com/lilvoda/ufasproxy.git"
+    pointer_url: str = ""
+    ufasproxy_url: str = ""
+    ufasproxy_token: str = ""
+    auto_resume: bool = True
 
 
 _BOOL_CHECKER_FLAGS = {
@@ -1784,11 +1801,83 @@ def create_app(
             return {"vps_id": vid, "status": "idle", "lines": []}
         return {"vps_id": vid, "status": st["status"], "lines": list(st["lines"])}
 
-    @app.post("/api/v1/vps/provision", dependencies=[Depends(require_ui_auth)])
-    async def provision_vps(body: ProvisionBody, request: Request):
-        vid = _validate_safe_id(body.vps_id, "vps_id")
-        if body.mode != "bootstrap" and not body.host.strip():
+    async def _prepare_restore_bundle(vid: str, start_payload: dict | None) -> bool:
+        last_jid = str((start_payload or {}).get("job_id") or "").strip()
+        if last_jid and (not _VPS_ID_PAT.match(last_jid) or ".." in last_jid):
+            last_jid = ""
+        if not last_jid:
+            for j in await db.list_jobs(limit=50):
+                if vid in (j.get("vps_ids") or []):
+                    cand = str(j.get("job_id") or "").strip()
+                    if cand and _VPS_ID_PAT.match(cand) and ".." not in cand:
+                        last_jid = cand
+                        break
+        folder_hint = str((start_payload or {}).get("output_name") or "").strip()
+        if not folder_hint or not _VPS_ID_PAT.match(folder_hint) or ".." in folder_hint:
+            folder_hint = last_jid
+
+        valid_lines: list[str] = []
+        if last_jid:
+            valid_rows = await db.export_hits(last_jid, hit_type="VALID", dedup="none")
+            valid_lines = [str(r.get("raw_line") or "").strip() for r in valid_rows if r.get("vps_id") == vid and str(r.get("raw_line") or "").strip()]
+
+        def _build_zip_sync() -> bool:
+            merged: dict[str, str] = {}
+            vps_zip = os.path.join(base_data, "vps_outputs", f"{vid}.zip")
+            vps_mtime = os.path.getmtime(vps_zip) if os.path.isfile(vps_zip) else 0.0
+            if os.path.isfile(vps_zip):
+                with contextlib.suppress(Exception):
+                    with open(vps_zip, "rb") as fh:
+                        merged.update(_validate_and_read_output_zip(fh.read(), entry_checker=_is_allowed_archive_entry))
+            if last_jid and folder_hint:
+                job_zip = os.path.join(base_data, "jobs", last_jid, "outputs", f"{vid}.zip")
+                job_mtime = os.path.getmtime(job_zip) if os.path.isfile(job_zip) else 0.0
+                if os.path.isfile(job_zip):
+                    with contextlib.suppress(Exception):
+                        with open(job_zip, "rb") as fh:
+                            jp = _validate_and_read_output_zip(fh.read(), entry_checker=_is_allowed_output_entry)
+                        for rel, txt in jp.items():
+                            arc_k = f"{folder_hint}/{rel}"
+                            if arc_k not in merged or job_mtime >= vps_mtime:
+                                merged[arc_k] = txt
+            if folder_hint and valid_lines:
+                dk = f"{folder_hint}/.done_valid.txt"
+                ex = [ln.strip() for ln in merged.get(dk, "").splitlines() if ln.strip()]
+                seen = set(ex)
+                add = [ln for ln in valid_lines if ln not in seen and not seen.add(ln)]
+                if ex or add:
+                    merged[dk] = "\n".join(ex + add) + "\n"
+            if not merged:
+                return False
+            rdir = os.path.join(base_data, "restore_bundles")
+            os.makedirs(rdir, exist_ok=True)
+            dst = os.path.join(rdir, f"{vid}.zip")
+            tmp = f"{dst}.tmp.{secrets.token_hex(4)}"
+            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for arc_k in sorted(merged.keys()):
+                    zf.writestr(arc_k, merged[arc_k].encode("utf-8"))
+            os.replace(tmp, dst)
+            return True
+
+        return await asyncio.to_thread(_build_zip_sync)
+
+    async def _launch_ssh_provision(
+        vid: str,
+        body: ProvisionBody | ReplaceVpsBody,
+        request: Request,
+        *,
+        replace_state: bool = False,
+        auto_resume: bool = True,
+    ) -> dict:
+        mode = getattr(body, "mode", "ssh")
+        if mode != "bootstrap" and not body.host.strip():
             raise HTTPException(status_code=400, detail="Host/IP required for SSH provisioning")
+        prev_snap = await db.snapshot_node(vid)
+        if replace_state and prev_snap is None:
+            raise HTTPException(status_code=404, detail=f"Unknown VPS: {vid}")
+        if (prov_jobs.get(vid) or {}).get("status") == "running":
+            raise HTTPException(status_code=409, detail=f"Provision/replace already running for {vid}")
+
         raw_token = secrets.token_urlsafe(32)
         gw_pub_url, gw_pub_tok = _resolve_gw_cfg(loopback=False)
         eff_gw_url = (body.ufasproxy_url or gw_pub_url).strip()
@@ -1801,14 +1890,15 @@ def create_app(
             if ipr.hostname in ("127.0.0.1", "localhost", "::1") and gpr.hostname and gpr.hostname not in ("127.0.0.1", "localhost", "::1"):
                 port_s = f":{ipr.port}" if ipr.port else ""
                 induk_url = f"{ipr.scheme}://{gpr.hostname}{port_s}"
-        if body.mode == "bootstrap":
+        eff_name = body.name.strip() or ((prev_snap or {}).get("name") or "") or vid
+        if mode == "bootstrap":
             try:
                 script = render_bootstrap_script(
                     induk_url, vid, raw_token, body.repo_url, body.pointer_url, eff_gw_url, eff_gw_tok
                 )
             except ValueError as ve:
                 raise HTTPException(status_code=400, detail=str(ve))
-            await db.register_node(vid, body.name.strip() or vid, 4, raw_token)
+            await db.register_node(vid, eff_name, 4, raw_token)
             return {"ok": True, "vps_id": vid, "agent_token": raw_token, "bootstrap_script": script}
 
         if len(prov_jobs) >= 64:
@@ -1817,7 +1907,6 @@ def create_app(
                     prov_jobs.pop(k, None)
         pstate = {"status": "running", "lines": []}
         prov_jobs[vid] = pstate
-        prev_snap = await db.snapshot_node(vid)
 
         async def _run_ssh_task() -> None:
             pre_created = [False]
@@ -1835,7 +1924,7 @@ def create_app(
                     pre_created[0] = True
                 await db.register_node(
                     vid,
-                    body.name.strip() or vid,
+                    eff_name,
                     int((bench or {}).get("recommended_workers") or 4),
                     raw_token,
                     os_info=os_tag,
@@ -1859,6 +1948,25 @@ def create_app(
                     on_log=_emit,
                     on_ready=_pre_register,
                 )
+                if replace_state:
+                    await db.expire_unacked_commands(vid, reason="replaced")
+                    last_start = await db.get_last_start_payload(vid)
+                    if await _prepare_restore_bundle(vid, last_start):
+                        await _push_command_to_node(
+                            vid,
+                            "RESTORE_OUTPUTS",
+                            {"restore_url": f"/api/v1/agent/restore-progress/{vid}", "full_restore": True},
+                        )
+                        await _emit(f"[{vid}] Restoring saved output/progress state...")
+                    if auto_resume and last_start and last_start.get("job_id"):
+                        jid_r = str(last_start["job_id"])
+                        has_combo = bool(
+                            last_start.get("local_combo_path")
+                            or (_VPS_ID_PAT.match(jid_r) and ".." not in jid_r and os.path.isfile(os.path.join(base_data, "jobs", jid_r, f"{vid}.txt")))
+                        )
+                        if has_combo:
+                            await _push_command_to_node(vid, "START", last_start)
+                            await _emit(f"[{vid}] Auto-resuming job {jid_r}...")
                 succeeded[0] = True
                 await _broadcast_snapshot()
                 await _emit(f"[{vid}] Ready")
@@ -1885,7 +1993,21 @@ def create_app(
         task = asyncio.create_task(_run_ssh_task())
         ssh_tasks.add(task)
         task.add_done_callback(ssh_tasks.discard)
-        return {"ok": True, "vps_id": vid, "agent_token": raw_token, "status": "PROVISIONING"}
+        return {"ok": True, "vps_id": vid, "agent_token": raw_token, "status": "REPLACING" if replace_state else "PROVISIONING"}
+
+    @app.post("/api/v1/vps/provision", dependencies=[Depends(require_ui_auth)])
+    async def provision_vps(body: ProvisionBody, request: Request):
+        vid = _validate_safe_id(body.vps_id, "vps_id")
+        return await _launch_ssh_provision(
+            vid, body, request, replace_state=bool(body.replace_state), auto_resume=bool(body.auto_resume)
+        )
+
+    @app.post("/api/v1/vps/{vps_id}/replace", dependencies=[Depends(require_ui_auth)])
+    async def replace_vps(vps_id: str, body: ReplaceVpsBody, request: Request):
+        vid = _validate_safe_id(vps_id, "vps_id")
+        return await _launch_ssh_provision(
+            vid, body, request, replace_state=True, auto_resume=bool(body.auto_resume)
+        )
 
     @app.get("/api/v1/system/backup", dependencies=[Depends(require_ui_auth)])
     async def download_backup():

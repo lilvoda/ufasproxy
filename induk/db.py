@@ -471,6 +471,35 @@ class IndukDB:
         async with self._lock:
             return await asyncio.to_thread(_op)
 
+    async def get_last_start_payload(self, vps_id: str) -> dict | None:
+        def _op() -> dict | None:
+            row = self._ensure_conn().execute(
+                "SELECT payload_json FROM commands WHERE vps_id = ? AND type = 'START' ORDER BY created_at DESC LIMIT 1",
+                (vps_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return json.loads(row["payload_json"] or "{}")
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def expire_unacked_commands(self, vps_id: str, reason: str = "replaced") -> int:
+        now = time.time()
+
+        def _op() -> int:
+            conn = self._ensure_conn()
+            cur = conn.execute(
+                "UPDATE commands SET status = 'FAILED', ack_message = ?, acked_at = ? "
+                "WHERE vps_id = ? AND status IN ('PENDING', 'DELIVERED')",
+                (reason[:300], now, vps_id),
+            )
+            conn.commit()
+            return cur.rowcount
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
     async def create_job(self, job_id: str, mode: str, config: dict | None = None) -> None:
         now = time.time()
 

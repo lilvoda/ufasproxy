@@ -227,3 +227,113 @@ def test_remaining_combo_recover_and_done_valid_excluded_from_zip(tmp_path):
         assert client.post("/api/v1/agent/register-job", json={"job_id": "manual_newer_1", "filename": "x.txt"}, headers=ahdr).status_code == 200
         rec_stale = client.get("/api/v1/vps/vps-dead/remaining-combo", headers=hdr)
         assert rec_stale.status_code == 404 and "manual_newer_1" in rec_stale.json()["detail"]
+
+
+def test_replace_vps_restores_state_outputs_and_resumes_job(tmp_path, monkeypatch):
+    import io
+    import time
+    import zipfile
+    import agent as _agent
+    import induk.app as _app
+
+    data_dir = tmp_path / "induk_data"
+    app = create_app(db_path=str(data_dir / "induk.db"), api_key="k", data_dir=str(data_dir))
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "k"}
+
+        # Unknown VPS returns 404
+        assert client.post("/api/v1/vps/nope/replace", json={"host": "1.2.3.4"}, headers=hdr).status_code == 404
+
+        reg = client.post("/api/v1/vps", json={"vps_id": "vps-1", "name": "vps1", "default_workers": 4}, headers=hdr)
+        assert reg.status_code == 201
+        old_tok = reg.json()["agent_token"]
+        old_ahdr = {"Authorization": f"Bearer {old_tok}"}
+
+        d = client.post(
+            "/api/v1/jobs/dispatch",
+            json={
+                "vps_ids": ["vps-1"],
+                "mode": "per_vps",
+                "per_vps_combos": {"vps-1": "u1:p1\nu2:p2\nu3:p3"},
+                "per_vps_filenames": {"vps-1": "30_vps1.txt"},
+                "filename": "batch_5",
+            },
+            headers=hdr,
+        )
+        assert d.status_code == 200
+        jid = d.json()["job_id"]
+        assert client.post("/api/v1/agent/hits", json={"job_id": jid, "hit_type": "VALID", "lines": ["u1:p1|ID:1"]}, headers=old_ahdr).status_code == 200
+
+        # Stale STOP command left unacked when dead VPS died
+        assert client.post("/api/v1/commands/bulk", json={"vps_ids": ["vps-1"], "type": "STOP"}, headers=hdr).status_code == 200
+
+        # Upload saved outputs archive from old VPS
+        sep = "-" * 60
+        card = f"Account: u1:p1\nCollector: Collector\n{sep}\n"
+        arc_buf = io.BytesIO()
+        with zipfile.ZipFile(arc_buf, "w") as zf:
+            zf.writestr("30_vps1/invalid.txt", "u2:p2\n")
+            zf.writestr("30_vps1/hit_valid.txt", "u1:p1|ID:1\n")
+            zf.writestr("30_vps1/full_info_upas_valid.txt", card)
+            zf.writestr("30_vps1/full_info_by_collector/09_collector.txt", card)
+        assert client.post("/api/v1/agent/outputs-archive", content=arc_buf.getvalue(), headers=old_ahdr).status_code == 200
+
+        # Failed SSH replace rolls back old token & does not queue RESTORE/START
+        async def _fail_prov(**kw):
+            await kw["on_ready"]("ubuntu-24.04", {"recommended_workers": 6})
+            raise RuntimeError("ssh down")
+
+        monkeypatch.setattr(_app, "provision_via_ssh", _fail_prov)
+        r_fail = client.post("/api/v1/vps/vps-1/replace", json={"host": "9.9.9.9", "password": "pw"}, headers=hdr)
+        assert r_fail.status_code == 200
+        for _ in range(30):
+            st = client.get("/api/v1/vps/provision/vps-1/logs", headers=hdr).json()["status"]
+            if st != "running":
+                break
+            time.sleep(0.02)
+        assert st == "error"
+        r_cmds_fail = client.get("/api/v1/agent/pending-commands", headers=old_ahdr)
+        assert r_cmds_fail.status_code == 200
+        assert [c["type"] for c in r_cmds_fail.json()["commands"]] == ["START", "STOP"]
+
+        # Successful SSH replace keeps node name, expires stale STOP, queues RESTORE_OUTPUTS then START
+        async def _ok_prov(**kw):
+            await kw["on_log"](f"[{kw['vps_id']}] provisioned on {kw['host']}")
+            await kw["on_ready"]("ubuntu-24.04", {"recommended_workers": 4})
+
+        monkeypatch.setattr(_app, "provision_via_ssh", _ok_prov)
+        r_ok = client.post("/api/v1/vps/vps-1/replace", json={"host": "10.20.30.40", "password": "pw"}, headers=hdr)
+        assert r_ok.status_code == 200 and r_ok.json()["status"] == "REPLACING"
+        new_tok = r_ok.json()["agent_token"]
+        new_ahdr = {"Authorization": f"Bearer {new_tok}"}
+        for _ in range(30):
+            st = client.get("/api/v1/vps/provision/vps-1/logs", headers=hdr).json()["status"]
+            if st != "running":
+                break
+            time.sleep(0.02)
+        assert st == "ok"
+
+        nodes = client.get("/api/v1/vps", headers=hdr).json()["nodes"]
+        assert next(n for n in nodes if n["vps_id"] == "vps-1")["name"] == "vps1"
+
+        cmds = client.get("/api/v1/agent/pending-commands", headers=new_ahdr).json()["commands"]
+        types = [c["type"] for c in cmds]
+        assert types == ["RESTORE_OUTPUTS", "START"]
+        assert cmds[0]["payload"]["full_restore"] is True
+        assert cmds[1]["payload"]["job_id"] == jid and cmds[1]["payload"]["output_name"] == "30_vps1"
+
+        # Agent executes RESTORE_OUTPUTS -> output/30_vps1 files & cards restored on new VPS disk
+        rb = client.get(cmds[0]["payload"]["restore_url"], headers=new_ahdr)
+        assert rb.status_code == 200
+        work_dir = tmp_path / "new_vps_work"
+        work_dir.mkdir()
+        ag = _agent.MuseAgent("vps-1", "http://test", new_tok, str(work_dir), str(tmp_path / "ag.env"))
+        monkeypatch.setattr(ag, "_http_request", lambda method, path, **kw: rb.content)
+        ok, msg = ag.execute_command(cmds[0])
+        assert ok is True, msg
+        out_p = work_dir / "output" / "30_vps1"
+        assert "u2:p2" in (out_p / "invalid.txt").read_text(encoding="utf-8")
+        assert "u1:p1|ID:1" in (out_p / "hit_valid.txt").read_text(encoding="utf-8")
+        assert "u1:p1|ID:1" in (out_p / ".done_valid.txt").read_text(encoding="utf-8")
+        assert "Account: u1:p1" in (out_p / "full_info_upas_valid.txt").read_text(encoding="utf-8")
+        assert "Account: u1:p1" in (out_p / "full_info_by_collector" / "09_collector.txt").read_text(encoding="utf-8")

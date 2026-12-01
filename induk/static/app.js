@@ -174,7 +174,7 @@ function renderAll() {
       <td>${num(p.waf_solved)}/${num(p.waf)}</td>
       <td>${num(p.workers_live)}/${num(p.workers_total, defW)}</td>
       <td>${vpnTxt}</td>
-      <td><button class="rec-vps-btn" data-id="${esc(n.vps_id)}" title="Ambil sisa combo belum tercek dari job terakhir">Sisa</button> <button class="del-vps-btn" data-id="${esc(n.vps_id)}">Hapus</button></td>
+      <td><button class="rep-vps-btn" data-id="${esc(n.vps_id)}" title="Ganti VPS baru sambil memulihkan state, output/, & job terakhir">Replace</button> <button class="rec-vps-btn" data-id="${esc(n.vps_id)}" title="Ambil sisa combo belum tercek dari job terakhir">Sisa</button> <button class="del-vps-btn" data-id="${esc(n.vps_id)}">Hapus</button></td>
     </tr>`;
   }).join("");
 
@@ -186,6 +186,9 @@ function renderAll() {
       updateOutNote();
       loadCollectors();
     };
+  });
+  document.querySelectorAll(".rep-vps-btn").forEach((el) => {
+    el.onclick = () => window.startReplaceVps(el.dataset.id);
   });
   document.querySelectorAll(".rec-vps-btn").forEach((el) => {
     el.onclick = () => window.recoverVpsCombo(el.dataset.id);
@@ -875,31 +878,70 @@ function startProvPoll(vid) {
   setTimeout(poll, 350);
 }
 
+function setReplaceMode(vid) {
+  state.replaceTarget = vid || "";
+  const bar = $("replace-bar");
+  const pidEl = $("prov-id");
+  const modeEl = $("prov-mode");
+  if (state.replaceTarget) {
+    const node = (state.nodes || []).find((n) => n.vps_id === state.replaceTarget);
+    pidEl.value = state.replaceTarget;
+    pidEl.readOnly = true;
+    $("prov-name").value = (node && node.name) || "";
+    modeEl.value = "ssh";
+    modeEl.disabled = true;
+    $("ssh-fields").classList.remove("hidden");
+    if ($("replace-label")) $("replace-label").textContent = `Replace ${state.replaceTarget}: state, output/, & job terakhir dipulihkan ke VPS baru`;
+    if (bar) bar.classList.remove("hidden");
+    $("prov-btn").textContent = `Replace VPS (${state.replaceTarget})`;
+    $("prov-host").scrollIntoView({ behavior: "smooth", block: "center" });
+    $("prov-host").focus();
+  } else {
+    pidEl.readOnly = false;
+    modeEl.disabled = false;
+    if (bar) bar.classList.add("hidden");
+    $("prov-btn").textContent = "Setup Client VPS";
+  }
+}
+window.startReplaceVps = (vid) => setReplaceMode(vid);
+if ($("replace-cancel-btn")) $("replace-cancel-btn").onclick = () => { $("prov-id").value = ""; $("prov-name").value = ""; setReplaceMode(""); };
+
 $("prov-mode").onchange = (e) => $("ssh-fields").classList.toggle("hidden", e.target.value !== "ssh");
 $("prov-btn").onclick = async () => {
-  const vid = $("prov-id").value.trim();
-  const mode = $("prov-mode").value;
+  const repVid = state.replaceTarget || "";
+  const vid = repVid || $("prov-id").value.trim();
+  const mode = repVid ? "ssh" : $("prov-mode").value;
   const host = $("prov-host").value.trim();
   if (!vid) { $("prov-log").textContent = "ERROR: VPS ID wajib diisi (mis. vps-4)."; return; }
   if (mode === "ssh" && !host) { $("prov-log").textContent = "ERROR: IP / Host VPS wajib diisi."; return; }
   const btn = $("prov-btn");
   btn.disabled = true;
   stopProvPoll();
-  $("prov-log").textContent = mode === "ssh" ? `Auto-setup client ${vid} berjalan...\n` : "";
+  $("prov-log").textContent = mode === "ssh" ? `${repVid ? "Replace" : "Auto-setup client"} ${vid} berjalan...\n` : "";
   try {
-    const res = await api("/api/v1/vps/provision", {
+    const url = repVid ? `/api/v1/vps/${encodeURIComponent(repVid)}/replace` : "/api/v1/vps/provision";
+    const payload = repVid ? {
+      name: $("prov-name").value.trim(),
+      host,
+      port: Number($("prov-port").value || 22),
+      username: $("prov-user").value.trim() || "root",
+      password: $("prov-pass").value,
+      private_key: $("prov-key").value,
+      auto_resume: $("prov-auto-resume") ? $("prov-auto-resume").checked : true,
+    } : {
+      vps_id: vid,
+      name: $("prov-name").value.trim(),
+      mode,
+      host,
+      port: Number($("prov-port").value || 22),
+      username: $("prov-user").value.trim() || "root",
+      password: $("prov-pass").value,
+      private_key: $("prov-key").value,
+    };
+    const res = await api(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        vps_id: vid,
-        name: $("prov-name").value.trim(),
-        mode,
-        host,
-        port: Number($("prov-port").value || 22),
-        username: $("prov-user").value.trim() || "root",
-        password: $("prov-pass").value,
-        private_key: $("prov-key").value,
-      }),
+      body: JSON.stringify(payload),
     });
     if (res.bootstrap_script) {
       $("prov-log").textContent = res.bootstrap_script;
@@ -907,6 +949,7 @@ $("prov-btn").onclick = async () => {
     } else {
       startProvPoll(res.vps_id || vid);
     }
+    if (repVid) setReplaceMode("");
     $("prov-id").value = "";
     $("prov-name").value = "";
     $("prov-host").value = "";

@@ -132,6 +132,11 @@
             <option value="bootstrap">One-Line Bootstrap</option>
           </select>
         </div>
+        <div id="replace-bar" class="row hidden" style="align-items:center;justify-content:space-between;padding:6px 8px;border:1px solid #d97706;border-radius:6px;margin-bottom:8px">
+          <span id="replace-label" class="warn">Replace VPS: state, output/, &amp; job terakhir dipulihkan ke VPS baru</span>
+          <label class="chk" style="margin:0"><input type="checkbox" id="prov-auto-resume" checked /> Auto-lanjut job</label>
+          <button type="button" id="replace-cancel-btn">Batal</button>
+        </div>
         <div class="row">
           <input type="text" id="prov-id" placeholder="VPS ID (mis. vps-4)" />
           <input type="text" id="prov-name" placeholder="Nama Label" />
@@ -200,6 +205,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=18"></script>
+  <script src="/static/app.js?v=19"></script>
 </body>
 </html>

@@ -988,22 +988,58 @@ class MuseAgent:
                 rurl = str(payload.get("restore_url") or "").strip()
                 if not rurl:
                     return False, "missing restore_url"
+                full_restore = bool(payload.get("full_restore"))
+                line_allowed = {"invalid.txt", "hit_2fa.txt", "err.txt", ".done_valid.txt"}
+                if full_restore:
+                    line_allowed.add("hit_valid.txt")
                 raw = self._http_request("GET", rurl, timeout=60.0)
                 out_root = os.path.join(self.work_dir, "output")
                 restored_files = 0
+                card_sep = "-" * 60
                 with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
                     for info in zf.infolist():
                         if info.is_dir():
+                            continue
+                        if ((info.external_attr >> 16) & 0o170000) == 0o120000 or info.file_size > 50 * 1024 * 1024:
                             continue
                         norm = info.filename.replace("\\", "/")
                         if ".." in norm.split("/") or "/" not in norm:
                             continue
                         folder, rel = norm.split("/", 1)
-                        if not _SAFE_ID_RE.match(folder) or rel not in ("invalid.txt", "hit_2fa.txt", "err.txt", ".done_valid.txt"):
+                        if not _SAFE_ID_RE.match(folder):
+                            continue
+                        is_line_file = rel in line_allowed
+                        is_card_file = full_restore and (
+                            rel == "full_info_upas_valid.txt"
+                            or (
+                                rel.startswith("full_info_by_collector/")
+                                and rel.endswith(".txt")
+                                and "/" not in rel[len("full_info_by_collector/"):]
+                                and bool(_SAFE_ID_RE.match(rel[len("full_info_by_collector/"):-4]))
+                            )
+                        )
+                        if not is_line_file and not is_card_file:
                             continue
                         dst = os.path.join(out_root, folder, rel)
                         os.makedirs(os.path.dirname(dst), exist_ok=True)
-                        new_lines = [ln for ln in zf.read(info).decode("utf-8", "ignore").splitlines() if ln.strip()]
+                        text_in = zf.read(info).decode("utf-8", "ignore")
+                        if is_card_file:
+                            new_cards = [c.strip() for c in text_in.split(card_sep) if c.strip()]
+                            if not new_cards:
+                                continue
+                            ex_cards: list[str] = []
+                            if os.path.isfile(dst):
+                                with open(dst, "r", encoding="utf-8", errors="ignore") as f_ex:
+                                    ex_cards = [c.strip() for c in f_ex.read().split(card_sep) if c.strip()]
+                            seen_c = set(ex_cards)
+                            add_c = [c for c in new_cards if c not in seen_c and not seen_c.add(c)]
+                            if add_c:
+                                merged = ex_cards + add_c
+                                with open(dst, "w", encoding="utf-8") as f_out:
+                                    f_out.write(f"\n\n{card_sep}\n\n".join(merged) + f"\n\n{card_sep}\n")
+                                restored_files += 1
+                            continue
+                        new_lines = [ln for ln in text_in.splitlines() if ln.strip()]
                         if not new_lines:
                             continue
                         existing: list[str] = []
