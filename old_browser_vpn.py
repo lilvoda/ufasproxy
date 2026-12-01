@@ -1171,7 +1171,14 @@ def _extract_ban_reason(info_res) -> str | None:
         return None
     fd = info_res.get('full_data')
     if isinstance(fd, dict) and fd.get('ban_seen'):
-        return str((fd.get('ban_info') or {}).get('reason_name') or 'Banned').strip() or 'Banned'
+        bi = fd.get('ban_info') or {}
+        reason = str(bi.get('reason_name') or 'Banned').strip() or 'Banned'
+        dur = " ".join(
+            f"{bi[k]}{u}" for k, u in (
+                ("endtime_day", "d"), ("endtime_hour", "h"), ("endtime_min", "m"), ("endtime_sec", "s")
+            ) if bi.get(k) not in (None, "", 0, "0")
+        )
+        return f"{reason} ({dur})" if dur else reason
     return None
 
 

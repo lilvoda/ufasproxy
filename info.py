@@ -919,6 +919,10 @@ def map_collector(pt: Any, tier_enum: Any = None) -> tuple[str, str]:
     return f"Collector ({p:,})", "09_collector.txt"
 
 
+def _nz(val: Any) -> bool:
+    return val is not None and str(val).strip().lower() not in ("", "0", "false", "none", "no", "normal", "clean")
+
+
 def inspect_ban(obj: Any, out: Optional[Dict] = None, depth: int = 0) -> tuple[bool, Dict]:
     if out is None:
         out = {}
@@ -927,21 +931,25 @@ def inspect_ban(obj: Any, out: Optional[Dict] = None, depth: int = 0) -> tuple[b
     if isinstance(obj, dict):
         for k, v in obj.items():
             kl = str(k).lower()
-            if k == "ban_reason" and str(v) not in ("", "0"):
-                out["ban_code"] = str(v)
-                out["reason_name"] = _BAN_REASONS.get(str(v), f"Code {v}")
-            elif k == "endtime_day" and v not in (None, 0):
-                out["endtime_day"] = v
-            elif k in ("endtime_hour", "endtime_min", "endtime_sec") and v not in (None, 0):
+            if k == "ban_reason" and str(v).strip() not in ("", "0"):
+                code = str(v).strip()
+                out["ban_code"] = code
+                out["reason_name"] = _BAN_REASONS.get(code, f"Code {code}")
+            elif k in ("endtime_day", "endtime_hour", "endtime_min", "endtime_sec") and _nz(v):
                 out[k] = v
-            elif "ban_status" in kl and v not in (None, 0, False, "0", ""):
+            elif "ban_status" in kl and _nz(v):
                 out["ban_status_raw"] = v
             if isinstance(v, (dict, list)):
                 inspect_ban(v, out, depth + 1)
     elif isinstance(obj, list):
         for it in obj:
             inspect_ban(it, out, depth + 1)
-    return bool(out.get("endtime_day")), out
+    banned = bool(
+        out.get("ban_code")
+        or out.get("ban_status_raw")
+        or any(k in out for k in ("endtime_day", "endtime_hour", "endtime_min", "endtime_sec"))
+    )
+    return banned, out
 
 
 def parse_binds(cand1: Any) -> tuple[Dict[str, str], int]:
@@ -1095,6 +1103,132 @@ def format_full_card(d: Dict) -> str:
     ])
 
 
+def _check_account_ban(
+    guid: int,
+    session: str,
+    device_manager: Optional[DeviceManager] = None,
+    bind_atype: str = "and",
+    deadline: Optional[float] = None,
+) -> tuple[bool, Dict, int]:
+    """Authenticate as target Moonton account (PID 1->2->5->10001+10101) to catch PID 20001 bans."""
+    if not guid or not session or (deadline is not None and time.monotonic() >= deadline):
+        return False, {}, 0
+    acct_dev = f"mt-{bind_atype}_{guid}"
+    conn = GameConnection(device_id=acct_dev, device_manager=device_manager)
+    ban_seen = False
+    ban_info: Dict = {}
+    creation_ts = 0
+    try:
+        conn.connect()
+        if getattr(conn, "socket", None):
+            conn.socket.settimeout(2.5)
+        conn.send_data(1, SdpStruct({
+            0: acct_dev,
+            1: f"token={session}&name=&id={guid}&nid=",
+            2: conn.client_version,
+            3: conn.channel,
+            4: "en",
+        }))
+        p2 = None
+        for _ in range(6):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            cmd, msg = conn.recv_data()
+            if cmd in (None, -1, 20002):
+                break
+            if msg:
+                b, bi = inspect_ban(msg)
+                if b:
+                    return True, bi, creation_ts
+            if cmd == 2 and isinstance(msg, dict):
+                p2 = msg
+                break
+        if not p2 or not p2.get(0):
+            return False, {}, 0
+
+        acc_id = int(p2[0])
+        skey = str(p2.get(1) or "")
+        creation_ts = int(p2.get(19) or 0)
+        z2 = p2.get(2)
+        zid = 0
+        if isinstance(z2, dict):
+            zid = int(z2.get(0, 0) or 0)
+        elif isinstance(z2, (list, tuple)) and z2:
+            zid = int(z2[0] or 0)
+        elif z2:
+            zid = int(z2 or 0)
+        if not zid and isinstance(p2.get(20), list):
+            for ch in p2[20]:
+                if isinstance(ch, dict) and ch.get(0):
+                    zid = int(ch[0])
+                    break
+        if not skey or not zid:
+            return False, {}, creation_ts
+
+        conn.account_id = acc_id
+        conn.session_key = skey
+        conn.zone_id = zid
+        conn.send_data(5, SdpStruct({
+            0: acc_id, 1: skey, 2: conn.client_version, 5: zid, 6: conn.channel,
+        }))
+        got_gs = False
+        for _ in range(6):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            cmd, msg = conn.recv_data()
+            if cmd in (None, -1, 20002):
+                break
+            if msg:
+                b, bi = inspect_ban(msg)
+                if b:
+                    return True, bi, creation_ts
+            if cmd == 6 and isinstance(msg, dict) and msg.get(1):
+                try:
+                    h, p = str(msg[1]).split(":")
+                    conn.host, conn.port = h, int(p)
+                    conn.game_version = str(msg.get(2) or conn.client_version)
+                    got_gs = True
+                    break
+                except Exception:
+                    pass
+        if not got_gs:
+            return False, {}, creation_ts
+
+        conn.cleanup()
+        conn.connect()
+        if getattr(conn, "socket", None):
+            conn.socket.settimeout(0.8)
+        conn.send_data(10001, SdpStruct({
+            0: acc_id, 1: skey, 2: zid, 4: conn.game_version, 13: conn.channel, 15: acct_dev,
+        }))
+        conn.send_data(10101, SdpStruct({0: 0, 2: 2}))
+        saw_10002 = False
+        for _ in range(10):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            cmd, msg = conn.recv_data()
+            if cmd is None or cmd == 20002:
+                break
+            if cmd == -1:
+                if saw_10002:
+                    break
+                continue
+            if msg:
+                b, bi = inspect_ban(msg)
+                if b:
+                    ban_seen, ban_info = True, bi
+                    break
+            if cmd == 10002:
+                saw_10002 = True
+                if getattr(conn, "socket", None):
+                    conn.socket.settimeout(0.45)
+    except Exception:
+        pass
+    finally:
+        conn.cleanup()
+    return ban_seen, ban_info, creation_ts
+
+
 def get_full_upas_info(
     guid: int,
     session: str,
@@ -1104,6 +1238,8 @@ def get_full_upas_info(
 ) -> Optional[Dict]:
     """Fetch complete UPAS card (binds, status, identity, wallet, rank, skins, collector) for a valid login."""
     cand = None
+    cand_atype = "and"
+    acct_cts = 0
     ban_seen = False
     ban_info: Dict = {}
     rd = None
@@ -1164,9 +1300,11 @@ def get_full_upas_info(
                                     ban_seen, ban_info = True, bi
                                 if any(str(guid) in str(x.get(0, "")) for x in (msg.get(1) or []) if isinstance(x, dict)):
                                     cand = msg
+                                    cand_atype = atype
                                     break
                                 if not msg.get(1) and msg.get(2):
                                     cand = msg
+                                    cand_atype = atype
                                     break
                         if cand is not None:
                             break
@@ -1185,8 +1323,33 @@ def get_full_upas_info(
         if cand is not None:
             break
 
+    if not ban_seen and session:
+        b_acct, bi_acct, acct_cts = _check_account_ban(
+            guid, session, device_manager=device_manager, bind_atype=cand_atype, deadline=deadline
+        )
+        if b_acct:
+            ban_seen, ban_info = True, bi_acct
+
     if cand is None:
-        return None
+        if not ban_seen:
+            return None
+        binds, _ = parse_binds([])
+        d = {
+            "upas": upas or f"GUID:{guid}", "guid": guid, "no_role": True,
+            "binds": binds, "v2l": False, "ban_seen": True, "ban_info": ban_info,
+            "country": "",
+        }
+        return {
+            "status": "success",
+            "data": {
+                "basic_info": {"nickname": "Banned", "player_id": "Unknown", "server": "Unknown", "level": 0, "skin_count": 0},
+                "game_info": {"current_rank": "Unknown", "high_rank": "Unknown"},
+                "collector_info": {"collector_tier": "Banned", "collector_point": 0},
+            },
+            "full_data": d,
+            "full_card": format_full_card(d),
+            "collector_bucket": "10_belum_buat_karakter.txt",
+        }
 
     acct_label = upas or f"GUID:{guid}"
     binds, reg_ts = parse_binds(cand.get(1))
@@ -1212,7 +1375,7 @@ def get_full_upas_info(
 
     used_devs: List[str] = []
     for _ in range(10):
-        if (rd is not None and ri is not None) or time.monotonic() >= deadline:
+        if ban_seen or (rd is not None and ri is not None) or time.monotonic() >= deadline:
             break
         dev = device_manager.get_next_device(used_devs[-1] if used_devs else None)
         if not dev:
@@ -1231,7 +1394,7 @@ def get_full_upas_info(
         finally:
             conn.cleanup()
 
-    if rd is None and ri is None:
+    if not ban_seen and rd is None and ri is None:
         return None
 
     other_roles = [f"{int(r.get(1))} ({int(r.get(0, 0))}) Lv.{int(r.get(3, 0) or 0)}" for r in roles_sorted[1:]]
@@ -1257,9 +1420,9 @@ def get_full_upas_info(
     sq_name = str(p.get(30) or "").replace("`", "").strip()
     squad = f"{sq_icon} {sq_name}".strip() if sq_name else "-"
 
-    created_ts = p.get(42, 0) or reg_ts or 0
+    created_ts = p.get(42, 0) or reg_ts or acct_cts or 0
     if int(created_ts or 0) < 1400000000:
-        created_ts = reg_ts or 0
+        created_ts = reg_ts or acct_cts or 0
     last_on_ts = p.get(5, 0) or roles_sorted[0].get(4, 0) or 0
 
     t117 = ri.get(117) or p.get(117) or p.get(135) or {}

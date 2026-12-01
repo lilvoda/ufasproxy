@@ -266,5 +266,79 @@ def test_full_upas_info_resolver_rotation_20002_and_compact_token_retry(monkeypa
     res = _info.get_full_upas_info(99, "sess", _FakeDM(), upas="u:p", deadline_s=2.0)
     assert res is not None
     assert res["data"]["basic_info"]["nickname"] == "Hero"
-    assert seen_devs == ["dev_sg_1", "dev_sg_2", _info._SESSION_RESOLVER_DEVICE]
+    assert [d for d in seen_devs if not str(d).startswith("mt-")] == ["dev_sg_1", "dev_sg_2", _info._SESSION_RESOLVER_DEVICE]
+    assert "mt-and_99" in seen_devs
     assert (_info._SESSION_RESOLVER_DEVICE, "mt-and_99", "token=sess") in seen_queries
+
+
+def test_account_ban_detection_from_pid_10101_and_inspect_ban_edge_cases(monkeypatch):
+    # String zero fields must not false-positive
+    assert _info.inspect_ban({"ban_reason": "0", "endtime_day": "0", "ban_status": "0"}) == (False, {})
+
+    # < 1 day bans (endtime_day == "0" / 0, positive hours/reason) must still trigger banned=True
+    b_short, bi_short = _info.inspect_ban({"ban_reason": "24", "endtime_day": "0", "endtime_hour": "3"})
+    assert b_short is True and bi_short["reason_name"] == "Cheating in Ranked Match" and "endtime_day" not in bi_short
+
+    # Observed live Karl50 PID 20001 payload
+    karl_20001 = {0: {"ban_reason": "1", "endtime_day": "10050", "endtime_hour": "20", "endtime_min": "4", "endtime_sec": "32"}}
+    b_karl, bi_karl = _info.inspect_ban(karl_20001)
+    assert b_karl is True and bi_karl["ban_code"] == "1" and bi_karl["endtime_day"] == "10050"
+
+    class _BanDM:
+        def get_next_device(self, exclude=None): return "and_res_1"
+        def mark_device_failure(self, d): pass
+
+    sent_log = []
+
+    class _BanConn:
+        def __init__(self, device_id=None, device_manager=None):
+            self.device_id = device_id
+            self.client_version = "2.1.95.1232.1"
+            self.game_version = self.client_version
+            self.channel = "and_usa"
+            self.host = ""
+            self.port = 0
+            self.account_id = 0
+            self.session_key = ""
+            self.zone_id = 0
+            self._q = []
+
+        def connect(self): pass
+        def cleanup(self): pass
+        def login_to_login_server(self): return True
+        def get_game_server(self): return True
+        def connect_to_game_server(self, max_retries=1, deadline=None): return True
+        def get_role_info(self, rid, zid, deadline=None):
+            return {2: "carl pogi", 3: 27, 6: 66, 9: 19, 10: 40, 20: 100}
+        def get_role_detail(self, rid, deadline=None):
+            return {0: [{0: 1262857328, 1: 57003, 2: "carl pogi", 3: 27, 81: 20, 82: 10, 136: {9: 1000}}]}
+
+        def send_data(self, cmd, data):
+            sent_log.append((self.device_id, cmd))
+            if cmd == 10207:
+                self._q.append((10208, {
+                    0: 1262857328,
+                    1: [{0: "mt-and_74654312", 1: {"name": "Karl50"}}],
+                    2: [{0: 57003, 1: 1262857328, 2: "carl pogi", 3: 27}],
+                    13: 0, 23: {0: "PH"},
+                }))
+            elif cmd == 1 and str(self.device_id).startswith("mt-"):
+                self._q.append((2, {0: 1262857328, 1: "skey_ok", 2: {0: 14025}, 19: 1657925402}))
+            elif cmd == 5:
+                self._q.append((6, {0: 14025, 1: "127.0.0.1:30102", 2: "2.2.23.1235.1"}))
+            elif cmd == 10001:
+                self._q.append((10002, {1: 3600}))
+            elif cmd == 10101:
+                self._q.append((20001, karl_20001))
+
+        def recv_data(self):
+            return self._q.pop(0) if self._q else (-1, None)
+
+    monkeypatch.setattr(_info, "GameConnection", _BanConn)
+    res = _info.get_full_upas_info(74654312, "sess_tok", _BanDM(), upas="Karl50:Karl50", deadline_s=2.0)
+    assert res is not None
+    assert res["full_data"]["ban_seen"] is True
+    assert res["full_data"]["dibuat"].startswith("16 Jul 2022")
+    assert "STATUS       : [BANNED]  (Code 1)" in res["full_card"]
+    assert obv._extract_ban_reason(res) == "Code 1 (10050d 20h 4m 32s)"
+    assert ("mt-and_74654312", 10101) in sent_log
