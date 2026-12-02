@@ -175,6 +175,36 @@ def test_full_upas_info_accuracy_fixes(monkeypatch):
     assert fd["bp"] == 0             # NOT weekly cap ri[66]=12000!
     assert fd["wr"] == "48.18%  (438/909)"  # uses p[81/82], NOT ri[22]/ri[77]
     assert fd["collector"] == "Amateur Collector II (2,910)"
+    assert "[ADVANCE]" in res["full_card"]
+    assert res["collector_bucket"] == "10_belum_buat_karakter.txt"
+
+    # Prefer Original Server (e.g. 10589 Lv.52) over higher-level Advance Server (57xxx Lv.86)
+    assert _info._is_advance_zone(57033) is True and _info._is_advance_zone(10589) is False
+    class _MixedSrvConn(_FakeConn):
+        def recv_data(self):
+            return 10208, {1: [{0: "mt-and_99", 1: {"email": "u@m.com"}}], 2: [
+                {0: 57033, 1: 831113460, 2: "AdvChar", 3: 86},
+                {0: 10589, 1: 831113460, 2: "OriChar", 3: 52},
+            ], 13: 0}
+        def get_role_info(self, rid, zid, deadline=None):
+            assert zid == 10589
+            return {
+                2: "OriChar", 3: 52, 6: 102, 9: 49, 10: 34, 15: 120, 20: 101, 22: 893, 23: 45, 24: 418,
+                118: {0: 5, 1: 3600, 4: {1: 32, 2: 2}, 9: 5, 10: 3955}, 136: "is",
+            }
+        def get_role_detail(self, rid, deadline=None):
+            return {0: [
+                {0: 831113460, 1: 10589, 4: 102, 15: 36, 81: 100, 82: 50, 136: {9: 3955}},
+                {0: 831113460, 1: 57033, 4: 102, 15: 36, 81: 424, 82: 254, 136: {9: 92035}},
+            ]}
+    monkeypatch.setattr(_info, "GameConnection", _MixedSrvConn)
+    res_mixed = _info.get_full_upas_info(99, "sess", dm, upas="ChloeGrace:ChloeGrace")
+    assert res_mixed is not None
+    assert res_mixed["full_data"]["zid"] == 10589
+    assert res_mixed["full_data"]["other_roles"] == ["831113460 (57033) Lv.86 [ADV]"]
+    assert res_mixed["collector_bucket"] == "08_amateur_collector.txt"
+    assert "[ADVANCE]" not in res_mixed["full_card"] and "831113460 (57033) Lv.86 [ADV]" in res_mixed["full_card"]
+    monkeypatch.setattr(_info, "GameConnection", _FakeConn)
 
     # Returns None instead of fabricating fake 0/154 card when both rd & ri fail
     class _FailConn(_FakeConn):

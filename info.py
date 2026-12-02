@@ -538,6 +538,15 @@ class BaseConnection:
             return None, None
 
 
+def _is_advance_zone(zid: Any) -> bool:
+    """Return True if zone_id belongs to MLBB Advance Server (57xxx)."""
+    try:
+        z = int(zid)
+        return 57000 <= z < 58000
+    except Exception:
+        return False
+
+
 class GameConnection(BaseConnection):
 
     LOGIN_HOST = 'login.ml.youngjoygame.com'
@@ -727,8 +736,10 @@ class GameConnection(BaseConnection):
         if not role_list:
             return None, None
 
-        highest_role = None
-        highest_level = -1
+        best_ori_role = None
+        best_ori_lvl = -1
+        best_adv_role = None
+        best_adv_lvl = -1
 
         for role in role_list:
             if isinstance(role, dict):
@@ -740,11 +751,20 @@ class GameConnection(BaseConnection):
                 rid = role[1] if len(role) > 1 else 0
                 lvl = role[3] if len(role) > 3 else 0
 
-            if lvl > highest_level:
-                highest_level = lvl
-                highest_role = (rid, zone)
+            try:
+                lvl_i = int(lvl or 0)
+            except Exception:
+                lvl_i = 0
+            if _is_advance_zone(zone):
+                if lvl_i > best_adv_lvl:
+                    best_adv_lvl = lvl_i
+                    best_adv_role = (rid, zone)
+            else:
+                if lvl_i > best_ori_lvl:
+                    best_ori_lvl = lvl_i
+                    best_ori_role = (rid, zone)
 
-        return highest_role if highest_role else (None, None)
+        return best_ori_role or best_adv_role or (None, None)
 
     def _recv_role_packet(self, expected_cmd: int, deadline: Optional[float] = None) -> Optional[SdpStruct]:
         prev_dl = getattr(self, "_deadline", None)
@@ -1125,13 +1145,14 @@ def format_full_card(d: Dict) -> str:
         ])
 
     srv_lain = ", ".join(d["other_roles"]) if d["other_roles"] else "-"
+    adv_tag = " [ADVANCE]" if _is_advance_zone(d.get("zid")) else ""
     return "\n".join([
         f"STATUS       : {st_str}",
         "IDENTITY",
         f"  Account    : {d['upas']}",
         f"  GUID       : {d['guid']}",
         f"  Nickname   : {d['nick']}",
-        f"  Role ID    : {d['rid']} ({d['zid']})",
+        f"  Role ID    : {d['rid']} ({d['zid']}){adv_tag}",
         f"  Other Srv  : {srv_lain}",
         f"  Level      : {d['level']}",
         f"  Country    : {d['country']}",
@@ -1452,7 +1473,11 @@ def get_full_upas_info(
                     c_roles = cand.get(2)
                     roles_raw = [r for r in c_roles if isinstance(r, dict) and r.get(1)] if isinstance(c_roles, list) else []
                     if roles_raw:
-                        roles_sorted = sorted(roles_raw, key=lambda r: _si(r.get(3), 0), reverse=True)
+                        # Prefer Original Server over Advance Server (57xxx), breaking ties by highest level
+                        roles_sorted = sorted(
+                            roles_raw,
+                            key=lambda r: (1 if _is_advance_zone(r.get(0)) else 0, -_si(r.get(3), 0)),
+                        )
                         rid = _si(roles_sorted[0].get(1), 0) or None
                         zid = _si(roles_sorted[0].get(0), 0)
                         if rid:
@@ -1542,7 +1567,10 @@ def get_full_upas_info(
     if not ban_seen and rd is None and ri is None:
         return None
 
-    other_roles = [f"{_si(r.get(1))} ({_si(r.get(0))}) Lv.{_si(r.get(3))}" for r in roles_sorted[1:]]
+    other_roles = [
+        f"{_si(r.get(1))} ({_si(r.get(0))}) Lv.{_si(r.get(3))}{' [ADV]' if _is_advance_zone(r.get(0)) else ''}"
+        for r in roles_sorted[1:]
+    ]
     p = _select_role_detail(rd, zid)
     ri = ri or {}
     for src_d in (p, ri):
@@ -1630,6 +1658,9 @@ def get_full_upas_info(
         col_pts = _si(t118.get(1) if t118.get(1) is not None else t136.get(1), 0)
         col_enum = t118.get(0) or t136.get(0)
     col_label, col_bucket = map_collector(col_pts, col_enum)
+    if _is_advance_zone(zid):
+        # Advance-only accounts have no Original Server character; keep out of Ori collector tier files
+        col_bucket = "10_belum_buat_karakter.txt"
 
     d = {
         "upas": acct_label, "guid": guid, "no_role": False,
