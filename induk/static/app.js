@@ -760,7 +760,20 @@ $("dispatch-btn").onclick = async () => {
     const vps_ids = checkedIds();
     if (!vps_ids.length) return alert("Check at least 1 VPS.");
     const workers = $("run-workers").value || "auto";
-    const two_tab = $("run-two-tab").value === "y";
+    const tabsVal = $("run-two-tab").value || "auto";
+    const browsersVal = ($("run-browsers") && $("run-browsers").value) || "0";
+    const two_tab = tabsVal === "auto" ? null : (tabsVal === "2" || tabsVal === "3" || tabsVal === "y");
+    const runArgs = [];
+    if (tabsVal === "1" || tabsVal === "2" || tabsVal === "3") {
+      runArgs.push("--tabs", tabsVal);
+    } else if (tabsVal === "n") {
+      runArgs.push("--tabs", "1");
+    } else if (tabsVal === "y") {
+      runArgs.push("--tabs", "2");
+    }
+    if (browsersVal !== "0") {
+      runArgs.push("--browsers", browsersVal);
+    }
     const pickNum = parseInt($("input-num").value, 10);
     let body;
     if ($("input-num").value.trim() !== "") {
@@ -775,7 +788,7 @@ $("dispatch-btn").onclick = async () => {
         workers,
         two_tab,
         filename: state.comboFilename,
-        args: [],
+        args: runArgs,
       };
     } else if (state.batchPerVps) {
       const filesList = state.batchPerVps.files || [];
@@ -792,7 +805,7 @@ $("dispatch-btn").onclick = async () => {
         workers,
         two_tab,
         filename: state.comboFilename,
-        args: [],
+        args: runArgs,
       };
     } else if (state.localPreviewMode) {
       return alert("Enter a list number from the 'Check input/' field (or paste/upload a combo first).");
@@ -809,7 +822,7 @@ $("dispatch-btn").onclick = async () => {
         workers,
         two_tab,
         filename: state.comboFilename,
-        args: [],
+        args: runArgs,
       };
     }
     const res = await api("/api/v1/jobs/dispatch", {
@@ -817,7 +830,7 @@ $("dispatch-btn").onclick = async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    $("sys-msg").textContent = `Job ${res.job_id} started on ${res.queued.length} VPS (${workers}w, 2-tab=${two_tab ? "Y" : "N"}).`;
+    $("sys-msg").textContent = `Job ${res.job_id} started on ${res.queued.length} VPS (${workers}w, tabs=${tabsVal}, browsers=${browsersVal === "0" ? "auto" : browsersVal}).`;
     $("combo-text").value = "";
     $("combo-file").value = "";
     $("combo-fname").textContent = "";

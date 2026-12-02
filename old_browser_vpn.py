@@ -4317,7 +4317,7 @@ _PROXY_LOAD: dict[str, int] = {}
 
 def _calc_multi_vpn_slots(workers: int) -> int:
     w = max(1, int(workers))
-    return min(48, (w * 3 + 1) // 2)
+    return min(48, w + (1 if w < 10 else 2))
 _LEASED_PROXIES_MEM: list[str] = []
 _GW_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _VPNPOOL_CFG: dict = {
@@ -6116,7 +6116,12 @@ async def async_main():
         assert act_nolock == 'NONE', act_nolock
         assert _vpnpool_slot_from_proxy({'server': 'socks5://10.200.4.2:1080'}) == 4
         assert _vpnpool_slot_from_proxy({'server': 'http://1.2.3.4:8080'}) == 0
-        assert _calc_multi_vpn_slots(10) == 15 and _calc_multi_vpn_slots(4) == 6 and _calc_multi_vpn_slots(1) == 2
+        assert (
+            _calc_multi_vpn_slots(10) == 12
+            and _calc_multi_vpn_slots(9) == 10
+            and _calc_multi_vpn_slots(4) == 5
+            and _calc_multi_vpn_slots(1) == 2
+        )
         assert _calc_browser_count(12, 5200.0, no_swap=True) == 4
         assert _calc_browser_count(2, 5200.0, no_swap=True) == 1
         assert _FAST_HUMAN_CONFIG['mouse_time_base'] < 100 and _FAST_HUMAN_CONFIG['idle_between_actions'] is False
