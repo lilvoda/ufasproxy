@@ -539,10 +539,10 @@ class BaseConnection:
 
 
 def _is_advance_zone(zid: Any) -> bool:
-    """Return True if zone_id belongs to MLBB Advance Server (57xxx)."""
+    """Return True if zone_id belongs to MLBB Advance/Test Server (57xxx-59xxx)."""
     try:
         z = int(zid)
-        return 57000 <= z < 58000
+        return 57000 <= z < 60000
     except Exception:
         return False
 

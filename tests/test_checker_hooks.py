@@ -179,7 +179,7 @@ def test_full_upas_info_accuracy_fixes(monkeypatch):
     assert res["collector_bucket"] == "10_belum_buat_karakter.txt"
 
     # Prefer Original Server (e.g. 10589 Lv.52) over higher-level Advance Server (57xxx Lv.86)
-    assert _info._is_advance_zone(57033) is True and _info._is_advance_zone(10589) is False
+    assert _info._is_advance_zone(57033) is True and _info._is_advance_zone(58001) is True and _info._is_advance_zone(10589) is False and _info._is_advance_zone(39001) is False
     class _MixedSrvConn(_FakeConn):
         def recv_data(self):
             return 10208, {1: [{0: "mt-and_99", 1: {"email": "u@m.com"}}], 2: [
