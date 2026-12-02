@@ -1336,7 +1336,7 @@ def _check_account_ban(
                     continue
                 if cmd == 10002:
                     saw_10002 = True
-                    conn._recv_max_to = 0.45
+                    conn._recv_max_to = 0.35
             return False, {}, creation_ts
         except Exception:
             break

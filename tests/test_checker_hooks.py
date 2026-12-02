@@ -560,3 +560,160 @@ def test_dual_pipeline_valid_lookup_worker_filters_bans_and_drains(tmp_path, mon
         obv._TOP_HITS[:] = saved_hits
         obv._LIVE_LOGS.clear()
         obv._LIVE_LOGS.extend(saved_logs)
+
+
+def test_solve_waf_verdict_hook_fast_fail_and_cleanup(monkeypatch):
+    import asyncio as _asyncio
+
+    class _FakeResp:
+        def __init__(self, url, body, delay=0.0):
+            self.url = url
+            self.headers = {"content-type": "application/json"}
+            self._body = body
+            self._delay = delay
+
+        async def text(self):
+            if self._delay > 0:
+                await _asyncio.sleep(self._delay)
+            return self._body
+
+    class _FakePage:
+        def __init__(self, hide_on_drag=2):
+            self.listeners = {}
+            self.eval_calls = 0
+            self.drag_n = 0
+            self.hide_on_drag = hide_on_drag
+
+        def on(self, ev, fn):
+            self.listeners.setdefault(ev, []).append(fn)
+
+        def remove_listener(self, ev, fn):
+            if ev in self.listeners and fn in self.listeners[ev]:
+                self.listeners[ev].remove(fn)
+
+        async def emit_resp(self, url, body, delay=0.0):
+            for fn in list(self.listeners.get("response", [])):
+                await fn(_FakeResp(url, body, delay=delay))
+
+        async def evaluate(self, js, *args):
+            self.eval_calls += 1
+            if "getBoundingClientRect" in js and "rawMt" in js:
+                return {"x": 100.0, "y": 200.0, "w": 40.0, "h": 40.0, "mt": 280}
+            if "vis" in js and "failed" in js:
+                return {"vis": self.drag_n < self.hide_on_drag, "failed": False}
+            return None
+
+    page = _FakePage(hide_on_drag=2)
+    drag_dists = []
+    pending_tasks = []
+
+    async def _fake_drag(p, ctx, sx, sy, dist):
+        p.drag_n += 1
+        drag_dists.append(dist)
+        if p.drag_n == 1:
+            # Emit async delayed F015 during polling + a slower stale F001 that arrives on try 2 and must be ignored
+            pending_tasks.append(_asyncio.create_task(p.emit_resp(
+                "https://sg-captcha.alicdn.com/verify",
+                '{"Result":{"VerifyCode":"f015","VerifyResult":false}}',
+                delay=0.04,
+            )))
+            pending_tasks.append(_asyncio.create_task(p.emit_resp(
+                "https://sg-captcha.alicdn.com/verify",
+                '{"Result":{"VerifyCode":"F001","VerifyResult":false}}',
+                delay=0.60,
+            )))
+        else:
+            pending_tasks.append(_asyncio.create_task(p.emit_resp(
+                "https://sg-captcha.alicdn.com/verify",
+                '{"Result":{"VerifyCode":"T001","VerifyResult":true}}',
+                delay=0.04,
+            )))
+        return True
+
+    saved_waf_solved = obv.stats["waf_solved"]
+    monkeypatch.setattr(obv, "_human_drag", _fake_drag)
+    monkeypatch.setattr(obv, "print_progress", lambda: None)
+
+    async def _run():
+        try:
+            return await obv._solve_waf_impl(page, None)
+        finally:
+            if pending_tasks:
+                await _asyncio.gather(*pending_tasks, return_exceptions=True)
+
+    try:
+        t0 = obv.time.monotonic()
+        ok = _asyncio.run(_run())
+        dt = obv.time.monotonic() - t0
+        assert ok is True
+        assert obv.stats["waf_solved"] == saved_waf_solved + 1
+        assert dt < 1.5
+        assert drag_dists == [280, int(280 * 1.04)]
+        assert page.listeners.get("response", []) == []
+
+        # T001 returned while overlay refuses to disappear -> must NEVER drag a second time
+        page_t001 = _FakePage(hide_on_drag=99)
+        t001_dists = []
+
+        async def _drag_t001_stuck(p, ctx, sx, sy, dist):
+            p.drag_n += 1
+            t001_dists.append(dist)
+            await p.emit_resp("https://sg-captcha.alicdn.com/verify", '{"Result":{"VerifyResult": true}}')
+            return True
+
+        monkeypatch.setattr(obv, "_human_drag", _drag_t001_stuck)
+        ok_t001 = _asyncio.run(obv._solve_waf_impl(page_t001, None))
+        assert ok_t001 is False
+        assert t001_dists == [280]
+        assert page_t001.listeners.get("response", []) == []
+    finally:
+        obv.stats["waf_solved"] = saved_waf_solved
+
+
+def test_info_ban_timeout_uses_035_after_10002(monkeypatch):
+    import info as _info
+
+    class _BanDM:
+        def get_next_device(self, exclude=None): return "and_t"
+        def mark_device_failure(self, d): pass
+
+    observed_tos = []
+
+    class _SlowBanConn:
+        def __init__(self, device_id=None, device_manager=None):
+            self.device_id = device_id
+            self.client_version = "2.1.95"
+            self.game_version = "2.1.95"
+            self.channel = "and_usa"
+            self.host = ""
+            self.port = 0
+            self.account_id = 0
+            self.session_key = ""
+            self.zone_id = 0
+            self._recv_max_to = 0.8
+            self._step = 0
+
+        def connect(self): pass
+        def cleanup(self): pass
+        def login_to_login_server(self): return True
+        def get_game_server(self): return True
+        def connect_to_game_server(self, max_retries=1, deadline=None): return True
+        def send_data(self, cmd, data): pass
+
+        def recv_data(self):
+            observed_tos.append(self._recv_max_to)
+            self._step += 1
+            if self._step == 1:
+                return 10208, {0: 123, 1: "sess", 2: 55}
+            if self._step == 2:
+                return 2, {0: 123, 1: "skey", 2: 55}
+            if self._step == 3:
+                return 6, {1: "127.0.0.1:5000", 2: "2.1.95"}
+            if self._step == 4:
+                return 10002, {}
+            return -1, None
+
+    monkeypatch.setattr(_info, "GameConnection", _SlowBanConn)
+    banned, bi, _ = _info._check_account_ban(123, "sess", _BanDM())
+    assert banned is False and bi == {}
+    assert observed_tos[-2:] == [0.35, 0.35]
