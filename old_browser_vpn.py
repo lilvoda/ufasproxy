@@ -4317,7 +4317,7 @@ _PROXY_LOAD: dict[str, int] = {}
 
 def _calc_multi_vpn_slots(workers: int) -> int:
     w = max(1, int(workers))
-    return min(48, w + (1 if w < 10 else 2))
+    return min(48, w + (1 if w <= 10 else 2))
 _LEASED_PROXIES_MEM: list[str] = []
 _GW_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _VPNPOOL_CFG: dict = {
@@ -6117,7 +6117,8 @@ async def async_main():
         assert _vpnpool_slot_from_proxy({'server': 'socks5://10.200.4.2:1080'}) == 4
         assert _vpnpool_slot_from_proxy({'server': 'http://1.2.3.4:8080'}) == 0
         assert (
-            _calc_multi_vpn_slots(10) == 12
+            _calc_multi_vpn_slots(11) == 13
+            and _calc_multi_vpn_slots(10) == 11
             and _calc_multi_vpn_slots(9) == 10
             and _calc_multi_vpn_slots(4) == 5
             and _calc_multi_vpn_slots(1) == 2
