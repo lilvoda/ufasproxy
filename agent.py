@@ -65,6 +65,21 @@ def _is_pid_alive(pid: int) -> bool:
     return True
 
 
+def _is_checker_pid_alive(pid: int, cmd_marker: str = "") -> bool:
+    if not _is_pid_alive(pid):
+        return False
+    if cmd_marker and os.name != "nt":
+        cmdline_path = f"/proc/{pid}/cmdline"
+        if os.path.isfile(cmdline_path):
+            try:
+                raw = open(cmdline_path, "rb").read()
+                if cmd_marker.encode("utf-8", "ignore") not in raw:
+                    return False
+            except OSError:
+                pass
+    return True
+
+
 def _read_os_info() -> str:
     if os.path.isfile("/etc/os-release"):
         kv: dict[str, str] = {}
@@ -147,6 +162,7 @@ class MuseAgent:
         self.seen_cmds_path = os.path.join(self.state_dir, "seen_cmds.json")
         self.bench_path = os.path.join(self.state_dir, "benchmark.json")
         self._job_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._archive_lock = threading.Lock()
         self.seen_cmds: deque[str] = self._load_seen_cmds()
         self.proc: subprocess.Popen | None = None
@@ -259,50 +275,57 @@ class MuseAgent:
     def adopt_manual_job_sync(self) -> bool:
         if not os.path.isfile(self.manual_job_path):
             return False
-        with self._job_lock:
-            if self.active_job:
-                proc_alive = self.proc is not None and self.proc.poll() is None
-                pid_prev = int(self.active_job.get("pid") or 0)
-                if proc_alive or (self.proc is None and pid_prev and _is_pid_alive(pid_prev)):
+        if not self._lifecycle_lock.acquire(blocking=False):
+            return False
+        try:
+            with self._job_lock:
+                if self.active_job:
+                    proc_alive = self.proc is not None and self.proc.poll() is None
+                    pid_prev = int(self.active_job.get("pid") or 0)
+                    if proc_alive or (
+                        self.proc is None and pid_prev and _is_checker_pid_alive(pid_prev, str(self.active_job.get("cmd_marker") or ""))
+                    ):
+                        return False
+                    need_prev_flush = not self.active_job.get("output_uploaded")
+                else:
+                    need_prev_flush = False
+            if need_prev_flush:
+                self._safe_flush_hits()
+                self._safe_upload_finished_output(force=True)
+            adopted = False
+            with self._job_lock:
+                if not os.path.isfile(self.manual_job_path):
                     return False
-                need_prev_flush = not self.active_job.get("output_uploaded")
-            else:
-                need_prev_flush = False
-        if need_prev_flush:
-            self._safe_flush_hits()
-            self._safe_upload_finished_output(force=True)
-        adopted = False
-        with self._job_lock:
-            if not os.path.isfile(self.manual_job_path):
-                return False
-            try:
-                info = json.loads(open(self.manual_job_path, encoding="utf-8").read())
-            except Exception:
-                return False
-            jid = str(info.get("job_id") or "").strip()
-            pid = int(info.get("pid") or 0)
-            if not jid or not pid:
-                return False
-            with contextlib.suppress(OSError):
-                os.remove(self.manual_job_path)
-            self.proc = None
-            self.save_active_job(
-                {
-                    "pid": pid,
-                    "job_id": jid,
-                    "output_dir": str(info.get("output_dir") or ""),
-                    "status_json": str(info.get("status_json") or ""),
-                    "offsets": {},
-                    "manual": True,
-                    "manual_registered": False,
-                    "payload": {
+                try:
+                    info = json.loads(open(self.manual_job_path, encoding="utf-8").read())
+                except Exception:
+                    return False
+                jid = str(info.get("job_id") or "").strip()
+                pid = int(info.get("pid") or 0)
+                if not jid or not pid:
+                    return False
+                with contextlib.suppress(OSError):
+                    os.remove(self.manual_job_path)
+                self.proc = None
+                self.save_active_job(
+                    {
+                        "pid": pid,
                         "job_id": jid,
-                        "local_combo_path": str(info.get("combo_path") or ""),
-                        "combo_name": str(info.get("combo_name") or ""),
-                    },
-                }
-            )
-            adopted = True
+                        "output_dir": str(info.get("output_dir") or ""),
+                        "status_json": str(info.get("status_json") or ""),
+                        "offsets": {},
+                        "manual": True,
+                        "manual_registered": False,
+                        "payload": {
+                            "job_id": jid,
+                            "local_combo_path": str(info.get("combo_path") or ""),
+                            "combo_name": str(info.get("combo_name") or ""),
+                        },
+                    }
+                )
+                adopted = True
+        finally:
+            self._lifecycle_lock.release()
         if adopted:
             with contextlib.suppress(Exception):
                 self._register_manual_job_if_needed()
@@ -368,7 +391,7 @@ class MuseAgent:
     def _can_auto_resume(self, job: dict) -> tuple[bool, dict, int]:
         payload = job.get("payload") if isinstance(job.get("payload"), dict) else None
         jid = str((payload or {}).get("job_id") or "").strip()
-        if not jid or job.get("output_uploaded"):
+        if not jid or job.get("output_uploaded") or job.get("stop_requested") or job.get("manual"):
             return False, {}, 0
         resumes = int(job.get("auto_resumes") or 0)
         if resumes >= 2:
@@ -390,26 +413,34 @@ class MuseAgent:
         return True, payload, resumes
 
     def _maybe_auto_resume_dead_job(self) -> bool:
-        with self._job_lock:
-            if self.proc is not None:
-                self.proc.poll()
-            job = dict(self.active_job) if self.active_job else None
-            if not job:
-                return False
-            pid = int(job.get("pid") or 0)
-            if pid and _is_pid_alive(pid):
-                return False
-            can_res, payload, prev_resumes = self._can_auto_resume(job)
-            if not can_res:
-                return False
-            self.active_job["auto_resumes"] = prev_resumes + 1
-            self.save_active_job(self.active_job)
-        try:
-            self._safe_flush_hits()
-            self._start_checker(payload, upload_prev=False, auto_resumes=prev_resumes + 1)
-            return True
-        except Exception:
+        if not self._lifecycle_lock.acquire(blocking=False):
             return False
+        try:
+            with self._job_lock:
+                if self.proc is not None:
+                    self.proc.poll()
+                job = dict(self.active_job) if self.active_job else None
+                if not job:
+                    return False
+                pid = int(job.get("pid") or 0)
+                if self.proc is None and pid and os.name != "nt":
+                    with contextlib.suppress(ChildProcessError, OSError):
+                        os.waitpid(pid, os.WNOHANG)
+                if pid and _is_checker_pid_alive(pid, str(job.get("cmd_marker") or "")):
+                    return False
+                can_res, payload, prev_resumes = self._can_auto_resume(job)
+                if not can_res:
+                    return False
+                self.active_job["auto_resumes"] = prev_resumes + 1
+                self.save_active_job(self.active_job)
+            try:
+                self._safe_flush_hits()
+                self._start_checker(payload, upload_prev=False, auto_resumes=prev_resumes + 1)
+                return True
+            except Exception:
+                return False
+        finally:
+            self._lifecycle_lock.release()
 
     def load_or_reattach_job(self) -> dict | None:
         if not os.path.isfile(self.active_job_path):
@@ -420,7 +451,7 @@ class MuseAgent:
         except Exception:
             return None
         pid = int(info.get("pid") or 0)
-        if _is_pid_alive(pid):
+        if _is_checker_pid_alive(pid, str(info.get("cmd_marker") or "")):
             self.active_job = info
             return info
         self.active_job = info
@@ -602,34 +633,44 @@ class MuseAgent:
             return resp.read()
 
     def _stop_checker_proc(self) -> None:
-        pid = self.proc.pid if self.proc is not None else int((self.active_job or {}).get("pid") or 0)
-        if not pid or not _is_pid_alive(pid):
+        with self._job_lock:
+            proc = self.proc
+            job = dict(self.active_job) if self.active_job else {}
             self.proc = None
-            return
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except Exception:
-            pass
-        deadline = time.monotonic() + 12.0
-        while time.monotonic() < deadline and _is_pid_alive(pid):
-            time.sleep(0.25)
-        if _is_pid_alive(pid):
+        pid = proc.pid if proc is not None else int(job.get("pid") or 0)
+        pgid = int(job.get("pgid") or 0)
+        cmd_marker = str(job.get("cmd_marker") or "")
+        if os.name != "nt" and pid and hasattr(os, "getpgid") and _is_checker_pid_alive(pid, cmd_marker):
+            with contextlib.suppress(Exception):
+                pgid = os.getpgid(pid)
+        if pid and _is_checker_pid_alive(pid, cmd_marker):
             try:
-                sig = getattr(signal, "SIGKILL", signal.SIGTERM)
-                if os.name != "nt" and hasattr(os, "killpg") and hasattr(os, "getpgid"):
-                    with contextlib.suppress(Exception):
-                        pgid = os.getpgid(pid)
-                        if pgid != os.getpgrp():
-                            os.killpg(pgid, sig)
-                os.kill(pid, sig)
+                os.kill(pid, signal.SIGTERM)
             except Exception:
                 pass
-        if self.proc is not None:
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline and _is_checker_pid_alive(pid, cmd_marker):
+                time.sleep(0.25)
+            if _is_checker_pid_alive(pid, cmd_marker):
+                try:
+                    sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+                    os.kill(pid, sig)
+                except Exception:
+                    pass
+        if os.name != "nt" and pid and pgid == pid and hasattr(os, "killpg") and pgid != os.getpgrp():
+            # Sweep dedicated session pgid (pgid == pid from start_new_session=True) even if Python exited first.
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, signal.SIGTERM)
+                time.sleep(0.3)
+                os.killpg(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        if proc is not None:
             try:
-                self.proc.wait(timeout=1.0)
+                proc.wait(timeout=1.0)
             except Exception:
                 pass
-        self.proc = None
+        elif pid and os.name != "nt":
+            with contextlib.suppress(ChildProcessError, OSError):
+                os.waitpid(pid, os.WNOHANG)
 
     def _sync_vpn_bundle(self) -> str:
         raw = self._http_request("GET", f"/api/v1/agent/vpn-bundle/{self.vps_id}", timeout=30.0)
@@ -777,11 +818,9 @@ class MuseAgent:
                 else:
                     raise
         with self._job_lock:
-            prev_alive = bool(self.active_job and _is_pid_alive(int(self.active_job.get("pid") or 0)))
-            if self.active_job and prev_alive:
-                self._stop_checker_proc()
             had_prev = bool(self.active_job)
         if had_prev:
+            self._stop_checker_proc()
             self._safe_flush_hits()
             if upload_prev:
                 self._safe_upload_finished_output(force=True)
@@ -793,6 +832,14 @@ class MuseAgent:
             os.makedirs(out_dir, exist_ok=True)
             if raw_out and out_name == raw_out:
                 self._merge_legacy_outputs(out_name, out_dir)
+            if upload_prev:
+                init_offsets = {
+                    fn: os.path.getsize(os.path.join(out_dir, fn))
+                    for fn in ("hit_valid.txt", "hit_2fa.txt")
+                    if os.path.isfile(os.path.join(out_dir, fn))
+                }
+            else:
+                init_offsets = dict((self.active_job or {}).get("offsets") or {})
             combo_path = cached_combo_path
             if combo_raw is not None:
                 with open(combo_path, "wb") as f:
@@ -823,14 +870,20 @@ class MuseAgent:
                     with open(tmp_lp, "w", encoding="utf-8") as lpf:
                         json.dump(payload, lpf)
                     os.replace(tmp_lp, self.last_payload_path)
+            pgid = 0
+            if os.name != "nt" and hasattr(os, "getpgid"):
+                with contextlib.suppress(Exception):
+                    pgid = os.getpgid(self.proc.pid)
             self.save_active_job(
                 {
                     "pid": self.proc.pid,
+                    "pgid": pgid,
+                    "cmd_marker": "old_browser_vpn.py" if any("old_browser_vpn.py" in str(a) for a in cmd) else "",
                     "job_id": job_id,
                     "output_dir": out_dir,
                     "status_json": status_json,
                     "rotate_trigger": rotate_trig,
-                    "offsets": {},
+                    "offsets": init_offsets,
                     "payload": payload,
                     "auto_resumes": int(auto_resumes),
                 }
@@ -842,57 +895,83 @@ class MuseAgent:
         payload = cmd.get("payload") or {}
         try:
             if ctype == "START":
-                return True, self._start_checker(payload)
+                with self._lifecycle_lock:
+                    return True, self._start_checker(payload)
             if ctype == "STOP":
-                with self._job_lock:
+                with self._lifecycle_lock:
+                    with self._job_lock:
+                        if self.active_job:
+                            self.active_job["stop_requested"] = True
+                            self.save_active_job(self.active_job)
                     self._stop_checker_proc()
-                self._safe_flush_hits()
-                self._safe_upload_finished_output(force=True)
-                with self._job_lock:
-                    self.save_active_job(None)
+                    self._safe_flush_hits()
+                    self._safe_upload_finished_output(force=True)
+                    with self._job_lock:
+                        self.save_active_job(None)
                 return True, "stopped"
             if ctype == "RESTART":
-                with self._job_lock:
-                    prev_payload = (self.active_job or {}).get("payload") or payload
-                    if not prev_payload.get("job_id") and os.path.isfile(self.last_payload_path):
-                        with contextlib.suppress(Exception):
-                            prev_payload = json.loads(open(self.last_payload_path, encoding="utf-8").read())
-                    if not prev_payload.get("job_id"):
-                        return False, "no previous job to restart"
+                with self._lifecycle_lock:
+                    with self._job_lock:
+                        prev_payload = (self.active_job or {}).get("payload") or payload
+                        if not prev_payload.get("job_id") and os.path.isfile(self.last_payload_path):
+                            with contextlib.suppress(Exception):
+                                prev_payload = json.loads(open(self.last_payload_path, encoding="utf-8").read())
+                        if not prev_payload.get("job_id"):
+                            return False, "no previous job to restart"
+                        if self.active_job:
+                            self.active_job["stop_requested"] = True
+                            self.save_active_job(self.active_job)
                     self._stop_checker_proc()
-                    if self.active_job:
-                        self.active_job["output_uploaded"] = False
-                self._safe_flush_hits()
-                return True, self._start_checker(prev_payload, upload_prev=False)
+                    with self._job_lock:
+                        if self.active_job:
+                            self.active_job["output_uploaded"] = False
+                    self._safe_flush_hits()
+                    return True, self._start_checker(prev_payload, upload_prev=False)
             if ctype == "ROTATE_VPN":
                 with self._job_lock:
                     job = self.active_job
                     pid = int((job or {}).get("pid") or 0)
                     trig = (job or {}).get("rotate_trigger")
-                    if not trig or not _is_pid_alive(pid):
+                    if not trig or not _is_checker_pid_alive(pid, str((job or {}).get("cmd_marker") or "")):
                         return False, "no active job"
                     open(trig, "w").close()
                 return True, "rotate triggered"
             if ctype == "SYNC_VPN":
                 with self._job_lock:
-                    if self.active_job and _is_pid_alive(int(self.active_job.get("pid") or 0)):
+                    if self.active_job and _is_checker_pid_alive(
+                        int(self.active_job.get("pid") or 0), str(self.active_job.get("cmd_marker") or "")
+                    ):
                         return False, "cannot sync vpn while job running"
                     self._sync_vpn_bundle()
                 return True, "vpn synced"
             if ctype == "UPDATE_CODE":
+                git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+                head_before = subprocess.run(
+                    ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "rev-parse", "HEAD"],
+                    capture_output=True, text=True, env=git_env, timeout=10.0,
+                ).stdout.strip()
                 rc = subprocess.run(
                     ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "pull", "--ff-only"],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                    env=git_env,
                     timeout=30.0,
                 )
                 if rc.returncode == 0:
+                    head_after = subprocess.run(
+                        ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "rev-parse", "HEAD"],
+                        capture_output=True, text=True, env=git_env, timeout=10.0,
+                    ).stdout.strip()
                     out = (rc.stdout or rc.stderr).strip()[:200]
-                    self._reload_pending = True
-                    return True, f"{out} (reloading)"
+                    changed = bool(head_before and head_after and head_after != head_before) or (
+                        not head_before and "already up" not in out.lower() and "up-to-date" not in out.lower()
+                    )
+                    if changed:
+                        self._reload_pending = True
+                        return True, f"{out} (reloading)"
+                    return True, out or "Already up to date."
                 err_out = "\n".join(p for p in ((rc.stderr or "").strip(), (rc.stdout or "").strip()) if p).strip()[:200]
                 return False, err_out or f"git pull failed (rc={rc.returncode})"
             if ctype == "BENCHMARK":
@@ -904,12 +983,20 @@ class MuseAgent:
             if ctype == "CLEAR_OUTPUTS":
                 mode = str(payload.get("mode") or ("all" if payload.get("clear_all") else "valid")).strip().lower()
                 stop_req = bool(payload.get("stop_first")) or mode == "all"
-                with self._job_lock:
+                with (self._lifecycle_lock if stop_req else contextlib.nullcontext()):
                     if stop_req:
+                        with self._job_lock:
+                            if self.active_job:
+                                self.active_job["stop_requested"] = True
+                                self.save_active_job(self.active_job)
                         self._stop_checker_proc()
-                        self.save_active_job(None)
-                    elif self.active_job and _is_pid_alive(int(self.active_job.get("pid") or 0)):
-                        return False, "cannot clear outputs while job running"
+                    with self._job_lock:
+                        if stop_req:
+                            self.save_active_job(None)
+                        elif self.active_job and _is_checker_pid_alive(
+                            int(self.active_job.get("pid") or 0), str(self.active_job.get("cmd_marker") or "")
+                        ):
+                            return False, "cannot clear outputs while job running"
                     out_root = os.path.join(self.work_dir, "output")
                     if mode == "all":
                         for dpath in (out_root, os.path.join(self.state_dir, "jobs")):
@@ -1090,7 +1177,7 @@ class MuseAgent:
                 self.proc.poll()
             job = dict(self.active_job) if self.active_job else None
         pid = int((job or {}).get("pid") or 0)
-        alive = _is_pid_alive(pid) if job else False
+        alive = _is_checker_pid_alive(pid, str((job or {}).get("cmd_marker") or "")) if job else False
         snap = {}
         if job and os.path.isfile(job.get("status_json", "")):
             try:
@@ -1320,30 +1407,39 @@ class MuseAgent:
             pass
 
     def upload_finished_output_sync(self, force: bool = False) -> bool:
-        with self._job_lock:
-            proc_alive = False
-            if self.proc is not None:
-                proc_alive = self.proc.poll() is None
-            job = dict(self.active_job) if self.active_job else None
-        if not job or job.get("output_uploaded"):
+        if not force and not self._lifecycle_lock.acquire(blocking=False):
             return False
-        pid = int(job.get("pid") or 0)
-        if not force and (proc_alive or (self.proc is None and pid and _is_pid_alive(pid))):
-            return False
-        out_dir = job.get("output_dir") or ""
-        self._http_request_raw(
-            "POST",
-            f"/api/v1/agent/output/{job['job_id']}",
-            data=self._build_output_zip_bytes(out_dir),
-            content_type="application/zip",
-            timeout=30.0,
-        )
-        with self._job_lock:
-            if self.active_job and self.active_job.get("job_id") == job.get("job_id"):
-                self.active_job["output_uploaded"] = True
-                self.save_active_job(self.active_job)
-        self._safe_upload_all_outputs()
-        return True
+        try:
+            with self._job_lock:
+                proc_alive = False
+                if self.proc is not None:
+                    proc_alive = self.proc.poll() is None
+                job = dict(self.active_job) if self.active_job else None
+            if not job or job.get("output_uploaded"):
+                return False
+            pid = int(job.get("pid") or 0)
+            if not force and (
+                proc_alive
+                or (self.proc is None and pid and _is_checker_pid_alive(pid, str(job.get("cmd_marker") or "")))
+            ):
+                return False
+            out_dir = job.get("output_dir") or ""
+            self._http_request_raw(
+                "POST",
+                f"/api/v1/agent/output/{job['job_id']}",
+                data=self._build_output_zip_bytes(out_dir),
+                content_type="application/zip",
+                timeout=30.0,
+            )
+            with self._job_lock:
+                if self.active_job and self.active_job.get("job_id") == job.get("job_id"):
+                    self.active_job["output_uploaded"] = True
+                    self.save_active_job(self.active_job)
+            self._safe_upload_all_outputs()
+            return True
+        finally:
+            if not force:
+                self._lifecycle_lock.release()
 
     def _safe_upload_finished_output(self, force: bool = False) -> None:
         try:

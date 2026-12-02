@@ -342,3 +342,129 @@ def test_account_ban_detection_from_pid_10101_and_inspect_ban_edge_cases(monkeyp
     assert "STATUS       : [BANNED]  (Code 1)" in res["full_card"]
     assert obv._extract_ban_reason(res) == "Code 1 (10050d 20h 4m 32s)"
     assert ("mt-and_74654312", 10101) in sent_log
+
+
+def test_inspect_ban_normalization_ios_fallback_and_lookup_ban_fallback(monkeypatch):
+    # Nested empty/normal values must NOT false-positive; mixed-case keys MUST match
+    assert _info.inspect_ban({"ban_status": {"nested": 0}, "ban_reason": "0.0"}) == (False, {})
+    assert _info.inspect_ban({"ban_status": "normal", "ban_endtime": "none"}) == (False, {})
+    b_mix, bi_mix = _info.inspect_ban({"Ban_Reason": "24", "EndTime_Day": "7", "EndTime_Hour": "2"})
+    assert b_mix is True and bi_mix["ban_code"] == "24" and bi_mix["endtime_day"] == "7"
+
+    # _check_account_ban falls back from 'and' to 'ios' when PID 2 rejects android device_id
+    class _IosDM:
+        def get_next_device(self, exclude=None): return "dev_ios_1"
+        def mark_device_failure(self, d): pass
+
+    tried_devs = []
+
+    class _IosConn:
+        def __init__(self, device_id=None, device_manager=None):
+            self.device_id = device_id
+            self.client_version = "2.1.95.1232.1"
+            self.game_version = self.client_version
+            self.channel = "and_usa"
+            self.host = ""
+            self.port = 0
+            self.account_id = 0
+            self.session_key = ""
+            self.zone_id = 0
+            self._q = []
+
+        def connect(self): tried_devs.append(self.device_id)
+        def cleanup(self): pass
+        def send_data(self, cmd, data):
+            if cmd == 1 and str(self.device_id).startswith("mt-and"):
+                self._q.append((2, {0: 0, 1: ""}))
+            elif cmd == 1 and str(self.device_id).startswith("mt-ios"):
+                self._q.append((2, {0: 1262857328, 1: "sk", 2: {0: 14025}}))
+            elif cmd == 5:
+                self._q.append((6, {0: 14025, 1: "127.0.0.1:30102", 2: "2.2.23.1235.1"}))
+            elif cmd == 10001:
+                self._q.append((10002, {}))
+            elif cmd == 10101:
+                self._q.append((20001, {0: {"ban_reason": "1", "endtime_day": "500"}}))
+        def recv_data(self):
+            return self._q.pop(0) if self._q else (-1, None)
+
+    monkeypatch.setattr(_info, "GameConnection", _IosConn)
+    banned, binfo, reg_ts = _info._check_account_ban(123456, "sess", _IosDM(), deadline=None)
+    assert banned is True and binfo["endtime_day"] == "500"
+    assert tried_devs == ["mt-and_123456", "mt-ios_123456", "mt-ios_123456"]
+
+    # old_browser_vpn._lookup_valid_info_async falls back to _check_account_ban if get_full_upas_info returns None
+    import asyncio as _asyncio
+    prev_exec = obv._lookup_exec
+    monkeypatch.setattr(obv, "_lookup_exec", None)
+    monkeypatch.setattr(obv, "INFO_OK", True)
+    monkeypatch.setattr(obv, "get_full_upas_info", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        obv, "_check_account_ban",
+        lambda *a, **kw: (True, {"ban_code": "1", "reason_name": "Code 1", "endtime_day": "101"}, 0),
+    )
+    try:
+        fb = _asyncio.run(obv._lookup_valid_info_async(_IosDM(), 123456, "tok", "u:p"))
+        assert fb is not None and fb["full_data"]["ban_seen"] is True
+        assert obv._extract_ban_reason(fb) == "Code 1 (101d)"
+        assert obv._lookup_exec._max_workers == 32
+    finally:
+        created_exec = obv._lookup_exec
+        obv._lookup_exec = prev_exec
+        if created_exec is not None and created_exec is not prev_exec:
+            created_exec.shutdown(wait=False)
+
+
+def test_banned_resolver_device_not_misattributed_to_target(monkeypatch):
+    class _MixDM:
+        def __init__(self):
+            self.failed = []
+        def get_next_device(self, exclude=None):
+            return "and_good_res" if (exclude == "and_bad_res" or "and_bad_res" in self.failed) else "and_bad_res"
+        def mark_device_failure(self, d):
+            self.failed.append(d)
+
+    class _MixConn:
+        def __init__(self, device_id=None, device_manager=None):
+            self.device_id = device_id
+            self.client_version = "2.1.95.1232.1"
+            self.game_version = self.client_version
+            self.channel = "and_usa"
+            self.host = ""
+            self.port = 0
+            self.account_id = 0
+            self.session_key = ""
+            self.zone_id = 0
+            self._last_ban = None
+            self._q = []
+
+        def connect(self): pass
+        def cleanup(self): pass
+        def login_to_login_server(self): return True
+        def get_game_server(self): return True
+        def connect_to_game_server(self, max_retries=1, deadline=None):
+            if self.device_id == "and_bad_res":
+                self._last_ban = {"ban_code": "1", "reason_name": "Code 1", "endtime_day": "9999"}
+            return True
+        def get_role_info(self, rid, zid, deadline=None):
+            return {2: "HealthyNick", 3: 55, 6: 66}
+        def get_role_detail(self, rid, deadline=None):
+            return {0: [{0: 987654, 1: 4321, 2: "HealthyNick", 3: 55, 81: 10, 82: 5, 136: {9: 500}}]}
+        def send_data(self, cmd, data):
+            if cmd == 10207 and self.device_id == "and_good_res":
+                self._q.append((10208, {1: [{0: "mt-and_555666"}], 2: [{0: 4321, 1: 987654, 2: "HealthyNick", 3: 55}], 13: 0}))
+            elif cmd == 1 and str(self.device_id).startswith("mt-"):
+                self._q.append((2, {0: 987654, 1: "sk", 2: {0: 4321}}))
+            elif cmd == 5:
+                self._q.append((6, {0: 4321, 1: "127.0.0.1:30102", 2: "2.2.23.1235.1"}))
+            elif cmd == 10001:
+                self._q.append((10002, {}))
+        def recv_data(self):
+            return self._q.pop(0) if self._q else (-1, None)
+
+    monkeypatch.setattr(_info, "GameConnection", _MixConn)
+    dm = _MixDM()
+    res = _info.get_full_upas_info(555666, "sess_ok", dm, upas="u:p", deadline_s=2.0)
+    assert res is not None
+    assert "and_bad_res" in dm.failed
+    assert res["full_data"]["ban_seen"] is False
+    assert "STATUS       : [NOT BANNED]" in res["full_card"]

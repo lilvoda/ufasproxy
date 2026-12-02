@@ -382,4 +382,59 @@ def test_auto_resume_and_crash_log_telemetry(tmp_path):
     assert ag.load_or_reattach_job() is None and started == []
 
 
+def test_agent_stop_race_manual_no_auto_resume_and_update_code_noop(tmp_path):
+    ag = MuseAgent(vps_id="vps-z", induk_url="http://127.0.0.1:8000", token="t", work_dir=str(tmp_path))
+    jdir = tmp_path / ".agent_state" / "jobs" / "job_z"
+    odir = tmp_path / "output" / "z"
+    jdir.mkdir(parents=True)
+    odir.mkdir(parents=True)
+    (jdir / "combo.txt").write_text("a:1\n", encoding="utf-8")
+    st_p = jdir / "status.json"
+    st_p.write_text(json.dumps({"stats": {"status": "RUNNING", "checked": 0, "total": 10}}), encoding="utf-8")
+
+    # Manual jobs must NOT auto-resume even if PID died
+    base_job = {
+        "pid": 9999999,
+        "job_id": "job_z",
+        "output_dir": str(odir),
+        "status_json": str(st_p),
+        "offsets": {},
+        "manual": True,
+        "payload": {"job_id": "job_z", "output_name": "z"},
+        "auto_resumes": 0,
+    }
+    assert ag._can_auto_resume(base_job)[0] is False
+
+    # stop_requested=True OR active _lifecycle_lock blocks _maybe_auto_resume_dead_job
+    ag.active_job = {**base_job, "manual": False, "stop_requested": True}
+    assert ag._maybe_auto_resume_dead_job() is False
+    ag.active_job["stop_requested"] = False
+    with ag._lifecycle_lock:
+        assert ag._maybe_auto_resume_dead_job() is False
+
+    # UPDATE_CODE must NOT set _reload_pending when already up to date, and MUST set it on new commit
+    remote = tmp_path / "remote.git"
+    seed = tmp_path / "seed"
+    work = tmp_path / "work"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(remote), str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.email", "t@t.local"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.name", "Tester"], check=True, capture_output=True)
+    (seed / "f.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "push", "origin", "HEAD:main"], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-b", "main", str(remote), str(work)], check=True, capture_output=True)
+
+    ag_u = MuseAgent(vps_id="vps-u", induk_url="http://127.0.0.1:8000", token="t", work_dir=str(work))
+    ok1, msg1 = ag_u.execute_command({"type": "UPDATE_CODE", "payload": {}})
+    assert ok1 is True and ag_u._reload_pending is False and "reloading" not in msg1.lower()
+
+    (seed / "f.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "commit", "-am", "v2"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "push", "origin", "HEAD:main"], check=True, capture_output=True)
+    ok2, msg2 = ag_u.execute_command({"type": "UPDATE_CODE", "payload": {}})
+    assert ok2 is True and ag_u._reload_pending is True and "reloading" in msg2.lower()
+
+
 

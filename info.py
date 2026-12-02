@@ -393,6 +393,15 @@ class BaseConnection:
         self.sequence = 1
         self.socket: Optional[socket.socket] = None
         self.queue_data = b''
+        self._deadline: Optional[float] = None
+        self._recv_max_to: float = 3.0
+        self._last_ban: Dict = {}
+
+    def _rem_to(self, default_t: float, cap_deadline: Optional[float] = None) -> float:
+        dl = cap_deadline if cap_deadline is not None else getattr(self, "_deadline", None)
+        if dl is None:
+            return default_t
+        return max(0.15, min(default_t, dl - time.monotonic()))
 
     def __enter__(self):
         self.connect()
@@ -403,7 +412,7 @@ class BaseConnection:
 
     def connect(self):
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.socket.settimeout(3)
+        self.socket.settimeout(self._rem_to(3.0))
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.socket.connect((self.host, self.port))
 
@@ -433,7 +442,20 @@ class BaseConnection:
 
     def recv_data(self) -> Tuple[Optional[int], Optional[SdpStruct]]:
         try:
+            sock = self.socket
+            dl = getattr(self, "_deadline", None)
+            if sock is not None and dl is not None:
+                rem = dl - time.monotonic()
+                if rem <= 0:
+                    return -1, None
+                sock.settimeout(max(0.15, min(getattr(self, "_recv_max_to", 3.0), rem)))
             while len(self.queue_data) < 4:
+                if dl is not None:
+                    rem = dl - time.monotonic()
+                    if rem <= 0:
+                        return -1, None
+                    if sock is not None:
+                        sock.settimeout(max(0.1, min(getattr(self, "_recv_max_to", 3.0), rem)))
                 try:
                     data = self.socket.recv(4096)
                     if not data:
@@ -451,6 +473,13 @@ class BaseConnection:
 
             wait_count = 0
             while len(self.queue_data) < size:
+                if dl is not None:
+                    rem = dl - time.monotonic()
+                    if rem <= 0:
+                        self.queue_data = b''
+                        return -1, None
+                    if sock is not None:
+                        sock.settimeout(max(0.1, min(getattr(self, "_recv_max_to", 3.0), rem)))
                 try:
                     data = self.socket.recv(4096)
                     if not data:
@@ -539,6 +568,9 @@ class GameConnection(BaseConnection):
 
     def login_to_login_server(self) -> bool:
         try:
+            dl = getattr(self, "_deadline", None)
+            if dl is not None and time.monotonic() >= dl:
+                return False
             if self.host != self.LOGIN_HOST or self.port != self.LOGIN_PORT:
                 self.cleanup()
                 self.host = self.LOGIN_HOST
@@ -557,6 +589,10 @@ class GameConnection(BaseConnection):
             self.send_data(1, login_data)
 
             cmd, res = self.recv_data()
+            if res:
+                b, bi = inspect_ban(res)
+                if b:
+                    self._last_ban = dict(bi)
             if cmd == 2 and res:
                 self.account_id = res.get(0)
                 self.session_key = res[1]
@@ -569,12 +605,19 @@ class GameConnection(BaseConnection):
 
     def get_game_server(self) -> bool:
         try:
+            dl = getattr(self, "_deadline", None)
+            if dl is not None and time.monotonic() >= dl:
+                return False
             req = SdpStruct({
                 0: self.account_id, 1: self.session_key, 2: self.client_version,
                 5: self.zone_id, 6: self.channel,
             })
             self.send_data(5, req)
             cmd, res = self.recv_data()
+            if res:
+                b, bi = inspect_ban(res)
+                if b:
+                    self._last_ban = dict(bi)
             if cmd == 6 and res:
                 host_port = res[1]
                 self.game_server_host, port_str = host_port.split(':')
@@ -586,41 +629,52 @@ class GameConnection(BaseConnection):
         return False
 
     def connect_to_game_server(self, max_retries: int = 5, deadline: Optional[float] = None) -> bool:
-        for attempt in range(max_retries):
-            if deadline is not None and time.monotonic() >= deadline:
-                break
-            try:
-                self.cleanup()
-                self.host = self.game_server_host
-                self.port = self.game_server_port
-                self.connect()
+        prev_dl = getattr(self, "_deadline", None)
+        eff_dl = deadline if prev_dl is None else (prev_dl if deadline is None else min(prev_dl, deadline))
+        if eff_dl is not None:
+            self._deadline = eff_dl
+        try:
+            for attempt in range(max_retries):
+                if eff_dl is not None and time.monotonic() >= eff_dl:
+                    break
+                try:
+                    self.cleanup()
+                    self.host = self.game_server_host
+                    self.port = self.game_server_port
+                    self.connect()
 
-                auth = SdpStruct({
-                    0: self.account_id, 1: self.session_key, 2: self.zone_id,
-                    4: self.game_version, 13: self.channel, 15: self.device_id,
-                })
-                self.send_data(10001, auth)
-                self.send_data(10101, SdpStruct({0: 0, 2: 2}))
+                    auth = SdpStruct({
+                        0: self.account_id, 1: self.session_key, 2: self.zone_id,
+                        4: self.game_version, 13: self.channel, 15: self.device_id,
+                    })
+                    self.send_data(10001, auth)
+                    self.send_data(10101, SdpStruct({0: 0, 2: 2}))
 
-                timeout_count = 0
-                while timeout_count < 2:
-                    if deadline is not None and time.monotonic() >= deadline:
-                        break
-                    cmd, ac_res = self.recv_data()
-                    if cmd is None:
-                        break
-                    if cmd == 10002:
-                        return True
-                    if cmd == -1:
-                        timeout_count += 1
-                        break
+                    timeout_count = 0
+                    while timeout_count < 2:
+                        if eff_dl is not None and time.monotonic() >= eff_dl:
+                            break
+                        cmd, ac_res = self.recv_data()
+                        if ac_res:
+                            b, bi = inspect_ban(ac_res)
+                            if b:
+                                self._last_ban = dict(bi)
+                        if cmd is None or cmd == 20001 or cmd == 20002:
+                            break
+                        if cmd == 10002:
+                            return True
+                        if cmd == -1:
+                            timeout_count += 1
+                            break
 
-                if attempt < max_retries - 1 and (deadline is None or time.monotonic() < deadline):
-                    time.sleep(1)
-            except Exception:
-                if attempt < max_retries - 1 and (deadline is None or time.monotonic() < deadline):
-                    time.sleep(1)
-        return False
+                    if attempt < max_retries - 1 and (eff_dl is None or time.monotonic() < eff_dl):
+                        time.sleep(1)
+                except Exception:
+                    if attempt < max_retries - 1 and (eff_dl is None or time.monotonic() < eff_dl):
+                        time.sleep(1)
+            return False
+        finally:
+            self._deadline = prev_dl
 
     def get_account_info(self, guid: int, session: str,
                          account_type: str = "and", deadline: Optional[float] = None) -> Optional[SdpStruct]:
@@ -692,43 +746,48 @@ class GameConnection(BaseConnection):
 
         return highest_role if highest_role else (None, None)
 
-    def get_role_detail(self, role_id: int, deadline: Optional[float] = None) -> Optional[SdpStruct]:
+    def _recv_role_packet(self, expected_cmd: int, deadline: Optional[float] = None) -> Optional[SdpStruct]:
+        prev_dl = getattr(self, "_deadline", None)
+        eff_dl = deadline if prev_dl is None else (prev_dl if deadline is None else min(prev_dl, deadline))
+        if eff_dl is not None:
+            self._deadline = eff_dl
+        max_timeouts = 1 if eff_dl is not None else 2
         try:
-            self.send_data(11153, SdpStruct({1: role_id}))
             timeout_count = 0
-            while timeout_count < 2:
-                if deadline is not None and time.monotonic() >= deadline:
+            while timeout_count < max_timeouts:
+                if eff_dl is not None and time.monotonic() >= eff_dl:
                     break
                 cmd, res = self.recv_data()
+                if res:
+                    b, bi = inspect_ban(res)
+                    if b:
+                        self._last_ban = dict(bi)
                 if cmd is None or cmd == 20002:
                     break
                 if cmd == -1:
                     timeout_count += 1
                     continue
-                if cmd == 11154:
+                if cmd == expected_cmd:
                     return res
         except Exception:
             pass
+        finally:
+            self._deadline = prev_dl
         return None
+
+    def get_role_detail(self, role_id: int, deadline: Optional[float] = None) -> Optional[SdpStruct]:
+        try:
+            self.send_data(11153, SdpStruct({1: role_id}))
+            return self._recv_role_packet(11154, deadline=deadline)
+        except Exception:
+            return None
 
     def get_role_info(self, role_id: int, zone_id: int, deadline: Optional[float] = None) -> Optional[SdpStruct]:
         try:
             self.send_data(10143, SdpStruct({0: role_id, 1: zone_id}))
-            timeout_count = 0
-            while timeout_count < 2:
-                if deadline is not None and time.monotonic() >= deadline:
-                    break
-                cmd, res = self.recv_data()
-                if cmd is None or cmd == 20002:
-                    break
-                if cmd == -1:
-                    timeout_count += 1
-                    continue
-                if cmd == 10144:
-                    return res
+            return self._recv_role_packet(10144, deadline=deadline)
         except Exception:
-            pass
-        return None
+            return None
 
     def filter_by_server(self, result, target_server):
         if not result or not result.get(0):
@@ -919,37 +978,53 @@ def map_collector(pt: Any, tier_enum: Any = None) -> tuple[str, str]:
     return f"Collector ({p:,})", "09_collector.txt"
 
 
+def _si(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, (bool, dict, list, tuple, set)):
+        return default
+    try:
+        return int(float(val)) if isinstance(val, str) and "." in val else int(val)
+    except Exception:
+        return default
+
+
 def _nz(val: Any) -> bool:
-    return val is not None and str(val).strip().lower() not in ("", "0", "false", "none", "no", "normal", "clean")
+    if val is None or isinstance(val, (bool, dict, list, tuple, set)):
+        return val is True
+    if isinstance(val, (int, float)) and val == 0:
+        return False
+    return str(val).strip().lower() not in ("", "0", "0.0", "false", "none", "no", "normal", "clean")
+
+
+def _ban_flag(out: Dict) -> bool:
+    return bool(
+        out.get("ban_code")
+        or out.get("ban_status_raw")
+        or any(k in out for k in ("endtime_day", "endtime_hour", "endtime_min", "endtime_sec"))
+    )
 
 
 def inspect_ban(obj: Any, out: Optional[Dict] = None, depth: int = 0) -> tuple[bool, Dict]:
     if out is None:
         out = {}
     if depth > 6:
-        return False, out
+        return _ban_flag(out), out
     if isinstance(obj, dict):
         for k, v in obj.items():
             kl = str(k).lower()
-            if k == "ban_reason" and str(v).strip() not in ("", "0"):
+            if kl == "ban_reason" and not isinstance(v, (dict, list, tuple, set)) and _nz(v):
                 code = str(v).strip()
                 out["ban_code"] = code
                 out["reason_name"] = _BAN_REASONS.get(code, f"Code {code}")
-            elif k in ("endtime_day", "endtime_hour", "endtime_min", "endtime_sec") and _nz(v):
-                out[k] = v
-            elif "ban_status" in kl and _nz(v):
+            elif kl in ("endtime_day", "endtime_hour", "endtime_min", "endtime_sec") and _nz(v):
+                out[kl] = v
+            elif "ban_status" in kl and not isinstance(v, (dict, list, tuple, set)) and _nz(v):
                 out["ban_status_raw"] = v
             if isinstance(v, (dict, list)):
                 inspect_ban(v, out, depth + 1)
     elif isinstance(obj, list):
         for it in obj:
             inspect_ban(it, out, depth + 1)
-    banned = bool(
-        out.get("ban_code")
-        or out.get("ban_status_raw")
-        or any(k in out for k in ("endtime_day", "endtime_hour", "endtime_min", "endtime_sec"))
-    )
-    return banned, out
+    return _ban_flag(out), out
 
 
 def parse_binds(cand1: Any) -> tuple[Dict[str, str], int]:
@@ -1103,6 +1178,26 @@ def format_full_card(d: Dict) -> str:
     ])
 
 
+def _merge_ban_info(dst: Dict, src: Any) -> bool:
+    if not isinstance(src, dict) or not src:
+        return False
+    for k, v in src.items():
+        if v is not None:
+            dst[k] = v
+    return _ban_flag(dst)
+
+
+def _ban_from_login_msg(msg: Any) -> Optional[Dict]:
+    if not isinstance(msg, dict):
+        return None
+    for v in msg.values():
+        if isinstance(v, str):
+            vl = v.lower()
+            if any(w in vl for w in ("ban", "suspend", "freeze")):
+                return {"ban_status_raw": v, "reason_name": v.strip()[:120] or "Banned"}
+    return None
+
+
 def _check_account_ban(
     guid: int,
     session: str,
@@ -1113,120 +1208,141 @@ def _check_account_ban(
     """Authenticate as target Moonton account (PID 1->2->5->10001+10101) to catch PID 20001 bans."""
     if not guid or not session or (deadline is not None and time.monotonic() >= deadline):
         return False, {}, 0
-    acct_dev = f"mt-{bind_atype}_{guid}"
-    conn = GameConnection(device_id=acct_dev, device_manager=device_manager)
-    ban_seen = False
-    ban_info: Dict = {}
+    alt_atype = "ios" if bind_atype == "and" else "and"
     creation_ts = 0
-    try:
-        conn.connect()
-        if getattr(conn, "socket", None):
-            conn.socket.settimeout(2.5)
-        conn.send_data(1, SdpStruct({
-            0: acct_dev,
-            1: f"token={session}&name=&id={guid}&nid=",
-            2: conn.client_version,
-            3: conn.channel,
-            4: "en",
-        }))
-        p2 = None
-        for _ in range(6):
-            if deadline is not None and time.monotonic() >= deadline:
-                break
-            cmd, msg = conn.recv_data()
-            if cmd in (None, -1, 20002):
-                break
-            if msg:
-                b, bi = inspect_ban(msg)
-                if b:
-                    return True, bi, creation_ts
-            if cmd == 2 and isinstance(msg, dict):
-                p2 = msg
-                break
-        if not p2 or not p2.get(0):
-            return False, {}, 0
-
-        acc_id = int(p2[0])
-        skey = str(p2.get(1) or "")
-        creation_ts = int(p2.get(19) or 0)
-        z2 = p2.get(2)
-        zid = 0
-        if isinstance(z2, dict):
-            zid = int(z2.get(0, 0) or 0)
-        elif isinstance(z2, (list, tuple)) and z2:
-            zid = int(z2[0] or 0)
-        elif z2:
-            zid = int(z2 or 0)
-        if not zid and isinstance(p2.get(20), list):
-            for ch in p2[20]:
-                if isinstance(ch, dict) and ch.get(0):
-                    zid = int(ch[0])
+    for cur_atype in (bind_atype, alt_atype):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        acct_dev = f"mt-{cur_atype}_{guid}"
+        conn = GameConnection(device_id=acct_dev, device_manager=device_manager)
+        conn._deadline = deadline
+        conn._recv_max_to = 2.5
+        ban_info: Dict = {}
+        try:
+            conn.connect()
+            conn.send_data(1, SdpStruct({
+                0: acct_dev,
+                1: f"token={session}&name=&id={guid}&nid=",
+                2: conn.client_version,
+                3: conn.channel,
+                4: "en",
+            }))
+            p2 = None
+            got_p2_reject = False
+            for _ in range(6):
+                if deadline is not None and time.monotonic() >= deadline:
                     break
-        if not skey or not zid:
-            return False, {}, creation_ts
-
-        conn.account_id = acc_id
-        conn.session_key = skey
-        conn.zone_id = zid
-        conn.send_data(5, SdpStruct({
-            0: acc_id, 1: skey, 2: conn.client_version, 5: zid, 6: conn.channel,
-        }))
-        got_gs = False
-        for _ in range(6):
-            if deadline is not None and time.monotonic() >= deadline:
-                break
-            cmd, msg = conn.recv_data()
-            if cmd in (None, -1, 20002):
-                break
-            if msg:
-                b, bi = inspect_ban(msg)
-                if b:
-                    return True, bi, creation_ts
-            if cmd == 6 and isinstance(msg, dict) and msg.get(1):
-                try:
-                    h, p = str(msg[1]).split(":")
-                    conn.host, conn.port = h, int(p)
-                    conn.game_version = str(msg.get(2) or conn.client_version)
-                    got_gs = True
+                cmd, msg = conn.recv_data()
+                if cmd == 2 and isinstance(msg, dict):
+                    creation_ts = _si(msg.get(19), creation_ts)
+                if msg:
+                    b, bi = inspect_ban(msg, out=ban_info)
+                    if b:
+                        return True, bi, creation_ts
+                if cmd in (None, -1, 20001, 20002):
                     break
-                except Exception:
-                    pass
-        if not got_gs:
-            return False, {}, creation_ts
-
-        conn.cleanup()
-        conn.connect()
-        if getattr(conn, "socket", None):
-            conn.socket.settimeout(0.8)
-        conn.send_data(10001, SdpStruct({
-            0: acc_id, 1: skey, 2: zid, 4: conn.game_version, 13: conn.channel, 15: acct_dev,
-        }))
-        conn.send_data(10101, SdpStruct({0: 0, 2: 2}))
-        saw_10002 = False
-        for _ in range(10):
-            if deadline is not None and time.monotonic() >= deadline:
-                break
-            cmd, msg = conn.recv_data()
-            if cmd is None or cmd == 20002:
-                break
-            if cmd == -1:
-                if saw_10002:
+                if cmd == 2 and isinstance(msg, dict):
+                    p2 = msg
                     break
+            if not p2:
                 continue
-            if msg:
-                b, bi = inspect_ban(msg)
-                if b:
-                    ban_seen, ban_info = True, bi
+            acc_id = _si(p2.get(0), 0)
+            if acc_id <= 0:
+                bmsg = _ban_from_login_msg(p2)
+                if bmsg:
+                    return True, bmsg, creation_ts
+                got_p2_reject = True
+                if cur_atype != alt_atype and got_p2_reject:
+                    continue
+                break
+
+            skey = str(p2.get(1) or "")
+            z2 = p2.get(2)
+            zid = 0
+            if isinstance(z2, dict):
+                zid = _si(z2.get(0), 0)
+            elif isinstance(z2, (list, tuple)) and z2:
+                zid = _si(z2[0], 0)
+            elif z2 is not None:
+                zid = _si(z2, 0)
+            if not zid and isinstance(p2.get(20), list):
+                for ch in p2[20]:
+                    if isinstance(ch, dict) and _si(ch.get(0), 0) > 0:
+                        zid = _si(ch.get(0), 0)
+                        break
+            if not skey or zid <= 0:
+                return False, {}, creation_ts
+
+            conn.account_id = acc_id
+            conn.session_key = skey
+            conn.zone_id = zid
+            conn.send_data(5, SdpStruct({
+                0: acc_id, 1: skey, 2: conn.client_version, 5: zid, 6: conn.channel,
+            }))
+            got_gs = False
+            for _ in range(6):
+                if deadline is not None and time.monotonic() >= deadline:
                     break
-            if cmd == 10002:
-                saw_10002 = True
-                if getattr(conn, "socket", None):
-                    conn.socket.settimeout(0.45)
-    except Exception:
-        pass
-    finally:
-        conn.cleanup()
-    return ban_seen, ban_info, creation_ts
+                cmd, msg = conn.recv_data()
+                if msg:
+                    b, bi = inspect_ban(msg, out=ban_info)
+                    if b:
+                        return True, bi, creation_ts
+                if cmd in (None, -1, 20001, 20002):
+                    break
+                if cmd == 6 and isinstance(msg, dict) and msg.get(1):
+                    try:
+                        h, p = str(msg[1]).split(":")
+                        conn.host, conn.port = h, int(p)
+                        conn.game_version = str(msg.get(2) or conn.client_version)
+                        got_gs = True
+                        break
+                    except Exception:
+                        pass
+            if not got_gs:
+                return False, {}, creation_ts
+
+            conn.cleanup()
+            if deadline is not None and time.monotonic() >= deadline:
+                return False, {}, creation_ts
+            conn._recv_max_to = 0.8
+            conn.connect()
+            conn.send_data(10001, SdpStruct({
+                0: acc_id, 1: skey, 2: zid, 4: conn.game_version, 13: conn.channel, 15: acct_dev,
+            }))
+            conn.send_data(10101, SdpStruct({0: 0, 2: 2}))
+            saw_10002 = False
+            pre_to = 0
+            post_to = 0
+            for _ in range(12):
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                cmd, msg = conn.recv_data()
+                if msg:
+                    b, bi = inspect_ban(msg, out=ban_info)
+                    if b:
+                        return True, bi, creation_ts
+                if cmd is None or cmd == 20002:
+                    break
+                if cmd == -1:
+                    if saw_10002:
+                        post_to += 1
+                        if post_to >= 2:
+                            break
+                    else:
+                        pre_to += 1
+                        if pre_to >= 2:
+                            break
+                    continue
+                if cmd == 10002:
+                    saw_10002 = True
+                    conn._recv_max_to = 0.45
+            return False, {}, creation_ts
+        except Exception:
+            break
+        finally:
+            conn.cleanup()
+    return False, {}, creation_ts
 
 
 def get_full_upas_info(
@@ -1237,6 +1353,10 @@ def get_full_upas_info(
     deadline_s: float = 20.0,
 ) -> Optional[Dict]:
     """Fetch complete UPAS card (binds, status, identity, wallet, rank, skins, collector) for a valid login."""
+    t_start = time.monotonic()
+    deadline = t_start + deadline_s
+    # Reserve ~5s for _check_account_ban so slow resolvers never crowd out ban verification.
+    resolver_dl = min(deadline, t_start + max(3.5, deadline_s - 5.5)) if (session and deadline_s > 6.0) else deadline
     cand = None
     cand_atype = "and"
     acct_cts = 0
@@ -1247,21 +1367,22 @@ def get_full_upas_info(
     rid = None
     zid = 0
     roles_sorted: List = []
-    deadline = time.monotonic() + deadline_s
 
-    def _fetch_role_packets(conn: GameConnection) -> None:
-        nonlocal rd, ri
-        if ri is None and time.monotonic() < deadline:
-            ri = conn.get_role_info(rid, zid, deadline=deadline)
-        if rd is None and time.monotonic() < deadline:
-            rd = conn.get_role_detail(rid, deadline=deadline)
-            if rd is None and time.monotonic() < deadline:
-                rd = conn.get_role_detail(rid, deadline=deadline)
+    def _fetch_role_packets(conn: GameConnection, cap_dl: float) -> None:
+        nonlocal rd, ri, ban_seen
+        if ri is None and time.monotonic() < cap_dl:
+            ri = conn.get_role_info(rid, zid, deadline=cap_dl)
+            if _merge_ban_info(ban_info, getattr(conn, "_last_ban", None)):
+                ban_seen = True
+        if rd is None and time.monotonic() < cap_dl:
+            rd = conn.get_role_detail(rid, deadline=cap_dl)
+            if _merge_ban_info(ban_info, getattr(conn, "_last_ban", None)):
+                ban_seen = True
 
     # Rotate diverse devices from devices.txt (low-latency SG game servers) first,
     # keeping _SESSION_RESOLVER_DEVICE in reserve rather than bottlenecking 100% on one US host.
     tried_resolvers: List[str] = []
-    for _ in range(5):
+    for _ in range(3):
         d_extra = device_manager.get_next_device(tried_resolvers[-1] if tried_resolvers else None)
         if d_extra and d_extra not in tried_resolvers:
             tried_resolvers.append(d_extra)
@@ -1269,53 +1390,74 @@ def get_full_upas_info(
         tried_resolvers.insert(min(2, len(tried_resolvers)), _SESSION_RESOLVER_DEVICE)
 
     for attempt_idx, rdev in enumerate(tried_resolvers):
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= resolver_dl:
             break
         rc = GameConnection(device_id=rdev, device_manager=device_manager)
+        rc._deadline = resolver_dl
         try:
             rc.connect()
             if not rc.login_to_login_server():
                 device_manager.mark_device_failure(rdev)
                 continue
-            if rc.get_game_server() and rc.connect_to_game_server(max_retries=1, deadline=deadline):
+            if rc.get_game_server() and rc.connect_to_game_server(max_retries=1, deadline=resolver_dl):
+                if getattr(rc, "_last_ban", None):
+                    device_manager.mark_device_failure(rdev)
+                    continue
                 tok_variants = (
                     (f"token={session}&name=&id={guid}&nid=", 2.8),
                     (f"token={session}", 2.2),
                 ) if attempt_idx >= 1 else ((f"token={session}&name=&id={guid}&nid=", 3.2),)
+                rc_kicked = False
                 for atype in ("and", "ios"):
                     for tok_q, wait_s in tok_variants:
-                        if time.monotonic() >= deadline or cand is not None:
+                        if time.monotonic() >= resolver_dl or cand is not None or rc_kicked:
                             break
                         rc.send_data(10207, SdpStruct({0: f"mt-{atype}_{guid}", 1: tok_q, 2: 0}))
-                        dl = min(deadline, time.monotonic() + wait_s)
+                        dl = min(resolver_dl, time.monotonic() + wait_s)
+                        rc._deadline = dl
                         while time.monotonic() < dl:
                             cmd, msg = rc.recv_data()
-                            if cmd is None or cmd == 20002:
+                            if cmd in (20001, 20002) and msg and inspect_ban(msg)[0]:
+                                device_manager.mark_device_failure(rdev)
+                                rc_kicked = True
                                 break
-                            if cmd in (20001, -1, 20313):
+                            if cmd is None:
+                                rc_kicked = True
+                                break
+                            if cmd in (20001, 20002):
+                                break
+                            if cmd in (-1, 20313):
+                                if cmd == -1 and time.monotonic() >= dl:
+                                    break
                                 continue
                             if cmd == 10208 and msg:
-                                b, bi = inspect_ban(msg)
-                                if b:
-                                    ban_seen, ban_info = True, bi
-                                if any(str(guid) in str(x.get(0, "")) for x in (msg.get(1) or []) if isinstance(x, dict)):
+                                b1_list = msg.get(1) if isinstance(msg.get(1), list) else []
+                                g_str = str(guid)
+                                if any(
+                                    re.search(rf"(?:^|[_-]){re.escape(g_str)}(?:$|[^0-9])", str(x.get(0, "")))
+                                    for x in b1_list if isinstance(x, dict)
+                                ) or (not msg.get(1) and msg.get(2)):
                                     cand = msg
                                     cand_atype = atype
+                                    b_cand, _ = inspect_ban(cand, out=ban_info)
+                                    if b_cand:
+                                        ban_seen = True
                                     break
-                                if not msg.get(1) and msg.get(2):
-                                    cand = msg
-                                    cand_atype = atype
-                                    break
-                        if cand is not None:
+                        if cand is not None or rc_kicked:
                             break
-                    if cand is not None:
-                        roles_raw = [r for r in (cand.get(2) or []) if isinstance(r, dict) and r.get(1)]
-                        if roles_raw:
-                            roles_sorted = sorted(roles_raw, key=lambda r: int(r.get(3, 0) or 0), reverse=True)
-                            rid = int(roles_sorted[0].get(1))
-                            zid = int(roles_sorted[0].get(0, 0))
-                            _fetch_role_packets(rc)
+                    if cand is not None or rc_kicked:
                         break
+                if cand is not None:
+                    rc._deadline = deadline
+                    c_roles = cand.get(2)
+                    roles_raw = [r for r in c_roles if isinstance(r, dict) and r.get(1)] if isinstance(c_roles, list) else []
+                    if roles_raw:
+                        roles_sorted = sorted(roles_raw, key=lambda r: _si(r.get(3), 0), reverse=True)
+                        rid = _si(roles_sorted[0].get(1), 0) or None
+                        zid = _si(roles_sorted[0].get(0), 0)
+                        if rid:
+                            _fetch_role_packets(rc, deadline)
+                    break
         except Exception:
             pass
         finally:
@@ -1324,11 +1466,12 @@ def get_full_upas_info(
             break
 
     if not ban_seen and session:
+        ban_dl = deadline if deadline_s <= 6.0 else max(deadline, time.monotonic() + 5.0)
         b_acct, bi_acct, acct_cts = _check_account_ban(
-            guid, session, device_manager=device_manager, bind_atype=cand_atype, deadline=deadline
+            guid, session, device_manager=device_manager, bind_atype=cand_atype, deadline=ban_dl
         )
-        if b_acct:
-            ban_seen, ban_info = True, bi_acct
+        if b_acct and _merge_ban_info(ban_info, bi_acct):
+            ban_seen = True
 
     if cand is None:
         if not ban_seen:
@@ -1374,7 +1517,8 @@ def get_full_upas_info(
         }
 
     used_devs: List[str] = []
-    for _ in range(10):
+    max_role_tries = 3 if (rd is not None or ri is not None) else 8
+    for _ in range(max_role_tries):
         if ban_seen or (rd is not None and ri is not None) or time.monotonic() >= deadline:
             break
         dev = device_manager.get_next_device(used_devs[-1] if used_devs else None)
@@ -1382,13 +1526,14 @@ def get_full_upas_info(
             break
         used_devs.append(dev)
         conn = GameConnection(device_id=dev, device_manager=device_manager)
+        conn._deadline = deadline
         try:
             conn.connect()
             if not conn.login_to_login_server():
                 device_manager.mark_device_failure(dev)
                 continue
             if conn.get_game_server() and conn.connect_to_game_server(max_retries=1, deadline=deadline):
-                _fetch_role_packets(conn)
+                _fetch_role_packets(conn, deadline)
         except Exception:
             pass
         finally:
@@ -1397,17 +1542,18 @@ def get_full_upas_info(
     if not ban_seen and rd is None and ri is None:
         return None
 
-    other_roles = [f"{int(r.get(1))} ({int(r.get(0, 0))}) Lv.{int(r.get(3, 0) or 0)}" for r in roles_sorted[1:]]
+    other_roles = [f"{_si(r.get(1))} ({_si(r.get(0))}) Lv.{_si(r.get(3))}" for r in roles_sorted[1:]]
     p = _select_role_detail(rd, zid)
     ri = ri or {}
     for src_d in (p, ri):
-        b, bi = inspect_ban(src_d)
+        b, _ = inspect_ban(src_d, out=ban_info)
         if b:
-            ban_seen, ban_info = True, bi
+            ban_seen = True
 
     nick = str(ri.get(2) or p.get(2) or roles_sorted[0].get(2) or "Unknown")
-    level = int(ri.get(3) or p.get(3) or roles_sorted[0].get(3) or 0)
-    cc_raw = (p.get(97) or ri.get(136) or (cand.get(23).get(0, "") if isinstance(cand.get(23), dict) else "") or p.get(87) or "").upper()
+    level = _si(ri.get(3) or p.get(3) or roles_sorted[0].get(3), 0)
+    cc_val = p.get(97) or ri.get(136) or (cand.get(23).get(0, "") if isinstance(cand.get(23), dict) else "") or p.get(87) or ""
+    cc_raw = (cc_val.decode("utf-8", "ignore") if isinstance(cc_val, bytes) else str(cc_val)).upper()
     loc = p.get(71)
     if isinstance(loc, list) and len(loc) >= 1 and any(loc):
         alamat = ", ".join(str(x) for x in loc if x)
@@ -1420,67 +1566,68 @@ def get_full_upas_info(
     sq_name = str(p.get(30) or "").replace("`", "").strip()
     squad = f"{sq_icon} {sq_name}".strip() if sq_name else "-"
 
-    created_ts = p.get(42, 0) or reg_ts or acct_cts or 0
-    if int(created_ts or 0) < 1400000000:
+    created_ts = _si(p.get(42), 0) or reg_ts or acct_cts or 0
+    if created_ts < 1400000000:
         created_ts = reg_ts or acct_cts or 0
-    last_on_ts = p.get(5, 0) or roles_sorted[0].get(4, 0) or 0
+    last_on_ts = _si(p.get(5), 0) or _si(roles_sorted[0].get(4), 0) or 0
 
     t117 = ri.get(117) or p.get(117) or p.get(135) or {}
-    f_raw = t117.get(0, 0) if isinstance(t117, dict) else (t117 if isinstance(t117, int) else 0)
+    f_raw = _si(t117.get(0), 0) if isinstance(t117, dict) else (_si(t117, 0) if isinstance(t117, int) else 0)
     if isinstance(ri.get(117), dict) or isinstance(p.get(117), dict):
-        flags_pct = round((bin(int(f_raw)).count("1") / 7) * 100, 1) if f_raw else 0.0
+        flags_pct = round((bin(f_raw).count("1") / 7) * 100, 1) if f_raw else 0.0
     else:
         flags_pct = 0.0
     risk_lbl = "Low" if flags_pct < 30 else ("Medium" if flags_pct < 60 else "High")
-    credits = int(ri.get(20) or p.get(80) or 100)
+    cr_raw = ri.get(20) if ri.get(20) is not None else p.get(80)
+    credits = _si(cr_raw, 100) if cr_raw is not None else 100
     if credits > 110:
         credits = 100
 
-    followers = int(ri.get(23) or 0)
-    likes = int(ri.get(24) or p.get(61) or 0)
+    followers = _si(ri.get(23), 0)
+    likes = _si(ri.get(24) if ri.get(24) is not None else p.get(61), 0)
 
     cur111 = p.get(111) if isinstance(p.get(111), dict) else None
     diamonds = 0
     bp = 0
     if isinstance(cur111, dict):
-        d0 = int(cur111.get(0, 0) or 0)
-        d1 = int(cur111.get(1, 0) or 0)
+        d0 = _si(cur111.get(0), 0)
+        d1 = _si(cur111.get(1), 0)
         if d0 < 10_000_000:
             diamonds = d0
         if d1 < 100_000_000:
             bp = d1
-    tickets = int(p.get(49, 0) or ri.get(49, 0) or 0)
+    tickets = _si(p.get(49) if p.get(49) is not None else ri.get(49), 0)
 
     r_now_v = ri.get(6) if ri.get(6) is not None else p.get(8)
     r_max_v = ri.get(15) if ri.get(15) is not None else p.get(95)
     rank_now = _safe_rank(r_now_v)
     rank_max = _safe_rank(r_max_v)
 
-    total_p = int(p.get(81) or 0)
-    wins_p = int(p.get(82) or 0)
+    total_p = _si(p.get(81), 0)
+    wins_p = _si(p.get(82), 0)
     if total_p > 0 and 0 <= wins_p <= total_p:
         wr_str = f"{(wins_p / total_p) * 100:.2f}%  ({wins_p}/{total_p})"
-    elif int(ri.get(22) or 0) > 0:
-        wr_str = f"-  ({int(ri.get(22)):,} match)"
+    elif _si(ri.get(22), 0) > 0:
+        wr_str = f"-  ({_si(ri.get(22)):,} match)"
     else:
         wr_str = "0.00%  (0/0)"
 
-    heroes = int(ri.get(9) or 0)
-    skins = int(ri.get(10) or p.get(83) or 0)
-    t118 = ri.get(118) or {}
+    heroes = _si(ri.get(9), 0)
+    skins = _si(ri.get(10) if ri.get(10) is not None else p.get(83), 0)
+    t118 = ri.get(118) if isinstance(ri.get(118), dict) else {}
     tier_d = t118.get(4) if isinstance(t118.get(4), dict) else {}
-    sup = int(tier_d.get(6, 0) or 0)
-    grd = int(tier_d.get(5, 0) or 0)
-    exq = int(tier_d.get(4, 0) or 0)
-    dlx = int(tier_d.get(3, 0) or 0)
-    exc = int(tier_d.get(2, 0) or 0)
-    com = int(tier_d.get(1, 0) or 0)
+    sup = _si(tier_d.get(6), 0)
+    grd = _si(tier_d.get(5), 0)
+    exq = _si(tier_d.get(4), 0)
+    dlx = _si(tier_d.get(3), 0)
+    exc = _si(tier_d.get(2), 0)
+    com = _si(tier_d.get(1), 0)
     t136 = p.get(136) if isinstance(p.get(136), dict) else {}
     if t118.get(10) is not None or t136.get(9) is not None:
-        col_pts = int(t118.get(10) if t118.get(10) is not None else t136.get(9) or 0)
+        col_pts = _si(t118.get(10) if t118.get(10) is not None else t136.get(9), 0)
         col_enum = t118.get(9)
     else:
-        col_pts = int(t118.get(1) or t136.get(1) or 0)
+        col_pts = _si(t118.get(1) if t118.get(1) is not None else t136.get(1), 0)
         col_enum = t118.get(0) or t136.get(0)
     col_label, col_bucket = map_collector(col_pts, col_enum)
 
