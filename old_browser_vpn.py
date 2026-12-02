@@ -5238,7 +5238,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 ctx_cond.notify_all()
 
     async def _tab_loop(tab_idx: int):
-        nonlocal ctx_accts, inflight_tabs, tab0_done, cur_browser, ctx_gen, recovering
+        nonlocal ctx_accts, ctx_waf_hits, inflight_tabs, tab0_done, cur_browser, ctx_gen, recovering
         p2_miss = 0
         try:
           while True:
