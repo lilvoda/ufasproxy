@@ -269,6 +269,8 @@ _BOOL_CHECKER_FLAGS = {
 }
 _VAL_CHECKER_FLAGS = {
     "--workers",
+    "--tabs",
+    "--browsers",
     "--vpn-api-url",
     "--vpn-waf-threshold",
     "--waf-cooldown",
@@ -290,6 +292,20 @@ def _validate_flag_value(flag: str, val: str) -> None:
                     raise ValueError
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="--workers must be 1..30 or auto") from exc
+    elif flag == "--tabs":
+        try:
+            t_n = int(val)
+            if not (0 <= t_n <= 3):
+                raise ValueError
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="--tabs must be 0..3") from exc
+    elif flag == "--browsers":
+        try:
+            b_n = int(val)
+            if not (0 <= b_n <= 8):
+                raise ValueError
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="--browsers must be 0..8") from exc
     elif flag in ("--vpn-waf-threshold", "--vpn-rotate-every"):
         try:
             n = int(val)

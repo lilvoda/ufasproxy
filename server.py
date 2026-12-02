@@ -64,8 +64,31 @@ PROXY_407_RESPONSE = (
 )
 
 
+_REGION_TIERS: tuple[tuple[str, ...], ...] = (
+    ("sg",),
+    ("my", "id", "th", "vn", "hk", "tw", "ph", "mo"),
+    ("jp", "kr", "in", "au", "nz"),
+    ("us", "ca", "nl", "de", "uk", "gb", "fr", "ch"),
+)
+
+
+def _ovpn_region_tier(path: str) -> int:
+    """Rank config by proximity to SEA/Singapore targets (0=SG .. 4=distant)."""
+    bn = os.path.basename(path).lower()
+    if any(k in bn for k in ("singapore", "sgp")):
+        return 0
+    m = re.match(r"^([a-z]{2})(?:[-.]|(?=\d)|$)", bn)
+    cc = m.group(1) if m else ""
+    if not cc:
+        return 4
+    for tier, codes in enumerate(_REGION_TIERS):
+        if cc in codes:
+            return tier
+    return 4
+
+
 def discover_ovpn_configs(ovpn_dir: str, shuffle: bool = False) -> tuple[list[str], str]:
-    """Scan ovpn_dir case-insensitively for *.ovpn (UDP-first) and credentials file."""
+    """Scan ovpn_dir case-insensitively for *.ovpn (UDP-first, region-tiered) and credentials file."""
     if not os.path.isdir(ovpn_dir):
         raise FileNotFoundError(f"ovpn_dir not found: {ovpn_dir}")
 
@@ -93,8 +116,8 @@ def discover_ovpn_configs(ovpn_dir: str, shuffle: bool = False) -> tuple[list[st
         random.shuffle(udp_cfgs)
         random.shuffle(other_cfgs)
     else:
-        udp_cfgs.sort(key=lambda p: os.path.basename(p).lower())
-        other_cfgs.sort(key=lambda p: os.path.basename(p).lower())
+        udp_cfgs.sort(key=lambda p: (_ovpn_region_tier(p), os.path.basename(p).lower()))
+        other_cfgs.sort(key=lambda p: (_ovpn_region_tier(p), os.path.basename(p).lower()))
 
     auth_file = next((named_auth[n] for n in AUTH_FILENAMES if n in named_auth), "")
     if not auth_file and dot_auth:
@@ -402,6 +425,7 @@ class OvpnSlotManager:
         self._on_unexpected_exit = on_unexpected_exit
         self._slots: dict[int, tuple[str, list[asyncio.subprocess.Process]]] = {}
         self._slot_killswitch: dict[int, bool] = {}
+        self._last_rtt_ms: dict[str, int] = {}
         self._watchers: dict[int, asyncio.Task[None]] = {}
         self._setup_lock = asyncio.Lock()
         self._wan_iface = ""
@@ -797,8 +821,10 @@ class OvpnSlotManager:
 
         ok, rtt_ms, detail = await probe_socks_mt_api(f"198.18.{slot}.2", 1080)
         if not ok:
+            self._last_rtt_ms[abs_cfg] = max(4500, rtt_ms)
             LOG.warning("slot %d MT probe failed (%s, %dms) on %s", slot, detail, rtt_ms, abs_cfg)
             return False
+        self._last_rtt_ms[abs_cfg] = rtt_ms
 
         self._watchers[slot] = asyncio.create_task(self._watch_ovpn_exit(slot, ovpn_proc, ms_proc))
         return True
@@ -1600,16 +1626,28 @@ class GatewayServer:
             cap = self._auth_cap_for(ak, cfg)
             return cap <= 0 or active_by_auth.get(ak, 0) < cap
 
+        def _rtt_bucket(cfg: str) -> int:
+            rtt_map = getattr(self.slot_manager, "_last_rtt_ms", None)
+            if not isinstance(rtt_map, dict) or cfg not in rtt_map:
+                return 0
+            rtt_v = int(rtt_map[cfg])
+            if rtt_v < 900:
+                return 0
+            return min(9, max(1, (rtt_v - 600) // 300))
+
         def _pick_from(cands: list[tuple[int, str]], balance_auth: bool = False) -> str | None:
             fresh = [(idx, c) for idx, c in cands if self._cooldowns.get(c, 0.0) <= now]
             pool = fresh if fresh else (cands if allow_cooldown_fallback else [])
             if not pool:
                 return None
             if fresh:
-                chosen_i, chosen_c = (
-                    min(pool, key=lambda ic: active_by_auth.get(_auth_key(ic[1]), 0))
-                    if balance_auth
-                    else pool[0]
+                chosen_i, chosen_c = min(
+                    pool,
+                    key=lambda ic: (
+                        _ovpn_region_tier(ic[1]),
+                        _rtt_bucket(ic[1]),
+                        active_by_auth.get(_auth_key(ic[1]), 0) if balance_auth else 0,
+                    ),
                 )
             else:
                 chosen_i, chosen_c = min(
@@ -3429,11 +3467,15 @@ async def _selftest_gateway_async() -> None:
 
                     # Proton Tor exits excluded while Toronto Surfshark node stays intact
                     with tempfile.TemporaryDirectory() as d_tor:
-                        for fn_t in ("us-co-21-tor.protonvpn.udp.ovpn", "ca-tor.prod.surfshark.com_udp.ovpn"):
+                        for fn_t in ("sy-01.protonvpn.udp.ovpn", "sg-02.protonvpn.udp.ovpn", "us-co-21-tor.protonvpn.udp.ovpn", "ca-tor.prod.surfshark.com_udp.ovpn"):
                             with open(os.path.join(d_tor, fn_t), "w", encoding="utf-8") as fh:
                                 fh.write("client\n")
                         cfgs_tor, _ = discover_ovpn_configs(d_tor)
-                        assert [os.path.basename(x) for x in cfgs_tor] == ["ca-tor.prod.surfshark.com_udp.ovpn"], cfgs_tor
+                        assert [os.path.basename(x) for x in cfgs_tor] == [
+                            "sg-02.protonvpn.udp.ovpn",
+                            "ca-tor.prod.surfshark.com_udp.ovpn",
+                            "sy-01.protonvpn.udp.ovpn",
+                        ], cfgs_tor
 
                     # Per-auth concurrency caps (proton=9, proton-free=1) spill overflow to unlimited providers
                     with tempfile.TemporaryDirectory() as d_cap_root:
