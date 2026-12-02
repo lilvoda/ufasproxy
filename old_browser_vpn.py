@@ -4740,6 +4740,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
     ctx_vpn_epoch    = 0
     slider_cleared   = False
     ctx_counted      = False
+    _last_ctx_err    = ''
     _acct_retries    = acct_retries if acct_retries is not None else {}
 
     async def _cleanup_page(p, close_page: bool = False):
@@ -4938,6 +4939,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 if picked is None:
                     _alive_cands = [(i_a, c_a) for i_a, c_a in enumerate(pool) if not _is_dead(c_a)]
                     if _VPNPOOL_CFG.get('api_lease_dead') or not _alive_cands:
+                        _last_ctx_err = 'lease_dead' if _VPNPOOL_CFG.get('api_lease_dead') else 'all_proxies_dead'
                         return False
                     if attempt < max_attempts:
                         await asyncio.sleep(1.5)
@@ -5032,6 +5034,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             _maybe_rotate_vpnpool_slot(cur_proxy_info)
                 return True
             except Exception as e:
+                _last_ctx_err = f"ctx:{str(e)[:36]}"
                 err_s = str(e)
                 err_low = err_s.lower()
                 is_browser_dead = ('err_' not in err_low and 'net::' not in err_low) and any(
@@ -5079,11 +5082,12 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
 
     async def ensure_slider_cleared() -> bool:
         """Ensure Aliyun slider is solved once per context, then open Tab 2/3 pipelining."""
-        nonlocal slider_cleared
+        nonlocal slider_cleared, _last_ctx_err
         if slider_cleared:
             return True
         p0 = pages[0]
         if p0 is None:
+            _last_ctx_err = 'p0_none'
             return False
         _mlk = _get_browser_mouse_lock(cur_browser)
         try:
@@ -5094,10 +5098,12 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
             await p0.wait_for_selector('input[type="password"]', timeout=400)
         except Exception:
             if not await solve_waf(p0, ctx, drag_lock=_mlk, bring_front=(shared_browser or n_tabs > 1)):
+                _last_ctx_err = 'solve_waf_false'
                 return False
             try:
                 await p0.wait_for_selector('input[type="password"]', timeout=4000)
             except Exception:
+                _last_ctx_err = 'pwd_wait_timeout'
                 return False
 
         try:
@@ -5108,10 +5114,13 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 return v(s) || v(b);
             }""")
             if has_slider and not await solve_waf(p0, ctx, drag_lock=_mlk, bring_front=(shared_browser or n_tabs > 1)):
+                _last_ctx_err = 'recheck_slider_false'
                 return False
-        except Exception:
+        except Exception as _sl_e:
+            _last_ctx_err = f'slider_eval:{str(_sl_e)[:24]}'
             return False
 
+        _last_ctx_err = ''
         slider_cleared = True
         return True
 
@@ -5302,7 +5311,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                 combo_q.task_done()
                                 done_item = True
                                 break
-                            raise RuntimeError(f"w{wid}_ctx_recovery_failed")
+                            raise RuntimeError(f"w{wid}_ctx_rec:{_last_ctx_err}")
                         continue
 
                     if p_tab is None:
@@ -5555,7 +5564,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         did_vpn = (await vpn_coord.on_waf_or_rate(seen_vpn_ep, 'WAF', browser_state, stats)) if (vpn_coord and _acct_retries[k_id] in (1, 3)) else False
                         waf_mode = 'rotate' if (did_vpn or (_hard_waf and len(pool) > 1) or ctx_waf_hits >= 2 or _acct_retries[k_id] >= 2) else 'waf_refresh'
                         if not await _recover_ctx(my_gen, waf_mode):
-                            raise RuntimeError(f"w{wid}_waf_recovery_failed")
+                            raise RuntimeError(f"w{wid}_waf_rec:{_last_ctx_err}")
                     elif kind == 'RATE' or res_data.get('proxy_407') or any(k in err_msg for k in ('TUNNEL', 'PROXY', 'SOCKS', 'CONNECTION_FAILED', 'TIMED_OUT', 'Connection closed', 'Target closed')) or err_msg == 'timeout_waiting_response':
                         if vpn_coord and (kind == 'RATE' or err_msg == 'timeout_waiting_response'):
                             await vpn_coord.on_waf_or_rate(seen_vpn_ep, kind or err_msg, browser_state, stats)
@@ -5567,7 +5576,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             if _PROXY_FAILS[pk] >= _rot_thr:
                                 _maybe_rotate_vpnpool_slot(cur_proxy_info)
                         if not await _recover_ctx(my_gen, 'rotate'):
-                            raise RuntimeError(f"w{wid}_rate_recovery_failed")
+                            raise RuntimeError(f"w{wid}_rate_rec:{_last_ctx_err}")
                     else:
                         _is_net_err = any(k in err_low for k in ('timeout', 'timed_out', 'not_loaded', 'err_', 'reset', 'refused', 'aborted', 'socks', 'connection'))
                         if cur_proxy_info and _is_net_err:
@@ -5579,7 +5588,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             await vpn_coord.on_waf_or_rate(seen_vpn_ep, err_msg[:20] or 'net_err', browser_state, stats)
                         err_mode = 'rotate' if _acct_retries[k_id] >= 2 else 'waf_refresh'
                         if not await _recover_ctx(my_gen, err_mode):
-                            raise RuntimeError(f"w{wid}_err_recovery_failed")
+                            raise RuntimeError(f"w{wid}_err_rec:{_last_ctx_err}")
             except BaseException:
                 if not done_item and not requeued:
                     try:
@@ -5619,9 +5628,9 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
         if not _boot_ok:
             if (vpn_coord and vpn_coord.ovpn_failed) or _VPNPOOL_CFG.get('api_lease_dead'):
                 return
-            if not _TUI_ACTIVE: p_out(f"{c(RED)}[!] Worker {wid} failed startup, retrying...{W}")
+            if not _TUI_ACTIVE: p_out(f"{c(RED)}[!] Worker {wid} failed startup ({_last_ctx_err}), retrying...{W}")
             if combo_q.pending > 0:
-                raise RuntimeError(f"w{wid}_startup_failed")
+                raise RuntimeError(f"w{wid}_boot:{_last_ctx_err}")
             return
         tab_tasks = [asyncio.create_task(_tab_loop(ti)) for ti in range(n_tabs)]
         # Run tabs independently without waiting for the slower tab in each context
@@ -7155,20 +7164,19 @@ async def async_main():
                     fail_count += 1
                     if fail_count > MAX_CONSECUTIVE_FAILS:
                         _PERF.mark_worker_dead(wid)
+                        _LIVE_LOGS.append(f" {c(RED)}!{W}  {c(RED)}w{wid} stopped: {str(e)[:46]}{W}")
                         if not _TUI_ACTIVE:
                             p_out(f"{c(RED)}[!] w{wid} crashed {MAX_CONSECUTIVE_FAILS}x consecutively, stopped: {e}{W}")
-                        else:
-                            print_result('ERR', f"worker-{wid}", "sys", f"stopped:{str(e)[:15]}")
                         break
                     if wave_limit and _checked_plus_pending() >= wave_limit:
                         break
                     if vpn_coord and vpn_coord.ovpn_failed or _VPNPOOL_CFG.get('api_lease_dead'):
                         break
                     wait = min(2 ** min(fail_count, 4), 16)  # exponential backoff max 16s
+                    if fail_count in (1, 3, 6, 10):
+                        _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}w{wid} #{fail_count}: {str(e)[:46]}{W}")
                     if not _TUI_ACTIVE:
-                        p_out(f"{c(GOLD)}[!] w{wid} crashed #{fail_count}, restarting in {wait}s...{W}")
-                    else:
-                        print_result('ERR', f"worker-{wid}", "sys", f"restart #{fail_count}")
+                        p_out(f"{c(GOLD)}[!] w{wid} crashed #{fail_count}, restarting in {wait}s: {e}{W}")
                     await asyncio.sleep(wait)
 
         tasks = []
