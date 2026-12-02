@@ -468,3 +468,95 @@ def test_banned_resolver_device_not_misattributed_to_target(monkeypatch):
     assert "and_bad_res" in dm.failed
     assert res["full_data"]["ban_seen"] is False
     assert "STATUS       : [NOT BANNED]" in res["full_card"]
+
+
+def test_dual_pipeline_valid_lookup_worker_filters_bans_and_drains(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+
+    out_dir = tmp_path / "out_dp"
+    out_dir.mkdir()
+    monkeypatch.setattr(obv, "OUTPUT_DIR", str(out_dir))
+    monkeypatch.setattr(obv, "INFO_OK", True)
+    saved_stats = dict(obv.stats)
+    saved_hits = list(obv._TOP_HITS)
+    saved_logs = list(obv._LIVE_LOGS)
+    obv._TOP_HITS.clear()
+    obv._LIVE_LOGS.clear()
+    obv.stats.update({
+        "valid": 0, "invalid": 0, "otp": 0, "error": 0,
+        "checked": 0, "lookup_pending": 0,
+        "rank_mythic": 0, "rank_legend": 0, "rank_epic": 0, "rank_other": 0,
+        "peak_skins": 0, "peak_lvl": 0,
+    })
+
+    tg_sent = []
+    async def _fake_tg(txt):
+        tg_sent.append(txt)
+
+    def _fake_get_full(guid, sess, dm, upas=""):
+        import time as _t
+        _t.sleep(0.08)
+        if str(upas).startswith("ban_u:"):
+            return {
+                "status": "success",
+                "full_data": {"ban_seen": True, "ban_info": {"reason_name": "Code 1", "endtime_day": "500"}},
+                "data": {"basic_info": {}, "game_info": {}, "collector_info": {}},
+            }
+        return {
+            "status": "success",
+            "full_data": {"ban_seen": False, "ban_info": {}},
+            "data": {
+                "basic_info": {"nickname": "OkHero", "player_id": "123", "server": "45", "level": 30, "skin_count": 5},
+                "game_info": {"current_rank": "Epic II"},
+                "collector_info": {"collector_tier": "Amateur Collector V (1,000)"},
+            },
+            "full_card": f"STATUS       : [NOT BANNED]\n  Account    : {upas}\n" + "-" * 60 + "\n",
+            "collector_bucket": "08_amateur_collector.txt",
+        }
+
+    prev_exec = obv._lookup_exec
+    monkeypatch.setattr(obv, "_lookup_exec", None)
+    monkeypatch.setattr(obv, "get_full_upas_info", _fake_get_full)
+    monkeypatch.setattr(obv, "send_tg", _fake_tg)
+
+    async def _run():
+        q = _asyncio.Queue()
+        dev_f = tmp_path / "devices.txt"
+        dev_f.write_text("and_123457\n", encoding="utf-8")
+        dm = obv.DeviceManager(str(dev_f))
+        workers = [_asyncio.create_task(obv._valid_lookup_worker(q, dm, wid=i)) for i in range(2)]
+        try:
+            obv.stats["lookup_pending"] += 3
+            q.put_nowait(({"code": 0}, "ok_u", "p1", {"guid": "111", "session": "s1", "name": "Ok"}))
+            q.put_nowait(({"code": 0}, "ban_u", "p2", {"guid": "222", "session": "s2", "name": "Ban"}))
+            q.put_nowait(({"code": 0}, "none_u", "p3", None))
+            assert obv.stats["lookup_pending"] == 3
+            await _asyncio.wait_for(q.join(), timeout=5.0)
+        finally:
+            for w in workers:
+                w.cancel()
+            await _asyncio.gather(*workers, return_exceptions=True)
+
+    try:
+        _asyncio.run(_run())
+        assert obv.stats["lookup_pending"] == 0
+        assert obv.stats["checked"] == 3
+        assert obv.stats["valid"] == 2
+        assert obv.stats["invalid"] == 1
+        hv = (out_dir / "hit_valid.txt").read_text(encoding="utf-8")
+        inv = (out_dir / "invalid.txt").read_text(encoding="utf-8")
+        col = (out_dir / "full_info_by_collector" / "08_amateur_collector.txt").read_text(encoding="utf-8")
+        assert "ok_u:p1|" in hv and "none_u:p3|" in hv and "ban_u:p2" not in hv
+        assert "ban_u:p2|BANNED:Code 1 (500d)|" in inv
+        assert "Account    : ok_u:p1" in col
+        assert len(tg_sent) == 2 and any("ok_u" in m for m in tg_sent)
+    finally:
+        created_exec = obv._lookup_exec
+        obv._lookup_exec = prev_exec
+        if created_exec is not None and created_exec is not prev_exec:
+            created_exec.shutdown(wait=False)
+        obv.stats.clear()
+        obv.stats.update(saved_stats)
+        obv._TOP_HITS[:] = saved_hits
+        obv._LIVE_LOGS.clear()
+        obv._LIVE_LOGS.extend(saved_logs)
