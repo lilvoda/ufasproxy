@@ -651,7 +651,7 @@ def test_solve_waf_verdict_hook_fast_fail_and_cleanup(monkeypatch):
         assert drag_dists == [280, int(280 * 1.04)]
         assert page.listeners.get("response", []) == []
 
-        # T001 returned while overlay refuses to disappear -> must NEVER drag a second time
+        # T001 returned while overlay stays visible in DOM -> must accept T001 without a 2nd drag
         page_t001 = _FakePage(hide_on_drag=99)
         t001_dists = []
 
@@ -662,8 +662,10 @@ def test_solve_waf_verdict_hook_fast_fail_and_cleanup(monkeypatch):
             return True
 
         monkeypatch.setattr(obv, "_human_drag", _drag_t001_stuck)
+        t_t001 = obv.time.monotonic()
         ok_t001 = _asyncio.run(obv._solve_waf_impl(page_t001, None))
-        assert ok_t001 is False
+        assert ok_t001 is True
+        assert obv.time.monotonic() - t_t001 < 1.2
         assert t001_dists == [280]
         assert page_t001.listeners.get("response", []) == []
     finally:

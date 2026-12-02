@@ -2424,7 +2424,7 @@ async def _solve_waf_impl(page, ctx) -> bool:
                 continue
             still = True
             t001_seen = False
-            _poll_end = time.monotonic() + 3.2
+            _poll_end = time.monotonic() + 3.5
             while time.monotonic() < _poll_end:
                 try:
                     await asyncio.wait_for(verdict_evt.wait(), timeout=0.1)
@@ -2439,13 +2439,14 @@ async def _solve_waf_impl(page, ctx) -> bool:
                     break
                 if vcode == 'T001' and not t001_seen:
                     t001_seen = True
-                    _poll_end = min(_poll_end, time.monotonic() + 1.5)
+                    _poll_end = min(_poll_end, time.monotonic() + 0.6)
                 try:
                     st_now = await page.evaluate(_SLIDER_STATE_JS)
                     still = bool(st_now and st_now.get('vis'))
                     if not still:
                         break
                     if st_now and st_now.get('failed'):
+                        t001_seen = False
                         still = True
                         mult = 0.96
                         break
@@ -2463,16 +2464,13 @@ async def _solve_waf_impl(page, ctx) -> bool:
                     break
                 if t001_seen:
                     await asyncio.sleep(0.08)
-            if not still:
+            if (not still) or t001_seen:
                 stats['waf_solved'] += 1
                 if not _TUI_ACTIVE:
                     clear_line()
                     p_out(f"  {c(GREEN)}→ slider solved ✓{W}")
                 print_progress()
                 return True
-            if t001_seen:
-                # Server already verified T001; never invalidate it by dragging a second time
-                break
             if _try_idx == 0 and not verdict_q:
                 mult = 0.96
     finally:
@@ -6806,12 +6804,14 @@ async def async_main():
                 p_out(f"  {c(GRAY)}Execution aborted automatically to protect your real IP.{W}\n")
                 return
             if vpn_api_url and not getattr(args, 'retest_proxies', False):
-                good_proxies = [(rp, parsed_p) for rp in raw_p if (parsed_p := parse_proxy(rp))]
-                if good_proxies:
-                    fast_cap = good_proxies[:max(45, NUM_CONTEXTS * 3)]
-                    p_out(f"{c(GREEN)}[*] Using {len(fast_cap)}/{len(good_proxies)} MT-verified gateway proxies (fast start ✓){W}")
-                else:
-                    fast_cap = []
+                # Quick latency sort (4.5s cap) pushes high-latency VPN endpoints to the back without blocking long
+                p_out(f"{c(CYAN)}[*] Ranking {len(raw_p)} gateway proxies by Moonton RTT...{W}")
+                good_proxies = await test_proxies(raw_p, concurrency=20, timeout_s=4.5, max_ping_ms=4500)
+                if not good_proxies:
+                    good_proxies = [(rp, parsed_p) for rp in raw_p if (parsed_p := parse_proxy(rp))]
+                fast_cap = good_proxies[:max(45, NUM_CONTEXTS * 3)] if good_proxies else []
+                if fast_cap:
+                    p_out(f"{c(GREEN)}[*] Using {len(fast_cap)}/{len(good_proxies)} fastest gateway proxies ✓{W}")
             else:
                 p_out(f"{c(CYAN)}[*] Testing proxy ping against Moonton API ({len(raw_p)} proxies)...{W}")
                 good_proxies = await test_proxies(raw_p, concurrency=16, timeout_s=(8 if vpn_api_url else 0), max_ping_ms=(8000 if vpn_api_url else 0))
