@@ -27,3 +27,4 @@ vpn_proxies.txt*
 .ovpn_*
 .cloak_old_cache/
 gen/
+vault.db*

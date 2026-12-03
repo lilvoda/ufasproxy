@@ -69,11 +69,41 @@ if os.path.isfile(src_p):
         src.close()
 PY
 
-for sub in jobs vpn_pool vps_outputs; do
+for sub in vpn_pool vps_outputs; do
   if [[ -d "$APP_DIR/induk_data/$sub" ]]; then
     cp -a "$APP_DIR/induk_data/$sub" "$STAGE/data/induk_data/"
   fi
 done
+if [[ -d "$APP_DIR/induk_data/jobs" ]]; then
+  python3 - "$STAGE/data/induk_data/induk.db" "$APP_DIR/induk_data/jobs" "$STAGE/data/induk_data/jobs" <<'PY'
+import os, shutil, sqlite3, sys, time
+db_p, src_j, dst_j = sys.argv[1], sys.argv[2], sys.argv[3]
+skip_txt_jobs = set()
+cutoff = time.time() - 3600
+if os.path.isfile(db_p):
+    try:
+        conn = sqlite3.connect(db_p)
+        skip_txt_jobs = {
+            r[0] for r in conn.execute(
+                "SELECT job_id FROM jobs WHERE status IN ('DONE','ABORTED','FAILED','STOPPED') OR created_at < ?",
+                (cutoff,),
+            )
+        }
+        conn.close()
+    except Exception:
+        skip_txt_jobs = set()
+for jid in os.listdir(src_j):
+    sdir, ddir = os.path.join(src_j, jid), os.path.join(dst_j, jid)
+    if not os.path.isdir(sdir):
+        continue
+    out_d = os.path.join(sdir, "outputs")
+    has_done = os.path.isdir(out_d) and any(fn.endswith(".done") for fn in os.listdir(out_d))
+    # Skip large raw input combo .txt for finished/older jobs to stay well under Telegram's 50 MB cap
+    drop_txt = has_done or (jid in skip_txt_jobs)
+    ignore = (lambda _d, names, d=drop_txt, sd=sdir: [n for n in names if d and _d == sd and n.endswith(".txt")])
+    shutil.copytree(sdir, ddir, ignore=ignore, dirs_exist_ok=True)
+PY
+fi
 
 if [[ "$MODE" == "full" && -d "$VPN_DIR" ]]; then
   mkdir -p "$STAGE/data/ufasvpn"
