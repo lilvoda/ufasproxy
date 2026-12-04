@@ -6896,7 +6896,7 @@ async def async_main():
             try:
                 st_l, res_l = await _gw_api_call(
                     vpn_api_url, vpn_api_token, 'POST', '/lease',
-                    {'count': need_slots, 'ttl_s': 180, 'client': _lease_client, 'replace_client': _replace_client},
+                    {'count': need_slots, 'ttl_s': 420, 'client': _lease_client, 'replace_client': _replace_client},
                     timeout_s=lease_timeout,
                 )
                 if st_l == 409 and auto_workers and need_slots > 1:
@@ -6913,7 +6913,7 @@ async def async_main():
                             p_out(f"{c(GOLD)}[*] Gateway slots remaining: {avail_slots} -> adjusting to {spawn_w} workers & {need_slots} slots...{W}")
                             st_l, res_l = await _gw_api_call(
                                 vpn_api_url, vpn_api_token, 'POST', '/lease',
-                                {'count': need_slots, 'ttl_s': 180, 'client': _lease_client, 'replace_client': _replace_client},
+                                {'count': need_slots, 'ttl_s': 420, 'client': _lease_client, 'replace_client': _replace_client},
                                 timeout_s=lease_timeout,
                             )
             except Exception as e_l:
@@ -6941,22 +6941,26 @@ async def async_main():
             p_out(f"{c(GREEN)}[*] Lease {api_lease_id[:8]}.. active ({len(leased_raw)} MT-verified proxies) ✓{W}")
 
             async def _api_heartbeat_loop():
+                _hb_wait = 45.0
                 while _VPNPOOL_CFG.get('api_lease_id') == api_lease_id:
-                    await asyncio.sleep(60.0)
+                    await asyncio.sleep(_hb_wait)
                     if _VPNPOOL_CFG.get('api_lease_id') != api_lease_id:
                         break
+                    _hb_wait = 10.0
                     try:
                         hc, hres = await _gw_api_call(
                             vpn_api_url, vpn_api_token, 'POST', '/heartbeat',
                             {'lease_id': api_lease_id}, timeout_s=10.0,
                         )
-                        if hc == 404:
+                        if hc == 200:
+                            _hb_wait = 45.0
+                        elif hc == 404:
                             _VPNPOOL_CFG['api_lease_id'] = ''
                             _VPNPOOL_CFG['api_lease_dead'] = True
                             _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}ufasproxy lease {api_lease_id[:8]} expired/closed (404){W}")
                             dbg(f"ufasproxy heartbeat 404 (lease {api_lease_id[:8]} closed)")
                             break
-                        elif hc != 200:
+                        else:
                             dbg(f"ufasproxy heartbeat HTTP {hc}: {hres.get('error', '') if isinstance(hres, dict) else ''}")
                     except asyncio.CancelledError:
                         raise

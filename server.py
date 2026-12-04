@@ -2281,6 +2281,8 @@ class GatewayServer:
                         return aborted
                     async with self._lock:
                         self._fail_streaks.pop(new_cfg, None)
+                        lease.deadline_mono = time.monotonic() + lease.ttl_s
+                        lease.expires_at = time.time() + lease.ttl_s
                     self._notify_tg_dirty()
                     return 200, {"ok": True, "proxy": entry.proxy_url}
 
