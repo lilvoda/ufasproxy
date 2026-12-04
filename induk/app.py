@@ -1493,7 +1493,7 @@ def create_app(
 
     @app.post("/api/v1/agent/lookup-valid")
     async def agent_lookup_valid(body: LookupValidBody, vps_id: str = Depends(require_agent_auth)):
-        if any(c in body.session for c in ("\r", "\n", "\x00", "&", "=")):
+        if any(c in body.session for c in ("\r", "\n", "\x00", "&")):
             raise HTTPException(status_code=422, detail="Invalid characters in session")
         safe_upas = body.upas.replace("\r", "").replace("\n", "").replace("\x00", "")
         await db.touch_seen(vps_id)

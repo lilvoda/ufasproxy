@@ -382,6 +382,8 @@ def test_agent_lookup_valid_endpoint(tmp_path, monkeypatch):
         assert res_ban2.status_code == 200
         assert res_ban2.json()["info_res"]["full_data"]["ban_info"]["reason_name"] == "Cheat"
 
+        # Base64 '=' padding in session must succeed (Moonton sessions use '=')
+        assert client.post("/api/v1/agent/lookup-valid", json={"guid": 999, "session": "abc+/123==", "upas": "u:p"}, headers=ahdr).status_code == 200
         # Query-parameter injection in session and out-of-range guid rejected
         assert client.post("/api/v1/agent/lookup-valid", json={"guid": 999, "session": "s1&id=1", "upas": "u:p"}, headers=ahdr).status_code == 422
         assert client.post("/api/v1/agent/lookup-valid", json={"guid": 10**30, "session": "s1", "upas": "u:p"}, headers=ahdr).status_code == 422

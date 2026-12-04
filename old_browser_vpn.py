@@ -4959,7 +4959,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
 
     async def open_context_and_page(max_attempts: int = 4, rotate_ip: bool = False) -> bool:
         """Open a new context on sticky proxy + navigate to login page."""
-        nonlocal worker_epoch, ctx_vpn_epoch, ctx, rot_user_info, cur_proxy_info, pool_idx, slider_cleared, ctx_counted, cur_browser, held_proxy_srv
+        nonlocal worker_epoch, ctx_vpn_epoch, ctx, rot_user_info, cur_proxy_info, pool_idx, slider_cleared, ctx_counted, cur_browser, held_proxy_srv, _last_ctx_err
         if wave_limit and _checked_plus_pending() >= wave_limit:
             return False
         if rotate_ip:
@@ -5175,7 +5175,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             _maybe_rotate_vpnpool_slot(cur_proxy_info)
                 return True
             except Exception as e:
-                _last_ctx_err = f"ctx:{str(e)[:36]}"
+                _last_ctx_err = f"{type(e).__name__}:{str(e)[:28]}"
                 err_s = str(e)
                 err_low = err_s.lower()
                 is_browser_dead = ('err_' not in err_low and 'net::' not in err_low) and any(
@@ -5302,7 +5302,8 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     if vpn_coord and t >= (max_tries - 1):
                         stats['waf'] += 1
                         await vpn_coord.on_waf_or_rate(seen_ep, 'init_slider', browser_state, stats)
-            except Exception:
+            except Exception as _re:
+                _last_ctx_err = _last_ctx_err or f"open:{type(_re).__name__}:{str(_re)[:24]}"
                 if (vpn_coord and vpn_coord.ovpn_failed) or _VPNPOOL_CFG.get('api_lease_dead'):
                     raise
             if (vpn_coord and vpn_coord.ovpn_failed) or _VPNPOOL_CFG.get('api_lease_dead'):
