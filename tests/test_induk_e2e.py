@@ -486,10 +486,13 @@ def test_provision_autofills_gateway_preserves_existing_on_failure_and_logs(tmp_
             headers=hdr,
         )
         assert boot.status_code == 200
+        import base64
         script = boot.json()["bootstrap_script"]
-        assert "UFASPROXY_URL=http://168.144.36.170:8080" in script
-        assert "UFASPROXY_TOKEN=live-gw-tok" in script
-        assert "DPkg::Lock::Timeout=120" in script
+        assert "\n" not in script and script.startswith("printf %s ") and script.endswith(" | base64 -d | sh")
+        decoded = base64.b64decode(script.split()[2]).decode("utf-8")
+        assert "UFASPROXY_URL=http://168.144.36.170:8080" in decoded
+        assert "UFASPROXY_TOKEN=live-gw-tok" in decoded
+        assert "DPkg::Lock::Timeout=120" in decoded
 
         r_ssh = client.post(
             "/api/v1/vps/provision",

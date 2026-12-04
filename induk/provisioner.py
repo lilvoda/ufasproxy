@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import shlex
 from typing import Awaitable, Callable
 
@@ -75,7 +76,7 @@ def compute_recommended_workers(cpu_cores: int, ram_mb: int, cpu_ops_per_ms: flo
     }
 
 
-def render_bootstrap_script(
+def _render_bootstrap_body(
     induk_url: str,
     vps_id: str,
     token: str,
@@ -114,39 +115,73 @@ def render_bootstrap_script(
     if tg_token.strip() and tg_chat_id.strip():
         env_lines.append(f"UFASPROXY_LOGIN_TG_TOKEN={shlex.quote(tg_token.strip())}")
         env_lines.append(f"UFASPROXY_LOGIN_TG_CHAT={shlex.quote(tg_chat_id.strip())}")
-    env_args = " ".join(shlex.quote(ln) for ln in env_lines)
-    q_repo = shlex.quote(repo_url)
-    # Single-line subshell so copy-paste from #prov-log OR `sh -s` works cleanly without killing the caller shell on error.
-    return (
-        "(set -eu; "
-        'SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; '
-        "if command -v apt-get >/dev/null 2>&1; then "
-        "$SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 update -y && "
-        "$SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends bash git curl ca-certificates python3 python3-venv python3-pip; "
-        "elif command -v pacman >/dev/null 2>&1; then "
-        "$SUDO pacman -Sy --noconfirm --needed bash git curl ca-certificates python python-pip; "
-        "elif command -v dnf >/dev/null 2>&1; then "
-        "$SUDO dnf install -y bash git curl ca-certificates python3 python3-pip; "
-        "elif command -v yum >/dev/null 2>&1; then "
-        "$SUDO yum install -y bash git curl ca-certificates python3 python3-pip; "
-        "elif command -v apk >/dev/null 2>&1; then "
-        "$SUDO apk add --no-cache bash git curl ca-certificates python3 py3-pip; "
-        "elif command -v zypper >/dev/null 2>&1; then "
-        "$SUDO zypper --non-interactive install -y bash git curl ca-certificates python3 python3-pip; "
-        'else echo "[!] Unrecognized package manager" >&2; exit 1; fi; '
-        'WORK_DIR="/opt/ufasproxy"; '
-        'if [ -d "$WORK_DIR" ] && [ ! -d "$WORK_DIR/.git" ]; then $SUDO rm -rf "$WORK_DIR"; fi; '
-        f'if [ ! -d "$WORK_DIR/.git" ]; then $SUDO git clone {q_repo} "$WORK_DIR" && $SUDO chown -R "$(id -un):$(id -gn)" "$WORK_DIR"; '
-        'else git -c safe.directory="$WORK_DIR" -C "$WORK_DIR" pull --ff-only || true; fi; '
-        'cd "$WORK_DIR"; '
-        'ENV_TMP="$(mktemp /tmp/ufp_env.XXXXXX)"; '
-        'chmod 600 "$ENV_TMP"; '
-        'trap \'rm -f "$ENV_TMP"\' EXIT; '
-        f"printf '%s\\n' {env_args} > \"$ENV_TMP\"; "
-        'set -a; . "$ENV_TMP"; set +a; '
-        'rm -f "$ENV_TMP"; '
-        "bash install.sh --client --no-git-push)"
+    env_block = "\n".join(env_lines)
+    return f"""#!/usr/bin/env sh
+set -eu
+SUDO=""
+if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+  SUDO="sudo"
+fi
+if command -v apt-get >/dev/null 2>&1; then
+  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 update -y
+  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends bash git curl ca-certificates python3 python3-venv python3-pip
+elif command -v pacman >/dev/null 2>&1; then
+  $SUDO pacman -Sy --noconfirm --needed bash git curl ca-certificates python python-pip
+elif command -v dnf >/dev/null 2>&1; then
+  $SUDO dnf install -y bash git curl ca-certificates python3 python3-pip
+elif command -v yum >/dev/null 2>&1; then
+  $SUDO yum install -y bash git curl ca-certificates python3 python3-pip
+elif command -v apk >/dev/null 2>&1; then
+  $SUDO apk add --no-cache bash git curl ca-certificates python3 py3-pip
+elif command -v zypper >/dev/null 2>&1; then
+  $SUDO zypper --non-interactive install -y bash git curl ca-certificates python3 python3-pip
+else
+  echo "[!] Unrecognized package manager" >&2
+  exit 1
+fi
+WORK_DIR="/opt/ufasproxy"
+if [ -d "$WORK_DIR" ] && [ ! -d "$WORK_DIR/.git" ]; then
+  $SUDO rm -rf "$WORK_DIR"
+fi
+if [ ! -d "$WORK_DIR/.git" ]; then
+  $SUDO git clone {shlex.quote(repo_url)} "$WORK_DIR"
+  $SUDO chown -R "$(id -un):$(id -gn)" "$WORK_DIR"
+else
+  git -c safe.directory="$WORK_DIR" -C "$WORK_DIR" pull --ff-only || true
+fi
+cd "$WORK_DIR"
+ENV_TMP="$(mktemp /tmp/ufp_env.XXXXXX)"
+chmod 600 "$ENV_TMP"
+trap 'rm -f "$ENV_TMP"' EXIT
+cat > "$ENV_TMP" <<'UFP_ENV'
+{env_block}
+UFP_ENV
+set -a
+. "$ENV_TMP"
+set +a
+rm -f "$ENV_TMP"
+bash install.sh --client --no-git-push
+"""
+
+
+def render_bootstrap_script(
+    induk_url: str,
+    vps_id: str,
+    token: str,
+    repo_url: str = "https://github.com/lilvoda/ufasproxy.git",
+    pointer_url: str = "",
+    ufasproxy_url: str = "",
+    ufasproxy_token: str = "",
+    tg_token: str = "",
+    tg_chat_id: str = "",
+) -> str:
+    """Render a shell-agnostic (sh/dash/bash/zsh/fish/csh/tcsh) single-line bootstrap command."""
+    body = _render_bootstrap_body(
+        induk_url, vps_id, token, repo_url, pointer_url, ufasproxy_url, ufasproxy_token,
+        tg_token=tg_token, tg_chat_id=tg_chat_id,
     )
+    b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
+    return f"printf %s {b64} | base64 -d | sh"
 
 
 async def provision_via_ssh(
@@ -201,7 +236,7 @@ async def provision_via_ssh(
         if on_ready is not None:
             await on_ready(os_tag, {})
 
-        script = render_bootstrap_script(
+        script = _render_bootstrap_body(
             induk_url, vps_id, token, repo_url, pointer_url, ufasproxy_url, ufasproxy_token,
             tg_token=tg_token, tg_chat_id=tg_chat_id,
         )

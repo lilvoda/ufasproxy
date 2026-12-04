@@ -80,15 +80,18 @@ def test_multidistro_os_validation_and_auto_benchmark():
     assert low["recommended_workers"] == 1
     assert high["recommended_workers"] >= 8
 
+    import base64
     script = render_bootstrap_script(
         "https://induk.test", "vps-4", "tok-4", "https://github.com/lilvoda/ufasproxy.git", "https://ptr.test/induk.json",
         tg_token="123:ABC", tg_chat_id="987654321",
     )
-    assert "\n" not in script and "\r" not in script and script.startswith("(") and script.endswith(")")
-    assert "vps-4" in script and "install.sh --client" in script and "INDUK_POINTER_URL=" in script
-    assert "UFASPROXY_LOGIN_TG_TOKEN=" in script and "UFASPROXY_LOGIN_TG_CHAT=" in script
-    assert "INDUK_PASS" not in script and "INDUK_API_KEY" not in script
-    assert "--agent-token" not in script and "chmod 600" in script
+    assert "\n" not in script and "\r" not in script
+    assert script.startswith("printf %s ") and script.endswith(" | base64 -d | sh")
+    raw_script = base64.b64decode(script.split()[2]).decode("utf-8")
+    assert "vps-4" in raw_script and "install.sh --client" in raw_script and "INDUK_POINTER_URL=" in raw_script
+    assert "UFASPROXY_LOGIN_TG_TOKEN=" in raw_script and "UFASPROXY_LOGIN_TG_CHAT=" in raw_script
+    assert "INDUK_PASS" not in raw_script and "INDUK_API_KEY" not in raw_script
+    assert "--agent-token" not in raw_script and "chmod 600" in raw_script
 
     for bad_dir in ("../outside", "/etc", "."):
         with pytest.raises(ValueError):
