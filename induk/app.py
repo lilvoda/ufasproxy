@@ -496,7 +496,7 @@ def create_app(
         if tg_chat_id is not None
         else (os.environ.get("INDUK_TG_CHAT_ID") or os.environ.get("UFASPROXY_TG_CHAT_ID") or "")
     ).strip()
-    offline_s = float(os.environ.get("INDUK_OFFLINE_S", "20.0"))
+    offline_s = float(os.environ.get("INDUK_OFFLINE_S", "45.0"))
     stall_s = float(os.environ.get("INDUK_STALL_S", "180.0"))
 
     db = IndukDB(resolved_db)

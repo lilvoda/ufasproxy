@@ -749,3 +749,26 @@ def test_info_ban_timeout_uses_035_after_10002(monkeypatch):
     banned, bi, _ = _info._check_account_ban(123, "sess", _BanDM())
     assert banned is False and bi == {}
     assert observed_tos[-2:] == [0.35, 0.35]
+
+
+def test_gateway_rotating_badge_only_when_workers_starved():
+    pool3 = [
+        {"server": "http://1.1.1.1:20001", "username": "u1"},
+        {"server": "http://1.1.1.1:20002", "username": "u2"},
+        {"server": "http://1.1.1.1:20003", "username": "u3"},
+    ]
+    st_2w = {**obv.stats, "workers": 2, "workers_total": 2}
+    # 1 headroom slot rotating leaves 2 usable >= 2 workers -> NOT marked ROTATING
+    snap_ok = obv._build_status_snapshot(
+        st_2w, obv._PERF, None, [], [], None,
+        live_pool=pool3,
+        vpnpool_cfg={"api_url": "http://1.1.1.1:8080", "api_lease_id": "l1", "rotating": {"http://1.1.1.1:20001"}, "dead_proxies": set()},
+    )
+    assert snap_ok["vpn"]["rotating"] is False
+    # 2 slots rotating leaves only 1 usable < 2 workers -> marked ROTATING
+    snap_starved = obv._build_status_snapshot(
+        st_2w, obv._PERF, None, [], [], None,
+        live_pool=pool3,
+        vpnpool_cfg={"api_url": "http://1.1.1.1:8080", "api_lease_id": "l1", "rotating": {"http://1.1.1.1:20001", "http://1.1.1.1:20002"}, "dead_proxies": set()},
+    )
+    assert snap_starved["vpn"]["rotating"] is True

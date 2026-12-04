@@ -437,4 +437,47 @@ def test_agent_stop_race_manual_no_auto_resume_and_update_code_noop(tmp_path):
     assert ok2 is True and ag_u._reload_pending is True and "reloading" in msg2.lower()
 
 
+def test_agent_http_retry_and_stale_resume_reset(tmp_path, monkeypatch):
+    import http.server as _hs
+    import threading as _th
+
+    ag = MuseAgent(vps_id="vps-r", induk_url="http://127.0.0.1:1", token="tok", work_dir=str(tmp_path))
+    jdir = tmp_path / ".agent_state" / "jobs" / "job_long"
+    jdir.mkdir(parents=True)
+    (jdir / "combo.txt").write_text("u:p\n", encoding="utf-8")
+    # Exhausted auto_resumes=2 resets when job actually ran >= 300s earlier
+    can_res, _, eff_res = ag._can_auto_resume({
+        "job_id": "job_long",
+        "auto_resumes": 2,
+        "started_at": time.time() - 360.0,
+        "payload": {"job_id": "job_long"},
+    })
+    assert can_res is True and eff_res == 0
+
+    calls = [0]
+
+    class _FlakyHandler(_hs.BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls[0] += 1
+            code = 503 if calls[0] == 1 else 200
+            body = b"err" if code == 503 else b'{"ok":true}'
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *a): pass
+
+    srv = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _FlakyHandler)
+    thr = _th.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    try:
+        monkeypatch.setattr("agent.time.sleep", lambda _s: None)
+        ag.induk_url = f"http://127.0.0.1:{srv.server_port}"
+        res = ag._http_request_raw("GET", "/ping", timeout=2.0)
+        assert res == b'{"ok":true}' and calls[0] == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 

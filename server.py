@@ -492,6 +492,7 @@ class OvpnSlotManager:
             "--pull-filter", "ignore", "ping-restart",
             "--pull-filter", "ignore", "ifconfig-ipv6",
             "--pull-filter", "ignore", "route-ipv6",
+            "--pull-filter", "ignore", "tun-ipv6",
             "--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC:AES-128-CBC",
             "--data-ciphers-fallback", "AES-256-CBC",
             "--script-security", "1",

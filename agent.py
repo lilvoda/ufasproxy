@@ -394,6 +394,9 @@ class MuseAgent:
         if not jid or job.get("output_uploaded") or job.get("stop_requested") or job.get("manual"):
             return False, {}, 0
         resumes = int(job.get("auto_resumes") or 0)
+        started_at = float(job.get("started_at") or 0.0)
+        if resumes > 0 and started_at > 0 and (time.time() - started_at) >= 300.0:
+            resumes = 0
         if resumes >= 2:
             return False, {}, resumes
         snap = {}
@@ -628,9 +631,22 @@ class MuseAgent:
         headers = {"Authorization": f"Bearer {self.token}"}
         if content_type:
             headers["Content-Type"] = content_type
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return resp.read()
+            except urllib.error.HTTPError as exc:
+                if exc.code < 500 or attempt == 2:
+                    raise
+                last_exc = exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if attempt == 2:
+                    raise
+                last_exc = exc
+            time.sleep(1.5)
+        raise last_exc  # pragma: no cover
 
     def _stop_checker_proc(self) -> None:
         with self._job_lock:
@@ -853,7 +869,7 @@ class MuseAgent:
 
             log_fp = open(os.path.join(job_dir, "checker.log"), "a", encoding="utf-8")
             try:
-                proc_env = {**os.environ, "INDUK_VPS_ID": self.vps_id}
+                proc_env = {**os.environ, "INDUK_VPS_ID": self.vps_id, "PYTHONUNBUFFERED": "1"}
                 self.proc = subprocess.Popen(
                     cmd,
                     cwd=self.work_dir,
@@ -886,6 +902,7 @@ class MuseAgent:
                     "offsets": init_offsets,
                     "payload": payload,
                     "auto_resumes": int(auto_resumes),
+                    "started_at": time.time(),
                 }
             )
             return f"started pid={self.proc.pid}"
@@ -1261,19 +1278,27 @@ class MuseAgent:
                     disconnected_since = None
 
                     async def _sender() -> None:
-                        asyncio.create_task(asyncio.to_thread(self._safe_upload_all_outputs))
                         while not self._reconnect_needed:
-                            await asyncio.to_thread(self._safe_sync_manual_job)
-                            await asyncio.to_thread(self._safe_flush_hits)
-                            await asyncio.to_thread(self._safe_sync_partial_output)
-                            if not await asyncio.to_thread(self._maybe_auto_resume_dead_job):
-                                await asyncio.to_thread(self._safe_upload_finished_output)
                             await ws.send(json.dumps(self.build_telemetry()))
                             for _ in range(30):
                                 if self._reconnect_needed:
                                     break
                                 await asyncio.sleep(0.1)
                         await ws.close()
+
+                    async def _syncer() -> None:
+                        # Keep blocking HTTP hit/zip uploads decoupled so telemetry never starves past offline threshold.
+                        await asyncio.to_thread(self._safe_upload_all_outputs)
+                        while not self._reconnect_needed:
+                            await asyncio.to_thread(self._safe_sync_manual_job)
+                            await asyncio.to_thread(self._safe_flush_hits)
+                            await asyncio.to_thread(self._safe_sync_partial_output)
+                            if not await asyncio.to_thread(self._maybe_auto_resume_dead_job):
+                                await asyncio.to_thread(self._safe_upload_finished_output)
+                            for _ in range(30):
+                                if self._reconnect_needed:
+                                    break
+                                await asyncio.sleep(0.1)
 
                     async def _receiver() -> None:
                         async for raw in ws:
@@ -1296,8 +1321,9 @@ class MuseAgent:
                                     os.execv(sys.executable, [sys.executable, *sys.argv])
 
                     t_send = asyncio.create_task(_sender())
+                    t_sync = asyncio.create_task(_syncer())
                     t_recv = asyncio.create_task(_receiver())
-                    done, pending = await asyncio.wait((t_send, t_recv), return_when=asyncio.FIRST_COMPLETED)
+                    done, pending = await asyncio.wait((t_send, t_sync, t_recv), return_when=asyncio.FIRST_COMPLETED)
                     for t in pending:
                         t.cancel()
                     await asyncio.gather(*pending, return_exceptions=True)

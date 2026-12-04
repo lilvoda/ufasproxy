@@ -325,7 +325,7 @@ class IndukDB:
             await asyncio.to_thread(_op)
 
     async def list_nodes(
-        self, offline_after_s: float = 20.0, stall_after_s: float = 180.0
+        self, offline_after_s: float = 45.0, stall_after_s: float = 180.0
     ) -> tuple[list[dict], dict]:
         now = time.time()
 

@@ -2695,13 +2695,26 @@ def _build_status_snapshot(
     if vpn_coord and vpn_coord.cur_ovpn_cfg:
         prov_fn = getattr(vpn_coord, 'ovpn_provider_of', None)
         prov_name = prov_fn(vpn_coord.cur_ovpn_cfg) if callable(prov_fn) else os.path.basename(os.path.dirname(vpn_coord.cur_ovpn_cfg))
+    rot_set = vpc.get('rotating') or set()
+    dead_set = vpc.get('dead_proxies') or set()
+    if is_gw and live_pool is not None:
+        usable_cnt = sum(
+            1 for p_item in live_pool
+            if p_item.get('server', '') not in rot_set
+            and p_item.get('server', '') not in dead_set
+            and (p_item.get('server', ''), p_item.get('username') or '') not in dead_set
+        )
+        need_w = max(1, int(stats_dict.get('workers') or stats_dict.get('workers_total') or 1))
+        is_rot = usable_cnt < min(max(1, len(live_pool)), need_w)
+    else:
+        is_rot = bool(rot_set) if is_gw else (bool(vpn_coord.rotating) if vpn_coord else False)
     vpn_info = {
         'mode': 'ufasproxy' if is_gw else ('ovpn' if (vpn_coord and vpn_coord.ovpn_files) else 'direct'),
         'proxy_live': len(live_pool or []) if is_gw else 0,
         'ovpn': os.path.basename(vpn_coord.cur_ovpn_cfg) if (vpn_coord and vpn_coord.cur_ovpn_cfg) else '',
         'provider': prov_name,
         'exit_ip': vpn_coord.current_ip if vpn_coord else '',
-        'rotating': bool(vpc.get('rotating')) if is_gw else (bool(vpn_coord.rotating) if vpn_coord else False),
+        'rotating': is_rot,
         'rotations': int(vpn_coord.rotations) if vpn_coord else 0,
         'consec_waf_rate': int(vpn_coord.consec_waf_rate) if vpn_coord else 0,
         'waf_threshold': int(vpn_coord.waf_threshold) if vpn_coord else 0,
@@ -3835,7 +3848,10 @@ async def _launch_browser_smart_locked(headless=True, humanize=True):
             try:
                 if _try == 0:
                     from cloakbrowser.download import ensure_binary as _ensure_cb_binary
-                    await asyncio.to_thread(_ensure_cb_binary, license_key=lic_key or None)
+                    try:
+                        await asyncio.wait_for(asyncio.to_thread(_ensure_cb_binary, license_key=lic_key or None), timeout=20.0)
+                    except asyncio.TimeoutError:
+                        dbg("cloakbrowser ensure_binary timeout 20s; continuing with cached binary")
                 _cb_kw = {'headless': headless, 'humanize': humanize, 'args': _bg_kill_args, 'license_key': lic_key or None}
                 if humanize:
                     _cb_kw['human_config'] = _FAST_HUMAN_CONFIG
@@ -4432,7 +4448,7 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None):
             return bool(_VPNPOOL_CFG.get('api_lease_id') == api_lid) if is_api else bool(_VPNPOOL_CFG.get('started'))
         try:
             # Drain active co-workers briefly before killing this tunnel so in-flight logins aren't cut
-            _drain_end = time.monotonic() + (3.5 if is_api else 8.0)
+            _drain_end = time.monotonic() + (1.5 if is_api else 8.0)
             while _PROXY_LOAD.get(srv, 0) > 0 and time.monotonic() < _drain_end and _active():
                 await asyncio.sleep(0.3)
             if is_api:
@@ -6825,6 +6841,10 @@ async def async_main():
                 _flush_status_json()
             except Exception:
                 pass
+        elif _status_json_path:
+            stats['total'] = len(queue)
+            stats['status'] = 'STARTING'
+            _flush_status_json()
         if vpn_coord and vpn_coord.ovpn_files:
             if not skip_ovpn_test:
                 good_ovpns = await vpn_coord.probe_ovpns(use_cache=not bool(args.retest_ovpn))
@@ -6893,12 +6913,27 @@ async def async_main():
             _lease_client = (os.environ.get('INDUK_VPS_ID') or socket.gethostname())[:32]
             _replace_client = bool(os.environ.get('INDUK_VPS_ID'))
             p_out(f"{c(CYAN)}[*] Leasing {need_slots} VPN slots from ufasproxy ({vpn_api_url})...{W}")
+            async def _lease_with_retry(slot_cnt: int, req_tmo: float) -> tuple[int, dict]:
+                last_exc: Exception | None = None
+                for _la in range(3):
+                    try:
+                        sc, rdata = await _gw_api_call(
+                            vpn_api_url, vpn_api_token, 'POST', '/lease',
+                            {'count': slot_cnt, 'ttl_s': 420, 'client': _lease_client, 'replace_client': _replace_client},
+                            timeout_s=req_tmo,
+                        )
+                        if sc >= 500 and _la < 2:
+                            await asyncio.sleep(3.0)
+                            continue
+                        return sc, rdata
+                    except Exception as lexc:
+                        last_exc = lexc
+                        if _la < 2:
+                            dbg(f"gw lease attempt {_la+1}/3 failed: {lexc}")
+                            await asyncio.sleep(3.0)
+                raise last_exc
             try:
-                st_l, res_l = await _gw_api_call(
-                    vpn_api_url, vpn_api_token, 'POST', '/lease',
-                    {'count': need_slots, 'ttl_s': 420, 'client': _lease_client, 'replace_client': _replace_client},
-                    timeout_s=lease_timeout,
-                )
+                st_l, res_l = await _lease_with_retry(need_slots, lease_timeout)
                 if st_l == 409 and auto_workers and need_slots > 1:
                     st_s, res_s = await _gw_api_call(vpn_api_url, vpn_api_token, 'GET', '/status', None, timeout_s=8.0)
                     if st_s == 200 and isinstance(res_s, dict):
@@ -6911,11 +6946,7 @@ async def async_main():
                             start_w = min(start_w, spawn_w)
                             lease_timeout = max(195.0, need_slots * 8.0)
                             p_out(f"{c(GOLD)}[*] Gateway slots remaining: {avail_slots} -> adjusting to {spawn_w} workers & {need_slots} slots...{W}")
-                            st_l, res_l = await _gw_api_call(
-                                vpn_api_url, vpn_api_token, 'POST', '/lease',
-                                {'count': need_slots, 'ttl_s': 420, 'client': _lease_client, 'replace_client': _replace_client},
-                                timeout_s=lease_timeout,
-                            )
+                            st_l, res_l = await _lease_with_retry(need_slots, lease_timeout)
             except Exception as e_l:
                 p_out(f"{c(RED)}[!] Failed to contact ufasproxy ({vpn_api_url}): {e_l}{W}")
                 return
@@ -7000,14 +7031,17 @@ async def async_main():
                 p_out(f"  {c(GRAY)}Execution aborted automatically to protect your real IP.{W}\n")
                 return
             if vpn_api_url and not getattr(args, 'retest_proxies', False):
-                # Quick latency sort (4.5s cap) pushes high-latency VPN endpoints to the back without blocking long
+                # Quick latency sort (4.5s cap) ranks fastest first while keeping all MT-verified leased proxies
                 p_out(f"{c(CYAN)}[*] Ranking {len(raw_p)} gateway proxies by Moonton RTT...{W}")
-                good_proxies = await test_proxies(raw_p, concurrency=20, timeout_s=4.5, max_ping_ms=4500)
-                if not good_proxies:
-                    good_proxies = [(rp, parsed_p) for rp in raw_p if (parsed_p := parse_proxy(rp))]
+                ranked = await test_proxies(raw_p, concurrency=20, timeout_s=4.5, max_ping_ms=4500)
+                seen_rp = {rp for rp, _ in ranked}
+                good_proxies = list(ranked) + [
+                    (rp, parsed_p) for rp in raw_p
+                    if rp not in seen_rp and (parsed_p := parse_proxy(rp))
+                ]
                 fast_cap = good_proxies[:max(45, NUM_CONTEXTS * 3)] if good_proxies else []
                 if fast_cap:
-                    p_out(f"{c(GREEN)}[*] Using {len(fast_cap)}/{len(good_proxies)} fastest gateway proxies ✓{W}")
+                    p_out(f"{c(GREEN)}[*] Using {len(fast_cap)} gateway proxies ({len(ranked)} <4.5s) ✓{W}")
             else:
                 p_out(f"{c(CYAN)}[*] Testing proxy ping against Moonton API ({len(raw_p)} proxies)...{W}")
                 good_proxies = await test_proxies(raw_p, concurrency=16, timeout_s=(8 if vpn_api_url else 0), max_ping_ms=(8000 if vpn_api_url else 0))
