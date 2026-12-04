@@ -344,10 +344,9 @@ def test_agent_lookup_valid_endpoint(tmp_path, monkeypatch):
 
     app = create_app(
         db_path=str(tmp_path / "induk.db"),
+        api_key="k",
         data_dir=str(tmp_path / "data"),
         repo_dir=str(tmp_path),
-        username="admin",
-        password="pw",
     )
     sample_res = {
         "status": "success",
@@ -359,9 +358,10 @@ def test_agent_lookup_valid_endpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(_info_mod, "_check_account_ban", lambda *a, **kw: (False, {}, 0))
 
     with TestClient(app) as client:
-        hdr = _ui_headers(client)
+        hdr = {"X-API-Key": "k"}
         r = client.post("/api/v1/vps", json={"vps_id": "ct-1", "name": "cihuy", "default_workers": 10}, headers=hdr)
-        tok = r.json()["token"]
+        assert r.status_code == 201
+        tok = r.json()["agent_token"]
         ahdr = {"Authorization": f"Bearer {tok}"}
 
         assert client.post("/api/v1/agent/lookup-valid", json={"guid": 999, "session": "s1", "upas": "u1:p1"}).status_code == 401
