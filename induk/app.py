@@ -20,6 +20,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
@@ -148,6 +149,12 @@ class HitsBatchBody(BaseModel):
 class RegisterJobBody(BaseModel):
     job_id: str
     filename: str = ""
+
+
+class LookupValidBody(BaseModel):
+    guid: int = Field(ge=1)
+    session: str = Field(min_length=1, max_length=512)
+    upas: str = ""
 
 
 class CheckedResultsBody(BaseModel):
@@ -509,6 +516,41 @@ def create_app(
     ssh_tasks: set[asyncio.Task[None]] = set()
     prov_jobs: dict[str, dict] = {}
     job_locks: dict[str, asyncio.Lock] = {}
+    _lookup_state: dict[str, object] = {"exec": None, "dm": None}
+    _lookup_init_lock = __import__("threading").Lock()
+
+    def _run_server_valid_lookup(guid: int, sess: str, upas: str) -> dict | None:
+        """Execute Moonton game-server info & ban lookup on Induk so worker IPs never connect directly."""
+        import info as _info_mod
+
+        with _lookup_init_lock:
+            dm_inst = _lookup_state["dm"]
+            if dm_inst is None:
+                dev_cand = os.path.join(resolved_repo, "devices.txt")
+                if not os.path.isfile(dev_cand):
+                    dev_cand = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "devices.txt")
+                dm_inst = _info_mod.DeviceManager(dev_cand)
+                _lookup_state["dm"] = dm_inst
+        res_info = None
+        gfui = getattr(_info_mod, "get_full_upas_info", None)
+        gpi = getattr(_info_mod, "get_player_info", None)
+        try:
+            if gfui is not None:
+                res_info = gfui(guid, sess, dm_inst, upas)
+            elif gpi is not None:
+                res_info = gpi(guid, sess, dm_inst, 5)
+        except Exception as exc:
+            LOG.warning("server lookup_valid err (guid=%s): %s", guid, exc)
+        if res_info is None:
+            cab = getattr(_info_mod, "_check_account_ban", None)
+            if cab is not None:
+                try:
+                    b_ok, bi_fb, _ = cab(guid, sess, dm_inst, "and", time.monotonic() + 5.0)
+                    if b_ok:
+                        return {"status": "success", "full_data": {"ban_seen": True, "ban_info": bi_fb}}
+                except Exception:
+                    pass
+        return res_info
 
     def _get_job_lock(jid: str) -> asyncio.Lock:
         lk = job_locks.get(jid)
@@ -532,6 +574,10 @@ def create_app(
                 t.cancel()
             if ssh_tasks:
                 await asyncio.gather(*ssh_tasks, return_exceptions=True)
+            lexec = _lookup_state.get("exec")
+            if isinstance(lexec, ThreadPoolExecutor):
+                lexec.shutdown(wait=False, cancel_futures=True)
+            _lookup_state["exec"] = None
             await hub.close_all()
             await db.close()
 
@@ -1433,6 +1479,25 @@ def create_app(
         if inserted > 0:
             await hub.broadcast_ui({"type": "hits_added", "job_id": jid, "vps_id": vps_id, "hit_type": body.hit_type, "inserted": inserted})
         return {"ok": True, "inserted": inserted, "received": received}
+
+    @app.post("/api/v1/agent/lookup-valid")
+    async def agent_lookup_valid(body: LookupValidBody, vps_id: str = Depends(require_agent_auth)):
+        await db.touch_seen(vps_id)
+        lexec = _lookup_state.get("exec")
+        if not isinstance(lexec, ThreadPoolExecutor):
+            lexec = ThreadPoolExecutor(max_workers=24, thread_name_prefix="induk_info")
+            _lookup_state["exec"] = lexec
+        loop = asyncio.get_running_loop()
+        try:
+            info_res = await asyncio.wait_for(
+                loop.run_in_executor(lexec, _run_server_valid_lookup, body.guid, body.session, body.upas),
+                timeout=34.0,
+            )
+        except ModuleNotFoundError as exc:
+            raise HTTPException(status_code=503, detail=f"Server lookup deps missing: {exc}") from exc
+        except asyncio.TimeoutError:
+            return {"ok": False, "error": "lookup_timeout", "info_res": None}
+        return {"ok": True, "info_res": info_res}
 
     @app.post("/api/v1/agent/outputs-archive")
     async def upload_agent_outputs_archive(request: Request, vps_id: str = Depends(require_agent_auth)):

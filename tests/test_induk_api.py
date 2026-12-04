@@ -337,3 +337,40 @@ def test_replace_vps_restores_state_outputs_and_resumes_job(tmp_path, monkeypatc
         assert "u1:p1|ID:1" in (out_p / ".done_valid.txt").read_text(encoding="utf-8")
         assert "Account: u1:p1" in (out_p / "full_info_upas_valid.txt").read_text(encoding="utf-8")
         assert "Account: u1:p1" in (out_p / "full_info_by_collector" / "09_collector.txt").read_text(encoding="utf-8")
+
+
+def test_agent_lookup_valid_endpoint(tmp_path, monkeypatch):
+    import info as _info_mod
+
+    app = create_app(
+        db_path=str(tmp_path / "induk.db"),
+        data_dir=str(tmp_path / "data"),
+        repo_dir=str(tmp_path),
+        username="admin",
+        password="pw",
+    )
+    sample_res = {
+        "status": "success",
+        "data": {"basic_info": {"player_id": 12345, "server": 1001, "skin_count": 12}},
+        "full_card": "Account: u1:p1\n",
+        "collector_bucket": "09_collector.txt",
+    }
+    monkeypatch.setattr(_info_mod, "get_full_upas_info", lambda guid, sess, dm, upas: sample_res)
+    monkeypatch.setattr(_info_mod, "_check_account_ban", lambda *a, **kw: (False, {}, 0))
+
+    with TestClient(app) as client:
+        hdr = _ui_headers(client)
+        r = client.post("/api/v1/vps", json={"vps_id": "ct-1", "name": "cihuy", "default_workers": 10}, headers=hdr)
+        tok = r.json()["token"]
+        ahdr = {"Authorization": f"Bearer {tok}"}
+
+        assert client.post("/api/v1/agent/lookup-valid", json={"guid": 999, "session": "s1", "upas": "u1:p1"}).status_code == 401
+        res = client.post("/api/v1/agent/lookup-valid", json={"guid": 999, "session": "s1", "upas": "u1:p1"}, headers=ahdr)
+        assert res.status_code == 200
+        assert res.json() == {"ok": True, "info_res": sample_res}
+
+        monkeypatch.setattr(_info_mod, "get_full_upas_info", lambda *a, **kw: None)
+        monkeypatch.setattr(_info_mod, "_check_account_ban", lambda *a, **kw: (True, {"reason_name": "Cheat"}, 0))
+        res_ban = client.post("/api/v1/agent/lookup-valid", json={"guid": 999, "session": "s1", "upas": "u1:p1"}, headers=ahdr)
+        assert res_ban.status_code == 200
+        assert res_ban.json()["info_res"]["full_data"]["ban_info"]["reason_name"] == "Cheat"

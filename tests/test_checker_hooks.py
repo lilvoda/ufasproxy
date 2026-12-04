@@ -772,3 +772,36 @@ def test_gateway_rotating_badge_only_when_workers_starved():
         vpnpool_cfg={"api_url": "http://1.1.1.1:8080", "api_lease_id": "l1", "rotating": {"http://1.1.1.1:20001", "http://1.1.1.1:20002"}, "dead_proxies": {"http://1.1.1.1:20003"}},
     )
     assert snap_starved["vpn"]["rotating"] is True
+
+
+def test_client_lookup_valid_uses_induk_server_without_local_fallback(monkeypatch):
+    import asyncio
+    local_calls = []
+    srv_calls = []
+
+    monkeypatch.setenv("INDUK_URL", "http://157.245.196.6:8000")
+    monkeypatch.setenv("AGENT_TOKEN", "agtok_test")
+    monkeypatch.setattr(obv, "INFO_OK", True)
+    monkeypatch.setattr(obv, "get_full_upas_info", lambda *a, **kw: local_calls.append(a))
+    monkeypatch.setattr(obv, "get_player_info", lambda *a, **kw: local_calls.append(a))
+    monkeypatch.setattr(obv, "_check_account_ban", lambda *a, **kw: local_calls.append(a))
+
+    sample = {"status": "success", "data": {"basic_info": {"player_id": 77, "server": 2001}}}
+
+    async def _fake_gw(url, tok, method, path, payload=None, timeout_s=30.0):
+        srv_calls.append((url, tok, method, path, payload))
+        return 200, {"ok": True, "info_res": sample}
+
+    monkeypatch.setattr(obv, "_gw_api_call", _fake_gw)
+    res = asyncio.run(obv._lookup_valid_info_async(None, 12345, "sess_x", "u1:p1", wid=1))
+    assert res == sample
+    assert local_calls == []
+    assert srv_calls == [("http://157.245.196.6:8000", "agtok_test", "POST", "/api/v1/agent/lookup-valid", {"guid": 12345, "session": "sess_x", "upas": "u1:p1"})]
+
+    async def _fail_gw(url, tok, method, path, payload=None, timeout_s=30.0):
+        return 500, {"ok": False}
+
+    monkeypatch.setattr(obv, "_gw_api_call", _fail_gw)
+    res_fail = asyncio.run(obv._lookup_valid_info_async(object(), 12345, "sess_x", "u1:p1", wid=1))
+    assert res_fail is None
+    assert local_calls == []
