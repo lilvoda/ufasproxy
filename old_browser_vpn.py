@@ -2697,17 +2697,21 @@ def _build_status_snapshot(
         prov_name = prov_fn(vpn_coord.cur_ovpn_cfg) if callable(prov_fn) else os.path.basename(os.path.dirname(vpn_coord.cur_ovpn_cfg))
     rot_set = vpc.get('rotating') or set()
     dead_set = vpc.get('dead_proxies') or set()
-    if is_gw and live_pool is not None:
-        usable_cnt = sum(
-            1 for p_item in live_pool
-            if p_item.get('server', '') not in rot_set
-            and p_item.get('server', '') not in dead_set
-            and (p_item.get('server', ''), p_item.get('username') or '') not in dead_set
-        )
-        need_w = max(1, int(stats_dict.get('workers') or stats_dict.get('workers_total') or 1))
-        is_rot = usable_cnt < min(max(1, len(live_pool)), need_w)
+    if is_gw:
+        if live_pool:
+            usable_cnt = sum(
+                1 for p_item in live_pool
+                if p_item.get('server', '') not in rot_set
+                and p_item.get('server', '') not in dead_set
+                and (p_item.get('server', ''), p_item.get('username') or '') not in dead_set
+            )
+            # Only mark ROTATING when zero usable proxies remain (workers stalled);
+            # background slot rotation with >=1 healthy proxy stays RUNNING.
+            is_rot = usable_cnt == 0
+        else:
+            is_rot = False
     else:
-        is_rot = bool(rot_set) if is_gw else (bool(vpn_coord.rotating) if vpn_coord else False)
+        is_rot = bool(vpn_coord.rotating) if vpn_coord else False
     vpn_info = {
         'mode': 'ufasproxy' if is_gw else ('ovpn' if (vpn_coord and vpn_coord.ovpn_files) else 'direct'),
         'proxy_live': len(live_pool or []) if is_gw else 0,
