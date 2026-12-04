@@ -377,8 +377,11 @@ function renderGateway() {
   const ls = d.leases || [];
   if (relAllBtn) relAllBtn.classList.toggle("hidden", !ls.length);
   $("gw-leases").innerHTML = ls.length
-    ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · slot ${x.slots && x.slots.length ? `${x.slots[0]}-${x.slots[x.slots.length - 1]}` : "-"} · ${num(x.rem_ttl_s)}s <button type="button" onclick="releaseGwLease('${esc(x.lease_id)}')" style="padding:1px 6px;font-size:11px;margin-left:6px">Release</button>`).join("<br>")
+    ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · slot ${x.slots && x.slots.length ? `${x.slots[0]}-${x.slots[x.slots.length - 1]}` : "-"} · ${num(x.rem_ttl_s)}s <button type="button" class="gw-rel-btn" data-lease-id="${esc(x.lease_id)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Release</button>`).join("<br>")
     : "Leases: empty";
+  document.querySelectorAll(".gw-rel-btn").forEach((b) => {
+    b.onclick = () => window.releaseGwLease(b.dataset.leaseId);
+  });
 }
 
 window.releaseGwLease = async (leaseId) => {
@@ -482,6 +485,7 @@ async function connectWs() {
     const tokRes = await api("/api/v1/ui/ws-ticket", { method: "POST" });
     ticket = tokRes.ticket || "";
   } catch (_) {
+    if (state.uiToken) setTimeout(() => { if (state.uiToken) connectWs(); }, 3000);
     return;
   }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -494,7 +498,8 @@ async function connectWs() {
     if (state.uiToken) setTimeout(() => { if (state.ws === ws && state.uiToken) connectWs(); }, 3000);
   };
   ws.onmessage = (ev) => {
-    const msg = JSON.parse(ev.data);
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch (_) { return; }
     if (msg.type === "snapshot") {
       state.nodes = msg.nodes || [];
       state.summary = msg.summary || {};
@@ -756,6 +761,9 @@ $("combo-text").oninput = () => {
 };
 
 $("dispatch-btn").onclick = async () => {
+  const btn = $("dispatch-btn");
+  if (btn.disabled) return;
+  btn.disabled = true;
   try {
     const vps_ids = checkedIds();
     if (!vps_ids.length) return alert("Check at least 1 VPS.");
@@ -841,6 +849,7 @@ $("dispatch-btn").onclick = async () => {
     if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
     await Promise.all([loadJobs(), loadCollectors()]);
   } catch (e) { alert(e.message); }
+  finally { btn.disabled = false; }
 };
 
 let provPollTimer = null;

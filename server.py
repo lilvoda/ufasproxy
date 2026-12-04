@@ -134,7 +134,7 @@ def _ovpn_is_udp(path: str) -> bool:
         return False
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as fh:
-            head = fh.read(1024)
+            head = fh.read(8192)
         return not bool(re.search(r"(?im)^[ \t]*proto[ \t]+tcp", head))
     except OSError:
         return False
@@ -496,6 +496,7 @@ class OvpnSlotManager:
             "--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC:AES-128-CBC",
             "--data-ciphers-fallback", "AES-256-CBC",
             "--script-security", "1",
+            "--ping", "15",
             "--ping-exit", "90",
             "--hand-window", "8",
             "--server-poll-timeout", "3",
@@ -579,7 +580,7 @@ class OvpnSlotManager:
         ns_etc = f"/etc/netns/{ns}"
         os.makedirs(ns_etc, exist_ok=True)
         with open(os.path.join(ns_etc, "resolv.conf"), "w", encoding="utf-8") as fh:
-            fh.write("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+            fh.write("options timeout:1 attempts:1\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n")
 
         for cmd in (
             ("ip", "netns", "add", ns),
@@ -707,7 +708,6 @@ class OvpnSlotManager:
             if self._watchers.get(slot) is cur and entry is not None and ovpn_proc in entry[1]:
                 cfg = entry[0]
                 LOG.warning("slot %d %s exited unexpectedly (rc=%s); tearing down", slot, proc_name, rc)
-                await self.stop_slot(slot)
                 if self._on_unexpected_exit is not None:
                     try:
                         res = self._on_unexpected_exit(slot, cfg)
@@ -715,6 +715,8 @@ class OvpnSlotManager:
                             await res
                     except Exception as exc:
                         LOG.warning("slot %d unexpected exit handler error: %s", slot, exc)
+                else:
+                    await self.stop_slot(slot)
         except asyncio.CancelledError:
             for wt in wait_tasks:
                 if not wt.done():
@@ -841,6 +843,9 @@ class OvpnSlotManager:
             return False
 
         ok, rtt_ms, detail = await probe_socks_mt_api(f"198.18.{slot}.2", 1080)
+        if not ok and "TimeoutError" in detail and ovpn_proc.returncode is None:
+            await asyncio.sleep(0.25)
+            ok, rtt_ms, detail = await probe_socks_mt_api(f"198.18.{slot}.2", 1080)
         if not ok:
             self._last_rtt_ms[abs_cfg] = max(4500, rtt_ms)
             LOG.warning("slot %d MT probe failed (%s, %dms) on %s", slot, detail, rtt_ms, abs_cfg)
@@ -973,6 +978,12 @@ class OvpnSlotManager:
                     os.kill(pid, sigkill)
         if procs:
             await asyncio.gather(*(p.wait() for p in procs), return_exceptions=True)
+        if rem_lists and any(rem_lists):
+            kill_dl = time.monotonic() + 0.3
+            while time.monotonic() < kill_dl:
+                if not any(await asyncio.gather(*(self._netns_pids(s) for s in unique_slots))):
+                    break
+                await asyncio.sleep(0.03)
 
         async def _cleanup_one(s: int) -> None:
             await self._run("ip", "netns", "del", f"ovns{s}")
@@ -1552,6 +1563,9 @@ class GatewayServer:
         self._slot_locks = {s: asyncio.Lock() for s in range(1, max_slots + 1)}
         self._leases: dict[str, _Lease] = {}
         self._pending_leases: dict[str, list[_SlotEntry]] = {}
+        self._pending_clients: dict[str, str] = {}
+        self._pending_aborts: dict[str, asyncio.Event] = {}
+        self._pending_dones: dict[str, asyncio.Event] = {}
         self._slot_owners: dict[int, str] = {}
         self._reserved_cfgs: dict[int, str] = {}
         self._cooldowns: dict[str, float] = {}
@@ -1601,8 +1615,15 @@ class GatewayServer:
                 for e in entries
                 if e.bridge is not None
             ]
+            for ev in self._pending_aborts.values():
+                ev.set()
+            for dev in self._pending_dones.values():
+                dev.set()
             self._leases.clear()
             self._pending_leases.clear()
+            self._pending_clients.clear()
+            self._pending_aborts.clear()
+            self._pending_dones.clear()
             self._slot_owners.clear()
             self._reserved_cfgs.clear()
 
@@ -1693,9 +1714,9 @@ class GatewayServer:
                 return 0
             return min(9, max(1, (rtt_v - 600) // 300))
 
-        def _pick_from(cands: list[tuple[int, str]], balance_auth: bool = False) -> str | None:
+        def _pick_from(cands: list[tuple[int, str]], balance_auth: bool = False, use_cooldown: bool = False) -> str | None:
             fresh = [(idx, c) for idx, c in cands if self._cooldowns.get(c, 0.0) <= now]
-            pool = fresh if fresh else (cands if allow_cooldown_fallback else [])
+            pool = fresh if fresh else (cands if use_cooldown else [])
             if not pool:
                 return None
             if fresh:
@@ -1719,27 +1740,29 @@ class GatewayServer:
             return chosen_c
 
         rotated = [((self._rr_idx + off) % n, self._configs[(self._rr_idx + off) % n]) for off in range(n)]
-        for enforce_cap in (True, False):
-            by_prov: dict[str, list[tuple[int, str]]] = {}
-            for idx, c in rotated:
-                if c not in used and (not enforce_cap or _under_cap(c)):
-                    by_prov.setdefault(_provider_label(c), []).append((idx, c))
-            if not by_prov:
-                continue
-            if enforce_cap and "proton" in by_prov:
-                picked = _pick_from(by_prov["proton"], balance_auth=True)
-                if picked is not None:
-                    return picked
-            other_provs = [p for p in by_prov if p != "proton"]
-            other_provs.sort(key=lambda p: (active_by_prov.get(p, 0), self._PROVIDER_ORDER.get(p, 99), p))
-            for prov in other_provs:
-                picked = _pick_from(by_prov[prov])
-                if picked is not None:
-                    return picked
-            if "proton" in by_prov and not enforce_cap:
-                picked = _pick_from(by_prov["proton"], balance_auth=True)
-                if picked is not None:
-                    return picked
+        # Always exhaust fresh (non-cooldown) configs across under-cap providers before touching any cooled-down config.
+        for use_cooldown in ((False, True) if allow_cooldown_fallback else (False,)):
+            for enforce_cap in (True, False):
+                by_prov: dict[str, list[tuple[int, str]]] = {}
+                for idx, c in rotated:
+                    if c not in used and (not enforce_cap or _under_cap(c)):
+                        by_prov.setdefault(_provider_label(c), []).append((idx, c))
+                if not by_prov:
+                    continue
+                if enforce_cap and "proton" in by_prov:
+                    picked = _pick_from(by_prov["proton"], balance_auth=True, use_cooldown=use_cooldown)
+                    if picked is not None:
+                        return picked
+                other_provs = [p for p in by_prov if p != "proton"]
+                other_provs.sort(key=lambda p: (active_by_prov.get(p, 0), self._PROVIDER_ORDER.get(p, 99), p))
+                for prov in other_provs:
+                    picked = _pick_from(by_prov[prov], use_cooldown=use_cooldown)
+                    if picked is not None:
+                        return picked
+                if "proton" in by_prov and not enforce_cap:
+                    picked = _pick_from(by_prov["proton"], balance_auth=True, use_cooldown=use_cooldown)
+                    if picked is not None:
+                        return picked
         return None
 
     async def _handle_unexpected_exit(self, slot: int, cfg: str) -> None:
@@ -1771,6 +1794,8 @@ class GatewayServer:
                     entry.alive = False
             if bridge is not None:
                 await bridge.stop()
+            with contextlib.suppress(Exception):
+                await self.slot_manager.stop_slot(slot)
             if active_crash:
                 self._notify_tg_dirty()
 
@@ -2036,6 +2061,9 @@ class GatewayServer:
                 for s in slots:
                     self._slot_owners.pop(s, None)
                     self._reserved_cfgs.pop(s, None)
+                if lease_id is not None:
+                    self._pending_clients.pop(lease_id, None)
+                    self._pending_aborts.pop(lease_id, None)
 
     async def _api_lease(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         count = body.get("count")
@@ -2053,6 +2081,19 @@ class GatewayServer:
         client = str(body.get("client", ""))[:64]
         if body.get("replace_client") and client:
             async with self._lock:
+                pending_wait = []
+                for plid, pcli in list(self._pending_clients.items()):
+                    if pcli == client:
+                        ev = self._pending_aborts.get(plid)
+                        if ev is not None:
+                            ev.set()
+                        dev = self._pending_dones.get(plid)
+                        if dev is not None:
+                            pending_wait.append(dev)
+            if pending_wait:
+                with contextlib.suppress(asyncio.TimeoutError, Exception):
+                    await asyncio.wait_for(asyncio.gather(*(d.wait() for d in pending_wait)), timeout=15.0)
+            async with self._lock:
                 stale_lids = [
                     lid
                     for lid, ls in self._leases.items()
@@ -2063,6 +2104,8 @@ class GatewayServer:
                     await self._release_lease(stale_lid)
 
         lease_id = secrets.token_hex(12)
+        abort_event = asyncio.Event()
+        done_event = asyncio.Event()
         async with self._lock:
             if self._stopping:
                 return 503, {"ok": False, "error": "server shutting down"}
@@ -2096,10 +2139,14 @@ class GatewayServer:
                     )
                 )
             self._pending_leases[lease_id] = entries
+            if client:
+                self._pending_clients[lease_id] = client
+            self._pending_aborts[lease_id] = abort_event
+            self._pending_dones[lease_id] = done_event
 
         sem = asyncio.Semaphore(self.LEASE_CONCURRENCY)
         attempted: set[str] = set()
-        abort_event = asyncio.Event()
+        lease_budget_s = min(120.0, max(45.0, count * 6.5))
 
         async def _start_one(entry: _SlotEntry) -> bool:
             async with sem:
@@ -2138,25 +2185,28 @@ class GatewayServer:
                                     1080,
                                     make_basic_auth_fn(entry.user, entry.passwd),
                                 )
+                                async with self._lock:
+                                    if self._stopping or abort_event.is_set():
+                                        abort_now = True
+                                    else:
+                                        entry.cfg = cfg
+                                        entry.bridge = bridge
+                                        entry.alive = True
+                                        self._fail_streaks.pop(cfg, None)
+                                        abort_now = False
                             except Exception as exc:
                                 LOG.warning("slot %d bridge bind failed on %d: %s", entry.slot, entry.port, exc)
-                                await bridge.stop()
+                                abort_event.set()
+                                abort_now = True
+                            except BaseException:
+                                with contextlib.suppress(Exception):
+                                    await bridge.stop()
                                 with contextlib.suppress(Exception):
                                     await self.slot_manager.stop_slot(entry.slot)
                                 async with self._lock:
                                     if self._reserved_cfgs.get(entry.slot) == cfg:
                                         self._reserved_cfgs.pop(entry.slot, None)
-                                abort_event.set()
-                                return False
-                            async with self._lock:
-                                if self._stopping or abort_event.is_set():
-                                    abort_now = True
-                                else:
-                                    entry.cfg = cfg
-                                    entry.bridge = bridge
-                                    entry.alive = True
-                                    self._fail_streaks.pop(cfg, None)
-                                    abort_now = False
+                                raise
                             if abort_now:
                                 await bridge.stop()
                                 with contextlib.suppress(Exception):
@@ -2176,45 +2226,60 @@ class GatewayServer:
 
         tasks = [asyncio.create_task(_start_one(e)) for e in entries]
         try:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-        except BaseException:
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await self._rollback_reserved(entries, lease_id=lease_id)
-            raise
+            try:
+                results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=lease_budget_s)
+            except asyncio.TimeoutError:
+                abort_event.set()
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await self._rollback_reserved(entries, lease_id=lease_id)
+                return 503, {"ok": False, "error": f"lease timed out after {int(lease_budget_s)}s"}
+            except BaseException:
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await self._rollback_reserved(entries, lease_id=lease_id)
+                raise
 
-        if self._stopping or not all(r is True for r in results):
-            await self._rollback_reserved(entries, lease_id=lease_id)
-            return 503, {"ok": False, "error": "failed to start all requested OpenVPN slots"}
+            if self._stopping or abort_event.is_set() or not all(r is True for r in results):
+                await self._rollback_reserved(entries, lease_id=lease_id)
+                return 503, {"ok": False, "error": "failed to start all requested OpenVPN slots"}
 
-        now_wall = time.time()
-        now_mono = time.monotonic()
-        lease = _Lease(
-            lease_id=lease_id,
-            client=client,
-            ttl_s=ttl_s,
-            expires_at=now_wall + ttl_s,
-            deadline_mono=now_mono + ttl_s,
-            slots={e.slot: e for e in entries},
-        )
-        committed = False
-        async with self._lock:
-            self._pending_leases.pop(lease_id, None)
-            if not self._stopping and all(
-                e.alive and e.cfg and self._reserved_cfgs.get(e.slot) == e.cfg for e in entries
-            ):
-                self._leases[lease_id] = lease
-                committed = True
-        if not committed:
-            await self._rollback_reserved(entries, lease_id=lease_id)
-            return 503, {"ok": False, "error": "lease slot exited before commit"}
-        self._notify_tg_dirty()
-        return 200, {
-            "lease_id": lease_id,
-            "proxies": [e.proxy_url for e in entries],
-            "expires_at": lease.expires_at,
-        }
+            now_wall = time.time()
+            now_mono = time.monotonic()
+            lease = _Lease(
+                lease_id=lease_id,
+                client=client,
+                ttl_s=ttl_s,
+                expires_at=now_wall + ttl_s,
+                deadline_mono=now_mono + ttl_s,
+                slots={e.slot: e for e in entries},
+            )
+            committed = False
+            async with self._lock:
+                self._pending_leases.pop(lease_id, None)
+                self._pending_clients.pop(lease_id, None)
+                self._pending_aborts.pop(lease_id, None)
+                if not self._stopping and not abort_event.is_set() and all(
+                    e.alive and e.cfg and self._reserved_cfgs.get(e.slot) == e.cfg for e in entries
+                ):
+                    self._leases[lease_id] = lease
+                    committed = True
+            if not committed:
+                await self._rollback_reserved(entries, lease_id=lease_id)
+                return 503, {"ok": False, "error": "lease slot exited before commit"}
+            self._notify_tg_dirty()
+            return 200, {
+                "lease_id": lease_id,
+                "proxies": [e.proxy_url for e in entries],
+                "expires_at": lease.expires_at,
+            }
+        finally:
+            self._pending_clients.pop(lease_id, None)
+            self._pending_aborts.pop(lease_id, None)
+            self._pending_dones.pop(lease_id, None)
+            done_event.set()
 
     @staticmethod
     def _match_lease_entry(lease: _Lease, proxy_url: str) -> _SlotEntry | None:
@@ -2309,14 +2374,22 @@ class GatewayServer:
                 ok = False
                 try:
                     ok = await self.slot_manager.rotate_slot(entry.slot, new_cfg)
+                    if ok:
+                        aborted = await _abort_if_closed(new_cfg)
+                        if aborted is not None:
+                            return aborted
                 except Exception as exc:
                     LOG.warning("slot %d rotate_slot error: %s", entry.slot, exc)
                     ok = False
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        await self.slot_manager.stop_slot(entry.slot)
+                    async with self._lock:
+                        if self._reserved_cfgs.get(entry.slot) == new_cfg:
+                            self._reserved_cfgs.pop(entry.slot, None)
+                    raise
 
                 if ok:
-                    aborted = await _abort_if_closed(new_cfg)
-                    if aborted is not None:
-                        return aborted
                     new_bridge = HttpToSocksBridge(host=self.host, idle_timeout_s=max(lease.ttl_s, self.default_ttl_s))
                     try:
                         await new_bridge.start(
@@ -2334,7 +2407,26 @@ class GatewayServer:
                             if self._reserved_cfgs.get(entry.slot) == new_cfg:
                                 self._reserved_cfgs.pop(entry.slot, None)
                         return 503, {"ok": False, "error": "bridge restart failed"}
-                    aborted = await _abort_if_closed(new_cfg, new_bridge)
+                    except BaseException:
+                        with contextlib.suppress(Exception):
+                            await new_bridge.stop()
+                        with contextlib.suppress(Exception):
+                            await self.slot_manager.stop_slot(entry.slot)
+                        async with self._lock:
+                            if self._reserved_cfgs.get(entry.slot) == new_cfg:
+                                self._reserved_cfgs.pop(entry.slot, None)
+                        raise
+                    try:
+                        aborted = await _abort_if_closed(new_cfg, new_bridge)
+                    except BaseException:
+                        with contextlib.suppress(Exception):
+                            await new_bridge.stop()
+                        with contextlib.suppress(Exception):
+                            await self.slot_manager.stop_slot(entry.slot)
+                        async with self._lock:
+                            if self._reserved_cfgs.get(entry.slot) == new_cfg:
+                                self._reserved_cfgs.pop(entry.slot, None)
+                        raise
                     if aborted is not None:
                         return aborted
                     async with self._lock:

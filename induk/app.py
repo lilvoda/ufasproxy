@@ -85,7 +85,7 @@ class Hub:
         if ws is None:
             return False
         try:
-            await ws.send_json(message)
+            await asyncio.wait_for(ws.send_json(message), timeout=5.0)
             return True
         except Exception:
             if self.agent_sockets.get(vps_id) is ws:
@@ -96,7 +96,7 @@ class Hub:
         dead: list[WebSocket] = []
         for ws in list(self.ui_sockets):
             try:
-                await ws.send_json(event)
+                await asyncio.wait_for(ws.send_json(event), timeout=3.0)
             except Exception:
                 dead.append(ws)
         for ws in dead:
@@ -1365,50 +1365,54 @@ def create_app(
                 os.replace(tmp, zp)
                 return True
 
-            def _wipe_server_files() -> tuple[int, int]:
+            async def _wipe_server_files() -> tuple[int, int]:
                 vps_mod = 0
                 job_mod = 0
                 vdir = os.path.join(base_data, "vps_outputs")
                 jroot = os.path.join(base_data, "jobs")
-                if clr_mode == "all":
-                    if os.path.isdir(vdir):
-                        for fn in os.listdir(vdir):
-                            if not scoped or fn[:-4] in clean_ids:
-                                with contextlib.suppress(OSError):
-                                    os.remove(os.path.join(vdir, fn))
-                                    vps_mod += 1
-                    if os.path.isdir(jroot):
-                        for jid in os.listdir(jroot):
-                            jp = os.path.join(jroot, jid)
-                            if not scoped:
-                                shutil.rmtree(jp, ignore_errors=True)
-                                job_mod += 1
-                            else:
-                                od = os.path.join(jp, "outputs")
-                                if os.path.isdir(od):
-                                    for vid in clean_ids:
-                                        for ext in (".zip", ".done"):
-                                            with contextlib.suppress(OSError):
-                                                os.remove(os.path.join(od, f"{vid}{ext}"))
-                                                job_mod += 1
-                    return vps_mod, job_mod
                 if os.path.isdir(vdir):
-                    for fn in os.listdir(vdir):
-                        if fn.endswith(".zip") and (not scoped or fn[:-4] in clean_ids):
-                            if _strip_valid_from_zip(os.path.join(vdir, fn), archive_mode=True):
+                    for fn in sorted(os.listdir(vdir)):
+                        if not fn.endswith(".zip"):
+                            continue
+                        vid_fn = fn[:-4]
+                        if scoped and vid_fn not in clean_ids:
+                            continue
+                        zp = os.path.join(vdir, fn)
+                        async with _get_job_lock(f"arc_{vid_fn}"):
+                            if clr_mode == "all":
+                                if await asyncio.to_thread(os.path.isfile, zp):
+                                    with contextlib.suppress(OSError):
+                                        await asyncio.to_thread(os.remove, zp)
+                                        vps_mod += 1
+                            elif await asyncio.to_thread(_strip_valid_from_zip, zp, True):
                                 vps_mod += 1
                 if os.path.isdir(jroot):
-                    for jid in os.listdir(jroot):
-                        od = os.path.join(jroot, jid, "outputs")
-                        if not os.path.isdir(od):
-                            continue
-                        for fn in os.listdir(od):
-                            if fn.endswith(".zip") and (not scoped or fn[:-4] in clean_ids):
-                                if _strip_valid_from_zip(os.path.join(od, fn), archive_mode=False):
-                                    job_mod += 1
+                    for jid in sorted(os.listdir(jroot)):
+                        jp = os.path.join(jroot, jid)
+                        async with _get_job_lock(jid):
+                            if clr_mode == "all" and not scoped:
+                                await asyncio.to_thread(shutil.rmtree, jp, True)
+                                job_mod += 1
+                                continue
+                            od = os.path.join(jp, "outputs")
+                            if not os.path.isdir(od):
+                                continue
+                            if clr_mode == "all":
+                                for vid in clean_ids:
+                                    for ext in (".zip", ".done"):
+                                        zp = os.path.join(od, f"{vid}{ext}")
+                                        if await asyncio.to_thread(os.path.isfile, zp):
+                                            with contextlib.suppress(OSError):
+                                                await asyncio.to_thread(os.remove, zp)
+                                                job_mod += 1
+                            else:
+                                for fn in sorted(os.listdir(od)):
+                                    if fn.endswith(".zip") and (not scoped or fn[:-4] in clean_ids):
+                                        if await asyncio.to_thread(_strip_valid_from_zip, os.path.join(od, fn), False):
+                                            job_mod += 1
                 return vps_mod, job_mod
 
-            vps_del, job_del = await asyncio.to_thread(_wipe_server_files)
+            vps_del, job_del = await _wipe_server_files()
             db_res = await db.clear_outputs_and_history(clean_ids if scoped else None, valid_only=(clr_mode == "valid"))
             server_stats = {"vps_zips": vps_del, "job_dirs": job_del, **db_res, "mode": clr_mode}
 
@@ -1601,8 +1605,11 @@ def create_app(
 
             done_vps, _ = await asyncio.to_thread(_save_and_check)
             await db.touch_seen(vps_id)
+        if not partial and (not expected or expected.issubset(done_vps)):
+            await db.set_job_status(jid, "DONE")
 
-        await hub.broadcast_ui({"type": "job_output_ready", "job_id": jid, "vps_id": vps_id, "tg_sent": False})
+        if not partial:
+            await hub.broadcast_ui({"type": "job_output_ready", "job_id": jid, "vps_id": vps_id, "tg_sent": False})
         return {"ok": True, "job_id": jid, "tg_auto_sent": False}
 
     def _resolve_gw_cfg(loopback: bool = True) -> tuple[str, str]:
@@ -1772,12 +1779,13 @@ def create_app(
 
     @app.post("/api/v1/jobs/dispatch", dependencies=[Depends(require_ui_auth)])
     async def dispatch_job(body: JobDispatchBody):
-        if not body.vps_ids:
+        dedup_ids = list(dict.fromkeys(body.vps_ids))
+        if not dedup_ids:
             raise HTTPException(status_code=400, detail="No VPS selected")
         validated_args = _validate_checker_args(body.args)
         nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
         by_id = {n["vps_id"]: n for n in nodes}
-        unknown = [vid for vid in body.vps_ids if vid not in by_id]
+        unknown = [vid for vid in dedup_ids if vid not in by_id]
         if unknown:
             raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
 
@@ -1789,11 +1797,11 @@ def create_app(
                 or any(c in local_path for c in ("\n", "\r", "\x00"))
             ):
                 raise HTTPException(status_code=400, detail="Invalid local_combo_path")
-            assignments = {vid: [local_path] for vid in body.vps_ids}
+            assignments = {vid: [local_path] for vid in dedup_ids}
             eff_mode = "local"
         elif body.mode == "per_vps":
-            assignments = assign_per_vps({vid: body.per_vps_combos.get(vid, "") for vid in body.vps_ids})
-            if not any(assignments.get(vid) for vid in body.vps_ids):
+            assignments = assign_per_vps({vid: body.per_vps_combos.get(vid, "") for vid in dedup_ids})
+            if not any(assignments.get(vid) for vid in dedup_ids):
                 raise HTTPException(status_code=400, detail="Per-VPS combo inputs are empty")
             eff_mode = body.mode
         else:
@@ -1802,13 +1810,13 @@ def create_app(
                 raise HTTPException(status_code=400, detail="Combo list is empty")
             weights = {
                 vid: (1 if body.split_strategy == "even" else int((by_id.get(vid) or {}).get("default_workers") or 4))
-                for vid in body.vps_ids
+                for vid in dedup_ids
             }
             assignments = split_combos(lines, weights)
             eff_mode = body.mode
 
         if body.distribute_vpn:
-            await _distribute_vpn_shards(body.vps_ids, body.vpn_folders, sync_now=False)
+            await _distribute_vpn_shards(dedup_ids, body.vpn_folders, sync_now=False)
 
         w_raw = str(body.workers or "auto").strip().lower()
         if w_raw in ("0", "auto", ""):
@@ -1821,7 +1829,14 @@ def create_app(
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(stem_src)[0]).strip("._-")[:40]
         pfx = stem[:24] if (stem and stem[0].isalnum() and not stem.startswith("manual_")) else "job"
         job_id = f"{pfx}_{int(time.time())}_{secrets.token_hex(3)}"
-        assigned_vps = [vid for vid in body.vps_ids if assignments.get(vid)]
+        assigned_vps = [vid for vid in dedup_ids if assignments.get(vid)]
+        # Mark prior single-node/fully-covered RUNNING jobs as STOPPED cleanly when superseded by a new dispatch.
+        assigned_set = set(assigned_vps)
+        for pj in await db.list_jobs(limit=50):
+            if pj.get("status") == "RUNNING":
+                pj_vps = set(pj.get("vps_ids") or [])
+                if pj_vps and pj_vps.issubset(assigned_set):
+                    await db.set_job_status(pj["job_id"], "STOPPED")
         await db.create_job(
             job_id,
             eff_mode,
@@ -1839,10 +1854,11 @@ def create_app(
         queued = []
         has_w_arg = any(a in ("--workers", "-w") or a.startswith(("--workers=", "-w=")) for a in validated_args)
         has_tt_arg = any(a in ("--two-tab", "--no-two-tab") for a in validated_args)
-        for vid in body.vps_ids:
+        for vid in dedup_ids:
             chunk = assignments.get(vid) or []
             if not chunk:
                 continue
+            await db.expire_unacked_commands(vid)
             args_list = list(validated_args)
             if not has_w_arg:
                 args_list.extend(["--workers", w_val])

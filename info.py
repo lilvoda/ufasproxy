@@ -490,7 +490,7 @@ class BaseConnection:
                 except socket.timeout:
                     wait_count += 1
                     if wait_count >= 2:
-                        self.queue_data = b''
+                        self.cleanup()
                         return -1, None
 
             data = self.queue_data[4:size]
@@ -668,7 +668,9 @@ class GameConnection(BaseConnection):
                             b, bi = inspect_ban(ac_res)
                             if b:
                                 self._last_ban = dict(bi)
-                        if cmd is None or cmd == 20001 or cmd == 20002:
+                        if cmd in (20001, 20002) or getattr(self, "_last_ban", None):
+                            return False
+                        if cmd is None:
                             break
                         if cmd == 10002:
                             return True
@@ -1360,7 +1362,7 @@ def _check_account_ban(
                     conn._recv_max_to = 0.35
             return False, {}, creation_ts
         except Exception:
-            break
+            continue
         finally:
             conn.cleanup()
     return False, {}, creation_ts
@@ -1491,7 +1493,7 @@ def get_full_upas_info(
             break
 
     if not ban_seen and session:
-        ban_dl = deadline if deadline_s <= 6.0 else max(deadline, time.monotonic() + 5.0)
+        ban_dl = deadline if deadline_s <= 6.0 else min(deadline + 1.0, max(deadline, time.monotonic() + 5.0))
         b_acct, bi_acct, acct_cts = _check_account_ban(
             guid, session, device_manager=device_manager, bind_atype=cand_atype, deadline=ban_dl
         )

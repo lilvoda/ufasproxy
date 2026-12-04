@@ -137,3 +137,22 @@ def test_gateway_replace_client_reclaims_stale_lease(tmp_path):
     rel_idx = obv_src.index("await _gw_api_call(_url_rel, _tok_rel, 'POST', '/release'", fin_idx)
     pend_idx = obv_src.index("await asyncio.wait_for(asyncio.gather(*_pending_w", fin_idx)
     assert rel_idx < pend_idx
+
+
+def test_gateway_pick_next_prefers_fresh_provider_before_cooldown(tmp_path):
+    import time as _t
+    import server as _srv
+
+    p_dir = tmp_path / "vpns-proton"
+    s_dir = tmp_path / "vpns-surfshark"
+    p_dir.mkdir()
+    s_dir.mkdir()
+    p_cfg = p_dir / "p1.ovpn"
+    s_cfg = s_dir / "s1.ovpn"
+    p_cfg.write_text("remote 1.1.1.1 1194\nproto udp\n", encoding="utf-8")
+    s_cfg.write_text("remote 2.2.2.2 1194\nproto udp\n", encoding="utf-8")
+
+    gw = _srv.GatewayServer(ovpn_dir=[str(p_dir), str(s_dir)], max_slots=2, public_ip="127.0.0.1")
+    gw._cooldowns[str(p_cfg)] = _t.monotonic() + 120.0
+    picked = gw._pick_next_config(set(), allow_cooldown_fallback=True)
+    assert picked == str(s_cfg)

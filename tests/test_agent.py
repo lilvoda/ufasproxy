@@ -499,4 +499,23 @@ def test_agent_refuses_direct_mode_and_no_proxy_without_allow_direct(tmp_path):
     assert "--vpn-api-url" in cmd and "http://1.2.3.4:8080" in cmd
 
 
+def test_tail_new_hits_truncation_and_cmd_seen_atomic(tmp_path):
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    hv = out_dir / "hit_valid.txt"
+    hv.write_text("a:1|tok|1|n|2026\nb:2|tok|2|n|2026\n", encoding="utf-8")
+    b1, off1 = MuseAgent.tail_new_hits(str(out_dir), {})
+    assert len(b1["VALID"]) == 2
+    # Simulate file truncation / smaller replacement
+    hv.write_text("c:3|tok|3|n|2026\n", encoding="utf-8")
+    b2, off2 = MuseAgent.tail_new_hits(str(out_dir), off1)
+    assert b2["VALID"] == ["c:3|tok|3|n|2026"]
+    assert off2["hit_valid.txt"] == hv.stat().st_size
+
+    ag = MuseAgent("vps-cmd", "http://127.0.0.1:1", "tok", work_dir=str(tmp_path))
+    assert ag.mark_cmd_seen("cmd-1") is True
+    assert ag.mark_cmd_seen("cmd-1") is False
+    assert not (tmp_path / ".agent_state" / "seen_cmds.json.tmp").exists()
+
+
 

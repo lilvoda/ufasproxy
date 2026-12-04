@@ -173,6 +173,8 @@ class MuseAgent:
         self._prev_cpu: tuple[int, int] | None = None
         self._reconnect_needed = False
         self._reload_pending = False
+        self._archive_sync_needed = False
+        self._inflight_cmds: set[str] = set()
         self._dead_crash_logs: list[str] = []
 
     def _resolve_checker_python(self) -> str:
@@ -200,8 +202,10 @@ class MuseAgent:
             return False
         self.seen_cmds.append(cmd_id)
         try:
-            with open(self.seen_cmds_path, "w", encoding="utf-8") as f:
+            tmp = f"{self.seen_cmds_path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(list(self.seen_cmds), f)
+            os.replace(tmp, self.seen_cmds_path)
         except OSError:
             pass
         return True
@@ -602,9 +606,14 @@ class MuseAgent:
         for htype, fname in mapping:
             fp = os.path.join(output_dir, fname)
             if not os.path.isfile(fp):
+                if fname in next_offsets:
+                    next_offsets[fname] = 0
                 continue
             off = int(offsets.get(fname, 0))
             size = os.path.getsize(fp)
+            if size < off:
+                off = 0
+                next_offsets[fname] = 0
             if size <= off:
                 continue
             with open(fp, "rb") as f:
@@ -659,31 +668,27 @@ class MuseAgent:
         if os.name != "nt" and pid and hasattr(os, "getpgid") and _is_checker_pid_alive(pid, cmd_marker):
             with contextlib.suppress(Exception):
                 pgid = os.getpgid(pid)
-        if pid and _is_checker_pid_alive(pid, cmd_marker):
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except Exception:
-                pass
-            deadline = time.monotonic() + 12.0
-            while time.monotonic() < deadline and _is_checker_pid_alive(pid, cmd_marker):
-                time.sleep(0.25)
-            if _is_checker_pid_alive(pid, cmd_marker):
-                try:
-                    sig = getattr(signal, "SIGKILL", signal.SIGTERM)
-                    os.kill(pid, sig)
-                except Exception:
-                    pass
-        if os.name != "nt" and pid and pgid == pid and hasattr(os, "killpg") and pgid != os.getpgrp():
-            # Sweep dedicated session pgid (pgid == pid from start_new_session=True) even if Python exited first.
+        sent_pg_sigterm = False
+        if os.name != "nt" and pid and pgid == pid and hasattr(os, "killpg") and pgid != os.getpgrp() and _is_checker_pid_alive(pid, cmd_marker):
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(pgid, signal.SIGTERM)
-                time.sleep(0.3)
+                sent_pg_sigterm = True
+        if pid and not sent_pg_sigterm and _is_checker_pid_alive(pid, cmd_marker):
+            with contextlib.suppress(Exception):
+                os.kill(pid, signal.SIGTERM)
+        if pid and _is_checker_pid_alive(pid, cmd_marker):
+            deadline = time.monotonic() + 3.5
+            while time.monotonic() < deadline and _is_checker_pid_alive(pid, cmd_marker):
+                time.sleep(0.2)
+            if _is_checker_pid_alive(pid, cmd_marker):
+                with contextlib.suppress(Exception):
+                    os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        if os.name != "nt" and pid and pgid == pid and hasattr(os, "killpg") and pgid != os.getpgrp():
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
         if proc is not None:
-            try:
+            with contextlib.suppress(Exception):
                 proc.wait(timeout=1.0)
-            except Exception:
-                pass
         elif pid and os.name != "nt":
             with contextlib.suppress(ChildProcessError, OSError):
                 os.waitpid(pid, os.WNOHANG)
@@ -842,19 +847,25 @@ class MuseAgent:
                     raise
         with self._job_lock:
             had_prev = bool(self.active_job)
+            if had_prev:
+                self.active_job["stop_requested"] = True
+                self.save_active_job(self.active_job)
         if had_prev:
             self._stop_checker_proc()
             self._safe_flush_hits()
             if upload_prev:
                 self._safe_upload_finished_output(force=True)
+        # Perform potentially slow network/filesystem sync outside _job_lock so build_telemetry() never stalls.
+        raw_out = str(payload.get("output_name") or "").strip()
+        out_name = raw_out if (raw_out and _SAFE_ID_RE.match(raw_out) and ".." not in raw_out) else job_id
+        out_dir = os.path.join(self.work_dir, "output", out_name)
+        os.makedirs(job_dir, exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
+        if raw_out and out_name == raw_out:
+            self._merge_legacy_outputs(out_name, out_dir)
+        if payload.get("sync_vpn"):
+            self._sync_vpn_bundle()
         with self._job_lock:
-            raw_out = str(payload.get("output_name") or "").strip()
-            out_name = raw_out if (raw_out and _SAFE_ID_RE.match(raw_out) and ".." not in raw_out) else job_id
-            out_dir = os.path.join(self.work_dir, "output", out_name)
-            os.makedirs(job_dir, exist_ok=True)
-            os.makedirs(out_dir, exist_ok=True)
-            if raw_out and out_name == raw_out:
-                self._merge_legacy_outputs(out_name, out_dir)
             if upload_prev:
                 init_offsets = {
                     fn: os.path.getsize(os.path.join(out_dir, fn))
@@ -867,8 +878,6 @@ class MuseAgent:
             if combo_raw is not None:
                 with open(combo_path, "wb") as f:
                     f.write(combo_raw)
-            if payload.get("sync_vpn"):
-                self._sync_vpn_bundle()
 
             status_json = os.path.join(job_dir, "status.json")
             rotate_trig = os.path.join(job_dir, "rotate.trig")
@@ -973,7 +982,7 @@ class MuseAgent:
                         int(self.active_job.get("pid") or 0), str(self.active_job.get("cmd_marker") or "")
                     ):
                         return False, "cannot sync vpn while job running"
-                    self._sync_vpn_bundle()
+                self._sync_vpn_bundle()
                 return True, "vpn synced"
             if ctype == "UPDATE_CODE":
                 git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
@@ -1265,7 +1274,7 @@ class MuseAgent:
                 {"job_id": job["job_id"], "hit_type": htype, "lines": lines},
             )
             updated = True
-        if updated:
+        if updated or next_offsets != offsets:
             with self._job_lock:
                 if self.active_job and self.active_job.get("job_id") == job.get("job_id"):
                     self.active_job["offsets"] = next_offsets
@@ -1293,7 +1302,8 @@ class MuseAgent:
 
                     async def _sender() -> None:
                         while not self._reconnect_needed:
-                            await ws.send(json.dumps(self.build_telemetry()))
+                            tel = await asyncio.to_thread(self.build_telemetry)
+                            await ws.send(json.dumps(tel))
                             for _ in range(30):
                                 if self._reconnect_needed:
                                     break
@@ -1304,6 +1314,9 @@ class MuseAgent:
                         # Keep blocking HTTP hit/zip uploads decoupled so telemetry never starves past offline threshold.
                         await asyncio.to_thread(self._safe_upload_all_outputs)
                         while not self._reconnect_needed:
+                            if self._archive_sync_needed:
+                                self._archive_sync_needed = False
+                                await asyncio.to_thread(self._safe_upload_all_outputs)
                             await asyncio.to_thread(self._safe_sync_manual_job)
                             await asyncio.to_thread(self._safe_flush_hits)
                             await asyncio.to_thread(self._safe_sync_partial_output)
@@ -1320,10 +1333,16 @@ class MuseAgent:
                             if msg.get("type") == "command":
                                 cmd = msg.get("command") or {}
                                 cmd_id = str(cmd.get("cmd_id") or "")
-                                if cmd_id and cmd_id in self.seen_cmds:
+                                if cmd_id and (cmd_id in self.seen_cmds or cmd_id in self._inflight_cmds):
                                     ok, detail = True, "duplicate ignored"
                                 else:
-                                    ok, detail = await asyncio.to_thread(self.execute_command, cmd)
+                                    if cmd_id:
+                                        self._inflight_cmds.add(cmd_id)
+                                    try:
+                                        ok, detail = await asyncio.to_thread(self.execute_command, cmd)
+                                    finally:
+                                        if cmd_id:
+                                            self._inflight_cmds.discard(cmd_id)
                                     if ok and cmd_id:
                                         self.mark_cmd_seen(cmd_id)
                                 with contextlib.suppress(Exception):
@@ -1469,13 +1488,17 @@ class MuseAgent:
                 f"/api/v1/agent/output/{job['job_id']}",
                 data=self._build_output_zip_bytes(out_dir),
                 content_type="application/zip",
-                timeout=30.0,
+                timeout=12.0 if force else 30.0,
             )
             with self._job_lock:
                 if self.active_job and self.active_job.get("job_id") == job.get("job_id"):
                     self.active_job["output_uploaded"] = True
                     self.save_active_job(self.active_job)
-            self._safe_upload_all_outputs()
+            # Defer full multi-folder archive upload to background _syncer when force=True (STOP/START fast path).
+            if force:
+                self._archive_sync_needed = True
+            else:
+                self._safe_upload_all_outputs()
             return True
         finally:
             if not force:

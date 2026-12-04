@@ -274,6 +274,7 @@ class IndukDB:
             ).fetchone()
             new_prog = clean.get("progress") if isinstance(clean.get("progress"), dict) else {}
             new_checked = int(new_prog.get("checked") or 0)
+            new_job_id = str(clean.get("job_id") or "")
             tel_at = now
             if row_prev is not None:
                 prev_state = str(row_prev["state"] or "").upper()
@@ -281,8 +282,11 @@ class IndukDB:
                 if prev_at > 0 and state in ("RUNNING", "ROTATING") and prev_state in ("RUNNING", "ROTATING"):
                     try:
                         prev_tel = json.loads(row_prev["telemetry_json"] or "{}")
-                        prev_checked = int(((prev_tel.get("progress") or {}).get("checked")) or 0)
-                        if new_checked <= prev_checked:
+                        prev_prog = prev_tel.get("progress") if isinstance(prev_tel.get("progress"), dict) else {}
+                        prev_checked = int(prev_prog.get("checked") or 0)
+                        prev_job_id = str(prev_tel.get("job_id") or "")
+                        # Freeze only when same job is actively stalled at >0 progress; never stall during 0-progress warmup or job switches.
+                        if new_job_id and new_job_id == prev_job_id and new_checked > 0 and new_checked <= prev_checked:
                             tel_at = prev_at
                     except Exception:
                         pass
@@ -362,13 +366,13 @@ class IndukDB:
                     eff_state = raw_state
                 if eff_state != "OFFLINE":
                     summary["online_nodes"] += 1
+                    prog = telem.get("progress") or {}
+                    for k in ("checked", "total", "valid", "otp", "invalid", "error", "waf", "waf_solved", "workers_live", "workers_total"):
+                        summary[k] += int(prog.get(k) or 0)
+                    if eff_state in ("RUNNING", "ROTATING"):
+                        summary["rate_per_sec"] += float(prog.get("rate_per_sec") or 0.0)
                 if eff_state in ("RUNNING", "ROTATING", "STARTING"):
                     summary["running_nodes"] += 1
-                prog = telem.get("progress") or {}
-                for k in ("checked", "total", "valid", "otp", "invalid", "error", "waf", "waf_solved", "workers_live", "workers_total"):
-                    summary[k] += int(prog.get(k) or 0)
-                if eff_state in ("RUNNING", "ROTATING"):
-                    summary["rate_per_sec"] += float(prog.get("rate_per_sec") or 0.0)
                 nodes.append(
                     {
                         "vps_id": r["vps_id"],
@@ -529,6 +533,19 @@ class IndukDB:
                 """,
                 (job_id, cfg_json, now),
             )
+            conn.commit()
+
+        async with self._lock:
+            await asyncio.to_thread(_op)
+
+    async def set_job_status(self, job_id: str, status: str) -> None:
+        st = str(status or "").upper()
+        if not job_id or st not in ("RUNNING", "DONE", "STOPPED"):
+            return
+
+        def _op() -> None:
+            conn = self._ensure_conn()
+            conn.execute("UPDATE jobs SET status = ? WHERE job_id = ?", (st, job_id))
             conn.commit()
 
         async with self._lock:
