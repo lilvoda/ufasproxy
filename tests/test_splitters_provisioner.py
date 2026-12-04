@@ -84,6 +84,7 @@ def test_multidistro_os_validation_and_auto_benchmark():
         "https://induk.test", "vps-4", "tok-4", "https://github.com/lilvoda/ufasproxy.git", "https://ptr.test/induk.json",
         tg_token="123:ABC", tg_chat_id="987654321",
     )
+    assert "\n" not in script and "\r" not in script and script.startswith("(") and script.endswith(")")
     assert "vps-4" in script and "install.sh --client" in script and "INDUK_POINTER_URL=" in script
     assert "UFASPROXY_LOGIN_TG_TOKEN=" in script and "UFASPROXY_LOGIN_TG_CHAT=" in script
     assert "INDUK_PASS" not in script and "INDUK_API_KEY" not in script

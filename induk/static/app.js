@@ -895,7 +895,21 @@ function setReplaceMode(vid) {
 window.startReplaceVps = (vid) => setReplaceMode(vid);
 if ($("replace-cancel-btn")) $("replace-cancel-btn").onclick = () => { $("prov-id").value = ""; $("prov-name").value = ""; setReplaceMode(""); };
 
-$("prov-mode").onchange = (e) => $("ssh-fields").classList.toggle("hidden", e.target.value !== "ssh");
+$("prov-mode").onchange = (e) => {
+  $("ssh-fields").classList.toggle("hidden", e.target.value !== "ssh");
+  if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
+};
+if ($("prov-copy-btn")) $("prov-copy-btn").onclick = async () => {
+  const txt = ($("prov-log").textContent || "").trim();
+  if (!txt) return;
+  try { await navigator.clipboard.writeText(txt); $("prov-copy-btn").textContent = "Copied ✓"; }
+  catch (_) {
+    const r = document.createRange(); r.selectNodeContents($("prov-log"));
+    const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+    document.execCommand("copy"); $("prov-copy-btn").textContent = "Copied ✓";
+  }
+  setTimeout(() => { if ($("prov-copy-btn")) $("prov-copy-btn").textContent = "Copy Command"; }, 1800);
+};
 $("prov-btn").onclick = async () => {
   const repVid = state.replaceTarget || "";
   const vid = repVid || $("prov-id").value.trim();
@@ -905,6 +919,7 @@ $("prov-btn").onclick = async () => {
   if (mode === "ssh" && !host) { $("prov-log").textContent = "ERROR: VPS IP / Host is required."; return; }
   const btn = $("prov-btn");
   btn.disabled = true;
+  if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
   stopProvPoll();
   $("prov-log").textContent = mode === "ssh" ? `${repVid ? "Replacing" : "Auto-setup client"} ${vid} running...\n` : "";
   try {
@@ -934,6 +949,7 @@ $("prov-btn").onclick = async () => {
     });
     if (res.bootstrap_script) {
       $("prov-log").textContent = res.bootstrap_script;
+      if ($("prov-copy-btn")) $("prov-copy-btn").classList.remove("hidden");
       btn.disabled = false;
     } else {
       startProvPoll(res.vps_id || vid);
