@@ -83,6 +83,8 @@ def render_bootstrap_script(
     pointer_url: str = "",
     ufasproxy_url: str = "",
     ufasproxy_token: str = "",
+    tg_token: str = "",
+    tg_chat_id: str = "",
 ) -> str:
     for lbl, v in (
         ("induk_url", induk_url),
@@ -92,6 +94,8 @@ def render_bootstrap_script(
         ("pointer_url", pointer_url),
         ("ufasproxy_url", ufasproxy_url),
         ("ufasproxy_token", ufasproxy_token),
+        ("tg_token", tg_token),
+        ("tg_chat_id", tg_chat_id),
     ):
         if any(c in (v or "") for c in ("\n", "\r", "\x00")):
             raise ValueError(f"Invalid control characters in {lbl}")
@@ -107,6 +111,9 @@ def render_bootstrap_script(
         env_lines.append(f"UFASPROXY_URL={shlex.quote(ufasproxy_url.strip())}")
     if ufasproxy_token.strip():
         env_lines.append(f"UFASPROXY_TOKEN={shlex.quote(ufasproxy_token.strip())}")
+    if tg_token.strip() and tg_chat_id.strip():
+        env_lines.append(f"UFASPROXY_LOGIN_TG_TOKEN={shlex.quote(tg_token.strip())}")
+        env_lines.append(f"UFASPROXY_LOGIN_TG_CHAT={shlex.quote(tg_chat_id.strip())}")
     env_block = "\n".join(env_lines)
     return f"""#!/usr/bin/env sh
 set -eu
@@ -169,6 +176,8 @@ async def provision_via_ssh(
     pointer_url: str = "",
     ufasproxy_url: str = "",
     ufasproxy_token: str = "",
+    tg_token: str = "",
+    tg_chat_id: str = "",
     on_log: Callable[[str], Awaitable[None]] | None = None,
     on_ready: Callable[[str, dict], Awaitable[None]] | None = None,
 ) -> dict:
@@ -207,7 +216,8 @@ async def provision_via_ssh(
             await on_ready(os_tag, {})
 
         script = render_bootstrap_script(
-            induk_url, vps_id, token, repo_url, pointer_url, ufasproxy_url, ufasproxy_token
+            induk_url, vps_id, token, repo_url, pointer_url, ufasproxy_url, ufasproxy_token,
+            tg_token=tg_token, tg_chat_id=tg_chat_id,
         )
         await _log(f"[{vps_id}] Installing ufasproxy client + agent...")
         proc = await conn.create_process("sh -s", input=script, stderr=asyncssh.STDOUT)

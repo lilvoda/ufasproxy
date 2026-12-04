@@ -81,9 +81,12 @@ def test_multidistro_os_validation_and_auto_benchmark():
     assert high["recommended_workers"] >= 8
 
     script = render_bootstrap_script(
-        "https://induk.test", "vps-4", "tok-4", "https://github.com/lilvoda/ufasproxy.git", "https://ptr.test/induk.json"
+        "https://induk.test", "vps-4", "tok-4", "https://github.com/lilvoda/ufasproxy.git", "https://ptr.test/induk.json",
+        tg_token="123:ABC", tg_chat_id="987654321",
     )
     assert "vps-4" in script and "install.sh --client" in script and "INDUK_POINTER_URL=" in script
+    assert "UFASPROXY_LOGIN_TG_TOKEN=" in script and "UFASPROXY_LOGIN_TG_CHAT=" in script
+    assert "INDUK_PASS" not in script and "INDUK_API_KEY" not in script
     assert "--agent-token" not in script and "chmod 600" in script
 
     for bad_dir in ("../outside", "/etc", "."):

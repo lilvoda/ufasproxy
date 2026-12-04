@@ -10,6 +10,7 @@ import asyncio
 import atexit
 import argparse
 import base64
+import contextlib
 import datetime
 from collections import deque
 import gc
@@ -1242,9 +1243,10 @@ def _extract_ban_reason(info_res) -> str | None:
 
 
 def _induk_lookup_cfg() -> tuple[str, str]:
-    """Return (induk_url, agent_token) when running under Induk so valid lookups stay server-side."""
-    url = (os.environ.get('INDUK_URL') or '').strip().rstrip('/')
-    tok = (os.environ.get('AGENT_TOKEN') or '').strip()
+    """Return (induk_url, agent_token) from process env or agent env files so valid lookups stay server-side."""
+    env = _load_gw_env()
+    url = (env.get('INDUK_URL') or '').strip().rstrip('/')
+    tok = (env.get('AGENT_TOKEN') or '').strip()
     if url.startswith(('http://', 'https://')) and tok:
         return url, tok
     return '', ''
@@ -1279,6 +1281,11 @@ async def _lookup_valid_info_async(dm, guid_int: int, sess: str, upas: str = "",
             dbg(f"w{wid} server lookup err ({guid_int}): {ie}")
         # Never fall back to client TCP socket when Induk server lookup is active (prevents host IP leak)
         _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}Full info failed/empty for GUID {guid_int} ({upas.split(':',1)[0]}){W}")
+        return None
+
+    # Never open unproxied local TCP sockets to Moonton when running via proxy pool without Induk
+    if PROXY_ENABLED:
+        dbg(f"w{wid} skipped local info lookup for GUID {guid_int} (PROXY_ENABLED without INDUK_URL)")
         return None
 
     if not (INFO_OK and dm):
@@ -2069,9 +2076,14 @@ async def _probe_proxy_ms(proxy: dict, timeout_s: float = 0) -> tuple[bool, str,
             if proxy_url.lower().startswith('socks'):
                 try:
                     from curl_cffi import requests as _creq
+                    cffi_url = proxy_url
+                    if cffi_url.lower().startswith('socks5://'):
+                        cffi_url = 'socks5h://' + cffi_url[9:]
+                    elif cffi_url.lower().startswith('socks4://'):
+                        cffi_url = 'socks4a://' + cffi_url[9:]
                     r = _creq.head(
                         'https://accountmtapi.mobilelegends.com/',
-                        proxies={'http': proxy_url, 'https': proxy_url},
+                        proxies={'http': cffi_url, 'https': cffi_url},
                         timeout=probe_timeout,
                     )
                     return r.status_code, int((time.perf_counter() - t0) * 1000)
@@ -2080,7 +2092,8 @@ async def _probe_proxy_ms(proxy: dict, timeout_s: float = 0) -> tuple[bool, str,
                     import ssl
                     creds_part, hp_part = (proxy_url.split('://', 1)[1].rsplit('@', 1) if '@' in proxy_url else ('', proxy_url.split('://', 1)[1]))
                     hp = hp_part.split('/', 1)[0].rsplit(':', 1)
-                    with socket.create_connection((hp[0].strip('[]'), int(hp[1])), timeout=probe_timeout) as s:
+                    s_port = int(hp[1]) if (len(hp) == 2 and hp[1].isdigit()) else 1080
+                    with socket.create_connection((hp[0].strip('[]'), s_port), timeout=probe_timeout) as s:
                         s.settimeout(probe_timeout)
                         host_b = b'accountmtapi.mobilelegends.com'
                         u_b = urllib.parse.unquote(creds_part.split(':', 1)[0]).encode()[:255] if creds_part else b''
@@ -2122,16 +2135,19 @@ async def _probe_proxy_ms(proxy: dict, timeout_s: float = 0) -> tuple[bool, str,
                             if len(parts_h) >= 2 and parts_h[0].upper().startswith('HTTP/') and parts_h[1].isdigit():
                                 return int(parts_h[1]), int((time.perf_counter() - t0) * 1000)
                         raise RuntimeError("Invalid HTTP response from proxy")
-            if proxy_url.lower().startswith('https://'):
+            if proxy_url.lower().startswith(('https://', 'http://')):
                 import socket
                 import ssl
+                is_tls_proxy = proxy_url.lower().startswith('https://')
                 creds_part, hp_part = (proxy_url.split('://', 1)[1].rsplit('@', 1) if '@' in proxy_url else ('', proxy_url.split('://', 1)[1]))
                 hp = hp_part.split('/', 1)[0].rsplit(':', 1)
                 p_host = hp[0].strip('[]')
+                p_port = int(hp[1]) if (len(hp) == 2 and hp[1].isdigit()) else (443 if is_tls_proxy else 80)
                 ctx_proxy = ssl.create_default_context()
-                with socket.create_connection((p_host, int(hp[1])), timeout=probe_timeout) as raw_s:
+                with socket.create_connection((p_host, p_port), timeout=probe_timeout) as raw_s:
                     raw_s.settimeout(probe_timeout)
-                    with ctx_proxy.wrap_socket(raw_s, server_hostname=p_host) as ps:
+                    ps_cm = ctx_proxy.wrap_socket(raw_s, server_hostname=p_host) if is_tls_proxy else contextlib.nullcontext(raw_s)
+                    with ps_cm as ps:
                         req_hdr = "CONNECT accountmtapi.mobilelegends.com:443 HTTP/1.1\r\nHost: accountmtapi.mobilelegends.com:443\r\n"
                         if creds_part:
                             u_d, _, p_d = creds_part.partition(':')
@@ -2180,22 +2196,7 @@ async def _probe_proxy_ms(proxy: dict, timeout_s: float = 0) -> tuple[bool, str,
                         if len(parts_h) >= 2 and parts_h[0].upper().startswith('HTTP/') and parts_h[1].isdigit():
                             return int(parts_h[1]), int((time.perf_counter() - t0) * 1000)
                 raise RuntimeError("Invalid HTTP response from proxy")
-            handler = urllib.request.ProxyHandler({'http': proxy_url, 'https': proxy_url})
-            opener = urllib.request.build_opener(handler)
-            opener.addheaders = [('User-Agent', 'Mozilla/5.0')]
-            req = urllib.request.Request('https://accountmtapi.mobilelegends.com/', method='HEAD')
-            try:
-                with opener.open(req, timeout=probe_timeout) as resp:
-                    code = resp.status if hasattr(resp, 'status') else 200
-            except urllib.error.HTTPError as he:
-                code = he.code
-                try:
-                    he.close()
-                except Exception:
-                    pass
-                if code == 407:
-                    raise RuntimeError("407 TRAFFIC_EXHAUSTED")
-            return code, int((time.perf_counter() - t0) * 1000)
+            raise RuntimeError(f"Unsupported proxy scheme: {proxy_url.split('://', 1)[0]}")
 
         code, ms = await asyncio.wait_for(
             loop.run_in_executor(None, _do_check),
@@ -2607,10 +2608,11 @@ async def fetch_public_ip(timeout_s: float = 3.0) -> str:
     )
     loop = asyncio.get_running_loop()
     def _probe() -> str:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         for url in endpoints:
             try:
                 req = urllib.request.Request(url, headers={'User-Agent': 'curl/8.0'})
-                with urllib.request.urlopen(req, timeout=timeout_s) as r:
+                with opener.open(req, timeout=timeout_s) as r:
                     txt = r.read(512).decode('utf-8', errors='ignore').strip()
                 if 'ip=' in txt:
                     for ln in txt.splitlines():
@@ -2657,13 +2659,14 @@ async def _probe_direct_moonton_ms(timeout_s: float = 6.0) -> tuple[bool, str, i
     loop = asyncio.get_running_loop()
     def _do():
         t0 = time.perf_counter()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         req = urllib.request.Request(
             'https://accountmtapi.mobilelegends.com/',
             method='HEAD',
             headers={'User-Agent': 'Mozilla/5.0'},
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            with opener.open(req, timeout=timeout_s) as resp:
                 code = resp.status if hasattr(resp, 'status') else 200
         except urllib.error.HTTPError as he:
             code = he.code
@@ -2842,6 +2845,7 @@ class VpnCoordinator:
         self.rotate_every = max(0, int(rotate_every))
         self.ip_check = bool(ip_check)
         self.current_ip = current_ip or 'unknown'
+        self.host_real_ip = 'unknown'
         self.ovpn_dir = (ovpn_dir or '').strip()
         self.ovpn_auth = (ovpn_auth or '').strip()
         self.induk_host = (induk_host or '').strip()
@@ -3096,7 +3100,13 @@ class VpnCoordinator:
         # ponytail: --ignore-unknown-option must precede --config so Linux OpenVPN skips Windows block-outside-dns
         cmd = [self.ovpn_bin or 'openvpn']
         if not win:
-            cmd.extend(['--ignore-unknown-option', 'block-outside-dns', '--pull-filter', 'ignore', 'block-outside-dns'])
+            cmd.extend([
+                '--ignore-unknown-option', 'block-outside-dns',
+                '--pull-filter', 'ignore', 'block-outside-dns',
+                '--pull-filter', 'ignore', 'ifconfig-ipv6',
+                '--pull-filter', 'ignore', 'route-ipv6',
+                '--pull-filter', 'ignore', 'tun-ipv6',
+            ])
         cmd.extend(['--config', cfg, '--auth-nocache'])
         if mgmt_port:
             cmd.extend(['--management', '127.0.0.1', str(mgmt_port)])
@@ -3437,6 +3447,8 @@ class VpnCoordinator:
             p_out(f"{c(CYAN)}[*] .ovpn cache (<6h): {len(live)} OK, {cached_drops} DROP | need probe: {len(to_probe)}/{total}{W}")
         if to_probe:
             p_out(f"{c(CYAN)}[*] Testing {len(to_probe)} OpenVPN configs against Moonton API (fast mode)...{W}")
+            if self.ip_check and self.host_real_ip == 'unknown':
+                self.host_real_ip = await fetch_public_ip(timeout_s=2.5)
 
         fatal_perm = False
         win_diag_tries = 0
@@ -3473,11 +3485,10 @@ class VpnCoordinator:
 
             async def _probe_pair():
                 if self.ip_check:
-                    mt_res, ip_res = await asyncio.gather(
-                        _probe_direct_moonton_ms(timeout_s=4.0),
-                        fetch_public_ip(timeout_s=2.5),
-                    )
-                    return mt_res, ip_res
+                    ip_res = await fetch_public_ip(timeout_s=2.5)
+                    if ip_res == 'unknown' or (self.host_real_ip != 'unknown' and ip_res == self.host_real_ip):
+                        return (False, f"No VPN IP change ({ip_res})", 99999), ip_res
+                    return await _probe_direct_moonton_ms(timeout_s=4.0), ip_res
                 return await _probe_direct_moonton_ms(timeout_s=4.0), 'unknown'
 
             (ok_mt, mt_reason, ms), ip_val = await _probe_pair()
@@ -3566,6 +3577,8 @@ class VpnCoordinator:
         await self._ensure_warp_off()
         await self._preserve_linux_vps_routes()
         await self._cleanup_win_ovpn_state()
+        if self.ip_check and self.host_real_ip == 'unknown':
+            self.host_real_ip = await fetch_public_ip(timeout_s=2.5)
         if not _TUI_ACTIVE:
             p_out(f"{c(CYAN)}[*] Connecting fastest OpenVPN ({os.path.basename(self.ovpn_files[0])})...{W}")
         for _ in range(min(10, len(self.ovpn_files))):
@@ -3577,13 +3590,18 @@ class VpnCoordinator:
                 self.ovpn_disable_dco = True
                 ok, info = await self.start_ovpn(cfg_override=cur_cfg, timeout_s=12.0)
             if ok:
+                new_ip = await fetch_public_ip(timeout_s=3.0) if self.ip_check else 'unknown'
+                if self.ip_check and (new_ip == 'unknown' or (self.host_real_ip != 'unknown' and new_ip == self.host_real_ip)):
+                    p_out(f"{c(GOLD)}[!] OpenVPN {info} did not change exit IP ({new_ip}), trying next...{W}")
+                    self._penalize_current_ovpn()
+                    self._drop_probe_cache_entry(cur_cfg_name)
+                    await self.stop_ovpn()
+                    continue
                 ok_mt, mt_reason, ms = await _probe_direct_moonton_ms(timeout_s=6.0)
                 if ok_mt:
                     self.ovpn_started = True
-                    if self.ip_check:
-                        new_ip = await fetch_public_ip(timeout_s=3.0)
-                        if new_ip != 'unknown':
-                            self.current_ip = new_ip
+                    if new_ip != 'unknown':
+                        self.current_ip = new_ip
                     stats_dict['proxy_label'] = self.label()
                     _PERF.resume()
                     if not _TUI_ACTIVE:
@@ -3721,9 +3739,17 @@ class VpnCoordinator:
                             else:
                                 _LIVE_LOGS.append(f" {c(RED)}!{W}  {c(RED)}OVPN err: {info_s[:28]}{W}")
                             continue
+                        new_ip = await fetch_public_ip(timeout_s=3.0) if self.ip_check else 'unknown'
+                        if self.ip_check and (new_ip == 'unknown' or (self.host_real_ip != 'unknown' and new_ip == self.host_real_ip)):
+                            last_ov_err = f"no IP change ({new_ip})"
+                            self._penalize_current_ovpn()
+                            await self.stop_ovpn()
+                            continue
                         ok_mt, mt_reason, _ = await _probe_direct_moonton_ms(timeout_s=6.0)
                         if ok_mt:
                             cmd_ok = True
+                            if new_ip != 'unknown':
+                                self.current_ip = new_ip
                             break
                         last_ov_err = mt_reason
                         if not _TUI_ACTIVE:
@@ -3736,10 +3762,6 @@ class VpnCoordinator:
                         self.ovpn_failed = True
                         self.epoch += 1
                         raise RuntimeError(f"All OpenVPN rotations failed ({last_ov_err[:50]}) - stopped to prevent leaking real IP")
-                    if self.ip_check:
-                        new_ip = await fetch_public_ip(timeout_s=3.0)
-                        if new_ip != 'unknown':
-                            self.current_ip = new_ip
                 elif self.vpn_cmd:
                     if not _TUI_ACTIVE:
                         p_out(f"\n{c(GOLD)}[*] VPN {trigger}: running --vpn-cmd...{W}")
@@ -3771,6 +3793,10 @@ class VpnCoordinator:
                         if not _TUI_ACTIVE:
                             p_out(f"{c(RED)}[!] --vpn-cmd timeout 45s{W}")
                     await asyncio.sleep(2.0)
+                    if not cmd_ok:
+                        self.ovpn_failed = True
+                        self.epoch += 1
+                        raise RuntimeError("--vpn-cmd rotation failed - stopping to protect real IP")
                     if self.ip_check:
                         new_ip = await fetch_public_ip(timeout_s=3.0)
                         if new_ip != 'unknown':
@@ -3855,7 +3881,12 @@ async def _launch_browser_smart_locked(headless=True, humanize=True):
             'Translate', 'AutoDeElevate', 'OptimizationHints',
             'NetworkTimeServiceQuerying', 'AimEnabled',
             'OverscrollHistoryNavigation',
+            'DnsOverHttps', 'AsyncDns', 'SpeculativeServiceWorkerStartOnQueryInput',
         )),
+        '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+        '--enforce-webrtc-ip-permission-check',
+        '--disable-quic',
+        '--dns-prefetch-disable',
         '--disable-dev-shm-usage',
         '--disable-background-networking',
         '--disable-sync',
@@ -3874,6 +3905,10 @@ async def _launch_browser_smart_locked(headless=True, humanize=True):
     ]
     if is_root or _PLAT['is_android'] or _PLAT['is_proot'] or _PLAT['is_termux_native'] or not _PLAT['shm_ok']:
         _bg_kill_args.append('--no-sandbox')
+    if PROXY_ENABLED:
+        _bg_kill_args.append('--proxy-bypass-list=<-loopback>')
+        for _px_env in ('NO_PROXY', 'no_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'):
+            os.environ.pop(_px_env, None)
     c_args = [
         '--disable-blink-features=AutomationControlled',
         '--no-sandbox',
@@ -4386,11 +4421,18 @@ _VPNPOOL_CFG: dict = {
 }
 
 def _load_gw_env(base_dir: str = '') -> dict[str, str]:
-    """Read UFASPROXY_URL / UFASPROXY_TOKEN from process env, then .env / token.env."""
-    env = {k: os.environ[k].strip() for k in ('UFASPROXY_URL', 'UFASPROXY_TOKEN') if os.environ.get(k, '').strip()}
+    """Read gateway & Induk credentials from process env, then .env / token.env / agent env files."""
+    keys = ('UFASPROXY_URL', 'UFASPROXY_TOKEN', 'INDUK_URL', 'AGENT_TOKEN')
+    env = {k: os.environ[k].strip() for k in keys if os.environ.get(k, '').strip()}
     root = base_dir or BASE
-    for fn in ('.env', 'token.env'):
-        fp = os.path.join(root, fn)
+    cands = [
+        os.path.join(root, '.env'),
+        os.path.join(root, 'token.env'),
+        os.path.join(root, '.agent_state', 'agent.env'),
+    ]
+    if os.name != 'nt':
+        cands.append('/etc/ufasproxy-agent/env')
+    for fp in cands:
         if not os.path.isfile(fp):
             continue
         try:
@@ -4408,7 +4450,7 @@ def _load_gw_env(base_dir: str = '') -> dict[str, str]:
                     v = v.strip()
                     if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
                         v = v[1:-1]
-                    if k in ('UFASPROXY_URL', 'UFASPROXY_TOKEN') and v and k not in env:
+                    if k in keys and v and k not in env:
                         env[k] = v
         except Exception:
             pass
@@ -4516,8 +4558,11 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None):
                             _VPNPOOL_CFG['proxy_urls'][new_pk] = new_raw
                             if isinstance(proxy, dict):
                                 proxy['server'] = new_p['server']
-                                proxy['username'] = new_p.get('username')
-                                proxy['password'] = new_p.get('password')
+                                if new_p.get('username'):
+                                    proxy['username'] = new_p['username']
+                                else:
+                                    proxy.pop('username', None)
+                                proxy['password'] = new_p.get('password') or ''
                         else:
                             _VPNPOOL_CFG['proxy_urls'][pk] = new_raw
                     _LIVE_LOGS.append(f" {c(CYAN)}*{W}  {c(CYAN)}API slot #{port_lbl} rotated ✓{W}")
@@ -5048,7 +5093,12 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     if not _TUI_ACTIVE: p_out(f"  [{now()[11:]}] w{wid} context proxy: {safe_proxy_str(proxy_conf)}...")
                     ctx_opts['proxy'] = proxy_conf
                 elif cur_proxy_info:
-                    ctx_opts['proxy'] = cur_proxy_info
+                    px_copy = {k: v for k, v in cur_proxy_info.items() if v is not None}
+                    ctx_opts['proxy'] = px_copy
+                if PROXY_ENABLED:
+                    px_chk = ctx_opts.get('proxy') or {}
+                    if not px_chk.get('server'):
+                        raise RuntimeError("PROXY_ENABLED=True but context proxy missing — aborting to protect IP")
 
                 t_ctx0 = time.monotonic()
                 _ctx_task = asyncio.create_task(b.new_context(**ctx_opts))
@@ -6010,6 +6060,7 @@ async def async_main():
     pa.add_argument('--no-prompt', action='store_true')
     pa.add_argument('--proxy-file', type=str, default='')
     pa.add_argument('--no-proxy', action='store_true', default=False)
+    pa.add_argument('--allow-direct', action='store_true', default=False, help='Explicitly permit direct host IP without proxy/VPN (off by default in --no-prompt)')
     pa.add_argument('--vpn-cmd', type=str, default='', help='Shell command to auto-rotate VPN on WAF/RATE')
     pa.add_argument('--vpn-api-url', type=str, default='', help='ufasproxy API proxy gateway URL (fallback prompt: UFASPROXY_URL)')
     pa.add_argument('--vpn-api-token', type=str, default='', help='ufasproxy gateway bearer token (env: UFASPROXY_TOKEN)')
@@ -6039,6 +6090,8 @@ async def async_main():
     args.combo = args.combo or args.combo_flag
     if args.proxy_file and (args.vpn_api_url or '').strip():
         pa.error("Choose only one: --proxy-file or --vpn-api-url")
+    if args.no_proxy and not args.allow_direct:
+        pa.error("--no-proxy exposes real host IP; pass --allow-direct explicitly if intended")
 
     # Selftest block
     if args.selftest:
@@ -6502,6 +6555,9 @@ async def async_main():
             PROXY_ENABLED = True
         else:
             PROXY_ENABLED = False
+        if not (PROXY_ENABLED or ovpn_dir or vpn_cmd or vpn_wait or args.allow_direct):
+            p_out(f"{c(RED)}[!] No proxy/VPN configured in automated run (--allow-direct not set) — aborting to protect host IP.{W}")
+            return
     else:
         ovpn_dirs = _discover_ovpn_dirs(BASE)
         if ovpn_dir:
@@ -6759,10 +6815,12 @@ async def async_main():
         p_out(f"{c(GREEN)}[*] All accounts in the combo file have already been checked.{W}")
         return
 
-    # Initialize DeviceManager (skip client-side devices/sockets when Induk server handles valid lookups)
+    # Initialize DeviceManager (skip client-side devices/sockets when Induk server handles valid lookups or in proxy mode)
     dm = None
     if _induk_lookup_cfg()[0]:
         p_out(f"{c(GREEN)}[*] Player Info Lookup : SERVER (Induk){W}")
+    elif PROXY_ENABLED:
+        p_out(f"{c(GOLD)}[!] Player Info Lookup DISABLED in proxy mode (no INDUK_URL; refusing raw client TCP socket){W}")
     elif INFO_OK and DeviceManager:
         try:
             dev_file = DEVICES_FILE if os.path.exists(DEVICES_FILE) else os.path.join(PROJECT_ROOT, 'Base', 'devices.txt')

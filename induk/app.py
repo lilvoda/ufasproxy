@@ -152,9 +152,9 @@ class RegisterJobBody(BaseModel):
 
 
 class LookupValidBody(BaseModel):
-    guid: int = Field(ge=1)
+    guid: int = Field(ge=1, le=9223372036854775807)
     session: str = Field(min_length=1, max_length=512)
-    upas: str = ""
+    upas: str = Field(default="", max_length=256)
 
 
 class CheckedResultsBody(BaseModel):
@@ -516,20 +516,28 @@ def create_app(
     ssh_tasks: set[asyncio.Task[None]] = set()
     prov_jobs: dict[str, dict] = {}
     job_locks: dict[str, asyncio.Lock] = {}
-    _lookup_state: dict[str, object] = {"exec": None, "dm": None}
+    _lookup_state: dict[str, object] = {"exec": None, "dm": None, "closing": False}
     _lookup_init_lock = __import__("threading").Lock()
 
     def _run_server_valid_lookup(guid: int, sess: str, upas: str) -> dict | None:
         """Execute Moonton game-server info & ban lookup on Induk so worker IPs never connect directly."""
+        import sys as _sys
+
+        if resolved_repo and resolved_repo not in _sys.path:
+            _sys.path.insert(0, resolved_repo)
         import info as _info_mod
 
         with _lookup_init_lock:
             dm_inst = _lookup_state["dm"]
-            if dm_inst is None:
-                dev_cand = os.path.join(resolved_repo, "devices.txt")
-                if not os.path.isfile(dev_cand):
-                    dev_cand = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "devices.txt")
-                dm_inst = _info_mod.DeviceManager(dev_cand)
+            dev_cand = os.path.join(resolved_repo, "devices.txt")
+            if not os.path.isfile(dev_cand):
+                dev_cand = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "devices.txt")
+            if dm_inst is None or (len(getattr(dm_inst, "devices", ())) <= 1 and os.path.isfile(dev_cand)):
+                try:
+                    dm_inst = _info_mod.DeviceManager(dev_cand)
+                except Exception as exc:
+                    LOG.warning("server DeviceManager load failed (%s): %s", dev_cand, exc)
+                    dm_inst = _info_mod.DeviceManager("")
                 _lookup_state["dm"] = dm_inst
         res_info = None
         gfui = getattr(_info_mod, "get_full_upas_info", None)
@@ -541,7 +549,8 @@ def create_app(
                 res_info = gpi(guid, sess, dm_inst, 5)
         except Exception as exc:
             LOG.warning("server lookup_valid err (guid=%s): %s", guid, exc)
-        if res_info is None:
+        # get_full_upas_info already checks account ban internally; run standalone ban check only when gfui wasn't available
+        if res_info is None and gfui is None:
             cab = getattr(_info_mod, "_check_account_ban", None)
             if cab is not None:
                 try:
@@ -574,10 +583,12 @@ def create_app(
                 t.cancel()
             if ssh_tasks:
                 await asyncio.gather(*ssh_tasks, return_exceptions=True)
-            lexec = _lookup_state.get("exec")
+            with _lookup_init_lock:
+                _lookup_state["closing"] = True
+                lexec = _lookup_state.get("exec")
+                _lookup_state["exec"] = None
             if isinstance(lexec, ThreadPoolExecutor):
                 lexec.shutdown(wait=False, cancel_futures=True)
-            _lookup_state["exec"] = None
             await hub.close_all()
             await db.close()
 
@@ -1482,19 +1493,25 @@ def create_app(
 
     @app.post("/api/v1/agent/lookup-valid")
     async def agent_lookup_valid(body: LookupValidBody, vps_id: str = Depends(require_agent_auth)):
+        if any(c in body.session for c in ("\r", "\n", "\x00", "&", "=")):
+            raise HTTPException(status_code=422, detail="Invalid characters in session")
+        safe_upas = body.upas.replace("\r", "").replace("\n", "").replace("\x00", "")
         await db.touch_seen(vps_id)
-        lexec = _lookup_state.get("exec")
-        if not isinstance(lexec, ThreadPoolExecutor):
-            lexec = ThreadPoolExecutor(max_workers=24, thread_name_prefix="induk_info")
-            _lookup_state["exec"] = lexec
+        with _lookup_init_lock:
+            if _lookup_state.get("closing"):
+                raise HTTPException(status_code=503, detail="Server shutting down")
+            lexec = _lookup_state.get("exec")
+            if not isinstance(lexec, ThreadPoolExecutor):
+                lexec = ThreadPoolExecutor(max_workers=24, thread_name_prefix="induk_info")
+                _lookup_state["exec"] = lexec
         loop = asyncio.get_running_loop()
         try:
             info_res = await asyncio.wait_for(
-                loop.run_in_executor(lexec, _run_server_valid_lookup, body.guid, body.session, body.upas),
+                loop.run_in_executor(lexec, _run_server_valid_lookup, body.guid, body.session, safe_upas),
                 timeout=34.0,
             )
-        except ModuleNotFoundError as exc:
-            raise HTTPException(status_code=503, detail=f"Server lookup deps missing: {exc}") from exc
+        except (ModuleNotFoundError, ImportError, RuntimeError) as exc:
+            raise HTTPException(status_code=503, detail=f"Server lookup unavailable: {exc}") from exc
         except asyncio.TimeoutError:
             return {"ok": False, "error": "lookup_timeout", "info_res": None}
         return {"ok": True, "info_res": info_res}
@@ -1976,7 +1993,8 @@ def create_app(
         if mode == "bootstrap":
             try:
                 script = render_bootstrap_script(
-                    induk_url, vid, raw_token, body.repo_url, body.pointer_url, eff_gw_url, eff_gw_tok
+                    induk_url, vid, raw_token, body.repo_url, body.pointer_url, eff_gw_url, eff_gw_tok,
+                    tg_token=resolved_tg_tok, tg_chat_id=resolved_tg_chat,
                 )
             except ValueError as ve:
                 raise HTTPException(status_code=400, detail=str(ve))
@@ -2027,6 +2045,8 @@ def create_app(
                     pointer_url=body.pointer_url,
                     ufasproxy_url=eff_gw_url,
                     ufasproxy_token=eff_gw_tok,
+                    tg_token=resolved_tg_tok,
+                    tg_chat_id=resolved_tg_chat,
                     on_log=_emit,
                     on_ready=_pre_register,
                 )

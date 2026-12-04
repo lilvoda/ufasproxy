@@ -480,4 +480,23 @@ def test_agent_http_retry_and_stale_resume_reset(tmp_path, monkeypatch):
         srv.server_close()
 
 
+def test_agent_refuses_direct_mode_and_no_proxy_without_allow_direct(tmp_path):
+    ag = MuseAgent("vps-direct", "http://induk.test", "tok", str(tmp_path), str(tmp_path / "env"))
+    try:
+        ag._build_checker_cmd("c.txt", "out", "s.json", "r.trig", {"args": []})
+        raise AssertionError("Expected ValueError when no proxy/VPN is configured")
+    except ValueError as exc:
+        assert "No VPN/proxy gateway" in str(exc)
+
+    ag.ufasproxy_url = "http://1.2.3.4:8080"
+    try:
+        ag._build_checker_cmd("c.txt", "out", "s.json", "r.trig", {"args": ["--no-proxy"]})
+        raise AssertionError("Expected ValueError for --no-proxy without --allow-direct")
+    except ValueError as exc:
+        assert "--allow-direct" in str(exc)
+
+    cmd = ag._build_checker_cmd("c.txt", "out", "s.json", "r.trig", {"args": []})
+    assert "--vpn-api-url" in cmd and "http://1.2.3.4:8080" in cmd
+
+
 

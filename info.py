@@ -1036,9 +1036,9 @@ def inspect_ban(obj: Any, out: Optional[Dict] = None, depth: int = 0) -> tuple[b
                 out["ban_code"] = code
                 out["reason_name"] = _BAN_REASONS.get(code, f"Code {code}")
             elif kl in ("endtime_day", "endtime_hour", "endtime_min", "endtime_sec") and _nz(v):
-                out[kl] = v
+                out[kl] = v.decode("utf-8", "replace") if isinstance(v, bytes) else v
             elif "ban_status" in kl and not isinstance(v, (dict, list, tuple, set)) and _nz(v):
-                out["ban_status_raw"] = v
+                out["ban_status_raw"] = v.decode("utf-8", "replace") if isinstance(v, bytes) else v
             if isinstance(v, (dict, list)):
                 inspect_ban(v, out, depth + 1)
     elif isinstance(obj, list):

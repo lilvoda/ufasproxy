@@ -805,3 +805,27 @@ def test_client_lookup_valid_uses_induk_server_without_local_fallback(monkeypatc
     res_fail = asyncio.run(obv._lookup_valid_info_async(object(), 12345, "sess_x", "u1:p1", wid=1))
     assert res_fail is None
     assert local_calls == []
+
+    # Even without INDUK_URL, PROXY_ENABLED=True must refuse local info.py socket lookup
+    monkeypatch.delenv("INDUK_URL", raising=False)
+    monkeypatch.delenv("AGENT_TOKEN", raising=False)
+    monkeypatch.setattr(obv, "PROXY_ENABLED", True)
+    monkeypatch.setattr(obv, "_load_gw_env", lambda base_dir="": {})
+    res_px = asyncio.run(obv._lookup_valid_info_async(object(), 12345, "sess_x", "u1:p1", wid=1))
+    assert res_px is None
+    assert local_calls == []
+
+
+def test_load_gw_env_reads_agent_env_file(tmp_path, monkeypatch):
+    for k in ("UFASPROXY_URL", "UFASPROXY_TOKEN", "INDUK_URL", "AGENT_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+    ag_dir = tmp_path / ".agent_state"
+    ag_dir.mkdir()
+    (ag_dir / "agent.env").write_text(
+        "INDUK_URL=http://10.0.0.1:8000\nAGENT_TOKEN=tok123\nUFASPROXY_URL=http://10.0.0.1:8080\n",
+        encoding="utf-8",
+    )
+    env = obv._load_gw_env(str(tmp_path))
+    assert env["INDUK_URL"] == "http://10.0.0.1:8000"
+    assert env["AGENT_TOKEN"] == "tok123"
+    assert env["UFASPROXY_URL"] == "http://10.0.0.1:8080"

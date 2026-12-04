@@ -726,16 +726,23 @@ class MuseAgent:
         has_net_flag = any(
             a == f or a.startswith(f + "=")
             for a in args
-            for f in ("--vpn-ovpn-dir", "--vpn-api-url", "--no-proxy")
+            for f in ("--vpn-ovpn-dir", "--vpn-api-url", "--proxy-file", "--vpn-cmd", "--vpn-wait", "--no-proxy")
         )
+        if any(a == "--no-proxy" for a in args) and "--allow-direct" not in args:
+            raise ValueError("--no-proxy refused without --allow-direct (prevents real IP leak)")
         vpns_dir = os.path.join(self.work_dir, "vpns_assigned")
+        has_local_ovpn_files = os.path.isdir(vpns_dir) and any(
+            fn.lower().endswith(".ovpn") for fn in os.listdir(vpns_dir)
+        )
         use_local_ovpn = any(a == "--vpn-ovpn-dir" or a.startswith("--vpn-ovpn-dir=") for a in args)
         if not has_net_flag:
-            if payload.get("sync_vpn") or (os.path.isdir(vpns_dir) and not self.ufasproxy_url):
+            if payload.get("sync_vpn") or (has_local_ovpn_files and not self.ufasproxy_url):
                 args.extend(["--vpn-ovpn-dir", vpns_dir])
                 use_local_ovpn = True
             elif self.ufasproxy_url:
                 args.extend(["--vpn-api-url", self.ufasproxy_url])
+            else:
+                raise ValueError("No VPN/proxy gateway configured for worker (refusing direct IP mode)")
         cmd = [
             py_bin,
             os.path.join(self.work_dir, "old_browser_vpn.py"),
@@ -869,7 +876,14 @@ class MuseAgent:
 
             log_fp = open(os.path.join(job_dir, "checker.log"), "a", encoding="utf-8")
             try:
-                proc_env = {**os.environ, "INDUK_VPS_ID": self.vps_id, "PYTHONUNBUFFERED": "1"}
+                proc_env = {
+                    **os.environ,
+                    "INDUK_VPS_ID": self.vps_id,
+                    "PYTHONUNBUFFERED": "1",
+                    **({"INDUK_URL": self.induk_url} if self.induk_url else {}),
+                    **({"AGENT_TOKEN": self.token} if self.token else {}),
+                    **({"UFASPROXY_URL": self.ufasproxy_url} if self.ufasproxy_url else {}),
+                }
                 self.proc = subprocess.Popen(
                     cmd,
                     cwd=self.work_dir,

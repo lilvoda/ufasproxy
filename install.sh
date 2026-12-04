@@ -15,6 +15,7 @@ DEFAULT_INDUK_PASS="adminvoda@"
 DO_CLIENT=0
 DO_SERVER=0
 DO_INDUK=0
+DO_LOGIN_NOTIFY=0
 ARG_URL="${UFASPROXY_URL:-}"
 ARG_TOKEN="${UFASPROXY_TOKEN:-}"
 ARG_TG_TOKEN="${UFASPROXY_TG_TOKEN:-}"
@@ -37,6 +38,7 @@ while [[ $# -gt 0 ]]; do
     --server|-s)   DO_SERVER=1; shift ;;
     --induk|-i)    DO_INDUK=1; shift ;;
     --all|-a)      DO_SERVER=1; DO_INDUK=1; DO_CLIENT=1; shift ;;
+    --login-notify) DO_LOGIN_NOTIFY=1; shift ;;
     --roll-token)  ROLL_TOKEN=1; shift ;;
     --no-git-push) NO_GIT_PUSH=1; shift ;;
     --restart)     DO_RESTART=1; shift ;;
@@ -90,7 +92,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "$DO_CLIENT$DO_SERVER$DO_INDUK" == "000" ]]; then
+if [[ "$DO_CLIENT$DO_SERVER$DO_INDUK$DO_LOGIN_NOTIFY" == "0000" ]]; then
   if [[ -t 0 ]]; then
     echo "Select ufasproxy install mode:"
     echo "  [1] Client Checker (old_browser_vpn.py + optional Induk agent)"
@@ -684,9 +686,20 @@ PY
     tg_tok=""; tg_chat=""
   fi
 
+  local extra_env=""
+  if [[ -f "$env_file" ]]; then
+    if [[ "$use_sudo" -eq 1 ]]; then
+      extra_env="$($SUDO awk -F= '!/^[[:space:]]*($|#)/ && $1 !~ /^(INDUK_USER|INDUK_PASS|INDUK_DATA_DIR|INDUK_REPO_DIR|INDUK_PORT|INDUK_TG_TOKEN|INDUK_TG_CHAT_ID)$/' "$env_file" 2>/dev/null || true)"
+    else
+      extra_env="$(awk -F= '!/^[[:space:]]*($|#)/ && $1 !~ /^(INDUK_USER|INDUK_PASS|INDUK_DATA_DIR|INDUK_REPO_DIR|INDUK_PORT|INDUK_TG_TOKEN|INDUK_TG_CHAT_ID)$/' "$env_file" 2>/dev/null || true)"
+    fi
+  fi
   local env_payload
   env_payload="$(printf 'INDUK_USER=%s\nINDUK_PASS=%s\nINDUK_DATA_DIR=%s\nINDUK_REPO_DIR=%s\nINDUK_PORT=%s\nINDUK_TG_TOKEN=%s\nINDUK_TG_CHAT_ID=%s' \
     "$induk_user" "$induk_pass" "$SCRIPT_DIR/induk_data" "$SCRIPT_DIR" "$INDUK_PORT" "$tg_tok" "$tg_chat")"
+  if [[ -n "$extra_env" ]]; then
+    env_payload="${env_payload}"$'\n'"${extra_env}"
+  fi
   _write_secret_file "$env_file" "$env_payload" "$use_sudo"
 
   if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] && [[ "$SUDO" != "__NEED_ROOT__" ]]; then
@@ -871,6 +884,41 @@ Tip: if you move server/token later, run:
 EOF
 }
 
+install_login_notify() {
+  local src_script="$SCRIPT_DIR/scripts/login-notify.sh"
+  if [[ ! -f "$src_script" ]]; then
+    echo "[!] login-notify.sh not found at $src_script; skipping login alert setup."
+    return 0
+  fi
+  if [[ "$SUDO" == "__NEED_ROOT__" ]]; then
+    echo "[!] Root/sudo required to install PAM SSH/Console login alert; skipping."
+    return 0
+  fi
+
+  local ltok="${UFASPROXY_LOGIN_TG_TOKEN:-${ARG_TG_TOKEN:-}}"
+  local lchat="${UFASPROXY_LOGIN_TG_CHAT:-${ARG_TG_CHAT_ID:-}}"
+  if [[ -n "$ltok" && -n "$lchat" ]]; then
+    local lpayload
+    lpayload="$(printf 'TG_BOT_TOKEN=%s\nTG_OWNER_IDS=%s' "$ltok" "$lchat")"
+    _write_secret_file "/etc/ufasproxy-login-notify.env" "$lpayload" 1
+  fi
+
+  $SUDO install -m 755 "$src_script" /usr/local/bin/login-notify.sh
+  # Wire PAM only when pam_exec.so and target PAM service file both exist
+  if find /lib /lib64 /usr/lib /usr/lib64 -name 'pam_exec.so' 2>/dev/null | grep -q 'pam_exec.so'; then
+    for pam_f in /etc/pam.d/sshd /etc/pam.d/login; do
+      if [[ -f "$pam_f" ]] && ! $SUDO grep -q '/usr/local/bin/login-notify.sh' "$pam_f"; then
+        echo 'session optional pam_exec.so seteuid /usr/local/bin/login-notify.sh' | $SUDO tee -a "$pam_f" >/dev/null
+      fi
+    done
+  fi
+  if [[ -d /etc/profile.d ]]; then
+    printf '[ -n "${PS1:-}" ] && /usr/local/bin/login-notify.sh\n' | $SUDO tee /etc/profile.d/login-notify.sh >/dev/null
+    $SUDO chmod 755 /etc/profile.d/login-notify.sh
+  fi
+  echo "[OK] VPS SSH/Console login alert installed -> /usr/local/bin/login-notify.sh ✓"
+}
+
 if [[ "$DO_INDUK" -eq 1 ]]; then
   validate_induk_port
 fi
@@ -882,4 +930,7 @@ if [[ "$DO_INDUK" -eq 1 ]]; then
 fi
 if [[ "$DO_CLIENT" -eq 1 ]]; then
   install_client
+fi
+if [[ "$DO_SERVER" -eq 1 || "$DO_INDUK" -eq 1 || "$DO_CLIENT" -eq 1 || "$DO_LOGIN_NOTIFY" -eq 1 ]]; then
+  install_login_notify
 fi

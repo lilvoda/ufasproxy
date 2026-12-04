@@ -373,4 +373,15 @@ def test_agent_lookup_valid_endpoint(tmp_path, monkeypatch):
         monkeypatch.setattr(_info_mod, "_check_account_ban", lambda *a, **kw: (True, {"reason_name": "Cheat"}, 0))
         res_ban = client.post("/api/v1/agent/lookup-valid", json={"guid": 999, "session": "s1", "upas": "u1:p1"}, headers=ahdr)
         assert res_ban.status_code == 200
-        assert res_ban.json()["info_res"]["full_data"]["ban_info"]["reason_name"] == "Cheat"
+        assert res_ban.json()["info_res"] is None
+
+        # When get_full_upas_info is absent, standalone _check_account_ban fallback runs
+        monkeypatch.setattr(_info_mod, "get_full_upas_info", None)
+        monkeypatch.setattr(_info_mod, "get_player_info", lambda *a, **kw: None)
+        res_ban2 = client.post("/api/v1/agent/lookup-valid", json={"guid": 999, "session": "s1", "upas": "u1:p1"}, headers=ahdr)
+        assert res_ban2.status_code == 200
+        assert res_ban2.json()["info_res"]["full_data"]["ban_info"]["reason_name"] == "Cheat"
+
+        # Query-parameter injection in session and out-of-range guid rejected
+        assert client.post("/api/v1/agent/lookup-valid", json={"guid": 999, "session": "s1&id=1", "upas": "u:p"}, headers=ahdr).status_code == 422
+        assert client.post("/api/v1/agent/lookup-valid", json={"guid": 10**30, "session": "s1", "upas": "u:p"}, headers=ahdr).status_code == 422

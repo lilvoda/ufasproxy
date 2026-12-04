@@ -585,6 +585,18 @@ class OvpnSlotManager:
             ("ip", "netns", "add", ns),
             ("ip", "link", "add", vh, "type", "veth", "peer", "name", vw),
             ("ip", "link", "set", vw, "netns", ns),
+        ):
+            await self._run_checked(*cmd)
+
+        # Disable IPv6 inside slot netns BEFORE bringing interfaces up to prevent SLAAC/IPv6 leak window.
+        await self._run(
+            "ip", "netns", "exec", ns,
+            "sysctl", "-w", "net.ipv6.conf.all.disable_ipv6=1", "net.ipv6.conf.default.disable_ipv6=1",
+        )
+        for ch_name in ("INPUT", "OUTPUT", "FORWARD"):
+            await self._run("ip", "netns", "exec", ns, "ip6tables", "-w", "5", "-A", ch_name, "-j", "DROP")
+
+        for cmd in (
             ("ip", "addr", "add", f"{ip_h}/30", "dev", vh),
             ("ip", "link", "set", vh, "up"),
             ("ip", "netns", "exec", ns, "ip", "link", "set", "lo", "up"),
@@ -593,12 +605,6 @@ class OvpnSlotManager:
             ("ip", "netns", "exec", ns, "ip", "route", "add", "default", "via", ip_h, "dev", vw),
         ):
             await self._run_checked(*cmd)
-
-        # Host may boot with ipv6.disable=1; ignore non-zero sysctl rc in that case.
-        await self._run(
-            "ip", "netns", "exec", ns,
-            "sysctl", "-w", "net.ipv6.conf.all.disable_ipv6=1", "net.ipv6.conf.default.disable_ipv6=1",
-        )
 
         uid, _ = _nobody_uid_gid()
         rc, _, err = await self._run(
@@ -1045,9 +1051,10 @@ async def _stop_server(srv: asyncio.AbstractServer | None, tasks: set[asyncio.Ta
 class HttpToSocksBridge:
     """Authenticated HTTP CONNECT to SOCKS5 bridge."""
 
-    def __init__(self, host: str = "0.0.0.0", idle_timeout_s: float = 180.0) -> None:
+    def __init__(self, host: str = "0.0.0.0", idle_timeout_s: float = 180.0, allow_private_targets: bool = False) -> None:
         self.host = host
         self.idle_timeout_s = idle_timeout_s
+        self.allow_private_targets = allow_private_targets
         self.port = 0
         self._socks_host = ""
         self._socks_port = 0
@@ -1111,6 +1118,26 @@ class HttpToSocksBridge:
         port = int(port_s)
         return (host, port) if 1 <= port <= 65535 else None
 
+    @staticmethod
+    def _is_blocked_target_host(host: str) -> bool:
+        h = (host or "").strip().strip("[]").rstrip(".").lower()
+        if not h or h in ("localhost", "localhost.localdomain") or h.endswith(".local"):
+            return True
+        try:
+            ip = ipaddress.ip_address(h)
+        except ValueError:
+            return False
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            return True
+        # 198.18.0.0/15 gateway/benchmark netns range & 100.64.0.0/10 CGNAT
+        if isinstance(ip, ipaddress.IPv4Address) and (
+            ip in ipaddress.ip_network("198.18.0.0/15") or ip in ipaddress.ip_network("100.64.0.0/10")
+        ):
+            return True
+        return False
+
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         socks_writer: asyncio.StreamWriter | None = None
         t1: asyncio.Task[bool] | None = None
@@ -1133,6 +1160,9 @@ class HttpToSocksBridge:
             parsed = self._parse_target(target)
             if parsed is None:
                 await _send_resp(writer, b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                return
+            if (not self.allow_private_targets) and self._is_blocked_target_host(parsed[0]):
+                await _send_resp(writer, b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                 return
 
             try:
@@ -1352,7 +1382,7 @@ def _tg_post_json_sync(
 
 
 def detect_public_ip() -> str:
-    """Auto-detect outbound IPv4 via `ip -4 route get 1.1.1.1`, falling back to 127.0.0.1."""
+    """Auto-detect outbound WAN IPv4, skipping tun/tap interfaces when active."""
     try:
         proc = subprocess.run(
             ["ip", "-4", "route", "get", "1.1.1.1"],
@@ -1361,9 +1391,22 @@ def detect_public_ip() -> str:
             timeout=2.0,
             check=False,
         )
-        m = re.search(r"\bsrc\s+(\d+\.\d+\.\d+\.\d+)\b", proc.stdout or "")
-        if m:
-            return m.group(1)
+        out = proc.stdout or ""
+        if not re.search(r"\bdev\s+(?:tun|tap)\S*", out):
+            m = re.search(r"\bsrc\s+(\d+\.\d+\.\d+\.\d+)\b", out)
+            if m:
+                return m.group(1)
+        proc2 = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show", "scope", "global"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        for ln in (proc2.stdout or "").splitlines():
+            m2 = re.match(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/", ln.strip())
+            if m2 and not m2.group(1).startswith(("tun", "tap", "ovh", "docker", "br-", "veth", "lo")):
+                return m2.group(2)
     except Exception:
         pass
     return "127.0.0.1"
@@ -2792,8 +2835,19 @@ async def _selftest_async() -> None:
         assert b"407 Proxy Authentication Required" in resp_bad, resp_bad
         assert socks_hits == 0, f"bad-auth request touched SOCKS5 {socks_hits} times"
 
-        # 5d. Valid BasicAuth CONNECT + trailing payload right after \r\n\r\n + bidirectional stream
+        # 5c2. Private/metadata target blocked by default (403) before touching SOCKS5
         good_tok = base64.b64encode(b"u1:p1").decode()
+        r, w = await asyncio.open_connection("127.0.0.1", bridge_port)
+        await _send_resp(
+            w,
+            f"CONNECT 169.254.169.254:80 HTTP/1.1\r\nProxy-Authorization: Basic {good_tok}\r\n\r\n".encode(),
+        )
+        assert b"403 Forbidden" in await r.read(4096)
+        w.close()
+        assert socks_hits == 0
+
+        # 5d. Valid BasicAuth CONNECT + trailing payload right after \r\n\r\n + bidirectional stream
+        bridge.allow_private_targets = True
         r, w = await asyncio.open_connection("127.0.0.1", bridge_port)
         await _send_resp(
             w,
