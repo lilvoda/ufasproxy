@@ -2048,6 +2048,14 @@ def _probe_ok_http_code(code: int) -> bool:
     """Return True iff MT API HTTP status indicates reachable, unblocked endpoint."""
     return 100 <= int(code) < 500 and int(code) not in (400, 402, 403, 405, 407, 429)
 
+
+_PROBE_HEAD_REQ = (
+    b'HEAD / HTTP/1.1\r\n'
+    b'Host: accountmtapi.mobilelegends.com\r\n'
+    b'User-Agent: Mozilla/5.0\r\n'
+    b'Connection: close\r\n\r\n'
+)
+
 async def _probe_proxy_ms(proxy: dict, timeout_s: float = 0) -> tuple[bool, str, int]:
     """Test direct proxy connectivity & RTT latency (ms) to Moonton API."""
     probe_timeout = float(timeout_s) if timeout_s else PROXY_API_PROBE_TIMEOUT
@@ -2135,7 +2143,7 @@ async def _probe_proxy_ms(proxy: dict, timeout_s: float = 0) -> tuple[bool, str,
                         ctx_ssl = ssl.create_default_context()
                         with ctx_ssl.wrap_socket(s, server_hostname='accountmtapi.mobilelegends.com') as ss:
                             ss.settimeout(probe_timeout)
-                            ss.sendall(b'HEAD / HTTP/1.1\r\nHost: accountmtapi.mobilelegends.com\r\nConnection: close\r\n\r\n')
+                            ss.sendall(_PROBE_HEAD_REQ)
                             head_raw = ss.recv(256).decode('ascii', errors='ignore')
                             first_line = head_raw.split('\r\n', 1)[0]
                             parts_h = first_line.split()
@@ -2197,7 +2205,7 @@ async def _probe_proxy_ms(proxy: dict, timeout_s: float = 0) -> tuple[bool, str,
                                 except ssl.SSLWantWriteError:
                                     _bio_flush()
                         _bio_step(ssl_obj.do_handshake)
-                        _bio_step(ssl_obj.write, b'HEAD / HTTP/1.1\r\nHost: accountmtapi.mobilelegends.com\r\nConnection: close\r\n\r\n')
+                        _bio_step(ssl_obj.write, _PROBE_HEAD_REQ)
                         head_raw = _bio_step(ssl_obj.read, 512).decode('ascii', errors='ignore')
                         parts_h = head_raw.split('\r\n', 1)[0].split()
                         if len(parts_h) >= 2 and parts_h[0].upper().startswith('HTTP/') and parts_h[1].isdigit():
@@ -2234,7 +2242,7 @@ async def test_proxy(proxy: dict, browser=None) -> tuple[bool, str]:
     ok, reason, _ = await _probe_proxy_ms(proxy)
     return ok, reason
 
-async def test_proxies(raw_proxies, browser=None, concurrency=16, timeout_s: float = 0, max_ping_ms: int = 0):
+async def test_proxies(raw_proxies, browser=None, concurrency=16, timeout_s: float = 0, max_ping_ms: int = 0, allow_waf_fallback: bool = False):
     """Ping-test proxies directly against Moonton API, drop dead/high-latency ones, and sort fastest first."""
     ping_cap = int(max_ping_ms) if max_ping_ms else MAX_PROXY_PING_MS
     parsed = [(r, parse_proxy(r)) for r in raw_proxies]
@@ -2256,15 +2264,22 @@ async def test_proxies(raw_proxies, browser=None, concurrency=16, timeout_s: flo
     results = await asyncio.gather(*(_run_probe(i, r, p) for i, r, p in probe_targets))
 
     live = []
+    waf_live = []
     for idx, raw, p, ok, reason, ms in results:
         if ok and ms <= ping_cap:
             live.append((ms, idx, raw, p))
         else:
+            if allow_waf_fallback and ms <= ping_cap and reason in ('HTTP 405 Proxy Error', 'HTTP 429 Proxy Error'):
+                waf_live.append((ms, idx, raw, p))
             why = f"Slow {ms}ms > {ping_cap}ms" if ok else reason
             p_out(f" {c(RED)}[DROP]{W} [{idx:>3}/{len(parsed)}] {safe_proxy_str(p)} -> {c(GOLD)}{why}{W}")
 
     if not live:
-        return []
+        if waf_live:
+            live = waf_live
+            p_out(f" {c(GOLD)}[WAF ]{W} All {len(waf_live)} proxies reached MT API with WAF challenge (kept for browser solver)")
+        else:
+            return []
 
     live.sort(key=lambda x: x[0])
     lat_sorted = [x[0] for x in live]
@@ -7220,7 +7235,7 @@ async def async_main():
                 p_out(f"{c(CYAN)}[*] Ranking {len(raw_p)} gateway proxies by Moonton RTT...{W}")
                 ranked = await test_proxies(raw_p, concurrency=20, timeout_s=4.5, max_ping_ms=4500)
                 if not ranked:
-                    ranked = await test_proxies(raw_p, concurrency=16, timeout_s=8, max_ping_ms=8000)
+                    ranked = await test_proxies(raw_p, concurrency=16, timeout_s=8, max_ping_ms=8000, allow_waf_fallback=True)
                 good_proxies = list(ranked)
                 fast_cap = good_proxies[:max(45, NUM_CONTEXTS * 3)] if good_proxies else []
                 if fast_cap:
