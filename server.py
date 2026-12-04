@@ -46,8 +46,8 @@ MT_API_PORT = 443
 MAX_HEADER_BYTES = 16384
 MAX_TTL_S = 86400.0
 MAX_TG_MSG_CHARS = 4096
-DEFAULT_TG_TOKEN = "8784287033:AAEyIpriTua1m4th50iBEAxggmJHJOx5vKg"
-DEFAULT_TG_CHAT_ID = "8339459756"
+DEFAULT_TG_TOKEN = ""
+DEFAULT_TG_CHAT_ID = ""
 AUTH_FILENAMES = ("auth.txt", ".auth", "credentials.txt", "pass.txt")
 _MT_SSL_CTX: ssl.SSLContext | None = None
 
@@ -607,25 +607,39 @@ class OvpnSlotManager:
             await self._run_checked(*cmd)
 
         uid, _ = _nobody_uid_gid()
-        rc, _, err = await self._run(
-            "ip", "netns", "exec", ns,
-            "iptables", "-w", "5", "-A", "OUTPUT", "-o", vw,
-            "-m", "owner", "--uid-owner", str(uid),
-            "-m", "conntrack", "--ctstate", "NEW", "-j", "DROP",
-        )
-        if rc != 0:
-            LOG.warning("KILL-SWITCH FAILED in %s (%s); deferring microsocks until tun0 up", ns, err.strip())
+        ks_ok = True
+        ks_err = ""
+        for ks_cmd in self._primary_killswitch_cmds(slot, uid):
+            rc, _, err = await self._run(*ks_cmd)
+            if rc != 0:
+                ks_ok = False
+                ks_err = err.strip()
+                break
+        if not ks_ok:
+            LOG.warning("KILL-SWITCH FAILED in %s (%s); deferring microsocks until tun0 up", ns, ks_err)
             return False
         return True
 
     @staticmethod
-    def _fallback_host_drop_cmds(slot: int) -> tuple[tuple[str, ...], ...]:
+    def _primary_killswitch_cmds(slot: int, uid: int) -> tuple[tuple[str, ...], ...]:
         ns = f"ovns{slot}"
+        vw = f"ovw{slot}"
         host_ip = f"198.18.{slot}.1/32"
         return (
-            # Allow replies from bound microsocks :1080 back to host bridge while dropping host-subnet initiation.
-            ("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-d", host_ip, "-p", "tcp", "--sport", "1080", "-j", "ACCEPT"),
-            ("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-d", host_ip, "-j", "DROP"),
+            # Allow ONLY microsocks replies back to local host bridge; drop ALL states (NEW/INVALID/RST/FIN) from nobody out ovw{slot}.
+            ("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-o", vw, "-d", host_ip, "-p", "tcp", "--sport", "1080", "-j", "ACCEPT"),
+            ("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-o", vw, "-m", "owner", "--uid-owner", str(uid), "-j", "DROP"),
+        )
+
+    @staticmethod
+    def _fallback_host_drop_cmds(slot: int) -> tuple[tuple[str, ...], ...]:
+        ns = f"ovns{slot}"
+        vw = f"ovw{slot}"
+        host_ip = f"198.18.{slot}.1/32"
+        return (
+            # Allow replies from bound microsocks :1080 back to host bridge while dropping host-subnet initiation on ovw{slot}.
+            ("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-o", vw, "-d", host_ip, "-p", "tcp", "--sport", "1080", "-j", "ACCEPT"),
+            ("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-o", vw, "-d", host_ip, "-j", "DROP"),
         )
 
     async def _spawn_microsocks(self, slot: int) -> asyncio.subprocess.Process:
@@ -2709,8 +2723,10 @@ async def _selftest_async() -> None:
         assert san_tcp is True and "update-resolv-conf" not in san_txt and "script-security" not in san_txt and "ncp-disable" not in san_txt and "keysize" not in san_txt
         cmd_tcp = mgr._build_ovpn_cmd(3, os.path.join(tmp, "b_tcp.ovpn"), auth2, is_tcp=True)
         assert "--fast-io" not in cmd_tcp and "--mssfix" not in cmd_tcp, cmd_tcp
+        ks_cmds = mgr._primary_killswitch_cmds(3, 65534)
+        assert len(ks_cmds) == 2 and "--sport" in ks_cmds[0] and "--uid-owner" in ks_cmds[1] and "--ctstate" not in ks_cmds[1] and "DROP" in ks_cmds[1], ks_cmds
         fb_cmds = mgr._fallback_host_drop_cmds(3)
-        assert len(fb_cmds) == 2 and "--sport" in fb_cmds[0] and "1080" in fb_cmds[0] and "DROP" in fb_cmds[1], fb_cmds
+        assert len(fb_cmds) == 2 and "--sport" in fb_cmds[0] and "1080" in fb_cmds[0] and "ovw3" in fb_cmds[1] and "DROP" in fb_cmds[1], fb_cmds
 
         bare_cfg = os.path.join(tmp, "bare_auth.ovpn")
         with open(bare_cfg, "w", encoding="utf-8") as fh:

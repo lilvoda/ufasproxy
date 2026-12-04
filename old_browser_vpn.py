@@ -2656,6 +2656,8 @@ def _find_openvpn_bin() -> str | None:
 
 async def _probe_direct_moonton_ms(timeout_s: float = 6.0) -> tuple[bool, str, int]:
     """Test internet connectivity + Moonton API latency through the active network/VPN interface."""
+    if PROXY_ENABLED:
+        return False, "Refused direct probe in proxy mode", 99999
     loop = asyncio.get_running_loop()
     def _do():
         t0 = time.perf_counter()
@@ -3858,6 +3860,36 @@ class VpnCoordinator:
                 render_dashboard(force=True)
             return True
 
+def _build_proxy_host_resolver_rules() -> str:
+    """Block all local Chromium DNS lookups in proxy mode except localhost & configured domain proxy hosts."""
+    import ipaddress as _ipaddr
+    excludes = ['127.0.0.1', 'localhost']
+    seen = set(excludes)
+    cand_urls: list[str] = []
+    for raw_u in (_VPNPOOL_CFG.get('api_url') or '', _load_gw_env().get('UFASPROXY_URL', ''), *_LEASED_PROXIES_MEM):
+        if raw_u:
+            cand_urls.append(raw_u)
+    if PROXY_FILE and os.path.isfile(PROXY_FILE):
+        cand_urls.extend(load_proxies(PROXY_FILE)[:64])
+    for ru in cand_urls:
+        try:
+            u_norm = ru if '://' in ru else f'http://{ru}'
+            h = (urllib.parse.urlsplit(u_norm).hostname or '').strip().lower()
+            if not h or h in seen:
+                continue
+            try:
+                _ipaddr.ip_address(h)
+                continue  # Numeric IP does not need DNS resolution
+            except ValueError:
+                pass
+            if re.fullmatch(r'[a-z0-9.-]{1,253}', h):
+                seen.add(h)
+                excludes.append(h)
+        except Exception:
+            continue
+    return 'MAP * ~NOTFOUND , ' + ' , '.join(f'EXCLUDE {h}' for h in excludes)
+
+
 # ── Smart Browser Launcher (CloakBrowser Keyless / Termux / System Chromium) ─
 async def launch_browser_smart(headless=True, humanize=True):
     global _LAUNCH_LOCK
@@ -3907,6 +3939,7 @@ async def _launch_browser_smart_locked(headless=True, humanize=True):
         _bg_kill_args.append('--no-sandbox')
     if PROXY_ENABLED:
         _bg_kill_args.append('--proxy-bypass-list=<-loopback>')
+        _bg_kill_args.append(f'--host-resolver-rules={_build_proxy_host_resolver_rules()}')
         for _px_env in ('NO_PROXY', 'no_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'):
             os.environ.pop(_px_env, None)
     c_args = [

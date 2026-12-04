@@ -829,3 +829,18 @@ def test_load_gw_env_reads_agent_env_file(tmp_path, monkeypatch):
     assert env["INDUK_URL"] == "http://10.0.0.1:8000"
     assert env["AGENT_TOKEN"] == "tok123"
     assert env["UFASPROXY_URL"] == "http://10.0.0.1:8080"
+
+
+def test_proxy_dns_resolver_rules_and_direct_probe_guard(monkeypatch):
+    import asyncio
+    monkeypatch.setattr(obv, "PROXY_ENABLED", True)
+    ok, reason, ms = asyncio.run(obv._probe_direct_moonton_ms(timeout_s=1.0))
+    assert ok is False and "proxy mode" in reason.lower() and ms == 99999
+
+    monkeypatch.setenv("UFASPROXY_URL", "http://157.245.196.6:8080")
+    monkeypatch.setattr(obv, "_LEASED_PROXIES_MEM", ["http://u:p@gw.example.com:8080", "http://1.2.3.4:20001"])
+    rules = obv._build_proxy_host_resolver_rules()
+    assert rules.startswith("MAP * ~NOTFOUND")
+    assert "EXCLUDE 127.0.0.1" in rules and "EXCLUDE localhost" in rules
+    assert "EXCLUDE gw.example.com" in rules
+    assert "157.245.196.6" not in rules and "1.2.3.4" not in rules

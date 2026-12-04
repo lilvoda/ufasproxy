@@ -4,13 +4,13 @@ set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-DEFAULT_URL="http://168.144.36.170:8080"
-DEFAULT_TOKEN="bN7X9l38hw-O-lL1iyBHZWPauPBc3jwM"
-DEFAULT_TG_TOKEN="8784287033:AAEyIpriTua1m4th50iBEAxggmJHJOx5vKg"
-DEFAULT_TG_CHAT_ID="8339459756"
+DEFAULT_URL=""
+DEFAULT_TOKEN=""
+DEFAULT_TG_TOKEN=""
+DEFAULT_TG_CHAT_ID=""
 DEFAULT_TG_INTERVAL="15"
-DEFAULT_INDUK_USER="lilvoda"
-DEFAULT_INDUK_PASS="adminvoda@"
+DEFAULT_INDUK_USER="admin"
+DEFAULT_INDUK_PASS=""
 
 DO_CLIENT=0
 DO_SERVER=0
@@ -400,64 +400,8 @@ PY
 }
 
 sync_defaults_to_github() {
-  local new_url="$1" new_tok="$2"
-  local target_sh="$SCRIPT_DIR/install.sh"
-  [[ -f "$target_sh" && -n "$new_url" && -n "$new_tok" ]] || return 0
-  if [[ "$new_url" == "$DEFAULT_URL" && "$new_tok" == "$DEFAULT_TOKEN" ]]; then
-    return 0
-  fi
-
-  NEW_URL="$new_url" NEW_TOK="$new_tok" TARGET_SH="$target_sh" python3 - << 'PY'
-import os, re
-p = os.environ["TARGET_SH"]
-u = re.sub(r'[\r\n"$`\\]', '', os.environ["NEW_URL"]).strip()
-t = re.sub(r'[\r\n"$`\\]', '', os.environ["NEW_TOK"]).strip()
-txt = open(p, "r", encoding="utf-8").read()
-txt2, n1 = re.subn(r'(?m)^DEFAULT_URL=".*"$', f'DEFAULT_URL="{u}"', txt, count=1)
-txt2, n2 = re.subn(r'(?m)^DEFAULT_TOKEN=".*"$', f'DEFAULT_TOKEN="{t}"', txt2, count=1)
-if n1 == 1 and n2 == 1 and txt2 != txt:
-    with open(p, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(txt2)
-PY
-  DEFAULT_URL="$new_url"
-  DEFAULT_TOKEN="$new_tok"
-  bash -n "$target_sh"
-
-  [[ "$NO_GIT_PUSH" -eq 0 ]] || return 0
-  if ! command -v git >/dev/null 2>&1 || ! git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    echo "[*] Default URL/token updated in $target_sh (not a git repo, skipping push)"
-    return 0
-  fi
-
-  git -C "$SCRIPT_DIR" add -- install.sh
-  if git -C "$SCRIPT_DIR" diff --cached --quiet -- install.sh; then
-    return 0
-  fi
-
-  git -C "$SCRIPT_DIR" -c user.name="ufasproxy" -c user.email="ufasproxy@local" \
-    commit --only install.sh -m "chore(install): update default gateway URL and token" >/dev/null
-
-  local askpass_f="" gh_tok="${GH_TOKEN:-${GITHUB_TOKEN:-}}" orig_url="" push_ok=0
-  orig_url="$(git -C "$SCRIPT_DIR" remote get-url origin 2>/dev/null || true)"
-  if [[ -n "$gh_tok" && "$orig_url" == https://* ]]; then
-    askpass_f="$(mktemp)"
-    chmod 700 "$askpass_f"
-    printf '#!/usr/bin/env sh\ncase "$1" in *Username*) echo "x-access-token";; *) printf "%%s\\n" "$UFP_GH_TOK";; esac\n' > "$askpass_f"
-    if UFP_GH_TOK="$gh_tok" GIT_ASKPASS="$askpass_f" GIT_TERMINAL_PROMPT=0 git -C "$SCRIPT_DIR" push origin HEAD; then
-      push_ok=1
-    fi
-    rm -f "$askpass_f"
-  else
-    if GIT_TERMINAL_PROMPT=0 git -C "$SCRIPT_DIR" push origin HEAD; then
-      push_ok=1
-    fi
-  fi
-
-  if [[ "$push_ok" -eq 1 ]]; then
-    echo "[*] Default URL & token in install.sh successfully pushed to GitHub ✓"
-  else
-    echo "[!] Auto-push install.sh to GitHub failed (requires SSH key / git credential / GH_TOKEN) — local token.env remains active, run 'git push' manually." >&2
-  fi
+  # Security: never write or push live gateway URL/tokens into install.sh or GitHub; keep secrets only in local 0600 env files.
+  return 0
 }
 
 install_server() {
@@ -497,7 +441,7 @@ install_server() {
     srv_tok="$(python3 -c "import secrets; print(secrets.token_urlsafe(24))")"
   else
     srv_tok="$(_read_env_val UFASPROXY_TOKEN)"
-    [[ -n "$srv_tok" ]] || srv_tok="$DEFAULT_TOKEN"
+    [[ -n "$srv_tok" ]] || srv_tok="$(python3 -c "import secrets; print(secrets.token_urlsafe(24))")"
   fi
 
   local cur_tgt cur_tgc cur_tgi
@@ -661,7 +605,10 @@ PY
       induk_pass="$(awk -F= '$1=="INDUK_PASS"{print substr($0,index($0,"=")+1); exit}' "$env_file" 2>/dev/null || true)"
     fi
   fi
-  [[ -n "$induk_pass" ]] || induk_pass="$DEFAULT_INDUK_PASS"
+  if [[ -z "$induk_pass" ]]; then
+    induk_pass="$(python3 -c "import secrets; print(secrets.token_urlsafe(18))")"
+    echo "[*] Generated random Induk password (saved in $env_file): $induk_pass"
+  fi
 
   local tg_tok tg_chat
   tg_tok="${ARG_TG_TOKEN:-}"
