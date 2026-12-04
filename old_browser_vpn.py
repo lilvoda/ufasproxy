@@ -3861,12 +3861,12 @@ class VpnCoordinator:
             return True
 
 def _build_proxy_host_resolver_rules() -> str:
-    """Block all local Chromium DNS lookups in proxy mode except localhost & configured domain proxy hosts."""
-    import ipaddress as _ipaddr
+    """Block all local Chromium DNS lookups in proxy mode except localhost & configured proxy hosts (domains and IPs)."""
     excludes = ['127.0.0.1', 'localhost']
     seen = set(excludes)
     cand_urls: list[str] = []
-    for raw_u in (_VPNPOOL_CFG.get('api_url') or '', _load_gw_env().get('UFASPROXY_URL', ''), *_LEASED_PROXIES_MEM):
+    _pv = (_VPNPOOL_CFG.get('proxy_urls') or {}).values() if isinstance(_VPNPOOL_CFG.get('proxy_urls'), dict) else ()
+    for raw_u in (_VPNPOOL_CFG.get('api_url') or '', _load_gw_env().get('UFASPROXY_URL', ''), *_LEASED_PROXIES_MEM, *_pv):
         if raw_u:
             cand_urls.append(raw_u)
     if PROXY_FILE and os.path.isfile(PROXY_FILE):
@@ -3874,15 +3874,10 @@ def _build_proxy_host_resolver_rules() -> str:
     for ru in cand_urls:
         try:
             u_norm = ru if '://' in ru else f'http://{ru}'
-            h = (urllib.parse.urlsplit(u_norm).hostname or '').strip().lower()
+            h = (urllib.parse.urlsplit(u_norm).hostname or '').strip('[]').strip().lower()
             if not h or h in seen:
                 continue
-            try:
-                _ipaddr.ip_address(h)
-                continue  # Numeric IP does not need DNS resolution
-            except ValueError:
-                pass
-            if re.fullmatch(r'[a-z0-9.-]{1,253}', h):
+            if re.fullmatch(r'[a-z0-9.:-]{1,253}', h):
                 seen.add(h)
                 excludes.append(h)
         except Exception:
@@ -6990,6 +6985,9 @@ async def async_main():
                     return
             if not await vpn_coord.start_initial_ovpn(stats):
                 return
+        if vpn_api_url:
+            _VPNPOOL_CFG['api_url'] = vpn_api_url
+        _init_resolver_rules = _build_proxy_host_resolver_rules() if PROXY_ENABLED else ''
         _load_static_cache()
         await ensure_browser_slot(0)
 
@@ -7105,6 +7103,8 @@ async def async_main():
                 'api_lease_id': api_lease_id,
                 'proxy_urls': _proxy_map,
             })
+            if PROXY_ENABLED and _build_proxy_host_resolver_rules() != _init_resolver_rules:
+                await ensure_browser_slot(0, force_relaunch=True, stale_browser=browser_slots[0]['browser'])
             p_out(f"{c(GREEN)}[*] Lease {api_lease_id[:8]}.. active ({len(leased_raw)} MT-verified proxies) ✓{W}")
 
             async def _api_heartbeat_loop():
