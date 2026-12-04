@@ -156,3 +156,29 @@ def test_gateway_pick_next_prefers_fresh_provider_before_cooldown(tmp_path):
     gw._cooldowns[str(p_cfg)] = _t.monotonic() + 120.0
     picked = gw._pick_next_config(set(), allow_cooldown_fallback=True)
     assert picked == str(s_cfg)
+
+
+def test_gateway_reuses_undercap_cooldown_before_overflowing_proton_cap(tmp_path):
+    import time as _t
+    import server as _srv
+
+    p_dir = tmp_path / "vpns-proton"
+    s_dir = tmp_path / "vpns-surfshark"
+    p_dir.mkdir()
+    s_dir.mkdir()
+    (p_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (s_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    p_cfgs = []
+    for i in range(12):
+        f = p_dir / f"p{i}.ovpn"
+        f.write_text("remote 1.1.1.1 1194\nproto udp\n", encoding="utf-8")
+        p_cfgs.append(str(f))
+    s_cfg = s_dir / "s0.ovpn"
+    s_cfg.write_text("remote 2.2.2.2 1194\nproto udp\n", encoding="utf-8")
+
+    gw = _srv.GatewayServer(ovpn_dir=[str(p_dir), str(s_dir)], max_slots=12, public_ip="127.0.0.1")
+    for idx in range(1, 10):
+        gw._reserved_cfgs[idx] = p_cfgs[idx - 1]
+    gw._cooldowns[str(s_cfg)] = _t.monotonic() + 300.0
+    picked = gw._pick_next_config(set(), allow_cooldown_fallback=True)
+    assert picked == str(s_cfg)

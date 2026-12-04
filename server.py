@@ -1740,9 +1740,9 @@ class GatewayServer:
             return chosen_c
 
         rotated = [((self._rr_idx + off) % n, self._configs[(self._rr_idx + off) % n]) for off in range(n)]
-        # Always exhaust fresh (non-cooldown) configs across under-cap providers before touching any cooled-down config.
-        for use_cooldown in ((False, True) if allow_cooldown_fallback else (False,)):
-            for enforce_cap in (True, False):
+        # Always satisfy per-auth concurrency caps (reusing cooled configs if needed) before overflowing any account cap.
+        for enforce_cap in (True, False):
+            for use_cooldown in ((False, True) if allow_cooldown_fallback else (False,)):
                 by_prov: dict[str, list[tuple[int, str]]] = {}
                 for idx, c in rotated:
                     if c not in used and (not enforce_cap or _under_cap(c)):
@@ -2347,7 +2347,8 @@ class GatewayServer:
                 entry.alive = False
                 entry.cfg = ""
                 attempted: set[str] = {old_cfg} if old_cfg else set()
-                self._mark_cooldown(old_cfg)
+                rot_cd = min(self.COOLDOWN_S, max(900.0, self._pool_by_provider.get(_provider_label(old_cfg), 0) * 35.0)) if old_cfg else self.COOLDOWN_S
+                self._mark_cooldown(old_cfg, rot_cd)
                 if not old_cfg or self._reserved_cfgs.get(entry.slot) == old_cfg:
                     self._reserved_cfgs.pop(entry.slot, None)
 
