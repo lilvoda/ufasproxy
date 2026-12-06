@@ -4,19 +4,42 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ufasproxy Induk Controller</title>
-  <link rel="stylesheet" href="/static/styles.css?v=10" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" />
+  <link rel="stylesheet" href="/static/styles.css?v=11" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="dot" id="ws-dot"></span>
-      <strong>ufasproxy Induk</strong>
-      <span class="muted" id="ws-label">Disconnected</span>
+      <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        <rect x="3" y="3" width="7" height="7" rx="1.5" />
+        <rect x="14" y="3" width="7" height="7" rx="1.5" />
+        <rect x="8.5" y="14" width="7" height="7" rx="1.5" />
+        <path d="M10 6.5h4M6.5 10l3.5 4M17.5 10l-3.5 4" stroke-linecap="round" />
+      </svg>
+      <span class="brand-title">ufasproxy Induk</span>
+      <span class="conn-pill">
+        <span class="dot" id="ws-dot" aria-hidden="true"></span>
+        <span id="ws-label">Disconnected</span>
+      </span>
     </div>
+
+    <nav class="top-nav" aria-label="Dashboard sections">
+      <a class="nav-link" href="#sec-vps">VPS</a>
+      <a class="nav-link" href="#sec-run">Log &amp; Run</a>
+      <a class="nav-link" href="#file-mgr-card">Bank &amp; Files</a>
+      <a class="nav-link" href="#sec-outputs">Outputs</a>
+      <a class="nav-link" href="#sec-setup">Setup</a>
+      <a class="nav-link" href="#update-card">Updates</a>
+    </nav>
+
     <form class="auth-bar" id="auth-form">
+      <label class="sr-only" for="auth-user">Username</label>
       <input type="text" id="auth-user" placeholder="Username" autocomplete="username" />
+      <label class="sr-only" for="auth-pass">Password</label>
       <input type="password" id="auth-pass" placeholder="Password" autocomplete="current-password" />
-      <button type="submit" id="connect-btn">Login</button>
+      <button type="submit" id="connect-btn" class="primary">Login</button>
       <button type="button" id="logout-btn" class="hidden">Logout</button>
     </form>
   </header>
@@ -32,7 +55,7 @@
       <div class="kpi"><span class="k-lbl">WORKERS</span><strong id="k-wrk">0 / 0</strong></div>
     </section>
 
-    <section class="card">
+    <section class="card card-compact">
       <div class="card-head">
         <h2>Accounts by Collector Tier (Running Jobs)</h2>
         <span class="muted" id="tier-total-note">Running Full Info: 0</span>
@@ -40,168 +63,106 @@
       <div class="kpis tier-kpis" id="tier-kpis"></div>
     </section>
 
-    <section class="card" id="gw-card">
-      <div class="card-head">
-        <h2>VPN Gateway Slot Monitor</h2>
-        <div class="bulk-bar">
-          <span class="muted" id="gw-meta">Loading gateway status...</span>
-          <button id="gw-rel-all-btn" class="hidden danger" type="button">Release All Leases</button>
-        </div>
-      </div>
-      <div class="kpis tier-kpis" id="gw-providers"></div>
-      <div id="gw-leases" class="muted"></div>
-    </section>
-
-    <section class="card">
-      <div class="card-head">
-        <h2>VPS Progress List</h2>
-        <div class="bulk-bar">
-          <button onclick="bulkCmd('STOP')">Stop Checked</button>
-          <button onclick="bulkCmd('RESTART')">Restart Checked</button>
-          <button onclick="bulkCmd('UPDATE_CODE')">Git Pull</button>
-        </div>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th><input type="checkbox" id="chk-all" /></th>
-              <th>VPS</th>
-              <th>Status</th>
-              <th>Progress</th>
-              <th>Speed / ETA</th>
-              <th>Valid / 2FA</th>
-              <th>WAF</th>
-              <th>Workers</th>
-              <th>VPN / Gateway</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="vps-tbody"></tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="grid-2">
-      <div class="card">
+    <div class="workbench">
+      <section class="card" id="sec-vps">
         <div class="card-head">
-          <h2>Live Log (Checked VPS)</h2>
-          <span class="muted" id="live-log-hint"></span>
+          <h2>VPS Progress List</h2>
+          <div class="bulk-bar">
+            <button type="button" onclick="bulkCmd('STOP')">Stop Checked</button>
+            <button type="button" onclick="bulkCmd('RESTART')">Restart Checked</button>
+            <button type="button" onclick="bulkCmd('UPDATE_CODE')">Git Pull</button>
+          </div>
         </div>
-        <pre id="live-logs" class="log-box"></pre>
-      </div>
+        <div class="table-wrap" role="region" aria-label="VPS Progress List" tabindex="0">
+          <table>
+            <thead>
+              <tr>
+                <th><input type="checkbox" id="chk-all" aria-label="Select all VPS" /></th>
+                <th>VPS</th>
+                <th>Status</th>
+                <th>Progress</th>
+                <th>Speed / ETA</th>
+                <th>Valid / 2FA</th>
+                <th>WAF</th>
+                <th>Workers</th>
+                <th>VPN / Gateway</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="vps-tbody"></tbody>
+          </table>
+        </div>
+      </section>
 
-      <div class="card">
-        <div class="card-head">
-          <h2>Send Input &amp; Run</h2>
-          <span class="muted">1 File -&gt; 1 VPS | Multi File -&gt; Multi VPS</span>
-        </div>
-        <div class="row row-inline">
-          <button type="button" id="check-input-btn">Check input/</button>
-          <input type="number" id="input-num" min="1" placeholder="List no. (e.g. 1)" />
-        </div>
-        <div class="row">
-          <label>Upload .txt (multi-batch supported): <input type="file" id="combo-file" accept=".txt" multiple /></label>
-          <span class="muted" id="combo-fname"></span>
-          <button type="button" id="dl-combo-btn" class="hidden">Download .txt</button>
-        </div>
-        <textarea id="combo-text" rows="5" placeholder="Preview uploaded file / input/ list or paste user:pass combos per line..."></textarea>
-        <div class="row">
-          <label>Workers:
-            <select id="run-workers">
-              <option value="auto">auto</option>
-            </select>
-          </label>
-          <label>Tabs:
-            <select id="run-two-tab">
-              <option value="auto">Auto</option>
-              <option value="1">1 Tab</option>
-              <option value="2">2 Tab</option>
-              <option value="3">3 Tab</option>
-            </select>
-          </label>
-          <label>Browsers:
-            <select id="run-browsers">
-              <option value="0">Auto</option>
-              <option value="1">1</option>
-              <option value="2">2</option>
-              <option value="3">3</option>
-              <option value="4">4</option>
-              <option value="5">5</option>
-              <option value="6">6</option>
-            </select>
-          </label>
-        </div>
-        <button class="primary" id="dispatch-btn">Send Input &amp; Run</button>
-      </div>
-    </section>
+      <div class="stack-col" id="sec-run">
+        <section class="card">
+          <div class="card-head">
+            <h2>Live Log (Checked VPS)</h2>
+            <span class="muted" id="live-log-hint"></span>
+          </div>
+          <pre id="live-logs" class="log-box" aria-live="polite"></pre>
+        </section>
 
-    <section class="grid-2">
-      <div class="card">
-        <div class="card-head">
-          <h2>Setup Client VPS (Auto-Setup Ready)</h2>
-          <select id="prov-mode">
-            <option value="ssh">Auto-SSH Install</option>
-            <option value="bootstrap">One-Line Bootstrap</option>
-          </select>
-        </div>
-        <div id="replace-bar" class="row hidden" style="align-items:center;justify-content:space-between;padding:6px 8px;border:1px solid #d97706;border-radius:6px;margin-bottom:8px">
-          <span id="replace-label" class="warn">Replace VPS: restores saved state, output/, &amp; last job to new VPS</span>
-          <label class="chk" style="margin:0"><input type="checkbox" id="prov-auto-resume" checked /> Auto-resume job</label>
-          <button type="button" id="replace-cancel-btn">Cancel</button>
-        </div>
-        <div class="row">
-          <input type="text" id="prov-id" placeholder="VPS ID (e.g. vps-4)" />
-          <input type="text" id="prov-name" placeholder="Display Label" />
-        </div>
-        <div id="ssh-fields">
-          <div class="row">
-            <input type="text" id="prov-host" placeholder="VPS IP / Host" />
-            <input type="number" id="prov-port" value="22" placeholder="Port" />
-            <input type="text" id="prov-user" value="root" placeholder="User" />
+        <section class="card">
+          <div class="card-head">
+            <h2>Send Input &amp; Run</h2>
+            <span class="muted">1 File -&gt; 1 VPS | Multi File -&gt; Multi VPS</span>
+          </div>
+          <div class="row row-inline">
+            <button type="button" id="check-input-btn">Check input/</button>
+            <label class="sr-only" for="input-num">List number</label>
+            <input type="number" id="input-num" min="1" placeholder="List no. (e.g. 1)" />
           </div>
           <div class="row">
-            <input type="password" id="prov-pass" placeholder="SSH Password (optional if using key)" />
+            <label for="combo-file">Upload .txt (multi-batch supported):
+              <input type="file" id="combo-file" accept=".txt" multiple />
+            </label>
+            <span class="muted" id="combo-fname"></span>
+            <button type="button" id="dl-combo-btn" class="hidden">Download .txt</button>
           </div>
-          <textarea id="prov-key" rows="2" placeholder="SSH Private Key (optional)"></textarea>
-        </div>
-        <div class="row">
-          <button class="primary" id="prov-btn">Setup Client VPS</button>
-          <button type="button" id="prov-copy-btn" class="hidden">Copy Command</button>
-        </div>
-        <pre id="prov-log" class="log-box"></pre>
+          <label class="sr-only" for="combo-text">Combo list text</label>
+          <textarea id="combo-text" rows="5" placeholder="Preview uploaded file / input/ list or paste user:pass combos per line..."></textarea>
+          <div class="row">
+            <label for="run-workers">Workers:
+              <select id="run-workers">
+                <option value="auto">auto</option>
+              </select>
+            </label>
+            <label for="run-two-tab">Tabs:
+              <select id="run-two-tab">
+                <option value="auto">Auto</option>
+                <option value="1">1 Tab</option>
+                <option value="2">2 Tab</option>
+                <option value="3">3 Tab</option>
+              </select>
+            </label>
+            <label for="run-browsers">Browsers:
+              <select id="run-browsers">
+                <option value="0">Auto</option>
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+                <option value="5">5</option>
+                <option value="6">6</option>
+              </select>
+            </label>
+          </div>
+          <button type="button" class="primary" id="dispatch-btn">Send Input &amp; Run</button>
+        </section>
       </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2>Output Results (output.zip) &amp; Telegram</h2>
-          <button id="sync-out-btn">Sync VPS Output</button>
-        </div>
-        <div class="muted" id="out-scope-note">Merging all folders under VPS output/ directory into 1 output.zip</div>
-        <div class="row">
-          <button class="primary" id="download-zip-btn">Download output.zip</button>
-          <button id="send-tg-btn">Send output.zip to Telegram</button>
-          <button id="recheck-valid-btn">Recheck All Valid</button>
-          <button id="reset-all-btn" class="danger">Reset Batch (Delete All)</button>
-        </div>
-        <hr />
-        <div class="row">
-          <button id="backup-btn">Backup State (.tar.gz)</button>
-          <input type="file" id="restore-file" accept=".tar.gz" />
-          <button id="restore-btn">Restore</button>
-        </div>
-        <div id="sys-msg" class="muted"></div>
-      </div>
-    </section>
+    </div>
 
     <section class="card" id="file-mgr-card">
       <div class="card-head">
         <h2>Web File Manager &amp; Bank Data</h2>
-        <div class="tabs">
-          <button type="button" class="tab active" data-fm-tab="bank">Bank &amp; Rank</button>
-          <button type="button" class="tab" data-fm-tab="server">Server Library</button>
-          <button type="button" class="tab" data-fm-tab="vps">VPS input/</button>
-          <button type="button" class="tab" data-fm-tab="outputs">Output Files</button>
+        <div class="row">
+          <div class="tabs" role="tablist" aria-label="File Manager Views">
+            <button type="button" class="tab active" data-fm-tab="bank">Bank &amp; Rank</button>
+            <button type="button" class="tab" data-fm-tab="server">Server Library</button>
+            <button type="button" class="tab" data-fm-tab="vps">VPS input/</button>
+            <button type="button" class="tab" data-fm-tab="outputs">Output Files</button>
+          </div>
           <button type="button" id="fm-refresh-btn">Refresh</button>
         </div>
       </div>
@@ -213,10 +174,11 @@
             <label class="chk"><input type="checkbox" id="bank-sync-send-tg" checked /> Kirim Backup ZIP ke Telegram</label>
           </div>
           <div class="row">
-            <div class="tabs">
+            <div class="tabs" role="tablist" aria-label="Bank Storage Mode">
               <button type="button" class="tab active" data-bank-mode="valid">Bank Valid (<span id="bk-tab-valid">0</span>)</button>
               <button type="button" class="tab" data-bank-mode="2fa">2FA Bank (<span id="bk-tab-2fa">0</span>)</button>
             </div>
+            <label class="sr-only" for="bank-rank-basis">Rank filter basis</label>
             <select id="bank-rank-basis">
               <option value="now">Filter Rank: Now (Saat Ini)</option>
               <option value="max">Filter Rank: Max (Tertinggi)</option>
@@ -243,6 +205,8 @@
           </div>
           <div id="bank-col-filters" class="chip-list"></div>
 
+          <hr />
+
           <div class="card-head">
             <strong>2. Rank MLBB (Centang &amp; Jumlah)</strong>
             <div class="bulk-bar">
@@ -253,8 +217,12 @@
           </div>
           <div id="bank-rank-filters" class="chip-list"></div>
 
+          <hr />
+
           <div class="row">
+            <label class="sr-only" for="bank-search">Cari akun di Bank</label>
             <input type="text" id="bank-search" placeholder="Cari account / nick / Role ID / folder..." style="min-width:220px" />
+            <label class="sr-only" for="bank-min-skins">Minimal jumlah skin</label>
             <input type="number" id="bank-min-skins" min="0" max="5000" placeholder="Min Skin" style="width:110px" />
             <label class="chk"><input type="checkbox" id="bank-unbind" /> Unbind Only (No 2FA)</label>
             <label class="chk"><input type="checkbox" id="bank-full-only" /> Wajib Ada Full Info</label>
@@ -266,6 +234,7 @@
           <div class="bank-box">
             <strong>Ambil Custom dari Bank (Otomatis Hapus Stok Server)</strong>
             <div class="row">
+              <label class="sr-only" for="bank-take-qty">Jumlah akun diambil</label>
               <input type="number" id="bank-take-qty" min="0" max="50000" value="0" placeholder="Qty (0 = ambil semua)" style="width:140px" />
               <button type="button" id="bank-take-preview-btn">Cek Jumlah</button>
               <button type="button" class="primary" id="bank-take-dl-btn">Ambil ZIP &amp; Hapus Bank</button>
@@ -277,22 +246,24 @@
           <div class="bank-box">
             <strong>Recheck Hits (Auto-Nama -&gt; Run di VPS Kecentang)</strong>
             <div class="row">
+              <label class="sr-only" for="bank-rc-preset">Preset Recheck</label>
               <select id="bank-rc-preset">
                 <option value="amateur_to_world">Amateur -&gt; World Collector</option>
                 <option value="all">Semua Valid (All Tiers + Basic)</option>
                 <option value="custom">Sesuai Filter Centang Kiri</option>
               </select>
+              <label class="sr-only" for="bank-rc-source">Sumber data recheck</label>
               <select id="bank-rc-source">
                 <option value="bank">Dari Stok Bank Aktif</option>
                 <option value="outputs">Dari Semua Output VPS</option>
               </select>
               <button type="button" class="primary" id="bank-rc-run-btn">Recheck ke VPS Kecentang</button>
             </div>
-            <div class="muted" id="bank-rc-note">File &amp; folder output dibuat unik otomatis (rc_*) lalu hasil otomatis kembali masuk Server Bank.</div>
+            <div class="muted" id="bank-rc-note">File &amp; folder output dibuat unik otomatis (rc_*) lalu hasil otomatis kembali masuk Bank Valid / 2FA Bank.</div>
           </div>
         </div>
 
-        <div class="table-wrap">
+        <div class="table-wrap" role="region" aria-label="Bank Accounts Table" tabindex="0">
           <table>
             <thead>
               <tr><th>Account</th><th>Collector</th><th>Rank</th><th>Skin</th><th>Status</th><th>Card</th></tr>
@@ -312,16 +283,17 @@
 
       <div id="fm-panel-server" class="hidden">
         <div class="row">
+          <label class="sr-only" for="fm-srv-upload">Upload .txt to Server Library</label>
           <input type="file" id="fm-srv-upload" accept=".txt" />
           <button type="button" class="primary" id="fm-srv-upload-btn">Upload to Server</button>
           <button type="button" id="fm-srv-new-btn">New .txt</button>
           <button type="button" id="fm-srv-merge-btn">Merge Checked</button>
           <button type="button" id="fm-srv-sub-btn">Subtract (1st - Others)</button>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap" role="region" aria-label="Server Library Files" tabindex="0">
           <table>
             <thead>
-              <tr><th><input type="checkbox" id="fm-srv-all" /></th><th>File</th><th>Size</th><th>Lines</th><th>Modified</th><th>Actions</th></tr>
+              <tr><th><input type="checkbox" id="fm-srv-all" aria-label="Select all server files" /></th><th>File</th><th>Size</th><th>Lines</th><th>Modified</th><th>Actions</th></tr>
             </thead>
             <tbody id="fm-srv-tbody"></tbody>
           </table>
@@ -330,12 +302,14 @@
 
       <div id="fm-panel-vps" class="hidden">
         <div class="row">
+          <label class="sr-only" for="fm-vps-select">Filter VPS node</label>
           <select id="fm-vps-select"><option value="">All VPS</option></select>
+          <label class="sr-only" for="fm-vps-upload">Upload .txt to VPS input</label>
           <input type="file" id="fm-vps-upload" accept=".txt" />
           <label class="chk"><input type="checkbox" id="fm-vps-also-srv" /> Also save copy to Server</label>
           <button type="button" class="primary" id="fm-vps-upload-btn">Upload to VPS input/</button>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap" role="region" aria-label="VPS Input Files" tabindex="0">
           <table>
             <thead>
               <tr><th>VPS</th><th>File</th><th>Size</th><th>Modified</th><th>Actions</th></tr>
@@ -346,7 +320,7 @@
       </div>
 
       <div id="fm-panel-outputs" class="hidden">
-        <div class="table-wrap">
+        <div class="table-wrap" role="region" aria-label="Output Files" tabindex="0">
           <table>
             <thead>
               <tr><th>Folder</th><th>Valid / Full</th><th>2FA / Inv / Err</th><th>Files &amp; Actions</th><th>Folder Actions</th></tr>
@@ -360,6 +334,7 @@
         <div class="card-head">
           <strong id="fm-view-title">File Viewer</strong>
           <div class="bulk-bar">
+            <label class="sr-only" for="fm-view-fname">Filename</label>
             <input type="text" id="fm-view-fname" class="hidden" placeholder="filename.txt" />
             <button type="button" id="fm-view-dl">Download</button>
             <button type="button" class="primary hidden" id="fm-view-save">Save</button>
@@ -367,38 +342,125 @@
           </div>
         </div>
         <div id="fm-view-meta" class="muted"></div>
+        <label class="sr-only" for="fm-view-text">File editor contents</label>
         <textarea id="fm-view-text" rows="10" placeholder="File contents..."></textarea>
       </div>
 
-      <div id="fm-msg" class="muted"></div>
+      <div id="fm-msg" class="muted" aria-live="polite"></div>
     </section>
 
-    <section class="card" id="update-card">
-      <div class="card-head">
-        <h2>VPS Agent Version &amp; Updates</h2>
-        <div class="bulk-bar">
-          <span class="muted" id="latest-ver-note">Latest: -</span>
-          <button id="update-outdated-btn">Update Outdated</button>
-          <button class="primary" id="update-all-btn">Update All VPS</button>
+    <section class="grid-2">
+      <div class="card" id="sec-outputs">
+        <div class="card-head">
+          <h2>Output Results (output.zip) &amp; Telegram</h2>
+          <button type="button" id="sync-out-btn">Sync VPS Output</button>
         </div>
+        <div class="muted" id="out-scope-note">Merging all folders under VPS output/ directory into 1 output.zip</div>
+        <div class="row">
+          <button type="button" class="primary" id="download-zip-btn">Download output.zip</button>
+          <button type="button" id="send-tg-btn">Send output.zip to Telegram</button>
+          <button type="button" id="recheck-valid-btn">Recheck All Valid</button>
+          <button type="button" id="reset-all-btn" class="danger">Reset Batch (Delete All)</button>
+        </div>
+        <hr />
+        <div class="row">
+          <button type="button" id="backup-btn">Backup State (.tar.gz)</button>
+          <label class="sr-only" for="restore-file">State backup archive</label>
+          <input type="file" id="restore-file" accept=".tar.gz" />
+          <button type="button" id="restore-btn">Restore</button>
+        </div>
+        <div id="sys-msg" class="muted" aria-live="polite"></div>
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>VPS</th>
-              <th>Status</th>
-              <th>Agent Version</th>
-              <th>Update Status</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="upd-tbody"></tbody>
-        </table>
+
+      <div class="card" id="gw-card">
+        <div class="card-head">
+          <h2>VPN Gateway Slot Monitor</h2>
+          <div class="bulk-bar">
+            <span class="muted" id="gw-meta">Loading gateway status...</span>
+            <button id="gw-rel-all-btn" class="hidden danger" type="button">Release All Leases</button>
+          </div>
+        </div>
+        <div class="kpis tier-kpis" id="gw-providers"></div>
+        <div id="gw-leases" class="muted"></div>
       </div>
-      <div id="upd-msg" class="muted"></div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card" id="sec-setup">
+        <div class="card-head">
+          <h2>Setup Client VPS (Auto-Setup Ready)</h2>
+          <label class="sr-only" for="prov-mode">Provision mode</label>
+          <select id="prov-mode">
+            <option value="ssh">Auto-SSH Install</option>
+            <option value="bootstrap">One-Line Bootstrap</option>
+          </select>
+        </div>
+        <div id="replace-bar" class="row hidden" style="align-items:center;justify-content:space-between;padding:8px 10px;border:1px solid var(--warn);border-radius:6px;background:rgba(251,191,36,0.08)">
+          <span id="replace-label" class="warn">Replace VPS: restores saved state, output/, &amp; last job to new VPS</span>
+          <label class="chk" style="margin:0"><input type="checkbox" id="prov-auto-resume" checked /> Auto-resume job</label>
+          <button type="button" id="replace-cancel-btn">Cancel</button>
+        </div>
+        <div class="row">
+          <label class="sr-only" for="prov-id">VPS ID</label>
+          <input type="text" id="prov-id" placeholder="VPS ID (e.g. vps-4)" />
+          <label class="sr-only" for="prov-name">Display Label</label>
+          <input type="text" id="prov-name" placeholder="Display Label" />
+        </div>
+        <div id="ssh-fields">
+          <div class="row">
+            <label class="sr-only" for="prov-host">VPS IP or Host</label>
+            <input type="text" id="prov-host" placeholder="VPS IP / Host" />
+            <label class="sr-only" for="prov-port">SSH Port</label>
+            <input type="number" id="prov-port" value="22" placeholder="Port" />
+            <label class="sr-only" for="prov-user">SSH User</label>
+            <input type="text" id="prov-user" value="root" placeholder="User" />
+          </div>
+          <div class="row">
+            <label class="sr-only" for="prov-pass">SSH Password</label>
+            <input type="password" id="prov-pass" placeholder="SSH Password (optional if using key)" />
+          </div>
+          <label class="sr-only" for="prov-key">SSH Private Key</label>
+          <textarea id="prov-key" rows="2" placeholder="SSH Private Key (optional)"></textarea>
+        </div>
+        <div class="row">
+          <button type="button" class="primary" id="prov-btn">Setup Client VPS</button>
+          <button type="button" id="prov-copy-btn" class="hidden">Copy Command</button>
+        </div>
+        <pre id="prov-log" class="log-box"></pre>
+      </div>
+
+      <section class="card" id="update-card">
+        <div class="card-head">
+          <h2>VPS Agent Version &amp; Updates</h2>
+          <div class="bulk-bar">
+            <span class="muted" id="latest-ver-note">Latest: -</span>
+            <button type="button" id="update-outdated-btn">Update Outdated</button>
+            <button type="button" class="primary" id="update-all-btn">Update All VPS</button>
+          </div>
+        </div>
+        <div class="table-wrap" role="region" aria-label="Agent Updates Table" tabindex="0">
+          <table>
+            <thead>
+              <tr>
+                <th>VPS</th>
+                <th>Status</th>
+                <th>Agent Version</th>
+                <th>Update Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="upd-tbody"></tbody>
+          </table>
+        </div>
+        <div id="upd-msg" class="muted" aria-live="polite"></div>
+      </section>
     </section>
   </main>
+
+  <footer class="footer">
+    <span>ufasproxy Induk Multi-VPS Controller</span>
+    <span>Multi-VPS Queue · 2-Way Live Sync</span>
+  </footer>
 
   <script src="/static/app.js?v=26"></script>
 </body>
