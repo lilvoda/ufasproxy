@@ -1021,96 +1021,30 @@ class MuseAgent:
                 ok = self.collect_all_outputs_sync()
                 return True, "outputs synced" if ok else "no outputs"
             if ctype == "CLEAR_OUTPUTS":
-                mode = str(payload.get("mode") or ("all" if payload.get("clear_all") else "valid")).strip().lower()
-                stop_req = bool(payload.get("stop_first")) or mode == "all"
-                with (self._lifecycle_lock if stop_req else contextlib.nullcontext()):
-                    if stop_req:
-                        with self._job_lock:
-                            if self.active_job:
-                                self.active_job["stop_requested"] = True
-                                self.save_active_job(self.active_job)
-                        self._stop_checker_proc()
+                mode = str(payload.get("mode") or "all").strip().lower()
+                if mode != "all":
+                    return False, f"unsupported clear mode {mode}"
+                with self._lifecycle_lock:
                     with self._job_lock:
-                        if stop_req:
-                            self.save_active_job(None)
-                        elif self.active_job and _is_checker_pid_alive(
-                            int(self.active_job.get("pid") or 0), str(self.active_job.get("cmd_marker") or "")
-                        ):
-                            return False, "cannot clear outputs while job running"
+                        if self.active_job:
+                            self.active_job["stop_requested"] = True
+                            self.save_active_job(self.active_job)
+                    self._stop_checker_proc()
+                    with self._job_lock:
+                        self.save_active_job(None)
                     out_root = os.path.join(self.work_dir, "output")
-                    if mode == "all":
-                        for dpath in (out_root, os.path.join(self.state_dir, "jobs")):
-                            if os.path.isdir(dpath):
-                                for ent in os.listdir(dpath):
-                                    ep = os.path.join(dpath, ent)
-                                    if os.path.isdir(ep):
-                                        shutil.rmtree(ep, ignore_errors=True)
-                                    else:
-                                        with contextlib.suppress(OSError):
-                                            os.remove(ep)
-                        with contextlib.suppress(OSError):
-                            os.remove(self.last_payload_path)
-                        return True, "all client outputs & state cleared"
-                    cleared_dirs = 0
-                    if os.path.isdir(out_root):
-                        for ent in os.listdir(out_root):
-                            fd = os.path.join(out_root, ent)
-                            if not os.path.isdir(fd) or os.path.islink(fd):
-                                continue
-                            cleared_dirs += 1
-                            hv = os.path.join(fd, "hit_valid.txt")
-                            if os.path.isfile(hv):
-                                try:
-                                    with open(hv, "r", encoding="utf-8", errors="ignore") as fhv:
-                                        raw_lines = [ln.strip() for ln in fhv if ln.strip()]
-                                    if raw_lines:
-                                        dv = os.path.join(fd, ".done_valid.txt")
-                                        seen_dv: set[str] = set()
-                                        if os.path.isfile(dv):
-                                            with open(dv, "r", encoding="utf-8", errors="ignore") as fdv:
-                                                for dln in fdv:
-                                                    ds = dln.strip()
-                                                    if ds and ":" in ds:
-                                                        du, dp = ds.split(":", 1)
-                                                        seen_dv.add(f"{du.strip().lower()}:{dp}")
-                                                    elif ds:
-                                                        seen_dv.add(ds.lower())
-                                        add_dv = []
-                                        for ln in raw_lines:
-                                            m_ts = re.search(r"\|\d{4}-\d{2}-\d{2}[T ]", ln)
-                                            pfx = ln[:m_ts.start()] if m_ts else ln
-                                            m_val = re.search(r"\|[A-Za-z0-9+/=_-]{8,}\|\d+\|", pfx)
-                                            if m_val:
-                                                up = pfx[:m_val.start()].strip()
-                                            elif pfx.count("|") >= 3:
-                                                up = pfx.rsplit("|", 3)[0].strip()
-                                            else:
-                                                up = pfx.split("|", 1)[0].strip()
-                                            if ":" in up:
-                                                cu, cp = up.split(":", 1)
-                                                nk = f"{cu.strip().lower()}:{cp}"
-                                                canon = f"{cu.strip()}:{cp}"
-                                            else:
-                                                nk = up.lower()
-                                                canon = up
-                                            if nk and nk not in seen_dv:
-                                                seen_dv.add(nk)
-                                                add_dv.append(canon)
-                                        if add_dv:
-                                            with open(dv, "a", encoding="utf-8") as fdv:
-                                                fdv.write("\n".join(add_dv) + "\n")
-                                except OSError:
-                                    pass
-                                with contextlib.suppress(OSError):
-                                    os.remove(hv)
-                            fp_full = os.path.join(fd, "full_info_upas_valid.txt")
-                            if os.path.isfile(fp_full):
-                                with contextlib.suppress(OSError):
-                                    os.remove(fp_full)
-                            cdir = os.path.join(fd, "full_info_by_collector")
-                            if os.path.isdir(cdir):
-                                shutil.rmtree(cdir, ignore_errors=True)
-                return True, f"valid outputs cleared ({cleared_dirs} folders, progress preserved)"
+                    for dpath in (out_root, os.path.join(self.state_dir, "jobs")):
+                        if os.path.isdir(dpath):
+                            for ent in os.listdir(dpath):
+                                ep = os.path.join(dpath, ent)
+                                if os.path.isdir(ep) and not os.path.islink(ep):
+                                    shutil.rmtree(ep, ignore_errors=True)
+                                else:
+                                    with contextlib.suppress(OSError):
+                                        os.remove(ep)
+                    with contextlib.suppress(OSError):
+                        os.remove(self.last_payload_path)
+                    return True, "all client outputs & state cleared"
             if ctype == "RESTORE_OUTPUTS":
                 rurl = str(payload.get("restore_url") or "").strip()
                 if not rurl:
@@ -1196,9 +1130,149 @@ class MuseAgent:
                     return False, "invalid new_ufasproxy_url"
                 parts = [p for p in (f"induk={self.induk_url}" if new_url else "", f"gw={self.ufasproxy_url}" if new_gw else "") if p]
                 return True, f"updated {', '.join(parts)}"
+            if ctype == "PUT_FILE":
+                scope = str(payload.get("scope") or "input").strip().lower()
+                if scope != "input":
+                    return False, "PUT_FILE only supports input scope"
+                target = self._resolve_scoped_path(scope, str(payload.get("path") or ""))
+                if not payload.get("overwrite", True) and os.path.exists(target):
+                    return False, "file already exists"
+                furl = str(payload.get("file_url") or "").strip()
+                if furl:
+                    raw_bytes = self._http_request_raw("GET", furl, timeout=60.0)
+                elif payload.get("content") is not None:
+                    raw_bytes = str(payload.get("content")).encode("utf-8")
+                else:
+                    return False, "missing file_url or content"
+                if len(raw_bytes) > 50 * 1024 * 1024:
+                    return False, "file exceeds 50MB limit"
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".put_")
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(raw_bytes)
+                    os.replace(tmp, target)
+                finally:
+                    if os.path.exists(tmp):
+                        with contextlib.suppress(OSError):
+                            os.unlink(tmp)
+                return True, f"wrote {os.path.basename(target)} ({len(raw_bytes)} bytes)"
+            if ctype == "DELETE_FILE":
+                scope = str(payload.get("scope") or "input").strip().lower()
+                target = self._resolve_scoped_path(scope, str(payload.get("path") or ""), allow_dir=(scope == "output"))
+                if self._is_path_in_active_job(target, scope):
+                    return False, "cannot delete file used by active running job"
+                if not os.path.exists(target):
+                    if payload.get("ignore_missing"):
+                        return True, "already clean"
+                    return False, "file not found"
+                if os.path.isdir(target):
+                    shutil.rmtree(target)
+                else:
+                    os.remove(target)
+                return True, f"deleted {os.path.basename(target)}"
+            if ctype == "RENAME_FILE":
+                scope = str(payload.get("scope") or "input").strip().lower()
+                if scope != "input":
+                    return False, "RENAME_FILE only supports input scope"
+                src = self._resolve_scoped_path(scope, str(payload.get("src") or ""))
+                dst = self._resolve_scoped_path(scope, str(payload.get("dst") or ""))
+                if self._is_path_in_active_job(src, scope) or self._is_path_in_active_job(dst, scope):
+                    return False, "cannot rename file used by active running job"
+                if not os.path.isfile(src):
+                    return False, "source file not found"
+                if os.path.exists(dst):
+                    return False, "destination file already exists"
+                os.replace(src, dst)
+                return True, f"renamed to {os.path.basename(dst)}"
             return False, f"unknown command {ctype}"
         except Exception as exc:
             return False, str(exc)[:250]
+
+    def _resolve_scoped_path(self, scope: str, rel_path: str, *, allow_dir: bool = False) -> str:
+        """Resolve a safe path inside work_dir/input or work_dir/output without symlink/dot-segment traversal."""
+        if scope not in ("input", "output"):
+            raise ValueError("invalid scope")
+        norm = str(rel_path or "").replace("\\", "/").strip("/")
+        if scope == "input" and norm.startswith("input/"):
+            norm = norm[len("input/") :]
+        if not norm or "\x00" in norm:
+            raise ValueError("invalid path")
+        parts = norm.split("/")
+        if any(not seg or seg in (".", "..") or not re.match(r"^[A-Za-z0-9._-]+$", seg) for seg in parts):
+            raise ValueError("invalid path segment")
+        if scope == "input":
+            if len(parts) != 1 or parts[0].startswith(".") or len(parts[0]) > 120 or not parts[0].lower().endswith(".txt"):
+                raise ValueError("input path must be a single safe .txt filename")
+        else:
+            if not _SAFE_ID_RE.match(parts[0]):
+                raise ValueError("invalid output folder")
+            if not allow_dir and len(parts) < 2:
+                raise ValueError("output file path required")
+            if len(parts) > 3 or any(seg.startswith(".") for seg in parts[:-1]):
+                raise ValueError("invalid output path depth")
+            if len(parts) == 3 and parts[1] != "full_info_by_collector":
+                raise ValueError("invalid output subfolder")
+        base_dir = os.path.join(self.work_dir, scope)
+        if os.path.islink(base_dir):
+            raise ValueError("symlink base disallowed")
+        cur = base_dir
+        for seg in parts:
+            cur = os.path.join(cur, seg)
+            if os.path.islink(cur):
+                raise ValueError("symlink disallowed")
+        base_real = os.path.realpath(base_dir)
+        target_real = os.path.realpath(cur)
+        if os.path.commonpath([base_real, target_real]) != base_real or target_real == base_real:
+            raise ValueError("path escapes scope")
+        return cur
+
+    def _is_path_in_active_job(self, abs_target: str, scope: str) -> bool:
+        with self._job_lock:
+            job = dict(self.active_job) if self.active_job else None
+        if not job:
+            return False
+        pid = int(job.get("pid") or 0)
+        if not _is_checker_pid_alive(pid, str(job.get("cmd_marker") or "")):
+            return False
+        tgt_real = os.path.realpath(abs_target)
+        if scope == "output":
+            out_dir = str(job.get("output_dir") or "")
+            if out_dir:
+                out_real = os.path.realpath(out_dir)
+                if os.path.commonpath([out_real, tgt_real]) == out_real:
+                    return True
+        if scope == "input":
+            local_p = str((job.get("payload") or {}).get("local_combo_path") or "")
+            if local_p and os.path.realpath(os.path.join(self.work_dir, local_p)) == tgt_real:
+                return True
+        return False
+
+    def _upload_scoped_file_sync(self, msg: dict) -> None:
+        upload_url = str(msg.get("upload_url") or "").strip()
+        if not upload_url:
+            return
+        max_bytes = max(1024, min(20 * 1024 * 1024, int(msg.get("max_bytes") or (5 * 1024 * 1024))))
+        try:
+            target = self._resolve_scoped_path(str(msg.get("scope") or "input").strip().lower(), str(msg.get("path") or ""))
+            if not os.path.isfile(target):
+                self._http_request("POST", upload_url, {"ok": False, "error": "file not found"}, timeout=15.0)
+                return
+            size = os.path.getsize(target)
+            if size > max_bytes:
+                self._http_request(
+                    "POST",
+                    upload_url,
+                    {"ok": False, "error": f"file too large ({size} > {max_bytes} bytes)"},
+                    timeout=15.0,
+                )
+                return
+            with open(target, "rb") as f:
+                raw = f.read(max_bytes + 1)
+            self._http_request_raw("POST", upload_url, data=raw, content_type="application/octet-stream", timeout=45.0)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                self._http_request("POST", upload_url, {"ok": False, "error": str(exc)[:200]}, timeout=10.0)
 
     def _scan_local_inputs(self) -> list[dict]:
         found: list[dict] = []
@@ -1206,10 +1280,11 @@ class MuseAgent:
         if os.path.isdir(in_dir):
             for fn in sorted(os.listdir(in_dir)):
                 fp = os.path.join(in_dir, fn)
-                if fn.lower().endswith(".txt") and os.path.isfile(fp):
+                if fn.lower().endswith(".txt") and os.path.isfile(fp) and not os.path.islink(fp):
                     with contextlib.suppress(OSError):
-                        found.append({"path": f"input/{fn}", "size": os.path.getsize(fp)})
-        return found[:60]
+                        st = os.stat(fp)
+                        found.append({"path": f"input/{fn}", "size": st.st_size, "mtime": int(st.st_mtime)})
+        return found[:200]
 
     def build_telemetry(self) -> dict:
         with self._job_lock:
@@ -1330,7 +1405,11 @@ class MuseAgent:
                     async def _receiver() -> None:
                         async for raw in ws:
                             msg = json.loads(raw)
-                            if msg.get("type") == "command":
+                            mtype = msg.get("type")
+                            if mtype == "fetch_file":
+                                asyncio.create_task(asyncio.to_thread(self._upload_scoped_file_sync, msg))
+                                continue
+                            if mtype == "command":
                                 cmd = msg.get("command") or {}
                                 cmd_id = str(cmd.get("cmd_id") or "")
                                 if cmd_id and (cmd_id in self.seen_cmds or cmd_id in self._inflight_cmds):

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ufasproxy Induk Controller</title>
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <link rel="stylesheet" href="/static/styles.css?v=9" />
 </head>
 <body>
   <header class="topbar">
@@ -181,7 +181,7 @@
         <div class="row">
           <button class="primary" id="download-zip-btn">Download output.zip</button>
           <button id="send-tg-btn">Send output.zip to Telegram</button>
-          <button id="clear-out-btn">Clear Valid (Keep Progress)</button>
+          <button id="recheck-valid-btn">Recheck All Valid</button>
           <button id="reset-all-btn" class="danger">Reset Batch (Delete All)</button>
         </div>
         <hr />
@@ -192,6 +192,78 @@
         </div>
         <div id="sys-msg" class="muted"></div>
       </div>
+    </section>
+
+    <section class="card" id="file-mgr-card">
+      <div class="card-head">
+        <h2>Web File Manager</h2>
+        <div class="tabs">
+          <button type="button" class="tab active" data-fm-tab="server">Server Library</button>
+          <button type="button" class="tab" data-fm-tab="vps">VPS input/</button>
+          <button type="button" class="tab" data-fm-tab="outputs">Output Files</button>
+          <button type="button" id="fm-refresh-btn">Refresh</button>
+        </div>
+      </div>
+
+      <div id="fm-panel-server">
+        <div class="row">
+          <input type="file" id="fm-srv-upload" accept=".txt" />
+          <button type="button" class="primary" id="fm-srv-upload-btn">Upload to Server</button>
+          <button type="button" id="fm-srv-new-btn">New .txt</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>File</th><th>Size</th><th>Lines</th><th>Modified</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="fm-srv-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="fm-panel-vps" class="hidden">
+        <div class="row">
+          <select id="fm-vps-select"><option value="">All VPS</option></select>
+          <input type="file" id="fm-vps-upload" accept=".txt" />
+          <label class="chk"><input type="checkbox" id="fm-vps-also-srv" /> Also save copy to Server</label>
+          <button type="button" class="primary" id="fm-vps-upload-btn">Upload to VPS input/</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>VPS</th><th>File</th><th>Size</th><th>Modified</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="fm-vps-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="fm-panel-outputs" class="hidden">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Folder</th><th>Valid / Full</th><th>2FA / Inv / Err</th><th>Files &amp; Actions</th><th>Folder Actions</th></tr>
+            </thead>
+            <tbody id="fm-out-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="fm-viewer" class="fm-viewer hidden">
+        <div class="card-head">
+          <strong id="fm-view-title">File Viewer</strong>
+          <div class="bulk-bar">
+            <input type="text" id="fm-view-fname" class="hidden" placeholder="filename.txt" />
+            <button type="button" id="fm-view-dl">Download</button>
+            <button type="button" class="primary hidden" id="fm-view-save">Save</button>
+            <button type="button" id="fm-view-close">Close</button>
+          </div>
+        </div>
+        <div id="fm-view-meta" class="muted"></div>
+        <textarea id="fm-view-text" rows="10" placeholder="File contents..."></textarea>
+      </div>
+
+      <div id="fm-msg" class="muted"></div>
     </section>
 
     <section class="card" id="update-card">
@@ -221,6 +293,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=21"></script>
+  <script src="/static/app.js?v=22"></script>
 </body>
 </html>

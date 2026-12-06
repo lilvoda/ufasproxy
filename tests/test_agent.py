@@ -308,13 +308,25 @@ def test_pointer_config_and_set_induk_updates_both_urls(tmp_path, monkeypatch):
     ok_bad_gw, _ = ag.execute_command({"type": "SET_INDUK", "payload": {"new_ufasproxy_url": "ftp://bad"}})
     assert ok_bad_gw is False and ag.ufasproxy_url == "http://5.5.5.5:8080"
 
-    # CLEAR_OUTPUTS mode=valid preserves pipe-passwords & base64 sessions into .done_valid.txt
+    # CLEAR_OUTPUTS no longer supports mode="valid" ("bersih all valid" removed)
+    ok_clr, msg_clr = ag.execute_command({"type": "CLEAR_OUTPUTS", "payload": {"mode": "valid"}})
+    assert ok_clr is False and "unsupported" in msg_clr
+
+    # Web File Manager commands: PUT_FILE, RENAME_FILE, DELETE_FILE + path traversal & active-job guards
+    ok_put, _ = ag.execute_command({"type": "PUT_FILE", "payload": {"scope": "input", "path": "combo.txt", "content": "a:1\nb:2\n"}})
+    assert ok_put is True and (tmp_path / "input" / "combo.txt").read_text(encoding="utf-8") == "a:1\nb:2\n"
+    assert any(x["path"] == "input/combo.txt" for x in ag._scan_local_inputs())
+    ok_trav, _ = ag.execute_command({"type": "PUT_FILE", "payload": {"scope": "input", "path": "../evil.txt", "content": "x"}})
+    assert ok_trav is False and not (tmp_path / "evil.txt").exists()
+    ok_ren, _ = ag.execute_command({"type": "RENAME_FILE", "payload": {"scope": "input", "src": "combo.txt", "dst": "renamed.txt"}})
+    assert ok_ren is True and (tmp_path / "input" / "renamed.txt").is_file() and not (tmp_path / "input" / "combo.txt").exists()
     out_p = tmp_path / "output" / "b1"
     out_p.mkdir(parents=True)
-    (out_p / "hit_valid.txt").write_text("UserP:pa|ss|Ycp9gjrgV8D4u0vmkMfXMg==|55413587|Nick|2026-11-30 01:00:00|ID:1(2)\n", encoding="utf-8")
-    ok_clr, _ = ag.execute_command({"type": "CLEAR_OUTPUTS", "payload": {"mode": "valid"}})
-    assert ok_clr is True
-    assert (out_p / ".done_valid.txt").read_text(encoding="utf-8").splitlines() == ["UserP:pa|ss"]
+    (out_p / "hit_valid.txt").write_text("u1:p1\n", encoding="utf-8")
+    ok_del_out, _ = ag.execute_command({"type": "DELETE_FILE", "payload": {"scope": "output", "path": "b1/hit_valid.txt"}})
+    assert ok_del_out is True and not (out_p / "hit_valid.txt").exists()
+    ok_del_in, _ = ag.execute_command({"type": "DELETE_FILE", "payload": {"scope": "input", "path": "renamed.txt"}})
+    assert ok_del_in is True and not (tmp_path / "input" / "renamed.txt").exists()
 
 
 def test_auto_resume_and_crash_log_telemetry(tmp_path):

@@ -9,12 +9,14 @@ import contextlib
 import hashlib
 import hmac
 import io
+import json
 import logging
 import os
 import re
 import secrets
 import shutil
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -23,13 +25,13 @@ from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from induk.backup import export_induk_bundle, restore_induk_bundle
-from induk.combo_split import assign_per_vps, clean_combos, extract_done_keys_from_texts, filter_remaining_combos, split_combos
+from induk.combo_split import assign_per_vps, clean_combos, extract_done_keys_from_texts, extract_recheck_combos, filter_remaining_combos, split_combos
 from induk.db import IndukDB
 from induk.provisioner import UnsupportedOSError, provision_via_ssh, render_bootstrap_script
 from induk.vpn_pool import build_vpn_tarball, interleave_and_shard, scan_vpn_folders
@@ -116,7 +118,7 @@ _VPS_ID_PAT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _VPS_ID_RE = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 _ALLOWED_COMMANDS = {
     "START", "STOP", "RESTART", "ROTATE_VPN", "SYNC_VPN", "UPDATE_CODE", "BENCHMARK", "SET_INDUK",
-    "COLLECT_OUTPUTS", "CLEAR_OUTPUTS", "RESTORE_OUTPUTS",
+    "COLLECT_OUTPUTS", "CLEAR_OUTPUTS", "RESTORE_OUTPUTS", "PUT_FILE", "DELETE_FILE", "RENAME_FILE",
 }
 
 
@@ -170,7 +172,60 @@ class ClearOutputsBody(BaseModel):
     vps_ids: list[str] = Field(default_factory=list)
     clear_server: bool = True
     stop_running: bool = False
-    mode: str = "valid"  # "valid" | "all"
+    mode: str = "all"
+
+
+class RecheckValidBody(BaseModel):
+    vps_ids: list[str] = Field(default_factory=list)
+    target_vps_ids: list[str] = Field(default_factory=list)
+    run_now: bool = False
+    save_name: str = ""
+    args: list[str] = Field(default_factory=list)
+    workers: int | str = "auto"
+    two_tab: bool | None = None
+    split_strategy: str = "weighted"
+    distribute_vpn: bool = False
+    vpn_folders: list[str] = Field(default_factory=list)
+
+
+class OutputRecheckBody(RecheckValidBody):
+    folder: str
+    filename: str = "hit_valid.txt"
+
+
+class ServerFileSaveBody(BaseModel):
+    filename: str
+    content: str
+    overwrite: bool = True
+
+
+class FileRenameBody(BaseModel):
+    old_name: str
+    new_name: str
+
+
+class ServerFilePushBody(BaseModel):
+    filename: str
+    vps_ids: list[str]
+    target_name: str = ""
+    overwrite: bool = True
+
+
+class ServerFileRunBody(BaseModel):
+    filename: str
+    vps_ids: list[str]
+    args: list[str] = Field(default_factory=list)
+    workers: int | str = "auto"
+    two_tab: bool | None = None
+    split_strategy: str = "weighted"
+    distribute_vpn: bool = False
+    vpn_folders: list[str] = Field(default_factory=list)
+
+
+class VpsFileRenameBody(BaseModel):
+    vps_id: str
+    src: str
+    dst: str
 
 
 class GatewayReleaseBody(BaseModel):
@@ -516,6 +571,7 @@ def create_app(
     ssh_tasks: set[asyncio.Task[None]] = set()
     prov_jobs: dict[str, dict] = {}
     job_locks: dict[str, asyncio.Lock] = {}
+    pending_file_rpcs: dict[str, tuple[str, asyncio.Future]] = {}
     _lookup_state: dict[str, object] = {"exec": None, "dm": None, "closing": False}
     _lookup_init_lock = __import__("threading").Lock()
 
@@ -1042,6 +1098,20 @@ def create_app(
         await asyncio.to_thread(_mark_sent)
         return out
 
+    def _canon_folder_name(raw_name: str, job_folder_map: dict[str, str]) -> str:
+        mapped = str(job_folder_map.get(raw_name) or raw_name)
+        return re.sub(r"[^A-Za-z0-9._-]+", "_", mapped).strip("._-") or raw_name
+
+    @staticmethod
+    def _extract_upas_from_cards(cards: list[str]) -> list[str]:
+        out: list[str] = []
+        for card in cards:
+            for ln in card.splitlines():
+                if ln.lower().startswith("upas:") and ":" in ln[5:]:
+                    out.append(ln.split(":", 1)[1].strip())
+                    break
+        return out
+
     async def _collect_merged_outputs(
         vps_ids: list[str] | None = None,
     ) -> tuple[list[str], list[str], dict[str, dict[str, list[str]]], dict[str, dict[str, list[str]]]]:
@@ -1054,7 +1124,7 @@ def create_app(
                 raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
         else:
             clean_ids = [n["vps_id"] for n in nodes]
-        jobs = await db.list_jobs(limit=100)
+        jobs = await db.list_jobs(limit=500)
         job_folder_map = {
             j["job_id"]: (j.get("filename") or j["job_id"])
             for j in jobs
@@ -1072,10 +1142,6 @@ def create_app(
             if raw_b:
                 arc_blobs.append(raw_b)
 
-        def _canon_folder(raw_name: str) -> str:
-            mapped = str(job_folder_map.get(raw_name) or raw_name)
-            return re.sub(r"[^A-Za-z0-9._-]+", "_", mapped).strip("._-") or raw_name
-
         def _assemble_data() -> tuple[list[str], list[str], dict[str, dict[str, list[str]]], dict[str, dict[str, list[str]]]]:
             folder_lines: dict[str, dict[str, list[str]]] = {}
             folder_lines_seen: dict[str, dict[str, set[str]]] = {}
@@ -1085,7 +1151,7 @@ def create_app(
             def _ingest(folder: str, rel: str, raw_text: str) -> None:
                 if rel == ".done_valid.txt":
                     return
-                fd = _canon_folder(folder)
+                fd = _canon_folder_name(folder, job_folder_map)
                 if rel == "full_info_upas_valid.txt" or rel.startswith("full_info_by_collector/"):
                     cards = _split_full_cards(raw_text)
                     if not cards:
@@ -1291,9 +1357,9 @@ def create_app(
 
     @app.post("/api/v1/results/clear", dependencies=[Depends(require_ui_auth)])
     async def clear_client_and_server_outputs(body: ClearOutputsBody):
-        clr_mode = (body.mode or "valid").strip().lower()
-        if clr_mode not in ("valid", "all"):
-            raise HTTPException(status_code=400, detail="mode must be 'valid' or 'all'")
+        clr_mode = (body.mode or "all").strip().lower()
+        if clr_mode != "all":
+            raise HTTPException(status_code=400, detail="mode must be 'all'")
         nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
         by_id = {n["vps_id"]: n for n in nodes}
         if body.vps_ids:
@@ -1306,65 +1372,13 @@ def create_app(
             clean_ids = [n["vps_id"] for n in nodes]
             scoped = False
 
-        stop_req = bool(body.stop_running) or clr_mode == "all"
-        skipped_running: list[str] = []
-        target_ids: list[str] = []
-        for vid in clean_ids:
-            eff_st = (by_id.get(vid) or {}).get("effective_state")
-            if clr_mode == "valid" and not stop_req and eff_st in ("RUNNING", "ROTATING", "STARTING"):
-                skipped_running.append(vid)
-            else:
-                target_ids.append(vid)
-        clean_ids = target_ids
-        if skipped_running:
-            scoped = True
-
         queued = [
-            await _push_command_to_node(vid, "CLEAR_OUTPUTS", {"stop_first": stop_req, "mode": clr_mode})
+            await _push_command_to_node(vid, "CLEAR_OUTPUTS", {"stop_first": True, "mode": "all"})
             for vid in clean_ids
         ]
 
-        server_stats = {"vps_zips": 0, "job_dirs": 0, "hits": 0, "jobs": 0, "commands": 0, "mode": clr_mode}
+        server_stats = {"vps_zips": 0, "job_dirs": 0, "hits": 0, "jobs": 0, "commands": 0, "mode": "all"}
         if body.clear_server and (clean_ids or not scoped):
-            def _is_valid_entry(rel_name: str) -> bool:
-                bn = rel_name.split("/", 1)[-1] if "/" in rel_name else rel_name
-                return bn == "hit_valid.txt" or bn == "full_info_upas_valid.txt" or bn.startswith("full_info_by_collector/")
-
-            def _strip_valid_from_zip(zp: str, archive_mode: bool) -> bool:
-                try:
-                    with open(zp, "rb") as f:
-                        checker = _is_allowed_archive_entry if archive_mode else _is_allowed_output_entry
-                        parsed = _validate_and_read_output_zip(f.read(), entry_checker=checker)
-                except Exception:
-                    return False
-                kept: dict[str, str] = {}
-                changed = False
-                done_to_add: dict[str, set[str]] = {}
-                for k, v in parsed.items():
-                    if k.endswith("/hit_valid.txt") or k == "hit_valid.txt":
-                        pfx = k.rsplit("/", 1)[0] + "/" if "/" in k else ""
-                        keys = extract_done_keys_from_texts({"hit_valid.txt": v})
-                        if keys:
-                            done_to_add.setdefault(f"{pfx}.done_valid.txt", set()).update(keys)
-                        changed = True
-                    elif _is_valid_entry(k):
-                        changed = True
-                    else:
-                        kept[k] = v
-                if not changed:
-                    return False
-                for dk_path, new_keys in done_to_add.items():
-                    cur_keys = extract_done_keys_from_texts({".done_valid.txt": kept.get(dk_path, "")})
-                    merged_keys = sorted(cur_keys | new_keys)
-                    if merged_keys:
-                        kept[dk_path] = "\n".join(merged_keys) + "\n"
-                tmp = f"{zp}.tmp"
-                with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    for rel, content in kept.items():
-                        zf.writestr(rel, content.encode("utf-8"))
-                os.replace(tmp, zp)
-                return True
-
             async def _wipe_server_files() -> tuple[int, int]:
                 vps_mod = 0
                 job_mod = 0
@@ -1379,45 +1393,36 @@ def create_app(
                             continue
                         zp = os.path.join(vdir, fn)
                         async with _get_job_lock(f"arc_{vid_fn}"):
-                            if clr_mode == "all":
-                                if await asyncio.to_thread(os.path.isfile, zp):
-                                    with contextlib.suppress(OSError):
-                                        await asyncio.to_thread(os.remove, zp)
-                                        vps_mod += 1
-                            elif await asyncio.to_thread(_strip_valid_from_zip, zp, True):
-                                vps_mod += 1
+                            if await asyncio.to_thread(os.path.isfile, zp):
+                                with contextlib.suppress(OSError):
+                                    await asyncio.to_thread(os.remove, zp)
+                                    vps_mod += 1
                 if os.path.isdir(jroot):
                     for jid in sorted(os.listdir(jroot)):
                         jp = os.path.join(jroot, jid)
                         async with _get_job_lock(jid):
-                            if clr_mode == "all" and not scoped:
+                            if not scoped:
                                 await asyncio.to_thread(shutil.rmtree, jp, True)
                                 job_mod += 1
                                 continue
                             od = os.path.join(jp, "outputs")
                             if not os.path.isdir(od):
                                 continue
-                            if clr_mode == "all":
-                                for vid in clean_ids:
-                                    for ext in (".zip", ".done"):
-                                        zp = os.path.join(od, f"{vid}{ext}")
-                                        if await asyncio.to_thread(os.path.isfile, zp):
-                                            with contextlib.suppress(OSError):
-                                                await asyncio.to_thread(os.remove, zp)
-                                                job_mod += 1
-                            else:
-                                for fn in sorted(os.listdir(od)):
-                                    if fn.endswith(".zip") and (not scoped or fn[:-4] in clean_ids):
-                                        if await asyncio.to_thread(_strip_valid_from_zip, os.path.join(od, fn), False):
+                            for vid in clean_ids:
+                                for ext in (".zip", ".done"):
+                                    zp = os.path.join(od, f"{vid}{ext}")
+                                    if await asyncio.to_thread(os.path.isfile, zp):
+                                        with contextlib.suppress(OSError):
+                                            await asyncio.to_thread(os.remove, zp)
                                             job_mod += 1
                 return vps_mod, job_mod
 
             vps_del, job_del = await _wipe_server_files()
-            db_res = await db.clear_outputs_and_history(clean_ids if scoped else None, valid_only=(clr_mode == "valid"))
-            server_stats = {"vps_zips": vps_del, "job_dirs": job_del, **db_res, "mode": clr_mode}
+            db_res = await db.clear_outputs_and_history(clean_ids if scoped else None)
+            server_stats = {"vps_zips": vps_del, "job_dirs": job_del, **db_res, "mode": "all"}
 
         await _broadcast_snapshot()
-        return {"ok": True, "queued": queued, "server": server_stats, "scoped": scoped, "skipped_running": skipped_running}
+        return {"ok": True, "queued": queued, "server": server_stats, "scoped": scoped, "skipped_running": []}
 
     @app.post("/api/v1/results/checked/zip", dependencies=[Depends(require_ui_auth)])
     async def download_checked_results_zip(body: CheckedResultsBody):
@@ -1777,8 +1782,87 @@ def create_app(
             raise HTTPException(status_code=404, detail="VPN bundle not prepared for this VPS")
         return FileResponse(fp, media_type="application/gzip")
 
-    @app.post("/api/v1/jobs/dispatch", dependencies=[Depends(require_ui_auth)])
-    async def dispatch_job(body: JobDispatchBody):
+    def _safe_txt_filename(raw: str, *, allow_add_ext: bool = False, sanitize_upload: bool = False) -> str:
+        s = (raw or "").strip()
+        if sanitize_upload:
+            base = os.path.basename(s.replace("\\", "/"))
+            stem_raw, ext_raw = os.path.splitext(base)
+            stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem_raw).strip("._-") or "upload"
+            s = f"{stem[:110]}.txt"
+        if not s or "/" in s or "\\" in s or ".." in s or "\x00" in s or s.startswith("."):
+            raise HTTPException(status_code=422, detail=f"Invalid filename: {raw!r}")
+        if allow_add_ext and not s.lower().endswith(".txt"):
+            s = f"{s}.txt"
+        if len(s) > 120 or not s.lower().endswith(".txt") or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\Z", s):
+            raise HTTPException(status_code=422, detail=f"Invalid .txt filename: {raw!r}")
+        return s
+
+    def _safe_files_subdir_path(subdir: str, filename: str, *, allow_add_ext: bool = False, sanitize_upload: bool = False) -> tuple[str, str]:
+        name = _safe_txt_filename(filename, allow_add_ext=allow_add_ext, sanitize_upload=sanitize_upload)
+        root = os.path.join(base_data, subdir)
+        os.makedirs(root, exist_ok=True)
+        if os.path.islink(root):
+            raise HTTPException(status_code=500, detail="Storage directory symlink disallowed")
+        fp = os.path.join(root, name)
+        if os.path.islink(fp):
+            raise HTTPException(status_code=422, detail="Symlink file disallowed")
+        real_root = os.path.realpath(root)
+        real_fp = os.path.realpath(fp)
+        if os.path.commonpath([real_root, real_fp]) != real_root or real_fp == real_root:
+            raise HTTPException(status_code=422, detail="Path escapes storage directory")
+        return name, fp
+
+    @staticmethod
+    def _write_bytes_atomic(path: str, raw: bytes) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp_")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+
+    @staticmethod
+    async def _read_upload_limited(upload: UploadFile, max_bytes: int = 50 * 1024 * 1024) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            blk = await upload.read(65536)
+            if not blk:
+                break
+            total += len(blk)
+            if total > max_bytes:
+                raise HTTPException(status_code=413, detail=f"Upload exceeds {max_bytes // (1024 * 1024)}MB limit")
+            chunks.append(blk)
+        return b"".join(chunks)
+
+    def _unique_library_txt(stem_hint: str, explicit_name: str = "") -> tuple[str, str]:
+        if explicit_name.strip():
+            return _safe_files_subdir_path("files", explicit_name, allow_add_ext=True)
+        ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+        clean_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem_hint).strip("._-")[:50] or "combo"
+        cand = f"{clean_stem}_{ts}.txt"
+        name, fp = _safe_files_subdir_path("files", cand)
+        if os.path.exists(fp):
+            cand = f"{clean_stem}_{ts}_{secrets.token_hex(2)}.txt"
+            name, fp = _safe_files_subdir_path("files", cand)
+        return name, fp
+
+    def _cleanup_old_staged(max_age_s: float = 86400.0) -> None:
+        sdir = os.path.join(base_data, "staged_uploads")
+        if not os.path.isdir(sdir):
+            return
+        cutoff = time.time() - max_age_s
+        for fn in os.listdir(sdir):
+            fp = os.path.join(sdir, fn)
+            with contextlib.suppress(OSError):
+                if os.path.isfile(fp) and os.path.getmtime(fp) < cutoff:
+                    os.remove(fp)
+
+    async def _dispatch_job_internal(body: JobDispatchBody) -> dict:
         dedup_ids = list(dict.fromkeys(body.vps_ids))
         if not dedup_ids:
             raise HTTPException(status_code=400, detail="No VPS selected")
@@ -1888,6 +1972,595 @@ def create_app(
             queued.append(cmd)
         return {"ok": True, "job_id": job_id, "queued": queued}
 
+    @app.post("/api/v1/jobs/dispatch", dependencies=[Depends(require_ui_auth)])
+    async def dispatch_job(body: JobDispatchBody):
+        return await _dispatch_job_internal(body)
+
+    async def _recheck_extract_save_run(
+        raw_lines: list[str],
+        *,
+        fname_hint: str,
+        stem_hint: str,
+        body: RecheckValidBody,
+    ) -> dict:
+        combos = extract_recheck_combos(raw_lines, fname=fname_hint)
+        if not combos:
+            raise HTTPException(status_code=400, detail="No checkable user:pass combos found")
+        save_name, save_fp = _unique_library_txt(stem_hint, body.save_name)
+        await asyncio.to_thread(_write_bytes_atomic, save_fp, ("\n".join(combos) + "\n").encode("utf-8"))
+        job_res = None
+        if body.run_now:
+            nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+            targets = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in (body.target_vps_ids or body.vps_ids)))
+            if not targets:
+                targets = [n["vps_id"] for n in nodes if n.get("effective_state") != "OFFLINE"]
+            if not targets:
+                raise HTTPException(status_code=400, detail="No target/online VPS available to run recheck")
+            job_res = await _dispatch_job_internal(
+                JobDispatchBody(
+                    vps_ids=targets,
+                    mode="split",
+                    split_strategy=body.split_strategy,
+                    combo_text="\n".join(combos),
+                    args=body.args,
+                    workers=body.workers,
+                    two_tab=body.two_tab,
+                    filename=save_name,
+                    distribute_vpn=body.distribute_vpn,
+                    vpn_folders=body.vpn_folders,
+                )
+            )
+        return {
+            "ok": True,
+            "count": len(combos),
+            "filename": save_name,
+            "preview": combos[:25],
+            "job": job_res,
+        }
+
+    @app.post("/api/v1/results/recheck-valid", dependencies=[Depends(require_ui_auth)])
+    async def recheck_all_valid(body: RecheckValidBody):
+        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(body.vps_ids or None)
+        raw_lines: list[str] = []
+        for fd in folders:
+            fl = folder_lines.get(fd) or {}
+            fc = folder_cards.get(fd) or {}
+            if fl.get("hit_valid.txt"):
+                raw_lines.extend(fl["hit_valid.txt"])
+            if fc.get("full_info_upas_valid.txt"):
+                raw_lines.extend(_extract_upas_from_cards(fc["full_info_upas_valid.txt"]))
+        return await _recheck_extract_save_run(
+            raw_lines,
+            fname_hint="hit_valid.txt",
+            stem_hint="recheck_valid",
+            body=body,
+        )
+
+    @app.get("/api/v1/files/server", dependencies=[Depends(require_ui_auth)])
+    async def list_server_files():
+        fdir = os.path.join(base_data, "files")
+
+        def _scan() -> list[dict]:
+            if not os.path.isdir(fdir):
+                return []
+            items: list[dict] = []
+            for fn in os.listdir(fdir):
+                if not fn.lower().endswith(".txt") or fn.startswith("."):
+                    continue
+                fp = os.path.join(fdir, fn)
+                if not os.path.isfile(fp) or os.path.islink(fp):
+                    continue
+                with contextlib.suppress(OSError):
+                    st = os.stat(fp)
+                    lc = 0
+                    with open(fp, "rb") as f:
+                        while True:
+                            blk = f.read(65536)
+                            if not blk:
+                                break
+                            lc += blk.count(b"\n")
+                    items.append({"name": fn, "size": st.st_size, "lines": lc, "mtime": int(st.st_mtime)})
+            items.sort(key=lambda x: (-x["mtime"], x["name"]))
+            return items
+
+        return {"files": await asyncio.to_thread(_scan)}
+
+    @app.post("/api/v1/files/server/upload", dependencies=[Depends(require_ui_auth)])
+    async def upload_server_file(file: UploadFile = File(...), name: str = Form(default="")):
+        raw = await _read_upload_limited(file)
+        fname, fp = _safe_files_subdir_path("files", name or (file.filename or "upload.txt"), allow_add_ext=bool(name), sanitize_upload=not bool(name))
+        await asyncio.to_thread(_write_bytes_atomic, fp, raw)
+        lines = sum(1 for ln in raw.decode("utf-8", errors="ignore").splitlines() if ln.strip())
+        return {"ok": True, "filename": fname, "size": len(raw), "lines": lines}
+
+    @app.post("/api/v1/files/server/save", dependencies=[Depends(require_ui_auth)])
+    async def save_server_file(body: ServerFileSaveBody):
+        fname, fp = _safe_files_subdir_path("files", body.filename, allow_add_ext=True)
+        if not body.overwrite and os.path.exists(fp):
+            raise HTTPException(status_code=409, detail="File already exists")
+        raw = (body.content or "").encode("utf-8")
+        if len(raw) > 50 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Content exceeds 50MB limit")
+        await asyncio.to_thread(_write_bytes_atomic, fp, raw)
+        lines = sum(1 for ln in body.content.splitlines() if ln.strip())
+        return {"ok": True, "filename": fname, "size": len(raw), "lines": lines}
+
+    @app.get("/api/v1/files/server/{filename}/content", dependencies=[Depends(require_ui_auth)])
+    async def read_server_file_content(filename: str, limit: int = Query(default=524288, ge=1024, le=2097152)):
+        fname, fp = _safe_files_subdir_path("files", filename)
+        if not os.path.isfile(fp):
+            raise HTTPException(status_code=404, detail="File not found")
+
+        def _read() -> dict:
+            size = os.path.getsize(fp)
+            with open(fp, "rb") as f:
+                head = f.read(limit)
+            return {
+                "ok": True,
+                "filename": fname,
+                "size": size,
+                "truncated": size > limit,
+                "editable": size <= limit,
+                "content": head.decode("utf-8", errors="replace"),
+            }
+
+        return await asyncio.to_thread(_read)
+
+    @app.get("/api/v1/files/server/{filename}/download", dependencies=[Depends(require_ui_auth)])
+    async def download_server_file(filename: str):
+        fname, fp = _safe_files_subdir_path("files", filename)
+        if not os.path.isfile(fp):
+            raise HTTPException(status_code=404, detail="File not found")
+        return FileResponse(fp, media_type="text/plain; charset=utf-8", filename=fname)
+
+    @app.post("/api/v1/files/server/rename", dependencies=[Depends(require_ui_auth)])
+    async def rename_server_file(body: FileRenameBody):
+        old_n, old_p = _safe_files_subdir_path("files", body.old_name)
+        new_n, new_p = _safe_files_subdir_path("files", body.new_name, allow_add_ext=True)
+        if not os.path.isfile(old_p):
+            raise HTTPException(status_code=404, detail=f"Not found: {old_n}")
+        if os.path.exists(new_p):
+            raise HTTPException(status_code=409, detail=f"Already exists: {new_n}")
+        await asyncio.to_thread(os.replace, old_p, new_p)
+        return {"ok": True, "old_name": old_n, "new_name": new_n}
+
+    @app.delete("/api/v1/files/server/{filename}", dependencies=[Depends(require_ui_auth)])
+    async def delete_server_file(filename: str):
+        fname, fp = _safe_files_subdir_path("files", filename)
+        if not os.path.isfile(fp):
+            raise HTTPException(status_code=404, detail="File not found")
+        await asyncio.to_thread(os.remove, fp)
+        return {"ok": True, "filename": fname}
+
+    @app.post("/api/v1/files/server/push", dependencies=[Depends(require_ui_auth)])
+    async def push_server_file_to_vps(body: ServerFilePushBody):
+        fname, fp = _safe_files_subdir_path("files", body.filename)
+        if not os.path.isfile(fp):
+            raise HTTPException(status_code=404, detail="Server file not found")
+        dst_name = _safe_txt_filename(body.target_name or fname, allow_add_ext=True)
+        dedup_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in body.vps_ids))
+        if not dedup_ids:
+            raise HTTPException(status_code=400, detail="No VPS selected")
+        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        known = {n["vps_id"] for n in nodes}
+        unknown = [v for v in dedup_ids if v not in known]
+        if unknown:
+            raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+        queued = [
+            await _push_command_to_node(
+                vid,
+                "PUT_FILE",
+                {"scope": "input", "path": dst_name, "file_url": f"/api/v1/agent/files/{fname}", "overwrite": body.overwrite},
+            )
+            for vid in dedup_ids
+        ]
+        return {"ok": True, "filename": fname, "target_name": dst_name, "queued": queued}
+
+    @app.post("/api/v1/files/server/run", dependencies=[Depends(require_ui_auth)])
+    async def run_server_file(body: ServerFileRunBody):
+        fname, fp = _safe_files_subdir_path("files", body.filename)
+        if not os.path.isfile(fp):
+            raise HTTPException(status_code=404, detail="Server file not found")
+        combo_text = await asyncio.to_thread(lambda: open(fp, "r", encoding="utf-8", errors="ignore").read())
+        return await _dispatch_job_internal(
+            JobDispatchBody(
+                vps_ids=body.vps_ids,
+                mode="split",
+                split_strategy=body.split_strategy,
+                combo_text=combo_text,
+                args=body.args,
+                workers=body.workers,
+                two_tab=body.two_tab,
+                filename=fname,
+                distribute_vpn=body.distribute_vpn,
+                vpn_folders=body.vpn_folders,
+            )
+        )
+
+    @app.get("/api/v1/files/vps/input", dependencies=[Depends(require_ui_auth)])
+    async def list_vps_input_files(vps_id: str = Query(default="")):
+        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        if vps_id.strip():
+            vid = _validate_safe_id(vps_id, "vps_id")
+            nodes = [n for n in nodes if n["vps_id"] == vid]
+            if not nodes:
+                raise HTTPException(status_code=404, detail=f"Unknown VPS ID: {vid}")
+        out = []
+        for n in nodes:
+            tel = n.get("telemetry") or {}
+            files = []
+            for ent in tel.get("local_inputs") or []:
+                p = str(ent.get("path") or "")
+                files.append({
+                    "name": p[len("input/") :] if p.startswith("input/") else p,
+                    "path": p,
+                    "size": int(ent.get("size") or 0),
+                    "mtime": int(ent.get("mtime") or 0),
+                })
+            out.append({"vps_id": n["vps_id"], "state": n.get("effective_state"), "files": files})
+        return {"nodes": out}
+
+    @app.post("/api/v1/files/vps/input/upload", dependencies=[Depends(require_ui_auth)])
+    async def upload_file_to_vps_input(
+        vps_ids: str = Form(...),
+        filename: str = Form(default=""),
+        save_to_server: bool = Form(default=False),
+        file: UploadFile = File(...),
+    ):
+        raw = await _read_upload_limited(file)
+        clean_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in vps_ids.split(",") if v.strip()))
+        if not clean_ids:
+            raise HTTPException(status_code=400, detail="No VPS selected")
+        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        known = {n["vps_id"] for n in nodes}
+        unknown = [v for v in clean_ids if v not in known]
+        if unknown:
+            raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+        await asyncio.to_thread(_cleanup_old_staged)
+        target_name = _safe_txt_filename(
+            filename or (file.filename or "upload.txt"),
+            allow_add_ext=bool(filename),
+            sanitize_upload=not bool(filename),
+        )
+        if save_to_server:
+            _, sfp = _safe_files_subdir_path("files", target_name)
+            await asyncio.to_thread(_write_bytes_atomic, sfp, raw)
+            furl = f"/api/v1/agent/files/{target_name}"
+        else:
+            staged_name = f"{int(time.time())}_{secrets.token_hex(4)}_{target_name}"
+            _, sfp = _safe_files_subdir_path("staged_uploads", staged_name)
+            await asyncio.to_thread(_write_bytes_atomic, sfp, raw)
+            furl = f"/api/v1/agent/staged/{staged_name}"
+        queued = [
+            await _push_command_to_node(vid, "PUT_FILE", {"scope": "input", "path": target_name, "file_url": furl, "overwrite": True})
+            for vid in clean_ids
+        ]
+        return {"ok": True, "filename": target_name, "size": len(raw), "queued": queued}
+
+    @app.get("/api/v1/files/vps/file", dependencies=[Depends(require_ui_auth)])
+    async def fetch_vps_file(
+        vps_id: str = Query(...),
+        scope: str = Query(default="input"),
+        path: str = Query(...),
+        download: bool = Query(default=False),
+        limit: int = Query(default=524288, ge=1024, le=2097152),
+    ):
+        vid = _validate_safe_id(vps_id, "vps_id")
+        if scope not in ("input", "output"):
+            raise HTTPException(status_code=422, detail="scope must be input or output")
+        if scope == "input":
+            clean_path = _safe_txt_filename(path[len("input/") :] if path.startswith("input/") else path)
+        else:
+            norm = path.replace("\\", "/").strip("/")
+            if "/" not in norm or ".." in norm or not _is_allowed_output_entry(norm.split("/", 1)[1]) or not _VPS_ID_PAT.match(norm.split("/", 1)[0]):
+                raise HTTPException(status_code=422, detail="Invalid output file path")
+            clean_path = norm
+        ws = hub.agent_sockets.get(vid)
+        if ws is None:
+            raise HTTPException(status_code=503, detail=f"VPS {vid} WebSocket is offline")
+        req_id = secrets.token_urlsafe(16)
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        pending_file_rpcs[req_id] = (vid, fut)
+        try:
+            await asyncio.wait_for(
+                ws.send_json({
+                    "type": "fetch_file",
+                    "req_id": req_id,
+                    "scope": scope,
+                    "path": clean_path,
+                    "upload_url": f"/api/v1/agent/file-rpc/{req_id}",
+                    "max_bytes": 20 * 1024 * 1024,
+                }),
+                timeout=5.0,
+            )
+            raw = await asyncio.wait_for(fut, timeout=30.0)
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=f"Timed out fetching file from {vid}") from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        finally:
+            pending_file_rpcs.pop(req_id, None)
+        bn = os.path.basename(clean_path)
+        if download:
+            return Response(
+                raw,
+                media_type="text/plain; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{bn}"'},
+            )
+        return {
+            "ok": True,
+            "vps_id": vid,
+            "scope": scope,
+            "path": clean_path,
+            "filename": bn,
+            "size": len(raw),
+            "truncated": len(raw) > limit,
+            "editable": len(raw) <= limit and scope == "input",
+            "content": raw[:limit].decode("utf-8", errors="replace"),
+        }
+
+    @app.post("/api/v1/files/vps/input/save", dependencies=[Depends(require_ui_auth)])
+    async def save_vps_input_file(body: ServerFileSaveBody, vps_id: str = Query(...)):
+        vid = _validate_safe_id(vps_id, "vps_id")
+        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        if not any(n["vps_id"] == vid for n in nodes):
+            raise HTTPException(status_code=404, detail=f"Unknown VPS ID: {vid}")
+        fname = _safe_txt_filename(body.filename, allow_add_ext=True)
+        raw = (body.content or "").encode("utf-8")
+        if len(raw) > 50 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Content exceeds 50MB limit")
+        await asyncio.to_thread(_cleanup_old_staged)
+        staged_name = f"{int(time.time())}_{secrets.token_hex(4)}_{fname}"
+        _, sfp = _safe_files_subdir_path("staged_uploads", staged_name)
+        await asyncio.to_thread(_write_bytes_atomic, sfp, raw)
+        cmd = await _push_command_to_node(
+            vid,
+            "PUT_FILE",
+            {"scope": "input", "path": fname, "file_url": f"/api/v1/agent/staged/{staged_name}", "overwrite": body.overwrite},
+        )
+        return {"ok": True, "filename": fname, "command": cmd}
+
+    @app.post("/api/v1/files/vps/rename", dependencies=[Depends(require_ui_auth)])
+    async def rename_vps_input_file(body: VpsFileRenameBody):
+        vid = _validate_safe_id(body.vps_id, "vps_id")
+        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        if not any(n["vps_id"] == vid for n in nodes):
+            raise HTTPException(status_code=404, detail=f"Unknown VPS ID: {vid}")
+        src = _safe_txt_filename(body.src[len("input/") :] if body.src.startswith("input/") else body.src)
+        dst = _safe_txt_filename(body.dst, allow_add_ext=True)
+        cmd = await _push_command_to_node(vid, "RENAME_FILE", {"scope": "input", "src": src, "dst": dst})
+        return {"ok": True, "command": cmd}
+
+    @app.delete("/api/v1/files/vps", dependencies=[Depends(require_ui_auth)])
+    async def delete_vps_file(vps_id: str = Query(...), scope: str = Query(default="input"), path: str = Query(...)):
+        vid = _validate_safe_id(vps_id, "vps_id")
+        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        if not any(n["vps_id"] == vid for n in nodes):
+            raise HTTPException(status_code=404, detail=f"Unknown VPS ID: {vid}")
+        if scope == "input":
+            clean_p = _safe_txt_filename(path[len("input/") :] if path.startswith("input/") else path)
+        elif scope == "output":
+            norm = path.replace("\\", "/").strip("/")
+            parts = norm.split("/")
+            if not _VPS_ID_PAT.match(parts[0]) or ".." in parts:
+                raise HTTPException(status_code=422, detail="Invalid output path")
+            if len(parts) > 1 and not _is_allowed_output_entry("/".join(parts[1:])):
+                raise HTTPException(status_code=422, detail="Invalid output file")
+            clean_p = norm
+        else:
+            raise HTTPException(status_code=422, detail="scope must be input or output")
+        cmd = await _push_command_to_node(vid, "DELETE_FILE", {"scope": scope, "path": clean_p})
+        return {"ok": True, "command": cmd}
+
+    @app.get("/api/v1/files/outputs", dependencies=[Depends(require_ui_auth)])
+    async def list_output_files():
+        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
+        items = []
+        for fd in folders:
+            fl = folder_lines.get(fd) or {}
+            fc = folder_cards.get(fd) or {}
+            f_entries = []
+            for rel, lines in sorted(fl.items()):
+                body = ("\n".join(lines) + "\n").encode("utf-8")
+                f_entries.append({"name": rel, "kind": "lines", "count": len(lines), "bytes": len(body)})
+            for rel, cards in sorted(fc.items()):
+                body = (f"\n\n{_CARD_SEP}\n\n".join(cards) + f"\n\n{_CARD_SEP}\n").encode("utf-8")
+                f_entries.append({"name": rel, "kind": "cards", "count": len(cards), "bytes": len(body)})
+            items.append({
+                "folder": fd,
+                "valid": len(fl.get("hit_valid.txt") or []),
+                "full_info": len(fc.get("full_info_upas_valid.txt") or []),
+                "otp": len(fl.get("hit_2fa.txt") or []),
+                "invalid": len(fl.get("invalid.txt") or []),
+                "err": len(fl.get("err.txt") or []),
+                "files": f_entries,
+            })
+        return {"folders": items}
+
+    @app.get("/api/v1/files/outputs/file", dependencies=[Depends(require_ui_auth)])
+    async def read_or_download_output_file(
+        folder: str = Query(...),
+        filename: str = Query(...),
+        download: bool = Query(default=False),
+        limit: int = Query(default=524288, ge=1024, le=2097152),
+    ):
+        fd = _validate_safe_id(folder, "folder")
+        if not _is_allowed_output_entry(filename) or filename == ".done_valid.txt":
+            raise HTTPException(status_code=422, detail="Disallowed output filename")
+        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
+        if fd not in folders:
+            raise HTTPException(status_code=404, detail="Output folder not found")
+        fl = folder_lines.get(fd) or {}
+        fc = folder_cards.get(fd) or {}
+        if filename in fl:
+            content = "\n".join(fl[filename]) + "\n"
+        elif filename in fc:
+            cards = fc[filename]
+            content = f"\n\n{_CARD_SEP}\n\n".join(cards) + f"\n\n{_CARD_SEP}\n"
+        else:
+            raise HTTPException(status_code=404, detail="Output file not found")
+        if download:
+            dl_name = f"{fd}_{os.path.basename(filename)}"
+            return Response(
+                content.encode("utf-8"),
+                media_type="text/plain; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{dl_name}"'},
+            )
+        raw_b = content.encode("utf-8")
+        return {
+            "ok": True,
+            "folder": fd,
+            "filename": filename,
+            "size": len(raw_b),
+            "truncated": len(raw_b) > limit,
+            "content": raw_b[:limit].decode("utf-8", errors="replace"),
+        }
+
+    @app.get("/api/v1/files/outputs/folder/{folder}/zip", dependencies=[Depends(require_ui_auth)])
+    async def download_output_folder_zip(folder: str):
+        fd = _validate_safe_id(folder, "folder")
+        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
+        if fd not in folders:
+            raise HTTPException(status_code=404, detail="Output folder not found")
+
+        def _pack() -> bytes:
+            buf = io.BytesIO()
+            fl = folder_lines.get(fd) or {}
+            fc = folder_cards.get(fd) or {}
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for rel, lines in sorted(fl.items()):
+                    if lines:
+                        zf.writestr(f"{fd}/{rel}", ("\n".join(lines) + "\n").encode("utf-8"))
+                for rel, cards in sorted(fc.items()):
+                    if cards:
+                        zf.writestr(f"{fd}/{rel}", (f"\n\n{_CARD_SEP}\n\n".join(cards) + f"\n\n{_CARD_SEP}\n").encode("utf-8"))
+            return buf.getvalue()
+
+        zbytes = await asyncio.to_thread(_pack)
+        return Response(
+            zbytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{fd}.zip"'},
+        )
+
+    @app.post("/api/v1/files/outputs/recheck", dependencies=[Depends(require_ui_auth)])
+    async def recheck_output_file(body: OutputRecheckBody):
+        fd = _validate_safe_id(body.folder, "folder")
+        fname = body.filename.strip()
+        if not _is_allowed_output_entry(fname) or fname == ".done_valid.txt":
+            raise HTTPException(status_code=422, detail="Disallowed output filename")
+        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(body.vps_ids or None)
+        if fd not in folders:
+            raise HTTPException(status_code=404, detail="Output folder not found")
+        fl = folder_lines.get(fd) or {}
+        fc = folder_cards.get(fd) or {}
+        if fname in fc:
+            raw_lines = _extract_upas_from_cards(fc[fname])
+            hint = "hit_valid.txt"
+        elif fname in fl:
+            raw_lines = fl[fname]
+            hint = fname
+        else:
+            raise HTTPException(status_code=404, detail="Output file not found in folder")
+        return await _recheck_extract_save_run(
+            raw_lines,
+            fname_hint=hint,
+            stem_hint=f"recheck_{fd}",
+            body=body,
+        )
+
+    @app.delete("/api/v1/files/outputs", dependencies=[Depends(require_ui_auth)])
+    async def delete_output_files(folder: str = Query(...), filename: str = Query(default="")):
+        fd = _validate_safe_id(folder, "folder")
+        fname = filename.strip()
+        if fname and not _is_allowed_output_entry(fname):
+            raise HTTPException(status_code=422, detail="Disallowed output filename")
+        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        jobs = await db.list_jobs(limit=500)
+        job_folder_map = {j["job_id"]: (j.get("filename") or j["job_id"]) for j in jobs}
+        for n in nodes:
+            if n.get("effective_state") in ("RUNNING", "ROTATING", "STARTING"):
+                run_jid = str((n.get("telemetry") or {}).get("job_id") or "").strip()
+                if run_jid and _canon_folder_name(run_jid, job_folder_map) == fd:
+                    raise HTTPException(status_code=409, detail=f"Output folder '{fd}' is in use by running node {n['vps_id']}")
+
+        matched_jids: set[str] = {fd} | {j["job_id"] for j in jobs if _canon_folder_name(j["job_id"], job_folder_map) == fd or j["job_id"] == fd}
+
+        def _strip_zip_target(zp: str, archive_mode: bool) -> bool:
+            try:
+                with open(zp, "rb") as f:
+                    checker = _is_allowed_archive_entry if archive_mode else _is_allowed_output_entry
+                    parsed = _validate_and_read_output_zip(f.read(), entry_checker=checker)
+            except Exception:
+                return False
+            kept: dict[str, str] = {}
+            changed = False
+            for k, v in parsed.items():
+                if archive_mode:
+                    raw_fd, rel = k.split("/", 1)
+                    if (_canon_folder_name(raw_fd, job_folder_map) == fd or raw_fd == fd) and (not fname or rel == fname):
+                        changed = True
+                        matched_jids.add(raw_fd)
+                        continue
+                elif not fname or k == fname:
+                    changed = True
+                    continue
+                kept[k] = v
+            if not changed:
+                return False
+            if not kept:
+                with contextlib.suppress(OSError):
+                    os.remove(zp)
+                return True
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for rel, content in kept.items():
+                    zf.writestr(rel, content.encode("utf-8"))
+            _write_bytes_atomic(zp, buf.getvalue())
+            return True
+
+        mod_zips = 0
+        vdir = os.path.join(base_data, "vps_outputs")
+        if os.path.isdir(vdir):
+            for fn in sorted(os.listdir(vdir)):
+                if not fn.endswith(".zip"):
+                    continue
+                vid_fn = fn[:-4]
+                async with _get_job_lock(f"arc_{vid_fn}"):
+                    if await asyncio.to_thread(_strip_zip_target, os.path.join(vdir, fn), True):
+                        mod_zips += 1
+        jroot = os.path.join(base_data, "jobs")
+        if os.path.isdir(jroot):
+            for jid in sorted(os.listdir(jroot)):
+                if _canon_folder_name(jid, job_folder_map) != fd and jid != fd:
+                    continue
+                matched_jids.add(jid)
+                od = os.path.join(jroot, jid, "outputs")
+                if not os.path.isdir(od):
+                    continue
+                async with _get_job_lock(jid):
+                    for fn in sorted(os.listdir(od)):
+                        if not fn.endswith(".zip"):
+                            continue
+                        if await asyncio.to_thread(_strip_zip_target, os.path.join(od, fn), False):
+                            mod_zips += 1
+                        if not fname:
+                            with contextlib.suppress(OSError):
+                                os.remove(os.path.join(od, f"{fn[:-4]}.done"))
+        deleted_hits = 0
+        if matched_jids and (not fname or fname in ("hit_valid.txt", "hit_2fa.txt")):
+            htype = "VALID" if fname == "hit_valid.txt" else ("OTP" if fname == "hit_2fa.txt" else None)
+            deleted_hits = await db.delete_hits_scope(job_ids=list(matched_jids), hit_type=htype)
+
+        rel_target = f"{fd}/{fname}" if fname else fd
+        queued = [
+            await _push_command_to_node(n["vps_id"], "DELETE_FILE", {"scope": "output", "path": rel_target, "ignore_missing": True})
+            for n in nodes
+        ]
+        return {"ok": True, "folder": fd, "filename": fname, "modified_zips": mod_zips, "deleted_hits": deleted_hits, "queued": queued}
+
     @app.get("/api/v1/agent/combo/{job_id}/{target_vps_id}")
     async def download_combo(job_id: str, target_vps_id: str, vps_id: str = Depends(require_agent_auth)):
         jid = _validate_safe_id(job_id, "job_id")
@@ -1907,6 +2580,49 @@ def create_app(
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="Restore bundle not found")
         return FileResponse(fp, media_type="application/zip")
+
+    @app.get("/api/v1/agent/files/{filename}")
+    async def agent_download_library_file(filename: str, vps_id: str = Depends(require_agent_auth)):
+        fname, fp = _safe_files_subdir_path("files", filename)
+        if not os.path.isfile(fp):
+            raise HTTPException(status_code=404, detail="Library file not found")
+        return FileResponse(fp, media_type="text/plain; charset=utf-8", filename=fname)
+
+    @app.get("/api/v1/agent/staged/{filename}")
+    async def agent_download_staged_file(filename: str, vps_id: str = Depends(require_agent_auth)):
+        fname, fp = _safe_files_subdir_path("staged_uploads", filename)
+        if not os.path.isfile(fp):
+            raise HTTPException(status_code=404, detail="Staged file not found")
+        return FileResponse(fp, media_type="text/plain; charset=utf-8", filename=fname)
+
+    @app.post("/api/v1/agent/file-rpc/{req_id}")
+    async def agent_upload_file_rpc(req_id: str, request: Request, vps_id: str = Depends(require_agent_auth)):
+        entry = pending_file_rpcs.get(req_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Unknown or expired file RPC")
+        expected_vid, fut = entry
+        if expected_vid != vps_id:
+            raise HTTPException(status_code=403, detail="Forbidden")
+        if fut.done():
+            return {"ok": True}
+        ctype = (request.headers.get("content-type") or "").lower()
+        body = await request.body()
+        if len(body) > 20 * 1024 * 1024:
+            fut.set_exception(RuntimeError("Agent response exceeds 20MB limit"))
+            raise HTTPException(status_code=413, detail="File exceeds 20MB limit")
+        if "application/json" in ctype:
+            err_msg = "file fetch failed"
+            try:
+                err_msg = str(json.loads(body.decode("utf-8")).get("error") or err_msg)
+            except Exception:
+                pass
+            if "not found" in err_msg.lower():
+                fut.set_exception(FileNotFoundError(err_msg))
+            else:
+                fut.set_exception(RuntimeError(err_msg))
+            return {"ok": True}
+        fut.set_result(body)
+        return {"ok": True}
 
     @app.get("/api/v1/vps/provision/{vps_id}/logs", dependencies=[Depends(require_ui_auth)])
     async def get_provision_logs(vps_id: str):
@@ -2314,6 +3030,9 @@ def create_app(
         finally:
             if hub.agent_sockets.get(vps_id) is ws:
                 hub.agent_sockets.pop(vps_id, None)
+            for rid, (exp_vid, fut) in list(pending_file_rpcs.items()):
+                if exp_vid == vps_id and not fut.done():
+                    fut.set_exception(RuntimeError("agent disconnected"))
             with contextlib.suppress(RuntimeError, Exception):
                 await _broadcast_snapshot()
 

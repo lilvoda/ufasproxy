@@ -45,11 +45,11 @@ _DONE_TS_RE = re.compile(r"\|\d{4}-\d{2}-\d{2}[T ]")
 _DONE_VALID_RE = re.compile(r"\|[A-Za-z0-9+/=_-]{8,}\|\d+\|")
 
 
-def extract_done_key_from_line(fname: str, raw_line: str) -> str:
-    """Extract normalized user:pass key from one output/hit line matching old_browser_vpn.load_done."""
+def _extract_upas_pair(fname: str, raw_line: str) -> tuple[str, str] | None:
+    """Extract (raw_user, raw_pass) or (single_token, '') from one output/hit line."""
     line = (raw_line or "").strip()
     if not line or line.startswith("#"):
-        return ""
+        return None
     base = fname.rsplit("/", 1)[-1]
     if base == ".done_valid.txt":
         up = line
@@ -63,7 +63,7 @@ def extract_done_key_from_line(fname: str, raw_line: str) -> str:
                     up = prefix[: m_val.start()].strip()
                 else:
                     up = prefix.rsplit("|", 3)[0].strip() if prefix.count("|") >= 3 else prefix.split("|", 1)[0].strip()
-            elif base == "hit_2fa.txt":
+            elif base in ("hit_2fa.txt", "err.txt"):
                 up = prefix.rsplit("|", 1)[0].strip()
             else:
                 if "|BANNED:" in prefix:
@@ -73,8 +73,37 @@ def extract_done_key_from_line(fname: str, raw_line: str) -> str:
             up = line.split("|", 1)[0].strip()
     if ":" in up:
         cu, cp = up.split(":", 1)
-        return _norm_combo_key(cu, cp)
-    return up.lower() if up else ""
+        cu_s, cp_s = cu.strip(), cp.strip()
+        if cu_s and cp_s:
+            return cu_s, cp_s
+        return None
+    return (up, "") if up else None
+
+
+def extract_done_key_from_line(fname: str, raw_line: str) -> str:
+    """Extract normalized user:pass key from one output/hit line matching old_browser_vpn.load_done."""
+    pair = _extract_upas_pair(fname, raw_line)
+    if not pair:
+        return ""
+    u, p = pair
+    return _norm_combo_key(u, p) if p else u.lower()
+
+
+def extract_recheck_combos(lines: list[str], fname: str = "hit_valid.txt") -> list[str]:
+    """Extract deduplicated user:pass combos from result lines for rechecking."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw_ln in lines or ():
+        pair = _extract_upas_pair(fname, raw_ln)
+        if not pair or not pair[1]:
+            continue
+        u, p = pair
+        k = _norm_combo_key(u, p)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(f"{u}:{p}")
+    return out
 
 
 def extract_done_keys_from_texts(named_texts: dict[str, str]) -> set[str]:

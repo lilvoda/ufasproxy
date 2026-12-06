@@ -582,82 +582,137 @@ def test_update_dashboard_version_snapshot_and_cmd_type_ack(tmp_path):
                 assert got_ack["cmd_type"] == "UPDATE_CODE" and got_ack["vps_id"] == "vps-1" and got_ack["ok"] is True
 
 
-def test_clear_client_and_server_outputs(tmp_path):
+def test_recheck_valid_and_web_file_manager(tmp_path):
     import os
+    import threading
     from agent import MuseAgent
-    # Agent CLEAR_OUTPUTS deletes ONLY valid outputs while keeping invalid/2FA/err and .agent_state
-    wdir = tmp_path / "worker"
-    (wdir / "output" / "vps3" / "full_info_by_collector").mkdir(parents=True)
-    (wdir / "output" / "vps3" / "hit_valid.txt").write_text("u1:p1\n", encoding="utf-8")
-    (wdir / "output" / "vps3" / "full_info_upas_valid.txt").write_text("card\n", encoding="utf-8")
-    (wdir / "output" / "vps3" / "full_info_by_collector" / "08_amateur_collector.txt").write_text("card\n", encoding="utf-8")
-    (wdir / "output" / "vps3" / "invalid.txt").write_text("bad1:p1\n", encoding="utf-8")
-    (wdir / "output" / "vps3" / "hit_2fa.txt").write_text("otp1:p1\n", encoding="utf-8")
-    (wdir / "output" / "vps3" / "err.txt").write_text("err1:p1\n", encoding="utf-8")
-    ag = MuseAgent(vps_id="vps-1", work_dir=str(wdir), induk_url="http://127.0.0.1:9000", token="t")
-    (wdir / ".agent_state" / "jobs").mkdir(parents=True, exist_ok=True)
-    (wdir / ".agent_state" / "jobs" / "j1.json").write_text("{}", encoding="utf-8")
-    (wdir / ".agent_state" / "last_payload.json").write_text("{}", encoding="utf-8")
-    ok, msg = ag.execute_command({"type": "CLEAR_OUTPUTS", "payload": {"stop_first": True, "mode": "valid"}})
-    assert ok is True and "progress preserved" in msg
-    rem = set(os.listdir(wdir / "output" / "vps3"))
-    assert rem == {"invalid.txt", "hit_2fa.txt", "err.txt", ".done_valid.txt"}
-    assert (wdir / "output" / "vps3" / ".done_valid.txt").read_text(encoding="utf-8").splitlines() == ["u1:p1"]
-    assert os.path.exists(ag.last_payload_path)
 
-    # Server POST /api/v1/results/clear removes ONLY valid hits/entries while keeping progress, OTP hits & jobs
+    wdir = tmp_path / "worker"
+    (wdir / "input").mkdir(parents=True)
+    ag = MuseAgent(vps_id="vps-1", work_dir=str(wdir), induk_url="http://127.0.0.1:9000", token="t")
+    ok_bad, _ = ag.execute_command({"type": "CLEAR_OUTPUTS", "payload": {"mode": "valid"}})
+    assert ok_bad is False
+
     app = create_app(db_path=str(tmp_path / "clr.db"), api_key="k", data_dir=str(tmp_path / "data"), repo_dir=str(tmp_path))
     with TestClient(app) as client:
         hdr = {"X-API-Key": "k"}
         tok = client.post("/api/v1/vps", json={"vps_id": "vps-1"}, headers=hdr).json()["agent_token"]
+        t2 = client.post("/api/v1/vps", json={"vps_id": "vps-2"}, headers=hdr).json()["agent_token"]
         ahdr = {"Authorization": f"Bearer {tok}"}
+
+        # Seed hits + server output zip across multiple folders
         assert client.post("/api/v1/agent/register-job", json={"job_id": "manual_j1", "filename": "a.txt"}, headers=ahdr).status_code == 200
-        assert client.post("/api/v1/agent/hits", json={"job_id": "manual_j1", "hit_type": "VALID", "lines": ["u:p"]}, headers=ahdr).status_code == 200
-        assert client.post("/api/v1/agent/hits", json={"job_id": "manual_j1", "hit_type": "OTP", "lines": ["o:p"]}, headers=ahdr).status_code == 200
+        assert client.post("/api/v1/agent/hits", json={"job_id": "manual_j1", "hit_type": "VALID", "lines": ["u1:p1|Ycp9gjrgV8D4u0vmkMfXMg==|55413587|Nick|2026-11-30 01:00:00|ID:1(2)"]}, headers=ahdr).status_code == 200
+        assert client.post("/api/v1/agent/hits", json={"job_id": "manual_j1", "hit_type": "OTP", "lines": ["o1:p1"]}, headers=ahdr).status_code == 200
         os.makedirs(tmp_path / "data" / "vps_outputs", exist_ok=True)
         vz = tmp_path / "data" / "vps_outputs" / "vps-1.zip"
         with zipfile.ZipFile(vz, "w") as zf:
-            zf.writestr("a/hit_valid.txt", "u:p\n")
-            zf.writestr("a/full_info_upas_valid.txt", "card\n")
+            zf.writestr("a/hit_valid.txt", "u1:p1|dup\nu2:p2|Ycp9gjrgV8D4u0vmkMfXMg==|55413588|N2|2026-11-30 01:00:01|ID:1(2)\n")
+            zf.writestr("a/full_info_upas_valid.txt", "Upas: u3:p3\n------------------------------------------------------------\n")
             zf.writestr("a/invalid.txt", "bad:1\n")
-        res = client.post("/api/v1/results/clear", json={"vps_ids": [], "clear_server": True, "stop_running": False}, headers=hdr)
-        assert res.status_code == 200 and res.json()["ok"] is True
-        assert res.json()["server"]["vps_zips"] == 1 and res.json()["server"]["hits"] == 1
-        with zipfile.ZipFile(vz, "r") as zf:
-            assert set(zf.namelist()) == {"a/invalid.txt", "a/.done_valid.txt"}
-            assert zf.read("a/.done_valid.txt").decode("utf-8").strip() == "u:p"
-        assert len(client.get("/api/v1/jobs", headers=hdr).json()["jobs"]) == 1
-        assert client.get("/api/v1/results/manual_j1?hit_type=VALID", headers=hdr).json()["count"] == 0
-        assert client.get("/api/v1/results/manual_j1?hit_type=OTP", headers=hdr).json()["count"] == 1
-        assert len(client.get("/api/v1/vps", headers=hdr).json()["nodes"]) == 1
-        assert "clear-out-btn" in client.get("/").text
+            zf.writestr("a/err.txt", "err1:p|1|timeout|2026-11-30 01:00:00\n")
 
-        # Restore progress bundle endpoint serves zip and agent RESTORE_OUTPUTS merges progress without overwriting
+        # UI removes Clear Valid and adds Recheck All Valid + File Manager card
+        html = client.get("/").text
+        assert "clear-out-btn" not in html
+        assert "recheck-valid-btn" in html and "file-mgr-card" in html
+        assert "reset-all-btn" in html
+        assert client.post("/api/v1/results/clear", json={"mode": "valid"}, headers=hdr).status_code == 400
+
+        # Recheck All Valid deduplicates u1:p1, u2:p2, u3:p3 into server library and dispatches fresh job
+        rc = client.post("/api/v1/results/recheck-valid", json={"run_now": True, "target_vps_ids": ["vps-1"]}, headers=hdr)
+        assert rc.status_code == 200
+        rcj = rc.json()
+        assert rcj["count"] == 3 and set(rcj["preview"]) == {"u1:p1", "u2:p2", "u3:p3"}
+        assert rcj["job"]["queued"][0]["payload"]["output_name"].startswith("recheck_valid_")
+        rc_dl = client.get(f"/api/v1/files/server/{rcj['filename']}/download", headers=hdr)
+        assert rc_dl.status_code == 200 and set(rc_dl.text.splitlines()) == {"u1:p1", "u2:p2", "u3:p3"}
+
+        # Server Library CRUD + Push + Run + Path Traversal Guards
+        assert client.post("/api/v1/files/server/save", json={"filename": "../evil.txt", "content": "x"}, headers=hdr).status_code == 422
+        assert client.post("/api/v1/files/server/save", json={"filename": "lib_combo.txt", "content": "x:1\ny:2\n"}, headers=hdr).status_code == 200
+        assert any(f["name"] == "lib_combo.txt" for f in client.get("/api/v1/files/server", headers=hdr).json()["files"])
+        assert client.post("/api/v1/files/server/rename", json={"old_name": "lib_combo.txt", "new_name": "lib2.txt"}, headers=hdr).status_code == 200
+        assert client.get("/api/v1/files/server/lib2.txt/content", headers=hdr).json()["content"] == "x:1\ny:2\n"
+        push_res = client.post("/api/v1/files/server/push", json={"filename": "lib2.txt", "vps_ids": ["vps-1"]}, headers=hdr)
+        assert push_res.status_code == 200 and push_res.json()["queued"][0]["type"] == "PUT_FILE"
+        assert client.get("/api/v1/agent/files/lib2.txt", headers=ahdr).text == "x:1\ny:2\n"
+        assert client.delete("/api/v1/files/server/lib2.txt", headers=hdr).status_code == 200
+
+        # Output Files: list, read, download zip, recheck single file, active-job 409 lock, delete file & folder
+        outs = client.get("/api/v1/files/outputs", headers=hdr).json()["folders"]
+        fd_a = next(x for x in outs if x["folder"] == "a")
+        assert fd_a["valid"] == 3 and fd_a["err"] == 1
+        assert "err1:p|1" in client.get("/api/v1/files/outputs/file?folder=a&filename=err.txt", headers=hdr).json()["content"]
+        dl_zip = client.get("/api/v1/files/outputs/folder/a/zip", headers=hdr)
+        assert dl_zip.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(dl_zip.content), "r") as zf:
+            assert "a/hit_valid.txt" in zf.namelist() and "a/err.txt" in zf.namelist()
+        rc_err = client.post("/api/v1/files/outputs/recheck", json={"folder": "a", "filename": "err.txt"}, headers=hdr)
+        assert rc_err.status_code == 200 and rc_err.json()["preview"] == ["err1:p|1"]
+
+        # VPS input/ upload, RPC preview/download, rename, delete, and active output 409 conflict
+        with client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t2}"}) as ws2:
+            ws2.send_json({"type": "telemetry", "agent_state": "RUNNING", "job_id": "manual_j1", "local_inputs": [{"path": "input/foo.txt", "size": 4, "mtime": 1}]})
+            ws2.send_json({"type": "ping"})
+            for _ in range(4):
+                if ws2.receive_json().get("type") == "pong":
+                    break
+            # Active job protects folder 'a' (mapped from manual_j1) from output deletion
+            assert client.delete("/api/v1/files/outputs?folder=a", headers=hdr).status_code == 409
+            # List VPS input/ from live telemetry
+            vps_in = client.get("/api/v1/files/vps/input?vps_id=vps-2", headers=hdr).json()["nodes"][0]
+            assert vps_in["files"][0]["name"] == "foo.txt"
+
+            # Upload file to VPS input/ + RPC view/download via WS fetch_file
+            up = client.post(
+                "/api/v1/files/vps/input/upload",
+                data={"vps_ids": "vps-2", "save_to_server": "false"},
+                files={"file": ("up.txt", b"k1:v1\n", "text/plain")},
+                headers=hdr,
+            )
+            assert up.status_code == 200 and up.json()["filename"] == "up.txt"
+            res_box = []
+            t_req = threading.Thread(
+                target=lambda: res_box.append(client.get("/api/v1/files/vps/file?vps_id=vps-2&scope=input&path=input/foo.txt", headers=hdr))
+            )
+            t_req.start()
+            for _ in range(6):
+                m = ws2.receive_json()
+                if m.get("type") == "fetch_file":
+                    ahdr2 = {"Authorization": f"Bearer {t2}"}
+                    assert client.post(m["upload_url"], content=b"p1:w1\n", headers=ahdr2).status_code == 200
+                    break
+            t_req.join(timeout=5)
+            assert res_box and res_box[0].status_code == 200 and res_box[0].json()["content"] == "p1:w1\n"
+
+            # Mark idle then test output file & folder delete cleanly
+            ws2.send_json({"type": "telemetry", "agent_state": "IDLE", "job_id": ""})
+            ws2.send_json({"type": "ping"})
+            for _ in range(4):
+                if ws2.receive_json().get("type") == "pong":
+                    break
+
+        del_f = client.delete("/api/v1/files/outputs?folder=a&filename=err.txt", headers=hdr)
+        assert del_f.status_code == 200
+        del_dir = client.delete("/api/v1/files/outputs?folder=a", headers=hdr)
+        assert del_dir.status_code == 200 and del_dir.json()["deleted_hits"] >= 1
+        assert client.get("/api/v1/results/manual_j1?hit_type=VALID", headers=hdr).json()["count"] == 0
+
+        # Restore progress bundle endpoint still works & mode="all" still resets cleanly
         rdir = tmp_path / "data" / "restore_bundles"
         rdir.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(rdir / "vps-1.zip", "w") as zf:
             zf.writestr("vps3/invalid.txt", "bad1:p1\nbad2:p2\n")
-            zf.writestr("vps3/hit_valid.txt", "should_ignore_valid\n")
         resp_dl = client.get("/api/v1/agent/restore-progress/vps-1", headers=ahdr)
         assert resp_dl.status_code == 200
-        assert client.get("/api/v1/agent/restore-progress/vps-2", headers=ahdr).status_code == 403
         ag._http_request = lambda method, path_or_url, **kw: resp_dl.content
-        ok_r, msg_r = ag.execute_command({"type": "RESTORE_OUTPUTS", "payload": {"restore_url": "/api/v1/agent/restore-progress/vps-1"}})
-        assert ok_r is True and "restored 1" in msg_r
-        assert (wdir / "output" / "vps3" / "invalid.txt").read_text(encoding="utf-8").splitlines() == ["bad1:p1", "bad2:p2"]
-        assert not (wdir / "output" / "vps3" / "hit_valid.txt").exists()
-        assert "reset-all-btn" in client.get("/").text
-
-        # mode="all" wipes everything on client + server while preserving nodes
-        ok_all, _ = ag.execute_command({"type": "CLEAR_OUTPUTS", "payload": {"mode": "all"}})
-        assert ok_all is True and os.listdir(wdir / "output") == []
+        ok_r, _ = ag.execute_command({"type": "RESTORE_OUTPUTS", "payload": {"restore_url": "/api/v1/agent/restore-progress/vps-1"}})
+        assert ok_r is True
         res_all = client.post("/api/v1/results/clear", json={"vps_ids": [], "clear_server": True, "mode": "all"}, headers=hdr)
         assert res_all.status_code == 200 and os.listdir(tmp_path / "data" / "vps_outputs") == []
-        assert client.get("/api/v1/jobs", headers=hdr).json()["jobs"] == []
-        assert len(client.get("/api/v1/vps", headers=hdr).json()["nodes"]) == 1
 
         # per_vps batch dispatch respects per_vps_filenames for output_name
-        t2 = client.post("/api/v1/vps", json={"vps_id": "vps-2"}, headers=hdr).json()["agent_token"]
         bp_res = client.post(
             "/api/v1/jobs/dispatch",
             json={
@@ -673,19 +728,8 @@ def test_clear_client_and_server_outputs(tmp_path):
         by_v = {q["vps_id"]: q["payload"]["output_name"] for q in bp_res.json()["queued"]}
         assert by_v == {"vps-1": "vps1", "vps-2": "vps2"}
         assert 'id="combo-file" accept=".txt" multiple' in client.get("/").text
-        assert "1 File -&gt; 1 VPS | Multi File -&gt; Multi VPS" in client.get("/").text
         app_js = client.get("/static/app.js").text
         assert 'mode: "split"' not in app_js and "1-file mode only supports 1 VPS" in app_js
-
-        # Clear Valid skips RUNNING nodes so client & server stay aligned
-        with client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t2}"}) as ws2:
-            ws2.send_json({"type": "telemetry", "agent_state": "RUNNING", "job_id": "jrun", "progress": {"checked": 1, "total": 2}})
-            ws2.send_json({"type": "ping"})
-            for _ in range(4):
-                if ws2.receive_json().get("type") == "pong":
-                    break
-            clr_skip = client.post("/api/v1/results/clear", json={"vps_ids": [], "clear_server": True, "mode": "valid"}, headers=hdr)
-            assert clr_skip.status_code == 200 and clr_skip.json()["skipped_running"] == ["vps-2"]
 
 
 

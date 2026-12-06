@@ -195,11 +195,16 @@ def test_remaining_combo_recover_and_done_valid_excluded_from_zip(tmp_path):
         assert rj["job_id"] == jid and rj["total"] == 6 and rj["checked_known"] == 4 and rj["remaining_count"] == 2
         assert rj["combo_text"].splitlines() == ["userd:pass4", "usere:pass5"]
 
-        # Clear Valid must preserve userb:p|b2 in server zip's .done_valid.txt so remaining-combo still skips it
-        clr = client.post("/api/v1/results/clear", json={"vps_ids": ["vps-dead"], "clear_server": True, "mode": "valid"}, headers=hdr)
-        assert clr.status_code == 200
-        rec2 = client.get("/api/v1/vps/vps-dead/remaining-combo", headers=hdr)
-        assert rec2.status_code == 200 and rec2.json()["combo_text"].splitlines() == ["userd:pass4", "usere:pass5"]
+        # mode="valid" ("bersih all valid") is removed and rejected with 400
+        clr_bad = client.post("/api/v1/results/clear", json={"vps_ids": ["vps-dead"], "clear_server": True, "mode": "valid"}, headers=hdr)
+        assert clr_bad.status_code == 400
+
+        # Recheck All Valid extracts canonical user:pass (preserving pipe password!) and saves to server library
+        rc = client.post("/api/v1/results/recheck-valid", json={"vps_ids": ["vps-dead"], "run_now": False}, headers=hdr)
+        assert rc.status_code == 200
+        rcj = rc.json()
+        assert rcj["count"] == 1 and rcj["preview"] == ["userb:p|b2"]
+        assert client.get(f"/api/v1/files/server/{rcj['filename']}/download", headers=hdr).text.splitlines() == ["userb:p|b2"]
 
         # Job zip and output.zip must NOT include internal .done_valid.txt
         jz = client.get(f"/api/v1/results/{jid}/zip", headers=hdr)

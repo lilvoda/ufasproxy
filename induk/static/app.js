@@ -18,6 +18,11 @@ const state = {
   tierData: { tiers: [], total_cards: 0 },
   gwData: null,
   ws: null,
+  fmTab: "server",
+  fmServerFiles: [],
+  fmOutputFolders: [],
+  fmViewer: null,
+  fmRefreshTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -72,6 +77,44 @@ async function api(path, opts = {}) {
 
 function checkedIds() {
   return [...state.selected].filter((id) => state.nodes.some((n) => n.vps_id === id));
+}
+
+function _fmtBytes(b) {
+  const n = Number(b || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1048576).toFixed(2)} MB`;
+}
+
+function _fmtTs(ts) {
+  const t = Number(ts || 0);
+  return t ? new Date(t * 1000).toLocaleString() : "-";
+}
+
+async function _downloadBlob(path, opts = {}, fallbackName = "download.txt") {
+  const res = await fetch(path, { ...opts, headers: headers(opts.headers || {}) });
+  if (res.status === 401) clearAuth("Session expired");
+  if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fallbackName;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function _readRunOpts() {
+  const workers = ($("run-workers") && $("run-workers").value) || "auto";
+  const tabsVal = ($("run-two-tab") && $("run-two-tab").value) || "auto";
+  const browsersVal = ($("run-browsers") && $("run-browsers").value) || "0";
+  const two_tab = tabsVal === "auto" ? null : (tabsVal === "2" || tabsVal === "3" || tabsVal === "y");
+  const args = [];
+  if (tabsVal === "1" || tabsVal === "2" || tabsVal === "3") args.push("--tabs", tabsVal);
+  else if (tabsVal === "n") args.push("--tabs", "1");
+  else if (tabsVal === "y") args.push("--tabs", "2");
+  if (browsersVal !== "0") args.push("--browsers", browsersVal);
+  return { workers, tabsVal, browsersVal, two_tab, args };
 }
 
 const _HIDE_LOG_RE = /\b(?:rotat(?:e|ed|ing|i|asi)|openvpn|ovpn|(?:ganti|switch)\s+vpn|vpn\b|api\s*slot|lease\b.*ufasproxy|ufasproxy\s+lease|smart\b|(?:sistem\s+pintar|smart\s+controller)|aimd|bottleneck|node\s*score)\b|\b(?:DROP\s+-?\d+%|Scale\s+[+-]\d+)/i;
@@ -211,6 +254,8 @@ function updateOutNote() {
   $("out-scope-note").textContent = ids.length
     ? `Target output.zip: ${ids.length} checked VPS (${ids.join(", ")}) — all folders under output/`
     : "Target output.zip: All registered VPS — all folders under output/";
+  renderFmVpsOptions();
+  if (state.fmTab === "vps") renderFmVps();
 }
 
 function _nodeVerStatus(n, latestCommit) {
@@ -475,7 +520,7 @@ async function loadVps() {
   state.summary = data.summary || {};
   state.latestVersion = data.latest_version || null;
   renderAll();
-  await Promise.all([loadJobs(), loadCollectors(), loadGateway()]);
+  await Promise.all([loadJobs(), loadCollectors(), loadGateway(), loadFileManager(true)]);
 }
 
 async function connectWs() {
@@ -511,8 +556,14 @@ async function connectWs() {
       if (msg.job_id === "output.zip" && msg.vps_id) $("sys-msg").textContent = `Archive output/ for VPS ${msg.vps_id} synced ✓`;
       loadJobs();
       loadCollectors();
+      if (state.fmTab === "outputs") loadFileManager(true);
     }
     else if (msg.type === "provision_log") { $("prov-log").textContent += msg.line + "\n"; $("prov-log").scrollTop = $("prov-log").scrollHeight; }
+    else if (msg.type === "cmd_ack" && (msg.cmd_type === "PUT_FILE" || msg.cmd_type === "DELETE_FILE" || msg.cmd_type === "RENAME_FILE")) {
+      if ($("fm-msg")) $("fm-msg").textContent = `${msg.vps_id}: ${msg.cmd_type} ${msg.ok ? "OK" : "FAILED"} (${msg.message || ""})`;
+      if (state.fmRefreshTimer) clearTimeout(state.fmRefreshTimer);
+      state.fmRefreshTimer = setTimeout(() => { state.fmRefreshTimer = null; if (state.uiToken) loadFileManager(true); }, 1500);
+    }
     else if (msg.type === "cmd_ack" && msg.cmd_type === "UPDATE_CODE") {
       const m = msg.message || (msg.ok ? "OK" : "FAILED");
       if (state.updBatch.has(msg.vps_id)) {
@@ -767,21 +818,7 @@ $("dispatch-btn").onclick = async () => {
   try {
     const vps_ids = checkedIds();
     if (!vps_ids.length) return alert("Check at least 1 VPS.");
-    const workers = $("run-workers").value || "auto";
-    const tabsVal = $("run-two-tab").value || "auto";
-    const browsersVal = ($("run-browsers") && $("run-browsers").value) || "0";
-    const two_tab = tabsVal === "auto" ? null : (tabsVal === "2" || tabsVal === "3" || tabsVal === "y");
-    const runArgs = [];
-    if (tabsVal === "1" || tabsVal === "2" || tabsVal === "3") {
-      runArgs.push("--tabs", tabsVal);
-    } else if (tabsVal === "n") {
-      runArgs.push("--tabs", "1");
-    } else if (tabsVal === "y") {
-      runArgs.push("--tabs", "2");
-    }
-    if (browsersVal !== "0") {
-      runArgs.push("--browsers", browsersVal);
-    }
+    const { workers, tabsVal, browsersVal, two_tab, args: runArgs } = _readRunOpts();
     const pickNum = parseInt($("input-num").value, 10);
     let body;
     if ($("input-num").value.trim() !== "") {
@@ -996,20 +1033,11 @@ $("download-zip-btn").onclick = async () => {
   const btn = $("download-zip-btn");
   btn.disabled = true;
   try {
-    const res = await fetch("/api/v1/results/output.zip", {
-      method: "POST",
-      headers: headers({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ vps_ids: checkedIds() }),
-    });
-    if (res.status === 401) clearAuth("Session expired");
-    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "output.zip";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    await _downloadBlob(
+      "/api/v1/results/output.zip",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ vps_ids: checkedIds() }) },
+      "output.zip"
+    );
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
@@ -1029,21 +1057,41 @@ $("send-tg-btn").onclick = async () => {
   finally { btn.disabled = false; }
 };
 
-$("clear-out-btn").onclick = async () => {
-  const ids = checkedIds();
-  const scopeTxt = ids.length ? `${ids.length} checked VPS (${ids.join(", ")})` : "ALL VPS & Server";
-  if (!confirm(`Delete ONLY valid results (hit_valid & full_info) on Client & Server (${scopeTxt})?\n\nChecked progress (invalid, 2FA, err) and checked valid history stay saved so they are not re-checked.`)) return;
-  const btn = $("clear-out-btn");
-  btn.disabled = true;
-  try {
-    const res = await api("/api/v1/results/clear", {
+async function runFileManagerRecheck(url, payload, label) {
+  const res = await api(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...payload, run_now: false }),
+  });
+  await loadFileManager(true);
+  const targets = checkedIds().length
+    ? checkedIds()
+    : state.nodes.filter((n) => n.effective_state !== "OFFLINE").map((n) => n.vps_id);
+  $("sys-msg").textContent = `${label}: ${res.count} unique combos saved -> ${res.filename}`;
+  if (!targets.length) return;
+  if (confirm(`Extracted ${res.count} unique combos (saved to Server Library: ${res.filename}).\n\nRun recheck NOW on ${targets.length} VPS (${targets.join(", ")})?`)) {
+    const opts = _readRunOpts();
+    const jobRes = await api("/api/v1/files/server/run", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ vps_ids: ids, clear_server: true, stop_running: false, mode: "valid" }),
+      body: JSON.stringify({
+        filename: res.filename,
+        vps_ids: targets,
+        workers: opts.workers,
+        two_tab: opts.two_tab,
+        args: opts.args,
+      }),
     });
-    const sk = (res.skipped_running && res.skipped_running.length) ? ` | Skipped running: ${res.skipped_running.join(", ")}` : "";
-    $("sys-msg").textContent = `Clear Valid OK ✓ Client: ${res.queued.length} VPS | Server zip updated: ${res.server.vps_zips}, valid hits removed: ${res.server.hits}${sk}`;
-    loadCollectors();
+    $("sys-msg").textContent = `Recheck job ${jobRes.job_id} started on ${jobRes.queued.length} VPS (${res.count} combos ✓).`;
+    await Promise.all([loadJobs(), loadCollectors()]);
+  }
+}
+
+$("recheck-valid-btn").onclick = async () => {
+  const btn = $("recheck-valid-btn");
+  btn.disabled = true;
+  try {
+    await runFileManagerRecheck("/api/v1/results/recheck-valid", { vps_ids: checkedIds() }, "Recheck All Valid");
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
@@ -1104,6 +1152,386 @@ $("update-all-btn").onclick = () => {
   const ids = state.nodes.filter((n) => n.effective_state !== "OFFLINE").map((n) => n.vps_id);
   triggerAgentUpdate(ids);
 };
+
+// --- Web File Manager ---
+function renderFmVpsOptions() {
+  const sel = $("fm-vps-select");
+  if (!sel) return;
+  const prev = sel.value;
+  const opts = ['<option value="">All VPS</option>'].concat(
+    state.nodes.map((n) => `<option value="${esc(n.vps_id)}">${esc(n.vps_id)} (${esc(n.effective_state || "-")})</option>`)
+  );
+  sel.innerHTML = opts.join("");
+  if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+}
+
+function renderFmServer() {
+  const tb = $("fm-srv-tbody");
+  if (!tb) return;
+  const files = state.fmServerFiles || [];
+  if (!files.length) {
+    tb.innerHTML = '<tr><td colspan="5" class="muted">No files in Server Library yet. Upload a .txt file or run Recheck All Valid.</td></tr>';
+    return;
+  }
+  tb.innerHTML = files.map((f) => `
+    <tr>
+      <td><strong>${esc(f.name)}</strong></td>
+      <td>${esc(_fmtBytes(f.size))}</td>
+      <td>${esc(f.lines)}</td>
+      <td class="muted">${esc(_fmtTs(f.mtime))}</td>
+      <td class="bulk-bar">
+        <button type="button" class="btn-sm" data-fm-act="srv-view" data-fn="${esc(f.name)}">View/Edit</button>
+        <button type="button" class="btn-sm" data-fm-act="srv-dl" data-fn="${esc(f.name)}">DL</button>
+        <button type="button" class="btn-sm" data-fm-act="srv-push" data-fn="${esc(f.name)}">Push->VPS</button>
+        <button type="button" class="btn-sm primary" data-fm-act="srv-run" data-fn="${esc(f.name)}">Run</button>
+        <button type="button" class="btn-sm" data-fm-act="srv-ren" data-fn="${esc(f.name)}">Rename</button>
+        <button type="button" class="btn-sm danger" data-fm-act="srv-del" data-fn="${esc(f.name)}">Del</button>
+      </td>
+    </tr>
+  `).join("");
+}
+
+function renderFmVps() {
+  const tb = $("fm-vps-tbody");
+  if (!tb) return;
+  const filterVid = ($("fm-vps-select") && $("fm-vps-select").value) || "";
+  const nodes = filterVid ? state.nodes.filter((n) => n.vps_id === filterVid) : state.nodes;
+  const rows = [];
+  for (const n of nodes) {
+    const inputs = (n.telemetry && n.telemetry.local_inputs) || [];
+    for (const f of inputs) {
+      const p = String(f.path || "");
+      const bn = p.startsWith("input/") ? p.slice(6) : p;
+      rows.push(`
+        <tr>
+          <td><strong>${esc(n.vps_id)}</strong> <span class="badge ${esc(n.effective_state)}">${esc(n.effective_state || "-")}</span></td>
+          <td>${esc(bn)}</td>
+          <td>${esc(_fmtBytes(f.size))}</td>
+          <td class="muted">${esc(_fmtTs(f.mtime))}</td>
+          <td class="bulk-bar">
+            <button type="button" class="btn-sm" data-fm-act="vps-view" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">View/Edit</button>
+            <button type="button" class="btn-sm" data-fm-act="vps-dl" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">DL</button>
+            <button type="button" class="btn-sm primary" data-fm-act="vps-run" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">Run</button>
+            <button type="button" class="btn-sm" data-fm-act="vps-ren" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">Rename</button>
+            <button type="button" class="btn-sm danger" data-fm-act="vps-del" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">Del</button>
+          </td>
+        </tr>
+      `);
+    }
+  }
+  tb.innerHTML = rows.length
+    ? rows.join("")
+    : '<tr><td colspan="5" class="muted">No files reported in VPS input/. Upload or push from Server Library.</td></tr>';
+}
+
+function renderFmOutputs() {
+  const tb = $("fm-out-tbody");
+  if (!tb) return;
+  const folders = state.fmOutputFolders || [];
+  if (!folders.length) {
+    tb.innerHTML = '<tr><td colspan="5" class="muted">No synced output folders found yet. Click Sync VPS Output first.</td></tr>';
+    return;
+  }
+  const recheckable = new Set(["hit_valid.txt", "full_info_upas_valid.txt", "hit_2fa.txt", "err.txt", "invalid.txt"]);
+  tb.innerHTML = folders.map((fd) => {
+    const filePills = (fd.files || []).map((f) => `
+      <div class="fm-file-pill">
+        <span>${esc(f.name)}</span>
+        <span class="muted">(${esc(f.count)}, ${esc(_fmtBytes(f.bytes))})</span>
+        <button type="button" class="btn-sm" data-fm-act="out-view" data-fd="${esc(fd.folder)}" data-fn="${esc(f.name)}">View</button>
+        <button type="button" class="btn-sm" data-fm-act="out-dl" data-fd="${esc(fd.folder)}" data-fn="${esc(f.name)}">DL</button>
+        ${recheckable.has(f.name) || f.name.startsWith("full_info_by_collector/") ? `<button type="button" class="btn-sm primary" data-fm-act="out-recheck" data-fd="${esc(fd.folder)}" data-fn="${esc(f.name)}">Recheck</button>` : ""}
+        <button type="button" class="btn-sm danger" data-fm-act="out-del-file" data-fd="${esc(fd.folder)}" data-fn="${esc(f.name)}">Del</button>
+      </div>
+    `).join("");
+    return `
+      <tr>
+        <td><strong>${esc(fd.folder)}</strong></td>
+        <td class="ok">${esc(fd.valid)} / ${esc(fd.full_info)}</td>
+        <td class="muted">${esc(fd.otp)} / ${esc(fd.invalid)} / ${esc(fd.err)}</td>
+        <td class="fm-files-cell">${filePills || '<span class="muted">-</span>'}</td>
+        <td class="bulk-bar">
+          <button type="button" class="btn-sm" data-fm-act="out-zip" data-fd="${esc(fd.folder)}">ZIP</button>
+          <button type="button" class="btn-sm danger" data-fm-act="out-del-folder" data-fd="${esc(fd.folder)}">Delete Folder</button>
+        </td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function fmOpenViewer(cfg) {
+  state.fmViewer = cfg;
+  const v = $("fm-viewer");
+  if (!v) return;
+  v.classList.remove("hidden");
+  $("fm-view-title").textContent = cfg.title || "File Viewer";
+  $("fm-view-meta").textContent = cfg.meta || "";
+  $("fm-view-fname").classList.toggle("hidden", !cfg.isNew);
+  $("fm-view-fname").value = cfg.isNew ? (cfg.filename || "") : "";
+  $("fm-view-dl").classList.toggle("hidden", Boolean(cfg.isNew));
+  $("fm-view-save").classList.toggle("hidden", !cfg.editable);
+  const ta = $("fm-view-text");
+  ta.value = cfg.content || "";
+  ta.readOnly = !cfg.editable;
+}
+
+function fmCloseViewer() {
+  state.fmViewer = null;
+  if ($("fm-viewer")) $("fm-viewer").classList.add("hidden");
+}
+
+async function loadFileManager(silent = false) {
+  if (!$("file-mgr-card") || !state.uiToken) return;
+  try {
+    renderFmVpsOptions();
+    if (state.fmTab === "server") {
+      const res = await api("/api/v1/files/server");
+      state.fmServerFiles = res.files || [];
+      renderFmServer();
+    } else if (state.fmTab === "vps") {
+      renderFmVps();
+    } else if (state.fmTab === "outputs") {
+      const res = await api("/api/v1/files/outputs");
+      state.fmOutputFolders = res.folders || [];
+      renderFmOutputs();
+    }
+  } catch (e) {
+    if (!silent) alert(e.message);
+  }
+}
+
+document.querySelectorAll("[data-fm-tab]").forEach((btn) => {
+  btn.onclick = () => {
+    state.fmTab = btn.dataset.fmTab;
+    document.querySelectorAll("[data-fm-tab]").forEach((b) => b.classList.toggle("active", b === btn));
+    $("fm-panel-server").classList.toggle("hidden", state.fmTab !== "server");
+    $("fm-panel-vps").classList.toggle("hidden", state.fmTab !== "vps");
+    $("fm-panel-outputs").classList.toggle("hidden", state.fmTab !== "outputs");
+    loadFileManager(false);
+  };
+});
+
+if ($("fm-refresh-btn")) $("fm-refresh-btn").onclick = () => loadFileManager(false);
+if ($("fm-vps-select")) $("fm-vps-select").onchange = () => renderFmVps();
+
+if ($("fm-srv-upload-btn")) $("fm-srv-upload-btn").onclick = async () => {
+  const f = $("fm-srv-upload").files[0];
+  if (!f) return alert("Select a .txt file first.");
+  const btn = $("fm-srv-upload-btn");
+  btn.disabled = true;
+  try {
+    const fd = new FormData();
+    fd.append("file", f);
+    const res = await api("/api/v1/files/server/upload", { method: "POST", body: fd });
+    $("fm-srv-upload").value = "";
+    $("fm-msg").textContent = `Uploaded ${res.filename} (${res.lines} lines, ${_fmtBytes(res.size)})`;
+    await loadFileManager(true);
+  } catch (e) { alert(e.message); }
+  finally { btn.disabled = false; }
+};
+
+if ($("fm-srv-new-btn")) $("fm-srv-new-btn").onclick = () => {
+  fmOpenViewer({
+    kind: "server",
+    isNew: true,
+    editable: true,
+    filename: "custom_combo.txt",
+    title: "New Server Library File (.txt)",
+    meta: "Paste user:pass lines and click Save.",
+    content: "",
+  });
+};
+
+if ($("fm-vps-upload-btn")) $("fm-vps-upload-btn").onclick = async () => {
+  const f = $("fm-vps-upload").files[0];
+  if (!f) return alert("Select a .txt file first.");
+  const selVid = $("fm-vps-select").value;
+  const targets = selVid ? [selVid] : checkedIds();
+  if (!targets.length) return alert("Select a target VPS in the dropdown or check VPS boxes in the table.");
+  const btn = $("fm-vps-upload-btn");
+  btn.disabled = true;
+  try {
+    const fd = new FormData();
+    fd.append("file", f);
+    fd.append("vps_ids", targets.join(","));
+    fd.append("save_to_server", $("fm-vps-also-srv").checked ? "true" : "false");
+    const res = await api("/api/v1/files/vps/input/upload", { method: "POST", body: fd });
+    $("fm-vps-upload").value = "";
+    $("fm-msg").textContent = `Queued upload ${res.filename} to ${res.queued.length} VPS...`;
+    setTimeout(() => { if (state.uiToken) loadFileManager(true); }, 1500);
+  } catch (e) { alert(e.message); }
+  finally { btn.disabled = false; }
+};
+
+if ($("fm-view-close")) $("fm-view-close").onclick = fmCloseViewer;
+if ($("fm-view-dl")) $("fm-view-dl").onclick = async () => {
+  const v = state.fmViewer;
+  if (!v) return;
+  try {
+    if (v.kind === "server") await _downloadBlob(`/api/v1/files/server/${encodeURIComponent(v.filename)}/download`, {}, v.filename);
+    else if (v.kind === "vps") await _downloadBlob(`/api/v1/files/vps/file?vps_id=${encodeURIComponent(v.vpsId)}&scope=input&path=${encodeURIComponent(v.path)}&download=true`, {}, v.filename);
+    else if (v.kind === "output") await _downloadBlob(`/api/v1/files/outputs/file?folder=${encodeURIComponent(v.folder)}&filename=${encodeURIComponent(v.filename)}&download=true`, {}, `${v.folder}_${v.filename}`);
+  } catch (e) { alert(e.message); }
+};
+
+if ($("fm-view-save")) $("fm-view-save").onclick = async () => {
+  const v = state.fmViewer;
+  if (!v || !v.editable) return;
+  const btn = $("fm-view-save");
+  btn.disabled = true;
+  try {
+    const content = $("fm-view-text").value;
+    if (v.kind === "server") {
+      const fn = v.isNew ? $("fm-view-fname").value.trim() : v.filename;
+      if (!fn) return alert("Enter filename (e.g. combo.txt).");
+      const res = await api("/api/v1/files/server/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: fn, content, overwrite: true }),
+      });
+      $("fm-msg").textContent = `Saved ${res.filename} (${res.lines} lines)`;
+      v.filename = res.filename;
+      v.isNew = false;
+      fmOpenViewer({ ...v, title: `Server: ${res.filename}`, meta: `${_fmtBytes(res.size)} · Editable` });
+      await loadFileManager(true);
+    } else if (v.kind === "vps") {
+      await api(`/api/v1/files/vps/input/save?vps_id=${encodeURIComponent(v.vpsId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: v.filename, content, overwrite: true }),
+      });
+      $("fm-msg").textContent = `Queued save ${v.filename} -> ${v.vpsId} input/...`;
+      setTimeout(() => { if (state.uiToken) loadFileManager(true); }, 1500);
+    }
+  } catch (e) { alert(e.message); }
+  finally { btn.disabled = false; }
+};
+
+if ($("file-mgr-card")) $("file-mgr-card").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("[data-fm-act]");
+  if (!btn) return;
+  const act = btn.dataset.fmAct;
+  const fn = btn.dataset.fn || "";
+  const vid = btn.dataset.vid || "";
+  const path = btn.dataset.path || "";
+  const fd = btn.dataset.fd || "";
+  try {
+    if (act === "srv-view") {
+      const res = await api(`/api/v1/files/server/${encodeURIComponent(fn)}/content`);
+      fmOpenViewer({
+        kind: "server",
+        isNew: false,
+        editable: res.editable,
+        filename: res.filename,
+        title: `Server: ${res.filename}`,
+        meta: `${_fmtBytes(res.size)}${res.truncated ? " · Truncated preview only (Download for full edit)" : " · Editable"}`,
+        content: res.content,
+      });
+    } else if (act === "srv-dl") {
+      await _downloadBlob(`/api/v1/files/server/${encodeURIComponent(fn)}/download`, {}, fn);
+    } else if (act === "srv-push") {
+      const targets = checkedIds();
+      if (!targets.length) return alert("Check target VPS boxes in the table above first.");
+      const res = await api("/api/v1/files/server/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: fn, vps_ids: targets, overwrite: true }),
+      });
+      $("fm-msg").textContent = `Pushed ${res.filename} -> ${res.queued.length} VPS input/`;
+    } else if (act === "srv-run") {
+      const targets = checkedIds();
+      if (!targets.length) return alert("Check target VPS boxes in the table above first.");
+      const opts = _readRunOpts();
+      const res = await api("/api/v1/files/server/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: fn, vps_ids: targets, workers: opts.workers, two_tab: opts.two_tab, args: opts.args }),
+      });
+      $("fm-msg").textContent = `Dispatched ${fn} -> job ${res.job_id} (${res.queued.length} VPS)`;
+      await Promise.all([loadJobs(), loadCollectors()]);
+    } else if (act === "srv-ren") {
+      const nn = prompt(`Rename ${fn} to:`, fn);
+      if (!nn || nn.trim() === fn) return;
+      await api("/api/v1/files/server/rename", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ old_name: fn, new_name: nn.trim() }),
+      });
+      await loadFileManager(true);
+    } else if (act === "srv-del") {
+      if (!confirm(`Delete Server Library file ${fn}?`)) return;
+      await api(`/api/v1/files/server/${encodeURIComponent(fn)}`, { method: "DELETE" });
+      await loadFileManager(true);
+    } else if (act === "vps-view") {
+      $("fm-msg").textContent = `Fetching ${fn} from ${vid}...`;
+      const res = await api(`/api/v1/files/vps/file?vps_id=${encodeURIComponent(vid)}&scope=input&path=${encodeURIComponent(path)}`);
+      fmOpenViewer({
+        kind: "vps",
+        isNew: false,
+        editable: res.editable,
+        vpsId: vid,
+        path: res.path,
+        filename: res.filename,
+        title: `${vid} input/: ${res.filename}`,
+        meta: `${_fmtBytes(res.size)}${res.truncated ? " · Truncated preview only" : " · Editable"}`,
+        content: res.content,
+      });
+      $("fm-msg").textContent = "";
+    } else if (act === "vps-dl") {
+      await _downloadBlob(`/api/v1/files/vps/file?vps_id=${encodeURIComponent(vid)}&scope=input&path=${encodeURIComponent(path)}&download=true`, {}, fn);
+    } else if (act === "vps-run") {
+      const opts = _readRunOpts();
+      const res = await api("/api/v1/jobs/dispatch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ vps_ids: [vid], mode: "local", local_combo_path: path, filename: fn, workers: opts.workers, two_tab: opts.two_tab, args: opts.args }),
+      });
+      $("fm-msg").textContent = `Started ${vid}:${path} -> job ${res.job_id}`;
+      await Promise.all([loadJobs(), loadCollectors()]);
+    } else if (act === "vps-ren") {
+      const nn = prompt(`Rename ${vid} input/${fn} to:`, fn);
+      if (!nn || nn.trim() === fn) return;
+      await api("/api/v1/files/vps/rename", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ vps_id: vid, src: path, dst: nn.trim() }),
+      });
+      $("fm-msg").textContent = `Queued rename ${fn} -> ${nn.trim()} on ${vid}`;
+    } else if (act === "vps-del") {
+      if (!confirm(`Delete ${vid} ${path}?`)) return;
+      await api(`/api/v1/files/vps?vps_id=${encodeURIComponent(vid)}&scope=input&path=${encodeURIComponent(path)}`, { method: "DELETE" });
+      $("fm-msg").textContent = `Queued delete ${path} on ${vid}`;
+    } else if (act === "out-view") {
+      const res = await api(`/api/v1/files/outputs/file?folder=${encodeURIComponent(fd)}&filename=${encodeURIComponent(fn)}`);
+      fmOpenViewer({
+        kind: "output",
+        isNew: false,
+        editable: false,
+        folder: fd,
+        filename: fn,
+        title: `Output: ${fd}/${fn}`,
+        meta: `${_fmtBytes(res.size)}${res.truncated ? " · Truncated preview" : ""} · Read-only`,
+        content: res.content,
+      });
+    } else if (act === "out-dl") {
+      await _downloadBlob(`/api/v1/files/outputs/file?folder=${encodeURIComponent(fd)}&filename=${encodeURIComponent(fn)}&download=true`, {}, `${fd}_${fn}`);
+    } else if (act === "out-zip") {
+      await _downloadBlob(`/api/v1/files/outputs/folder/${encodeURIComponent(fd)}/zip`, {}, `${fd}.zip`);
+    } else if (act === "out-recheck") {
+      await runFileManagerRecheck("/api/v1/files/outputs/recheck", { folder: fd, filename: fn }, `Recheck ${fd}/${fn}`);
+    } else if (act === "out-del-file") {
+      if (!confirm(`Delete ${fd}/${fn} from Server & VPS?`)) return;
+      const res = await api(`/api/v1/files/outputs?folder=${encodeURIComponent(fd)}&filename=${encodeURIComponent(fn)}`, { method: "DELETE" });
+      $("fm-msg").textContent = `Deleted ${fd}/${fn} (zips updated: ${res.modified_zips}, db hits deleted: ${res.deleted_hits})`;
+      await Promise.all([loadFileManager(true), loadCollectors(), loadJobs()]);
+    } else if (act === "out-del-folder") {
+      if (!confirm(`Delete ENTIRE output folder ${fd}/ from Server & VPS?`)) return;
+      const res = await api(`/api/v1/files/outputs?folder=${encodeURIComponent(fd)}`, { method: "DELETE" });
+      $("fm-msg").textContent = `Deleted folder ${fd}/ (zips updated: ${res.modified_zips}, db hits deleted: ${res.deleted_hits})`;
+      await Promise.all([loadFileManager(true), loadCollectors(), loadJobs()]);
+    }
+  } catch (e) { alert(e.message); }
+});
 
 setAuthUi(Boolean(state.uiToken));
 if (state.uiToken) { loadVps().then(connectWs).catch(() => {}); }
