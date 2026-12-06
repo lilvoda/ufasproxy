@@ -3951,13 +3951,29 @@ def create_app(
 
     @app.post("/api/v1/system/restore", dependencies=[Depends(require_ui_auth)])
     async def upload_restore(bundle: UploadFile = File(...)):
-        raw = await bundle.read()
+        max_bytes = 256 * 1024 * 1024
+        chunks: list[bytes] = []
+        total_rx = 0
+        while True:
+            part = await bundle.read(1024 * 1024)
+            if not part:
+                break
+            total_rx += len(part)
+            if total_rx > max_bytes:
+                raise HTTPException(status_code=413, detail="Backup file too large (max 256 MB)")
+            chunks.append(part)
+        raw = b"".join(chunks)
         try:
-            res = await restore_induk_bundle(raw, base_data, db)
-            await db.init()
+            async with bank_lock:
+                res = await restore_induk_bundle(raw, base_data, db)
+                bank_state["cleared"] = False
+                in_flight_withdraw.clear()
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Restore failed: {exc}") from exc
         await _broadcast_snapshot()
+        await hub.broadcast_ui({"type": "bank_updated"})
         return res
 
     @app.get("/api/v1/vps/{vps_id}/remaining-combo", dependencies=[Depends(require_ui_auth)])

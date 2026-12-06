@@ -29,7 +29,7 @@
       <a class="nav-link" href="#sec-vps">VPS</a>
       <a class="nav-link" href="#sec-run">Log &amp; Run</a>
       <a class="nav-link" href="#file-mgr-card">Bank &amp; Files</a>
-      <a class="nav-link" href="#sec-outputs">Outputs</a>
+      <a class="nav-link" href="#sec-outputs">Backup/Restore</a>
       <a class="nav-link" href="#sec-setup">Setup</a>
       <a class="nav-link" href="#update-card">Updates</a>
     </nav>
@@ -352,22 +352,14 @@
     <section class="grid-2">
       <div class="card" id="sec-outputs">
         <div class="card-head">
-          <h2>Output Results (output.zip) &amp; Telegram</h2>
-          <button type="button" id="sync-out-btn">Sync VPS Output</button>
+          <h2>Full Backup &amp; Restore Database</h2>
+          <button type="button" class="primary" id="backup-btn">Backup Semua (.tar.gz)</button>
         </div>
-        <div class="muted" id="out-scope-note">Merging all folders under VPS output/ directory into 1 output.zip</div>
+        <div class="muted">Backup penuh &amp; restore semua data (<code>induk.db</code>: VPS, Jobs, Bank Valid, 2FA Bank, Server Library, &amp; Outputs). Mendukung <code>induk-backup.tar.gz</code>, <code>state_backup.tar.gz</code>, <code>server_backup.tar.gz</code>, atau <code>.db</code>.</div>
         <div class="row">
-          <button type="button" class="primary" id="download-zip-btn">Download output.zip</button>
-          <button type="button" id="send-tg-btn">Send output.zip to Telegram</button>
-          <button type="button" id="recheck-valid-btn">Recheck All Valid</button>
-          <button type="button" id="reset-all-btn" class="danger">Reset Batch (Delete All)</button>
-        </div>
-        <hr />
-        <div class="row">
-          <button type="button" id="backup-btn">Backup State (.tar.gz)</button>
-          <label class="sr-only" for="restore-file">State backup archive</label>
-          <input type="file" id="restore-file" accept=".tar.gz" />
-          <button type="button" id="restore-btn">Restore</button>
+          <label class="sr-only" for="restore-file">Backup archive or database file</label>
+          <input type="file" id="restore-file" accept=".tar.gz,.tgz,.db,.sqlite" />
+          <button type="button" class="danger" id="restore-btn">Full Restore Database Semua</button>
         </div>
         <div id="sys-msg" class="muted" aria-live="polite"></div>
       </div>
@@ -462,6 +454,6 @@
     <span>Multi-VPS Queue · 2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=27"></script>
+  <script src="/static/app.js?v=28"></script>
 </body>
 </html>

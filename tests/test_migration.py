@@ -1,9 +1,13 @@
+import io
+import sqlite3
+import tarfile
+
 from fastapi.testclient import TestClient
 from induk.app import create_app
 
 
 def test_backup_restore_preserves_tokens_hits_and_migrate_push(tmp_path):
-    d1, d2 = tmp_path / "induk1", tmp_path / "induk2"
+    d1, d2, d3 = tmp_path / "induk1", tmp_path / "induk2", tmp_path / "induk3"
     app1 = create_app(db_path=str(d1 / "induk.db"), api_key="k", data_dir=str(d1), repo_dir=str(tmp_path))
     with TestClient(app1) as c1:
         hdr = {"X-API-Key": "k"}
@@ -19,6 +23,12 @@ def test_backup_restore_preserves_tokens_hits_and_migrate_push(tmp_path):
             json={"job_id": job_id, "hit_type": "VALID", "lines": ["u1:p1|t|1|n|2026-11-25 00:00:00"]},
             headers={"Authorization": f"Bearer {tok}"},
         )
+        c1.post(
+            "/api/v1/agent/hits",
+            json={"job_id": job_id, "hit_type": "OTP", "lines": ["o2:p2|x@g.com|2026-11-25 00:00:01"]},
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert c1.post("/api/v1/files/server/save", json={"filename": "srv_keep.txt", "content": "x:y\n"}, headers=hdr).status_code == 200
 
         with c1.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {tok}"}) as ws:
             _ = ws.receive_json()  # START
@@ -30,6 +40,7 @@ def test_backup_restore_preserves_tokens_hits_and_migrate_push(tmp_path):
 
         bundle = c1.get("/api/v1/system/backup", headers=hdr).content
 
+    # 1) Full restore of flat induk-backup.tar.gz restores nodes, hits, Bank Valid, 2FA Bank, and Server Library files/
     app2 = create_app(db_path=str(d2 / "induk.db"), api_key="k", data_dir=str(d2), repo_dir=str(tmp_path))
     with TestClient(app2) as c2:
         hdr = {"X-API-Key": "k"}
@@ -39,6 +50,47 @@ def test_backup_restore_preserves_tokens_hits_and_migrate_push(tmp_path):
             headers=hdr,
         )
         assert r.status_code == 200
+        rj = r.json()
+        assert rj["restored_nodes"] == 1 and rj["bank_valid"] == 1 and rj["bank_2fa"] == 1
+        assert "files" in rj["restored_subdirs"]
+        assert c2.get("/api/v1/files/server/srv_keep.txt/content", headers=hdr).json()["content"].strip() == "x:y"
         with c2.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {tok}"}) as ws2:
             assert ws2 is not None
         assert "u1:p1|t" in c2.get(f"/api/v1/results/{job_id}?format=txt", headers=hdr).text
+
+        # Corrupt restore returns clean 400
+        assert c2.post("/api/v1/system/restore", files={"bundle": ("bad.tar.gz", b"not-a-tar", "application/gzip")}, headers=hdr).status_code == 400
+
+    # 2) Also supports state_backup.tar.gz format (nested under induk_data/) and raw SQLite .db restore
+    nested_buf = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(bundle), mode="r:gz") as tf_in, tarfile.open(fileobj=nested_buf, mode="w:gz") as tf_out:
+        raw_db_bytes = b""
+        for m in tf_in.getmembers():
+            m_new = tarfile.TarInfo(name=f"induk_data/{m.name.lstrip('./')}")
+            m_new.type = m.type
+            m_new.mode = m.mode
+            m_new.size = m.size
+            if m.isreg():
+                fobj = tf_in.extractfile(m)
+                data = fobj.read()
+                if m.name == "induk.db":
+                    raw_db_bytes = data
+                tf_out.addfile(m_new, io.BytesIO(data))
+            else:
+                tf_out.addfile(m_new)
+
+    app3 = create_app(db_path=str(d3 / "induk.db"), api_key="k", data_dir=str(d3), repo_dir=str(tmp_path))
+    with TestClient(app3) as c3:
+        hdr = {"X-API-Key": "k"}
+        rn = c3.post(
+            "/api/v1/system/restore",
+            files={"bundle": ("state_backup.tar.gz", nested_buf.getvalue(), "application/gzip")},
+            headers=hdr,
+        )
+        assert rn.status_code == 200 and rn.json()["bank_valid"] == 1 and rn.json()["bank_2fa"] == 1
+        assert c3.get("/api/v1/files/server/srv_keep.txt/content", headers=hdr).json()["content"].strip() == "x:y"
+
+        # Raw .db file restore also works directly
+        assert sqlite3 is not None and raw_db_bytes[:16] == b"SQLite format 3\x00"
+        rd = c3.post("/api/v1/system/restore", files={"bundle": ("induk.db", raw_db_bytes, "application/octet-stream")}, headers=hdr)
+        assert rd.status_code == 200 and rd.json()["bank_valid"] == 1 and rd.json()["bank_2fa"] == 1

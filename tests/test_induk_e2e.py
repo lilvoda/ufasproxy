@@ -14,8 +14,8 @@ def test_static_ui_and_full_dispatch_hit_flow(tmp_path):
     with TestClient(app) as client:
         html = client.get("/").text
         assert "run-workers" in html and "run-two-tab" in html
-        assert "download-zip-btn" in html and "send-tg-btn" in html
-        assert "sync-out-btn" in html and "out-scope-note" in html
+        assert "backup-btn" in html and "restore-btn" in html and "restore-file" in html
+        assert "download-zip-btn" not in html and "send-tg-btn" not in html
         assert "tier-kpis" in html and "tier-total-note" in html and "col-tbody" not in html
         assert "gw-providers" in html and "gw-leases" in html
         assert "prov-induk-url" not in html and "prov-ptr-url" not in html
@@ -615,8 +615,7 @@ def test_recheck_valid_and_web_file_manager(tmp_path):
         # UI removes Clear Valid and adds Recheck All Valid + File Manager card
         html = client.get("/").text
         assert "clear-out-btn" not in html
-        assert "recheck-valid-btn" in html and "file-mgr-card" in html
-        assert "reset-all-btn" in html
+        assert "file-mgr-card" in html and "restore-btn" in html
         assert client.post("/api/v1/results/clear", json={"mode": "valid"}, headers=hdr).status_code == 400
 
         # Recheck All Valid deduplicates u1:p1, u2:p2, u3:p3 into server library and dispatches fresh job

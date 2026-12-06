@@ -277,10 +277,12 @@ function renderAll() {
 }
 
 function updateOutNote() {
-  const ids = checkedIds();
-  $("out-scope-note").textContent = ids.length
-    ? `Target output.zip: ${ids.length} checked VPS (${ids.join(", ")}) — all folders under output/`
-    : "Target output.zip: All registered VPS — all folders under output/";
+  if ($("out-scope-note")) {
+    const ids = checkedIds();
+    $("out-scope-note").textContent = ids.length
+      ? `Target output.zip: ${ids.length} checked VPS (${ids.join(", ")}) — all folders under output/`
+      : "Target output.zip: All registered VPS — all folders under output/";
+  }
   renderFmVpsOptions();
   if (state.fmTab === "vps") renderFmVps();
 }
@@ -1072,51 +1074,6 @@ $("prov-btn").onclick = async () => {
   }
 };
 
-$("sync-out-btn").onclick = async () => {
-  const btn = $("sync-out-btn");
-  btn.disabled = true;
-  try {
-    const ids = checkedIds();
-    const target = ids.length ? ids : state.nodes.map((n) => n.vps_id);
-    if (!target.length) return alert("No VPS registered yet.");
-    const res = await api("/api/v1/commands/bulk", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ vps_ids: target, type: "COLLECT_OUTPUTS", payload: {} }),
-    });
-    $("sys-msg").textContent = `Sync output/ requested for ${res.queued.length} VPS...`;
-  } catch (e) { alert(e.message); }
-  finally { btn.disabled = false; }
-};
-
-$("download-zip-btn").onclick = async () => {
-  const btn = $("download-zip-btn");
-  btn.disabled = true;
-  try {
-    await _downloadBlob(
-      "/api/v1/results/output.zip",
-      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ vps_ids: checkedIds() }) },
-      "output.zip"
-    );
-  } catch (e) { alert(e.message); }
-  finally { btn.disabled = false; }
-};
-
-$("send-tg-btn").onclick = async () => {
-  const btn = $("send-tg-btn");
-  btn.disabled = true;
-  try {
-    const res = await api("/api/v1/results/output-zip/telegram", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ vps_ids: checkedIds() }),
-    });
-    if (!res.ok) throw new Error("Telegram API failed");
-    $("sys-msg").textContent = `output.zip (${res.counts.folders} folders) sent to Telegram ✓`;
-  } catch (e) { alert(e.message); }
-  finally { btn.disabled = false; }
-};
-
 async function runFileManagerRecheck(url, payload, label) {
   const res = await api(url, {
     method: "POST",
@@ -1147,58 +1104,32 @@ async function runFileManagerRecheck(url, payload, label) {
   }
 }
 
-$("recheck-valid-btn").onclick = async () => {
-  const btn = $("recheck-valid-btn");
-  btn.disabled = true;
-  try {
-    await runFileManagerRecheck("/api/v1/results/recheck-valid", { vps_ids: checkedIds() }, "Recheck All Valid");
-  } catch (e) { alert(e.message); }
-  finally { btn.disabled = false; }
-};
-
-$("reset-all-btn").onclick = async () => {
-  const ids = checkedIds();
-  const scopeTxt = ids.length ? `${ids.length} checked VPS (${ids.join(", ")})` : "ALL VPS & Server";
-  if (!confirm(`RESET BATCH (${scopeTxt})?\n\nThis will STOP running jobs and delete ALL output/, progress (invalid/2FA/err), job cache, and hits database to start fresh from zero!`)) return;
-  const btn = $("reset-all-btn");
-  btn.disabled = true;
-  try {
-    const res = await api("/api/v1/results/clear", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ vps_ids: ids, clear_server: true, stop_running: true, mode: "all" }),
-    });
-    $("sys-msg").textContent = `Reset Batch OK ✓ Client: ${res.queued.length} VPS | Server zip: ${res.server.vps_zips}, jobs: ${res.server.job_dirs}`;
-    loadCollectors();
-  } catch (e) { alert(e.message); }
-  finally { btn.disabled = false; }
-};
-
 $("backup-btn").onclick = async () => {
+  const btn = $("backup-btn");
+  btn.disabled = true;
   try {
-    const res = await fetch("/api/v1/system/backup", { headers: headers() });
-    if (res.status === 401) clearAuth("Session expired");
-    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "induk-backup.tar.gz";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    await _downloadBlob("/api/v1/system/backup", {}, "induk-backup.tar.gz");
+    $("sys-msg").textContent = "Backup penuh (.tar.gz) berhasil diunduh ✓";
   } catch (e) { alert(e.message); }
+  finally { btn.disabled = false; }
 };
 
 $("restore-btn").onclick = async () => {
+  const f = $("restore-file").files[0];
+  if (!f) return alert("Pilih file backup (.tar.gz atau .db) terlebih dahulu.");
+  if (!confirm(`FULL RESTORE DATABASE SEMUA dari "${f.name}"?\n\nSeluruh data saat ini (VPS, Jobs, Bank Valid, 2FA Bank, Server Library, & Outputs) akan ditimpa dengan isi backup.`)) return;
+  const btn = $("restore-btn");
+  btn.disabled = true;
   try {
-    const f = $("restore-file").files[0];
-    if (!f) return alert("Select a backup .tar.gz file first.");
+    $("sys-msg").textContent = `Merestore penuh dari ${f.name}...`;
     const fd = new FormData();
     fd.append("bundle", f);
     const res = await api("/api/v1/system/restore", { method: "POST", body: fd });
-    $("sys-msg").textContent = `Restore succeeded (${res.restored_nodes} VPS).`;
-    await loadVps();
+    $("restore-file").value = "";
+    $("sys-msg").textContent = `Full Restore OK ✓ (${res.restored_nodes} VPS, ${res.restored_jobs || 0} jobs | Valid: ${res.bank_valid || 0}, 2FA: ${res.bank_2fa || 0})`;
+    await Promise.all([loadVps(), loadCollectors(), loadJobs(), loadFileManager(true)]);
   } catch (e) { alert(e.message); }
+  finally { btn.disabled = false; }
 };
 
 $("update-outdated-btn").onclick = () => {
