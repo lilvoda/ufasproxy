@@ -2347,7 +2347,13 @@ class GatewayServer:
                 entry.alive = False
                 entry.cfg = ""
                 attempted: set[str] = {old_cfg} if old_cfg else set()
-                rot_cd = min(self.COOLDOWN_S, max(900.0, self._pool_by_provider.get(_provider_label(old_cfg), 0) * 35.0)) if old_cfg else self.COOLDOWN_S
+                if old_cfg:
+                    rot_cd = (
+                        min(1200.0, self.COOLDOWN_S) if _ovpn_region_tier(old_cfg) <= 2
+                        else min(self.COOLDOWN_S, max(900.0, self._pool_by_provider.get(_provider_label(old_cfg), 0) * 35.0))
+                    )
+                else:
+                    rot_cd = self.COOLDOWN_S
                 self._mark_cooldown(old_cfg, rot_cd)
                 if not old_cfg or self._reserved_cfgs.get(entry.slot) == old_cfg:
                     self._reserved_cfgs.pop(entry.slot, None)

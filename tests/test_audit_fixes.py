@@ -182,3 +182,43 @@ def test_gateway_reuses_undercap_cooldown_before_overflowing_proton_cap(tmp_path
     gw._cooldowns[str(s_cfg)] = _t.monotonic() + 300.0
     picked = gw._pick_next_config(set(), allow_cooldown_fallback=True)
     assert picked == str(s_cfg)
+
+
+def test_gateway_asia_rotate_cooldown_shorter_than_distant(tmp_path):
+    import asyncio
+    import time as _t
+    import server as _srv
+
+    p_dir = tmp_path / "vpns-proton"
+    p_dir.mkdir()
+    sg_cfg = p_dir / "sg-01.protonvpn.udp.ovpn"
+    sg_next = p_dir / "sg-02.protonvpn.udp.ovpn"
+    for f in (sg_cfg, sg_next):
+        f.write_text("remote 1.1.1.1 1194\nproto udp\n", encoding="utf-8")
+
+    class _FakeRotMgr:
+        async def rotate_slot(self, slot, cfg): return True
+        async def stop_slot(self, slot): pass
+        async def stop_all(self): pass
+
+    class _FakeBridge:
+        def __init__(self, *a, **kw): pass
+        async def start(self, *a, **kw): pass
+        async def stop(self): pass
+
+    gw = _srv.GatewayServer(ovpn_dir=str(p_dir), max_slots=1, public_ip="127.0.0.1", slot_manager=_FakeRotMgr())
+    orig_br = _srv.HttpToSocksBridge
+    _srv.HttpToSocksBridge = _FakeBridge
+    try:
+        async def _run():
+            e = _srv._SlotEntry(slot=1, port=20001, user="u", passwd="p", proxy_url="http://u:p@127.0.0.1:20001", cfg=str(sg_cfg), alive=True)
+            gw._leases["L1"] = _srv._Lease("L1", "c1", 420.0, time_val := _t.time() + 420.0, _t.monotonic() + 420.0, {1: e})
+            gw._slot_owners[1] = "L1"
+            gw._reserved_cfgs[1] = str(sg_cfg)
+            st, _ = await gw._api_rotate({"lease_id": "L1", "proxy": e.proxy_url})
+            assert st == 200
+            rem = gw._cooldowns[str(sg_cfg)] - _t.monotonic()
+            assert 0.0 < rem <= 1205.0, rem
+        asyncio.run(_run())
+    finally:
+        _srv.HttpToSocksBridge = orig_br
