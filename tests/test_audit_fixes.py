@@ -229,7 +229,7 @@ def test_browser_perf_sharding_cache_bypass_and_waf_streak():
     from pathlib import Path
     import old_browser_vpn as obv
 
-    assert obv._calc_browser_count(12, 5200.0, no_swap=True) == 7
+    assert obv._calc_browser_count(12, 5200.0, no_swap=True) == 4
     assert obv._calc_browser_count(2, 5200.0, no_swap=True) == 2
     assert obv._calc_browser_count(2, 800.0, no_swap=True) == 1
 

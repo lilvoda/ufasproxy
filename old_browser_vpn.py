@@ -75,19 +75,17 @@ def _get_browser_mouse_lock(browser) -> asyncio.Lock:
     return lk
 
 def _calc_browser_count(workers: int, avail_mb: float = 0.0, no_swap: bool = False) -> int:
-    """Compute safe multi-browser Chromium process count (~1.5-2 workers/browser when RAM allows, cuts mouse-lock contention)."""
+    """Compute safe multi-browser Chromium process count (~3 workers/browser; 2 browsers for w=2 on roomy RAM)."""
     w = max(1, int(workers))
     if w <= 1 or _PLAT.get('is_android') or _PLAT.get('is_termux_native'):
         return 1
-    want = max(1, (w + 2) // 2 if avail_mb >= 2400 else (w + 1) // 2)
+    want = 2 if (w == 2 and avail_mb >= 2400) else max(1, (w + 2) // 3)
     if avail_mb > 0:
         reserve = 700.0 if no_swap else 500.0
         extra_mb = max(0.0, avail_mb - reserve - w * 140.0)
         ram_cap = 1 + int(extra_mb / 280.0)
         want = min(want, max(1, ram_cap))
-    else:
-        want = min(want, max(1, (w + 2) // 3))
-    return max(1, min(8, want, w))
+    return max(1, min(6, want, w))
 
 CLOAKBROWSER_LICENSE_KEY_DEFAULT = ""
 os.environ["CLOAKBROWSER_CACHE_DIR"] = os.environ.get("CLOAKBROWSER_OLD_CACHE_DIR") or os.path.join(_script_dir, ".cloak_old_cache")
@@ -2471,15 +2469,15 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
         return True
 
     box = None
-    _mount_waits = (0.04, 0.05, 0.06, 0.08, 0.10, 0.14)
-    for _mi in range(28):  # up to ~4.5s for cold Aliyun slider to mount
+    _mount_waits = (0.05, 0.05, 0.07, 0.09, 0.12, 0.15)
+    for _mi in range(42):  # up to ~7.5s for cold Aliyun slider to mount
         try:
             box = await page.evaluate(_SLIDER_BOX_JS)
         except Exception:
             box = None
         if box:
             break
-        await asyncio.sleep(_mount_waits[_mi] if _mi < len(_mount_waits) else 0.16)
+        await asyncio.sleep(_mount_waits[_mi] if _mi < len(_mount_waits) else 0.18)
     if not box:
         return False
 
@@ -2571,10 +2569,10 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                 continue
             still = True
             t001_seen = False
-            _poll_end = time.monotonic() + 2.8
+            _poll_end = time.monotonic() + 3.5
             while time.monotonic() < _poll_end:
                 try:
-                    await asyncio.wait_for(verdict_evt.wait(), timeout=0.08)
+                    await asyncio.wait_for(verdict_evt.wait(), timeout=0.1)
                 except asyncio.TimeoutError:
                     pass
                 vcode = verdict_q[-1] if verdict_q else ''
@@ -2586,7 +2584,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                     break
                 if vcode == 'T001' and not t001_seen:
                     t001_seen = True
-                    _poll_end = min(_poll_end, time.monotonic() + 0.08)
+                    _poll_end = min(_poll_end, time.monotonic() + 0.12)
                 try:
                     st_now = await page.evaluate(_SLIDER_STATE_JS)
                     still = bool(st_now and st_now.get('vis'))
@@ -4342,7 +4340,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                     try:
                         await page.wait_for_selector(
                             '#aliyunCaptcha-sliding-slider, .btn_slide, [id*="sliding-slider"]',
-                            state='visible', timeout=(2500 if api_result["waf_html"] else 600)
+                            state='visible', timeout=(8500 if api_result["waf_html"] else 800)
                         )
                     except Exception:
                         pass
@@ -4369,7 +4367,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                 if api_result["json"] or api_result["had_waf"]:
                     break
                 try:
-                    await asyncio.wait_for(resp_event.wait(), timeout=(0.9 if req_sent.is_set() else 0.45))
+                    await asyncio.wait_for(resp_event.wait(), timeout=1.2)
                 except asyncio.TimeoutError:
                     pass
                 if api_result["proxy_407"] and not api_result["json"]:
@@ -6360,7 +6358,7 @@ async def async_main():
             and _calc_multi_vpn_slots(4) == 5
             and _calc_multi_vpn_slots(1) == 2
         )
-        assert _calc_browser_count(12, 5200.0, no_swap=True) == 7
+        assert _calc_browser_count(12, 5200.0, no_swap=True) == 4
         assert _calc_browser_count(2, 5200.0, no_swap=True) == 2
         assert _calc_browser_count(2, 800.0, no_swap=True) == 1
         assert _FAST_HUMAN_CONFIG['mouse_time_base'] < 100 and _FAST_HUMAN_CONFIG['idle_between_actions'] is False
