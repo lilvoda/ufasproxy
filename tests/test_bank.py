@@ -1,0 +1,411 @@
+"""Tests for card_parser, Bank Sync-Backup, Collector x Rank Explorer, Withdraw, Recheck, and File Tools."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import asyncio
+import io
+import threading
+import zipfile
+
+from fastapi.testclient import TestClient
+
+from induk.app import create_app
+from induk.card_parser import merge_bank_records, parse_full_card, parse_hit_valid_line, split_full_cards
+from induk.combo_split import extract_done_key_from_line, extract_recheck_combos
+from induk.db import IndukDB
+
+
+def _sample_card(
+    upas: str,
+    nick: str = "ProPlayer",
+    rank_now: str = "Mythical Glory 55",
+    rank_max: str = "Mythical Immortal 110",
+    skins: int = 420,
+    collector: str = "Mega Collector (185,000)",
+    google: str = "Unbind",
+    fa: str = "INACTIVE",
+    banned: bool = False,
+) -> str:
+    st = "[BANNED]  (Cheat)" if banned else "[NOT BANNED]  (Normal)"
+    return "\n".join(
+        [
+            f"STATUS       : {st}",
+            "IDENTITY",
+            f"  Account    : {upas}",
+            "  GUID       : 999111222",
+            f"  Nickname   : {nick}",
+            "  Role ID    : 123456 (3001)",
+            "  Level      : 80",
+            "",
+            "BINDS (UNMASKED)",
+            "  Moonton    : Connected (a@b.com)",
+            f"  Google     : {google}",
+            "  Facebook   : Unbind",
+            "  Vk         : Unbind",
+            "  Tiktok     : Unbind",
+            "  Apple      : Unbind",
+            "  Whatsapp   : Unbind",
+            "  Telegram   : Unbind",
+            f"  2FA        : {fa}",
+            "",
+            "RANK",
+            f"  Now        : {rank_now}",
+            f"  Max        : {rank_max}",
+            "  WinRate    : 58.2%",
+            "",
+            "HERO & SKIN",
+            "  Hero       : 120/154",
+            f"  Skin       : {skins}/1134",
+            f"  Collector  : {collector}",
+        ]
+    )
+
+
+def test_card_parser_handles_account_pipes_and_merge_priority():
+    card_full = _sample_card("UserA:pa|ss", rank_now="Mythical Honor 30", rank_max="Mythical Immortal 120", collector="World Collector (310,000)")
+    rec_full = parse_full_card(card_full, source_folder="job1")
+    assert rec_full is not None
+    assert rec_full["norm_key"] == "usera:pa|ss"
+    assert rec_full["upas"] == "UserA:pa|ss"
+    assert rec_full["collector_bucket"] == "01_world_collector.txt"
+    assert rec_full["rank_now_group"] == "Mythical Honor"
+    assert rec_full["rank_max_group"] == "Mythical Immortal"
+    assert rec_full["skin_count"] == 420
+    assert rec_full["unbind_clean"] == 1 and rec_full["not_banned"] == 1
+
+    rec_basic = parse_hit_valid_line("UserA:pa|ss|Ycp9gjrgV8D4u0vmkMfXMg==|55413587|Nick|2026-12-06 01:00:00|ID:1(2)|Skin:10|Rank:Epic II")
+    assert rec_basic is not None and rec_basic["norm_key"] == "usera:pa|ss"
+    merged = merge_bank_records(rec_full, rec_basic)
+    assert merged["full_card"] == card_full.strip()
+    assert merged["collector_bucket"] == "01_world_collector.txt"
+    assert merged["hit_line"].startswith("UserA:pa|ss|")
+
+
+def test_bank_sync_backup_withdraw_recheck_and_file_tools(tmp_path, monkeypatch):
+    import induk.app as _app_mod
+
+    sent_tg: list[dict] = []
+
+    def _fake_tg(tok, chat, zip_name, zbytes, caption):
+        sent_tg.append({"zip_name": zip_name, "size": len(zbytes), "caption": caption, "bytes": zbytes})
+        return {"ok": True}
+
+    monkeypatch.setattr(_app_mod, "_send_telegram_zip_sync", _fake_tg)
+    app = create_app(
+        db_path=str(tmp_path / "bank.db"),
+        api_key="k",
+        data_dir=str(tmp_path / "data"),
+        repo_dir=str(tmp_path),
+        tg_token="tok",
+        tg_chat_id="123",
+    )
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "k"}
+        t1 = client.post("/api/v1/vps", json={"vps_id": "vps-1"}, headers=hdr).json()["agent_token"]
+        t2 = client.post("/api/v1/vps", json={"vps_id": "vps-2"}, headers=hdr).json()["agent_token"]
+        ah1 = {"Authorization": f"Bearer {t1}"}
+
+        # Seed job + hits + full info archive
+        assert client.post("/api/v1/agent/register-job", json={"job_id": "manual_b1", "filename": "batch1.txt"}, headers=ah1).status_code == 200
+        assert client.post(
+            "/api/v1/agent/hits",
+            json={
+                "job_id": "manual_b1",
+                "hit_type": "VALID",
+                "lines": [
+                    "w1:pw1|tokA|1|NickW|2026-12-06 01:00:00|ID:1(1)",
+                    "am1:pw2|tokB|2|NickA|2026-12-06 01:00:01|ID:2(2)",
+                    "low1:pw3|tokC|3|NickL|2026-12-06 01:00:02|ID:3(3)",
+                ],
+            },
+            headers=ah1,
+        ).status_code == 200
+
+        c_world = _sample_card("w1:pw1", nick="WorldKing", rank_now="Mythical Glory 60", rank_max="Mythical Immortal 120", skins=650, collector="World Collector (300,000)")
+        c_amt = _sample_card("am1:pw2", nick="AmtGuy", rank_now="Legend III", rank_max="Mythic 10", skins=80, collector="Amateur Collector (1,500)", google="Connected (g@m.com)")
+        c_low = _sample_card("low1:pw3", nick="LowCol", rank_now="Epic IV", rank_max="Epic I", skins=12, collector="Collector (400)")
+
+        abuf = io.BytesIO()
+        sep = f"\n\n{'-' * 60}\n\n"
+        with zipfile.ZipFile(abuf, "w") as zf:
+            zf.writestr("batch1/hit_valid.txt", "w1:pw1|tokA|1|NickW|2026-12-06 01:00:00\nam1:pw2|tokB|2|NickA|2026-12-06 01:00:01\nlow1:pw3|tokC|3|NickL|2026-12-06 01:00:02\n")
+            zf.writestr("batch1/full_info_upas_valid.txt", sep.join([c_world, c_amt, c_low]) + sep)
+            zf.writestr("batch1/full_info_by_collector/01_world_collector.txt", c_world + sep)
+            zf.writestr("batch1/full_info_by_collector/08_amateur_collector.txt", c_amt + sep)
+            zf.writestr("batch1/invalid.txt", "inv1:p1|2026-12-06 01:00:00\n")
+
+        # Simulate live WS connected vps-1 responding to COLLECT_OUTPUTS during sync-backup
+        sync_box = []
+        with client.websocket_connect("/ws/agent", headers=ah1) as ws1:
+            t_sync = threading.Thread(
+                target=lambda: sync_box.append(client.post("/api/v1/bank/sync-backup", json={"send_telegram": True}, headers=hdr))
+            )
+            t_sync.start()
+            for _ in range(6):
+                m = ws1.receive_json()
+                if m.get("type") == "command" and m["command"]["type"] == "COLLECT_OUTPUTS":
+                    assert client.post("/api/v1/agent/outputs-archive", content=abuf.getvalue(), headers=ah1).status_code == 200
+                    ws1.send_json({"type": "cmd_ack", "cmd_id": m["command"]["cmd_id"], "ok": True, "message": "outputs synced"})
+                    break
+            t_sync.join(timeout=6)
+
+        assert sync_box and sync_box[0].status_code == 200
+        sj = sync_box[0].json()
+        assert sj["tg_sent"] is True and sj["summary"]["total"] == 3 and len(sent_tg) == 1
+        with zipfile.ZipFile(io.BytesIO(sent_tg[0]["bytes"]), "r") as zf:
+            assert "full_info_upas_valid.txt" in zf.namelist() and "hit_valid.txt" in zf.namelist()
+
+        # Rank Explorer: Now vs Max summary + filter unbind
+        sum_now = client.get("/api/v1/bank/summary?rank_basis=now", headers=hdr).json()
+        sum_max = client.get("/api/v1/bank/summary?rank_basis=max", headers=hdr).json()
+        assert sum_now["total"] == 3 and sum_now["unbind_clean_count"] == 2
+        assert next(r["count"] for r in sum_now["ranks"] if r["rank"] == "Mythical Glory") == 1
+        assert next(r["count"] for r in sum_max["ranks"] if r["rank"] == "Mythical Immortal") == 1
+        unbind_items = client.get("/api/v1/bank/items?unbind_only=true&rank=Mythical%20Glory", headers=hdr).json()
+        assert unbind_items["total"] == 1 and unbind_items["items"][0]["upas"] == "w1:pw1"
+
+        # Custom Bank Withdraw: fail-safe when Telegram fails does NOT delete Bank
+        def _fail_tg(*a, **kw):
+            raise OSError("tg down")
+
+        monkeypatch.setattr(_app_mod, "_send_telegram_zip_sync", _fail_tg)
+        fail_wd = client.post("/api/v1/bank/withdraw", json={"collector_buckets": ["01_world_collector.txt"], "format": "telegram"}, headers=hdr)
+        assert fail_wd.status_code == 502
+        assert client.get("/api/v1/bank/summary", headers=hdr).json()["total"] == 3
+
+        # Withdraw ZIP succeeds and deletes taken account from Bank + Server ZIPs + DB hits + resists stale archive re-import
+        wd_zip = client.post("/api/v1/bank/withdraw", json={"collector_buckets": ["01_world_collector.txt"], "limit": 1, "format": "zip"}, headers=hdr)
+        assert wd_zip.status_code == 200 and wd_zip.headers["x-bank-withdrawn-count"] == "1"
+        with zipfile.ZipFile(io.BytesIO(wd_zip.content), "r") as zf:
+            names = zf.namelist()
+            up_file = next(n for n in names if n.startswith("upas_"))
+            fi_file = next(n for n in names if n.startswith("full_info_"))
+            assert zf.read(up_file).decode("utf-8").splitlines() == ["w1:pw1"]
+            assert "WorldKing" in zf.read(fi_file).decode("utf-8")
+
+        assert client.get("/api/v1/bank/summary", headers=hdr).json()["total"] == 2
+        assert client.get("/api/v1/bank/summary", headers=hdr).json()["withdrawn_count"] == 1
+        assert client.get("/api/v1/results/manual_b1?hit_type=VALID", headers=hdr).json()["count"] == 2
+
+        # Re-uploading stale VPS archive must NOT resurrect withdrawn w1:pw1 into Bank
+        assert client.post("/api/v1/agent/outputs-archive", content=abuf.getvalue(), headers=ah1).status_code == 200
+        assert client.get("/api/v1/bank/summary", headers=hdr).json()["total"] == 2
+
+        # Recheck Hits: Amateur -> World picks only am1:pw2 (not low1:pw3 <1k collector), auto-names output rc_amt_wld_*, runs on checked VPS
+        rc_pre = client.post("/api/v1/bank/recheck", json={"preset": "amateur_to_world", "dry_run": True}, headers=hdr)
+        assert rc_pre.status_code == 200 and rc_pre.json()["count"] == 1 and rc_pre.json()["preview"] == ["am1:pw2"]
+        rc_go = client.post("/api/v1/bank/recheck", json={"preset": "amateur_to_world", "vps_ids": ["vps-2"]}, headers=hdr)
+        assert rc_go.status_code == 200
+        rcj = rc_go.json()
+        assert rcj["output_name"].startswith("rc_amt_wld_")
+        assert rcj["job"]["queued"][0]["vps_id"] == "vps-2"
+        assert rcj["job"]["queued"][0]["payload"]["output_name"] == rcj["output_name"]
+
+        # Verify File Inspect (overlap vs invalid/valid + save_unchecked_as), Merge/Subtract, Split-Push
+        assert client.post("/api/v1/files/server/save", json={"filename": "combo_new.txt", "content": "inv1:p1\nbrandnew:p9\nbrandnew:p9\nbadline\n"}, headers=hdr).status_code == 200
+        insp = client.post("/api/v1/files/inspect?filename=combo_new.txt&save_unchecked_as=clean_new.txt", headers=hdr).json()
+        assert insp["duplicates"] == 1 and insp["malformed"] == 1 and insp["overlap_invalid"] == 1 and insp["unchecked_count"] == 1
+        assert client.get("/api/v1/files/server/clean_new.txt/content", headers=hdr).json()["content"].strip() == "brandnew:p9"
+
+        assert client.post("/api/v1/files/server/save", json={"filename": "a1.txt", "content": "u1:1\nu2:2\n"}, headers=hdr).status_code == 200
+        assert client.post("/api/v1/files/server/save", json={"filename": "b1.txt", "content": "u2:2\nu3:3\n"}, headers=hdr).status_code == 200
+        mrg = client.post("/api/v1/files/server/merge", json={"filenames": ["a1.txt", "b1.txt"], "output_name": "m.txt", "mode": "merge"}, headers=hdr).json()
+        assert mrg["lines"] == 3
+        sub = client.post("/api/v1/files/server/merge", json={"filenames": ["a1.txt", "b1.txt"], "output_name": "s.txt", "mode": "subtract"}, headers=hdr).json()
+        assert sub["lines"] == 1
+        sp = client.post("/api/v1/files/server/split-push", json={"filename": "m.txt", "vps_ids": ["vps-1", "vps-2"]}, headers=hdr).json()
+        assert sp["total_lines"] == 3 and len(sp["queued"]) == 2
+        assert "bank-sync-tg-btn" in client.get("/").text
+
+
+def test_card_parser_and_combo_split_audit_edge_cases():
+    # Pipe passwords + embedded date/id/40-hyphen line must not truncate or falsely split cards
+    pwd_pipe = "pa|12345678|99|2026-12-06"
+    card_adv = _sample_card(
+        f"AdvUser:{pwd_pipe}",
+        nick="Sep----Check",
+        rank_now="[ADVANCE]  Mythical Glory 65",
+        rank_max="Mythical Immortal 105",
+        skins=310,
+        collector="World Collector (305,000)",
+        fa="ACTIVE",
+        banned=True,
+    ).replace("Sep----Check", f"Sep{'-' * 45}Check")
+    cards = split_full_cards(card_adv)
+    assert len(cards) == 1
+    rec = parse_full_card(cards[0])
+    assert rec is not None
+    assert rec["norm_key"] == f"advuser:{pwd_pipe}"
+    assert rec["rank_now_group"] == "Mythical Glory"
+    assert rec["fa_active"] == 1 and rec["unbind_clean"] == 0 and rec["not_banned"] == 0
+
+    # Role ID exact "no character created" -> role_id normalized empty, partial card missing bind fields -> unbind_clean=0
+    partial_card = "\n".join(
+        [
+            "STATUS       : [NOT BANNED]  (Normal)",
+            f"  Account    : nochar:pw1",
+            "  Role ID    : No Character Created",
+            "  Google     : Unbind",
+            "  2FA        : INACTIVE",
+            "  Collector  : Junior Collector (5,000)",
+        ]
+    )
+    rec_part = parse_full_card(partial_card)
+    assert rec_part is not None
+    assert rec_part["role_id"] == ""
+    assert rec_part["unbind_clean"] == 0
+
+    # combo_split: fname="upas" preserves password pipes, hit_valid & .done_valid.txt strip result suffixes
+    assert extract_done_key_from_line("upas", f"AdvUser:{pwd_pipe}") == f"advuser:{pwd_pipe}"
+    assert extract_recheck_combos([f"AdvUser:{pwd_pipe}"], fname="upas") == [f"AdvUser:{pwd_pipe}"]
+    assert extract_done_key_from_line("hit_valid.txt", "AdvUser:pa|99|tok123456|1|Nick|2026-12-06 01:00:00|ID:1") == "advuser:pa|99"
+    assert extract_done_key_from_line(".done_valid.txt", "u2:pw2|tok123456|1|Nick|2026-12-06 01:00:00|Rank:Epic") == "u2:pw2"
+
+
+def test_db_chunking_rollback_and_corrupt_replace(tmp_path):
+    async def _run():
+        db_path = tmp_path / "chunk.db"
+        db = IndukDB(str(db_path))
+        await db.init()
+        try:
+            items = []
+            for i in range(1050):
+                items.append(
+                    {
+                        "norm_key": f"u{i}:pw{i}",
+                        "upas": f"u{i}:pw{i}",
+                        "collector_bucket": "08_amateur_collector.txt",
+                        "rank_now_group": "Epic",
+                        "rank_max_group": "Legend",
+                        "skin_count": i % 50,
+                        "unbind_clean": 1,
+                        "not_banned": 1,
+                    }
+                )
+            st = await db.upsert_bank_items(items, prefer_newer=True)
+            assert st["inserted"] == 1050
+            keys = [x["norm_key"] for x in items]
+            assert await db.delete_hits_by_account_keys(keys) == 0
+            wd = await db.withdraw_bank_items(keys, batch_tag="test")
+            assert wd == 1050
+            assert (await db.query_bank_summary())["total"] == 0
+            assert await db.unmark_withdrawn(keys) == 1050
+
+            bad = tmp_path / "corrupt.db"
+            bad.write_bytes(b"not-a-sqlite-database")
+            try:
+                await db.replace_from_file(str(bad))
+                assert False, "Expected corrupt DB restore failure"
+            except Exception:
+                pass
+            assert (await db.query_bank_summary())["withdrawn_count"] == 0
+        finally:
+            await db.close()
+
+    asyncio.run(_run())
+
+
+def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch):
+    import induk.app as _app_mod
+
+    monkeypatch.setattr(_app_mod, "_send_telegram_zip_sync", lambda *a, **kw: {"ok": True})
+    app = create_app(
+        db_path=str(tmp_path / "audit.db"),
+        api_key="k",
+        data_dir=str(tmp_path / "data"),
+        repo_dir=str(tmp_path),
+        tg_token="tok",
+        tg_chat_id="123",
+    )
+    with TestClient(app) as client:
+        # /api/v1/auth/logout requires auth
+        assert client.post("/api/v1/auth/logout").status_code == 401
+        hdr = {"X-API-Key": "k"}
+
+        t1 = client.post("/api/v1/vps", json={"vps_id": "vps-1"}, headers=hdr).json()["agent_token"]
+        ah1 = {"Authorization": f"Bearer {t1}"}
+        assert client.post("/api/v1/agent/register-job", json={"job_id": "manual_out1", "filename": "out1.txt"}, headers=ah1).status_code == 200
+
+        # Seed output.zip with two valid accounts
+        sep = f"\n\n{'-' * 60}\n\n"
+        c1 = _sample_card("take1:pw1", nick="TakeOne", collector="World Collector (310,000)")
+        c2 = _sample_card("keep2:pw2", nick="KeepTwo", collector="Amateur Collector (1,500)")
+        abuf = io.BytesIO()
+        with zipfile.ZipFile(abuf, "w") as zf:
+            zf.writestr("out1/hit_valid.txt", "take1:pw1|tok1|1|TakeOne|2026-12-06 01:00:00\nkeep2:pw2|tok2|2|KeepTwo|2026-12-06 01:00:01\n")
+            zf.writestr("out1/full_info_upas_valid.txt", c1 + sep + c2 + sep)
+            zf.writestr("out1/full_info_by_collector/01_world_collector.txt", c1 + sep)
+            zf.writestr("out1/full_info_by_collector/08_amateur_collector.txt", c2 + sep)
+        assert client.post("/api/v1/agent/outputs-archive", content=abuf.getvalue(), headers=ah1).status_code == 200
+
+        # Withdraw take1 and verify output.zip archive is ALSO stripped (not only legacy job zips!)
+        wd = client.post("/api/v1/bank/withdraw", json={"collector_buckets": ["01_world_collector.txt"], "format": "zip"}, headers=hdr)
+        assert wd.status_code == 200
+        out_hv = client.get("/api/v1/files/outputs/file?folder=out1&filename=hit_valid.txt", headers=hdr).json()["content"]
+        assert "take1:pw1" not in out_hv and "keep2:pw2" in out_hv
+
+        # bank/recheck validation + preset isolation + rc_ prefer_newer update + outputs unmark
+        assert client.post("/api/v1/bank/recheck", json={"preset": "bad_preset", "vps_ids": ["vps-1"], "dry_run": True}, headers=hdr).status_code == 400
+        assert client.post("/api/v1/bank/recheck", json={"source": "bad_source", "vps_ids": ["vps-1"], "dry_run": True}, headers=hdr).status_code == 400
+        assert client.post("/api/v1/bank/recheck", json={"preset": "amateur_to_world", "vps_ids": [], "dry_run": False}, headers=hdr).status_code == 400
+        # Pydantic rejects out-of-range min_skins > 5000 with 422; valid min_skins=999 is ignored by amateur_to_world preset
+        assert client.post(
+            "/api/v1/bank/recheck",
+            json={"preset": "amateur_to_world", "min_skins": 9999, "vps_ids": ["vps-1"], "dry_run": True},
+            headers=hdr,
+        ).status_code == 422
+        pre_iso = client.post(
+            "/api/v1/bank/recheck",
+            json={"preset": "amateur_to_world", "min_skins": 999, "vps_ids": ["vps-1"], "dry_run": True},
+            headers=hdr,
+        )
+        assert pre_iso.status_code == 200 and pre_iso.json()["count"] == 1
+        # Custom preset honors require_full_info + search
+        pre_cust = client.post(
+            "/api/v1/bank/recheck",
+            json={"preset": "custom", "require_full_info": True, "search": "KeepTwo", "vps_ids": ["vps-1"], "dry_run": True},
+            headers=hdr,
+        )
+        assert pre_cust.status_code == 200 and pre_cust.json()["count"] == 1
+
+        # Uploading fresher rc_* result updates existing Bank card metadata (prefer_newer=True)
+        c2_new = _sample_card("keep2:pw2", nick="KeepPromoted", rank_now="Mythical Glory 70", skins=500, collector="Mega Collector (210,000)")
+        rc_buf = io.BytesIO()
+        with zipfile.ZipFile(rc_buf, "w") as zf:
+            zf.writestr("rc_amt_wld_1206_010000/hit_valid.txt", "keep2:pw2|tok2|2|KeepPromoted|2026-12-06 02:00:00\n")
+            zf.writestr("rc_amt_wld_1206_010000/full_info_upas_valid.txt", c2_new + sep)
+        assert client.post("/api/v1/agent/outputs-archive", content=rc_buf.getvalue(), headers=ah1).status_code == 200
+        items_after = client.get("/api/v1/bank/items?search=KeepPromoted", headers=hdr).json()
+        assert items_after["total"] == 1 and items_after["items"][0]["collector_bucket"] == "02_mega_collector.txt"
+
+        # Inspect skips # comments, trims whitespace, reports withdrawn overlap
+        assert client.post(
+            "/api/v1/files/server/save",
+            json={"filename": "commented.txt", "content": "# header comment\n  take1:pw1  \n  fresh1:p1  \n"},
+            headers=hdr,
+        ).status_code == 200
+        insp = client.post("/api/v1/files/inspect?filename=commented.txt&save_unchecked_as=fresh_only.txt", headers=hdr).json()
+        assert insp["total_non_empty"] == 2 and insp["overlap_valid"] == 1 and insp["unchecked_count"] == 1
+        assert client.get("/api/v1/files/server/fresh_only.txt/content", headers=hdr).json()["content"].strip() == "fresh1:p1"
+
+        # WebSocket reconnect race + Split-push long filename staging cap
+        with client.websocket_connect("/ws/agent", headers=ah1) as ws_old:
+            with client.websocket_connect("/ws/agent", headers=ah1) as ws_new:
+                ws_old.close()
+                long_name = "verylong_combo_" + ("x" * 95) + ".txt"
+                assert client.post("/api/v1/files/server/save", json={"filename": long_name, "content": "a:b\n"}, headers=hdr).status_code == 200
+                sp_res = client.post("/api/v1/files/server/split-push", json={"filename": long_name, "vps_ids": ["vps-1"]}, headers=hdr)
+                assert sp_res.status_code == 200
+                cmd = ws_new.receive_json()
+                assert cmd["type"] == "command" and cmd["command"]["type"] == "PUT_FILE"
+                staged_rel = cmd["command"]["payload"]["path"]
+                assert staged_rel.endswith("_vps-1.txt") and len(staged_rel) <= 85
+
+        # Static HTML/JS UI contracts from Pass 3 audit
+        root = Path(__file__).resolve().parents[1] / "induk" / "static"
+        html_txt = (root / "index.html").read_text(encoding="utf-8")
+        js_txt = (root / "app.js").read_text(encoding="utf-8")
+        assert "app.js?v=24" in html_txt and "bank-more-btn" in html_txt and 'max="50000"' in html_txt
+        assert js_txt.count("function _fmtBytes(") == 1
+        assert "fmSrvSelected" in js_txt and 'kind === "bank_card"' in js_txt and "wsPingTimer" in js_txt and "state.provTarget" in js_txt

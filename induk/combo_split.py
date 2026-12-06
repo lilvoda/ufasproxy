@@ -41,8 +41,9 @@ def _norm_combo_key(u: str, p: str) -> str:
     return f"{u.strip().lower()}:{p}"
 
 
-_DONE_TS_RE = re.compile(r"\|\d{4}-\d{2}-\d{2}[T ]")
-_DONE_VALID_RE = re.compile(r"\|[A-Za-z0-9+/=_-]{8,}\|\d+\|")
+_DONE_TS_RE = re.compile(r"\|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?")
+_DONE_VALID_RE = re.compile(r"\|[A-Za-z0-9+/=_-]{8,}\|\d+\|[^|]*\Z")
+_KNOWN_TAG_SPLIT_RE = re.compile(r"\|(?:ID|Skin|Rank|BANNED|WARN):|\s+\|\s+")
 
 
 def _extract_upas_pair(fname: str, raw_line: str) -> tuple[str, str] | None:
@@ -50,27 +51,44 @@ def _extract_upas_pair(fname: str, raw_line: str) -> tuple[str, str] | None:
     line = (raw_line or "").strip()
     if not line or line.startswith("#"):
         return None
-    base = fname.rsplit("/", 1)[-1]
-    if base == ".done_valid.txt":
+    base = (fname or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if base == "upas":
+        up = line
+    elif base == ".done_valid.txt":
+        ts_matches = list(_DONE_TS_RE.finditer(line))
+        if ts_matches or _KNOWN_TAG_SPLIT_RE.search(line):
+            return _extract_upas_pair("hit_valid.txt", line)
         up = line
     else:
-        m_ts = _DONE_TS_RE.search(line)
+        ts_matches = list(_DONE_TS_RE.finditer(line))
+        m_ts = ts_matches[-1] if ts_matches else None
         if m_ts:
             prefix = line[: m_ts.start()]
             if base == "hit_valid.txt":
                 m_val = _DONE_VALID_RE.search(prefix)
                 if m_val:
                     up = prefix[: m_val.start()].strip()
+                elif prefix.count("|") >= 3:
+                    up = prefix.rsplit("|", 3)[0].strip()
+                elif "|" in prefix:
+                    up = prefix.rsplit("|", 1)[0].strip()
                 else:
-                    up = prefix.rsplit("|", 3)[0].strip() if prefix.count("|") >= 3 else prefix.split("|", 1)[0].strip()
+                    up = prefix.strip()
             elif base in ("hit_2fa.txt", "err.txt"):
-                up = prefix.rsplit("|", 1)[0].strip()
+                up = prefix.rsplit("|", 1)[0].strip() if "|" in prefix else prefix.strip()
             else:
                 if "|BANNED:" in prefix:
                     prefix = prefix.rsplit("|BANNED:", 1)[0]
                 up = prefix.strip()
         else:
-            up = line.split("|", 1)[0].strip()
+            head = _KNOWN_TAG_SPLIT_RE.split(line, 1)[0].strip()
+            m_val = _DONE_VALID_RE.search(head) if base == "hit_valid.txt" else None
+            if m_val:
+                up = head[: m_val.start()].strip()
+            elif base in ("hit_valid.txt", "hit_2fa.txt", "err.txt") and "|" in head and head == line:
+                up = head.split("|", 1)[0].strip()
+            else:
+                up = head
     if ":" in up:
         cu, cp = up.split(":", 1)
         cu_s, cp_s = cu.strip(), cp.strip()
@@ -110,7 +128,7 @@ def extract_done_keys_from_texts(named_texts: dict[str, str]) -> set[str]:
     """Extract normalized user:pass keys completed in result files matching old_browser_vpn.load_done."""
     done: set[str] = set()
     for fname, raw_text in (named_texts or {}).items():
-        base = fname.rsplit("/", 1)[-1]
+        base = fname.replace("\\", "/").rsplit("/", 1)[-1]
         if base not in ("hit_valid.txt", "hit_2fa.txt", "invalid.txt", ".done_valid.txt"):
             continue
         for raw_ln in (raw_text or "").splitlines():

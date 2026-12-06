@@ -624,7 +624,7 @@ def test_recheck_valid_and_web_file_manager(tmp_path):
         assert rc.status_code == 200
         rcj = rc.json()
         assert rcj["count"] == 3 and set(rcj["preview"]) == {"u1:p1", "u2:p2", "u3:p3"}
-        assert rcj["job"]["queued"][0]["payload"]["output_name"].startswith("recheck_valid_")
+        assert rcj["job"]["queued"][0]["payload"]["output_name"].startswith("rc_recheck_valid_")
         rc_dl = client.get(f"/api/v1/files/server/{rcj['filename']}/download", headers=hdr)
         assert rc_dl.status_code == 200 and set(rc_dl.text.splitlines()) == {"u1:p1", "u2:p2", "u3:p3"}
 

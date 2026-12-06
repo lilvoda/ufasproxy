@@ -18,11 +18,24 @@ const state = {
   tierData: { tiers: [], total_cards: 0 },
   gwData: null,
   ws: null,
-  fmTab: "server",
+  wsReconnectTimer: null,
+  wsPingTimer: null,
+  provTarget: "",
+  fmTab: "bank",
   fmServerFiles: [],
+  fmSrvSelected: [],
   fmOutputFolders: [],
   fmViewer: null,
   fmRefreshTimer: null,
+  fmLoadSeq: 0,
+  bankSummary: null,
+  bankItems: [],
+  bankOffset: 0,
+  bankTotal: 0,
+  bankLoadSeq: 0,
+  bankFilterTimer: null,
+  bankSelCols: new Set(),
+  bankSelRanks: new Set(),
 };
 
 const $ = (id) => document.getElementById(id);
@@ -58,6 +71,11 @@ function setAuthUi(loggedIn) {
 function clearAuth(label = "Login required") {
   state.uiToken = "";
   sessionStorage.removeItem("muse_ui_token");
+  if (state.wsReconnectTimer) { clearTimeout(state.wsReconnectTimer); state.wsReconnectTimer = null; }
+  if (state.wsPingTimer) { clearInterval(state.wsPingTimer); state.wsPingTimer = null; }
+  if (state.fmRefreshTimer) { clearTimeout(state.fmRefreshTimer); state.fmRefreshTimer = null; }
+  if (state.bankFilterTimer) { clearTimeout(state.bankFilterTimer); state.bankFilterTimer = null; }
+  stopProvPoll();
   if (state.ws) { state.ws.close(); state.ws = null; }
   $("ws-dot").classList.remove("on");
   $("ws-label").textContent = label;
@@ -95,13 +113,21 @@ async function _downloadBlob(path, opts = {}, fallbackName = "download.txt") {
   const res = await fetch(path, { ...opts, headers: headers(opts.headers || {}) });
   if (res.status === 401) clearAuth("Session expired");
   if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+  let dlName = fallbackName;
+  const cd = res.headers.get("content-disposition") || "";
+  const m = /filename="?([^";\r\n]+)"?/i.exec(cd);
+  if (m && m[1]) dlName = m[1];
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = fallbackName;
+  a.download = dlName;
+  a.style.display = "none";
+  document.body.appendChild(a);
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  return res;
 }
 
 function _readRunOpts() {
@@ -422,7 +448,7 @@ function renderGateway() {
   const ls = d.leases || [];
   if (relAllBtn) relAllBtn.classList.toggle("hidden", !ls.length);
   $("gw-leases").innerHTML = ls.length
-    ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · slot ${x.slots && x.slots.length ? `${x.slots[0]}-${x.slots[x.slots.length - 1]}` : "-"} · ${num(x.rem_ttl_s)}s <button type="button" class="gw-rel-btn" data-lease-id="${esc(x.lease_id)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Release</button>`).join("<br>")
+    ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · slot ${x.slots && x.slots.length ? `${num(x.slots[0])}-${num(x.slots[x.slots.length - 1])}` : "-"} · ${num(x.rem_ttl_s)}s <button type="button" class="gw-rel-btn" data-lease-id="${esc(x.lease_id)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Release</button>`).join("<br>")
     : "Leases: empty";
   document.querySelectorAll(".gw-rel-btn").forEach((b) => {
     b.onclick = () => window.releaseGwLease(b.dataset.leaseId);
@@ -523,24 +549,57 @@ async function loadVps() {
   await Promise.all([loadJobs(), loadCollectors(), loadGateway(), loadFileManager(true)]);
 }
 
+function scheduleFmRefresh(delayMs = 350) {
+  if (state.fmRefreshTimer) clearTimeout(state.fmRefreshTimer);
+  state.fmRefreshTimer = setTimeout(() => {
+    state.fmRefreshTimer = null;
+    if (state.uiToken) loadFileManager(true);
+  }, delayMs);
+}
+
 async function connectWs() {
-  if (state.ws) state.ws.close();
+  if (state.wsReconnectTimer) { clearTimeout(state.wsReconnectTimer); state.wsReconnectTimer = null; }
+  if (state.wsPingTimer) { clearInterval(state.wsPingTimer); state.wsPingTimer = null; }
+  if (state.ws) {
+    const prev = state.ws;
+    state.ws = null;
+    try { prev.close(); } catch (_) {}
+  }
   let ticket = "";
   try {
     const tokRes = await api("/api/v1/ui/ws-ticket", { method: "POST" });
     ticket = tokRes.ticket || "";
   } catch (_) {
-    if (state.uiToken) setTimeout(() => { if (state.uiToken) connectWs(); }, 3000);
+    if (state.uiToken && !state.wsReconnectTimer) {
+      state.wsReconnectTimer = setTimeout(() => {
+        state.wsReconnectTimer = null;
+        if (state.uiToken) connectWs();
+      }, 3000);
+    }
     return;
   }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws/ui?ticket=${encodeURIComponent(ticket)}`);
   state.ws = ws;
-  ws.onopen = () => { $("ws-dot").classList.add("on"); $("ws-label").textContent = "Live 2-Way"; };
+  ws.onopen = () => {
+    $("ws-dot").classList.add("on");
+    $("ws-label").textContent = "Live 2-Way";
+    if (state.wsPingTimer) clearInterval(state.wsPingTimer);
+    state.wsPingTimer = setInterval(() => {
+      if (state.ws === ws && ws.readyState === 1) ws.send("ping");
+    }, 25000);
+  };
   ws.onclose = () => {
+    if (state.ws !== ws) return;
+    if (state.wsPingTimer) { clearInterval(state.wsPingTimer); state.wsPingTimer = null; }
     $("ws-dot").classList.remove("on");
     $("ws-label").textContent = state.uiToken ? "Reconnecting..." : "Disconnected";
-    if (state.uiToken) setTimeout(() => { if (state.ws === ws && state.uiToken) connectWs(); }, 3000);
+    if (state.uiToken && !state.wsReconnectTimer) {
+      state.wsReconnectTimer = setTimeout(() => {
+        state.wsReconnectTimer = null;
+        if (state.ws === ws && state.uiToken) connectWs();
+      }, 3000);
+    }
   };
   ws.onmessage = (ev) => {
     let msg;
@@ -551,18 +610,23 @@ async function connectWs() {
       if (msg.latest_version !== undefined) state.latestVersion = msg.latest_version;
       renderAll();
     }
-    else if (msg.type === "hits_added") { loadJobs(); }
+    else if (msg.type === "hits_added") { loadJobs(); if (state.fmTab === "bank") scheduleFmRefresh(400); }
+    else if (msg.type === "bank_updated") { if (state.fmTab === "bank") scheduleFmRefresh(350); }
     else if (msg.type === "job_output_ready") {
       if (msg.job_id === "output.zip" && msg.vps_id) $("sys-msg").textContent = `Archive output/ for VPS ${msg.vps_id} synced ✓`;
       loadJobs();
       loadCollectors();
-      if (state.fmTab === "outputs") loadFileManager(true);
+      if (state.fmTab === "outputs" || state.fmTab === "bank") scheduleFmRefresh(350);
     }
-    else if (msg.type === "provision_log") { $("prov-log").textContent += msg.line + "\n"; $("prov-log").scrollTop = $("prov-log").scrollHeight; }
+    else if (msg.type === "provision_log") {
+      if (msg.vps_id && state.provTarget && msg.vps_id !== state.provTarget) return;
+      $("prov-log").textContent += msg.line + "\n";
+      $("prov-log").scrollTop = $("prov-log").scrollHeight;
+    }
     else if (msg.type === "cmd_ack" && (msg.cmd_type === "PUT_FILE" || msg.cmd_type === "DELETE_FILE" || msg.cmd_type === "RENAME_FILE")) {
       if ($("fm-msg")) $("fm-msg").textContent = `${msg.vps_id}: ${msg.cmd_type} ${msg.ok ? "OK" : "FAILED"} (${msg.message || ""})`;
-      if (state.fmRefreshTimer) clearTimeout(state.fmRefreshTimer);
-      state.fmRefreshTimer = setTimeout(() => { state.fmRefreshTimer = null; if (state.uiToken) loadFileManager(true); }, 1500);
+      if (msg.ok) scheduleVpsRefresh(800);
+      scheduleFmRefresh(1500);
     }
     else if (msg.type === "cmd_ack" && msg.cmd_type === "UPDATE_CODE") {
       const m = msg.message || (msg.ok ? "OK" : "FAILED");
@@ -611,13 +675,6 @@ $("chk-all").onchange = (e) => {
   renderAll();
   loadCollectors();
 };
-
-function _fmtBytes(b) {
-  const n = num(b);
-  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
-  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
-  return `${n} B`;
-}
 
 $("check-input-btn").onclick = async () => {
   const btn = $("check-input-btn");
@@ -895,6 +952,7 @@ function stopProvPoll() {
 }
 function startProvPoll(vid) {
   stopProvPoll();
+  state.provTarget = vid || "";
   const poll = async () => {
     try {
       const st = await api(`/api/v1/vps/provision/${encodeURIComponent(vid)}/logs`);
@@ -967,6 +1025,7 @@ $("prov-btn").onclick = async () => {
   btn.disabled = true;
   if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
   stopProvPoll();
+  state.provTarget = mode === "ssh" ? vid : "";
   $("prov-log").textContent = mode === "ssh" ? `${repVid ? "Replacing" : "Auto-setup client"} ${vid} running...\n` : "";
   try {
     const url = repVid ? `/api/v1/vps/${encodeURIComponent(repVid)}/replace` : "/api/v1/vps/provision";
@@ -1169,24 +1228,31 @@ function renderFmServer() {
   const tb = $("fm-srv-tbody");
   if (!tb) return;
   const files = state.fmServerFiles || [];
+  const validSet = new Set(files.map((f) => f.name));
+  state.fmSrvSelected = (state.fmSrvSelected || []).filter((n) => validSet.has(n));
+  if ($("fm-srv-all")) $("fm-srv-all").checked = files.length > 0 && state.fmSrvSelected.length === files.length;
   if (!files.length) {
-    tb.innerHTML = '<tr><td colspan="5" class="muted">No files in Server Library yet. Upload a .txt file or run Recheck All Valid.</td></tr>';
+    tb.innerHTML = '<tr><td colspan="6" class="muted">No files in Server Library yet. Upload a .txt file or run Recheck Hits.</td></tr>';
     return;
   }
+  const selSet = new Set(state.fmSrvSelected);
   tb.innerHTML = files.map((f) => `
     <tr>
+      <td><input type="checkbox" class="fm-srv-chk" data-fn="${esc(f.name)}" ${selSet.has(f.name) ? "checked" : ""} /></td>
       <td><strong>${esc(f.name)}</strong></td>
       <td>${esc(_fmtBytes(f.size))}</td>
       <td>${esc(f.lines)}</td>
       <td class="muted">${esc(_fmtTs(f.mtime))}</td>
-      <td class="bulk-bar">
+      <td><div class="bulk-bar">
+        <button type="button" class="btn-sm" data-fm-act="srv-inspect" data-fn="${esc(f.name)}">Cek File</button>
         <button type="button" class="btn-sm" data-fm-act="srv-view" data-fn="${esc(f.name)}">View/Edit</button>
         <button type="button" class="btn-sm" data-fm-act="srv-dl" data-fn="${esc(f.name)}">DL</button>
         <button type="button" class="btn-sm" data-fm-act="srv-push" data-fn="${esc(f.name)}">Push->VPS</button>
+        <button type="button" class="btn-sm" data-fm-act="srv-split" data-fn="${esc(f.name)}">Split->VPS</button>
         <button type="button" class="btn-sm primary" data-fm-act="srv-run" data-fn="${esc(f.name)}">Run</button>
         <button type="button" class="btn-sm" data-fm-act="srv-ren" data-fn="${esc(f.name)}">Rename</button>
         <button type="button" class="btn-sm danger" data-fm-act="srv-del" data-fn="${esc(f.name)}">Del</button>
-      </td>
+      </div></td>
     </tr>
   `).join("");
 }
@@ -1208,13 +1274,13 @@ function renderFmVps() {
           <td>${esc(bn)}</td>
           <td>${esc(_fmtBytes(f.size))}</td>
           <td class="muted">${esc(_fmtTs(f.mtime))}</td>
-          <td class="bulk-bar">
+          <td><div class="bulk-bar">
             <button type="button" class="btn-sm" data-fm-act="vps-view" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">View/Edit</button>
             <button type="button" class="btn-sm" data-fm-act="vps-dl" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">DL</button>
             <button type="button" class="btn-sm primary" data-fm-act="vps-run" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">Run</button>
             <button type="button" class="btn-sm" data-fm-act="vps-ren" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">Rename</button>
             <button type="button" class="btn-sm danger" data-fm-act="vps-del" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">Del</button>
-          </td>
+          </div></td>
         </tr>
       `);
     }
@@ -1250,10 +1316,10 @@ function renderFmOutputs() {
         <td class="ok">${esc(fd.valid)} / ${esc(fd.full_info)}</td>
         <td class="muted">${esc(fd.otp)} / ${esc(fd.invalid)} / ${esc(fd.err)}</td>
         <td class="fm-files-cell">${filePills || '<span class="muted">-</span>'}</td>
-        <td class="bulk-bar">
+        <td><div class="bulk-bar">
           <button type="button" class="btn-sm" data-fm-act="out-zip" data-fd="${esc(fd.folder)}">ZIP</button>
           <button type="button" class="btn-sm danger" data-fm-act="out-del-folder" data-fd="${esc(fd.folder)}">Delete Folder</button>
-        </td>
+        </div></td>
       </tr>
     `;
   }).join("");
@@ -1280,18 +1346,120 @@ function fmCloseViewer() {
   if ($("fm-viewer")) $("fm-viewer").classList.add("hidden");
 }
 
+function _readBankFilters() {
+  return {
+    collector_buckets: [...state.bankSelCols],
+    rank_groups: [...state.bankSelRanks],
+    rank_basis: ($("bank-rank-basis") && $("bank-rank-basis").value) || "now",
+    min_skins: Math.max(0, parseInt(($("bank-min-skins") && $("bank-min-skins").value) || "0", 10) || 0),
+    require_full_info: Boolean($("bank-full-only") && $("bank-full-only").checked),
+    unbind_only: Boolean($("bank-unbind") && $("bank-unbind").checked),
+    not_banned_only: false,
+    search: ($("bank-search") && $("bank-search").value.trim()) || "",
+  };
+}
+
+function renderBankSummary() {
+  const s = state.bankSummary;
+  if (!s) return;
+  if ($("bk-total")) $("bk-total").textContent = String(s.total || 0);
+  if ($("bk-full")) $("bk-full").textContent = String(s.full_info_count || 0);
+  if ($("bk-unbind")) $("bk-unbind").textContent = String(s.unbind_clean_count || 0);
+  if ($("bk-taken")) $("bk-taken").textContent = String(s.withdrawn_count || 0);
+
+  if ($("bank-col-filters")) {
+    $("bank-col-filters").innerHTML = (s.collectors || []).map((c) => `
+      <label class="chip">
+        <input type="checkbox" class="bk-col-chk" value="${esc(c.key)}" ${state.bankSelCols.has(c.key) ? "checked" : ""} />
+        <span>${esc(c.label)}</span>
+        <strong class="ok">${esc(c.count)}</strong>
+      </label>
+    `).join("");
+  }
+  if ($("bank-rank-filters")) {
+    $("bank-rank-filters").innerHTML = (s.ranks || []).map((r) => `
+      <label class="chip">
+        <input type="checkbox" class="bk-rank-chk" value="${esc(r.rank)}" ${state.bankSelRanks.has(r.rank) ? "checked" : ""} />
+        <span>${esc(r.rank)}</span>
+        <strong class="${r.count ? "ok" : "muted"}">${esc(r.count)}</strong>
+      </label>
+    `).join("");
+  }
+}
+
+function renderBankItems() {
+  const tb = $("bank-tbody");
+  if (!tb) return;
+  const rows = state.bankItems || [];
+  if ($("bank-more-btn")) {
+    const rem = Math.max(0, (state.bankTotal || 0) - rows.length);
+    $("bank-more-btn").classList.toggle("hidden", rem <= 0);
+    $("bank-more-btn").textContent = rem > 0 ? `Muat +${Math.min(100, rem)} Lagi (Sisa ${rem})` : "Muat +100 Lagi";
+  }
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="7" class="muted">Tidak ada data di Bank yang cocok dengan filter ini (atau klik Cek File terlebih dahulu).</td></tr>';
+    return;
+  }
+  tb.innerHTML = rows.map((r, idx) => `
+    <tr>
+      <td><strong>${esc(r.upas)}</strong>${r.nick ? `<div class="muted">${esc(r.nick)} · ${esc(r.role_id)}</div>` : ""}</td>
+      <td>${esc(r.collector_raw || r.collector_bucket)}</td>
+      <td>${esc(r.rank_now || "-")}<div class="muted">Max: ${esc(r.rank_max || "-")}</div></td>
+      <td>${esc(r.skin_count)}</td>
+      <td>${r.unbind_clean ? '<span class="badge UP_TO_DATE">Unbind Clean</span>' : (r.fa_active ? '<span class="badge ERROR">2FA ON</span>' : '<span class="badge">Bind/Mixed</span>')}${r.not_banned ? "" : ' <span class="badge ERROR">BANNED</span>'}</td>
+      <td class="muted">${esc(r.source_folder || "-")}</td>
+      <td>${r.has_full_card ? `<button type="button" class="btn-sm" data-fm-act="bank-card" data-idx="${idx}">View Card</button>` : '<span class="muted">Basic</span>'}</td>
+    </tr>
+  `).join("");
+}
+
+async function loadBankItems(append = false) {
+  if (!$("bank-tbody") || !state.uiToken) return;
+  const seq = ++state.bankLoadSeq;
+  const offset = append ? (state.bankItems || []).length : 0;
+  const f = _readBankFilters();
+  const qs = new URLSearchParams();
+  if (f.collector_buckets.length) qs.set("collector", f.collector_buckets.join(","));
+  if (f.rank_groups.length) qs.set("rank", f.rank_groups.join(","));
+  qs.set("rank_basis", f.rank_basis);
+  if (f.min_skins > 0) qs.set("min_skins", String(f.min_skins));
+  if (f.require_full_info) qs.set("require_full_info", "true");
+  if (f.unbind_only) qs.set("unbind_only", "true");
+  if (f.search) qs.set("search", f.search);
+  qs.set("limit", "100");
+  qs.set("offset", String(offset));
+  const res = await api(`/api/v1/bank/items?${qs.toString()}`);
+  if (seq !== state.bankLoadSeq) return;
+  state.bankTotal = num(res.total, 0);
+  state.bankOffset = offset;
+  state.bankItems = append ? [...(state.bankItems || []), ...(res.items || [])] : (res.items || []);
+  renderBankItems();
+  if ($("bank-take-note")) $("bank-take-note").textContent = `Cocok filter: ${state.bankTotal} akun di Bank (akan otomatis dihapus dari Server saat diambil).`;
+}
+
 async function loadFileManager(silent = false) {
   if (!$("file-mgr-card") || !state.uiToken) return;
+  const seq = ++state.fmLoadSeq;
+  const tab = state.fmTab;
   try {
     renderFmVpsOptions();
-    if (state.fmTab === "server") {
+    if (tab === "bank") {
+      const basis = ($("bank-rank-basis") && $("bank-rank-basis").value) || "now";
+      const sum = await api(`/api/v1/bank/summary?rank_basis=${encodeURIComponent(basis)}`);
+      if (seq !== state.fmLoadSeq || state.fmTab !== tab) return;
+      state.bankSummary = sum;
+      renderBankSummary();
+      await loadBankItems(false);
+    } else if (tab === "server") {
       const res = await api("/api/v1/files/server");
+      if (seq !== state.fmLoadSeq || state.fmTab !== tab) return;
       state.fmServerFiles = res.files || [];
       renderFmServer();
-    } else if (state.fmTab === "vps") {
+    } else if (tab === "vps") {
       renderFmVps();
-    } else if (state.fmTab === "outputs") {
+    } else if (tab === "outputs") {
       const res = await api("/api/v1/files/outputs");
+      if (seq !== state.fmLoadSeq || state.fmTab !== tab) return;
       state.fmOutputFolders = res.folders || [];
       renderFmOutputs();
     }
@@ -1304,6 +1472,7 @@ document.querySelectorAll("[data-fm-tab]").forEach((btn) => {
   btn.onclick = () => {
     state.fmTab = btn.dataset.fmTab;
     document.querySelectorAll("[data-fm-tab]").forEach((b) => b.classList.toggle("active", b === btn));
+    if ($("fm-panel-bank")) $("fm-panel-bank").classList.toggle("hidden", state.fmTab !== "bank");
     $("fm-panel-server").classList.toggle("hidden", state.fmTab !== "server");
     $("fm-panel-vps").classList.toggle("hidden", state.fmTab !== "vps");
     $("fm-panel-outputs").classList.toggle("hidden", state.fmTab !== "outputs");
@@ -1371,6 +1540,18 @@ if ($("fm-view-dl")) $("fm-view-dl").onclick = async () => {
     if (v.kind === "server") await _downloadBlob(`/api/v1/files/server/${encodeURIComponent(v.filename)}/download`, {}, v.filename);
     else if (v.kind === "vps") await _downloadBlob(`/api/v1/files/vps/file?vps_id=${encodeURIComponent(v.vpsId)}&scope=input&path=${encodeURIComponent(v.path)}&download=true`, {}, v.filename);
     else if (v.kind === "output") await _downloadBlob(`/api/v1/files/outputs/file?folder=${encodeURIComponent(v.folder)}&filename=${encodeURIComponent(v.filename)}&download=true`, {}, `${v.folder}_${v.filename}`);
+    else if (v.kind === "bank_card") {
+      const blob = new Blob([v.content || ""], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `bank_card_${String(v.upas || "card").replace(/[^A-Za-z0-9_.-]+/g, "_")}.txt`;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    }
   } catch (e) { alert(e.message); }
 };
 
@@ -1392,7 +1573,7 @@ if ($("fm-view-save")) $("fm-view-save").onclick = async () => {
       $("fm-msg").textContent = `Saved ${res.filename} (${res.lines} lines)`;
       v.filename = res.filename;
       v.isNew = false;
-      fmOpenViewer({ ...v, title: `Server: ${res.filename}`, meta: `${_fmtBytes(res.size)} · Editable` });
+      fmOpenViewer({ ...v, content, title: `Server: ${res.filename}`, meta: `${_fmtBytes(res.size)} · Editable` });
       await loadFileManager(true);
     } else if (v.kind === "vps") {
       await api(`/api/v1/files/vps/input/save?vps_id=${encodeURIComponent(v.vpsId)}`, {
@@ -1409,12 +1590,13 @@ if ($("fm-view-save")) $("fm-view-save").onclick = async () => {
 
 if ($("file-mgr-card")) $("file-mgr-card").addEventListener("click", async (ev) => {
   const btn = ev.target.closest("[data-fm-act]");
-  if (!btn) return;
+  if (!btn || btn.disabled) return;
   const act = btn.dataset.fmAct;
   const fn = btn.dataset.fn || "";
   const vid = btn.dataset.vid || "";
   const path = btn.dataset.path || "";
   const fd = btn.dataset.fd || "";
+  btn.disabled = true;
   try {
     if (act === "srv-view") {
       const res = await api(`/api/v1/files/server/${encodeURIComponent(fn)}/content`);
@@ -1529,9 +1711,284 @@ if ($("file-mgr-card")) $("file-mgr-card").addEventListener("click", async (ev) 
       const res = await api(`/api/v1/files/outputs?folder=${encodeURIComponent(fd)}`, { method: "DELETE" });
       $("fm-msg").textContent = `Deleted folder ${fd}/ (zips updated: ${res.modified_zips}, db hits deleted: ${res.deleted_hits})`;
       await Promise.all([loadFileManager(true), loadCollectors(), loadJobs()]);
+    } else if (act === "bank-card") {
+      const item = (state.bankItems || [])[Number(btn.dataset.idx)];
+      if (!item || !item.full_card) return;
+      fmOpenViewer({
+        kind: "bank_card",
+        upas: item.upas,
+        isNew: false,
+        editable: false,
+        title: `Full Info Card: ${item.upas}`,
+        meta: `${item.collector_raw} · Rank Now: ${item.rank_now} · Rank Max: ${item.rank_max}`,
+        content: item.full_card,
+      });
+    } else if (act === "srv-inspect") {
+      const res = await api(`/api/v1/files/inspect?filename=${encodeURIComponent(fn)}`, { method: "POST" });
+      const msg = `${fn}: total=${res.total_non_empty}, valid=${res.unique_valid_format}, dup=${res.duplicates}, rusak=${res.malformed} | Riwayat lama: VALID=${res.overlap_valid}, 2FA=${res.overlap_otp}, INV=${res.overlap_invalid} | BELUM DICEK=${res.unchecked_count}`;
+      $("fm-msg").textContent = msg;
+      const hasFiltered = (res.overlap_valid + res.overlap_otp + res.overlap_invalid + res.duplicates + res.malformed) > 0;
+      if (hasFiltered && res.unchecked_count > 0 && res.unchecked_count < res.unique_valid_format) {
+        if (confirm(`${msg}\n\nSimpan versi BELUM DICEK SAJA (${res.unchecked_count} akun) ke Server Library?`)) {
+          const base = fn.replace(/\.txt$/i, "").slice(0, 95);
+          const sres = await api(`/api/v1/files/inspect?filename=${encodeURIComponent(fn)}&save_unchecked_as=${encodeURIComponent(`${base}_unchecked.txt`)}`, { method: "POST" });
+          $("fm-msg").textContent = `Disimpan: ${sres.saved_unchecked} (${sres.unchecked_count} akun baru)`;
+          await loadFileManager(true);
+        }
+      } else {
+        alert(msg);
+      }
+    } else if (act === "srv-split") {
+      const checked = checkedIds();
+      if (!checked.length) return alert("Centang minimal 1 VPS di tabel atas untuk Split -> VPS.");
+      const targets = checked.filter((id) => {
+        const n = state.nodes.find((x) => x.vps_id === id);
+        return n && n.effective_state !== "OFFLINE";
+      });
+      if (!targets.length) return alert("Semua VPS yang dicentang sedang OFFLINE.");
+      const offline = checked.filter((id) => !targets.includes(id));
+      const warn = offline.length ? `\n(Diabaikan OFFLINE: ${offline.join(", ")})` : "";
+      if (!confirm(`Pecah file ${fn} dan kirim otomatis ke ${targets.length} VPS input/ (${targets.join(", ")})?${warn}`)) return;
+      const res = await api("/api/v1/files/server/split-push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: fn, vps_ids: targets, split_strategy: "weighted" }),
+      });
+      $("fm-msg").textContent = `Split & Push ${fn} (${res.total_lines} lines) -> ${targets.map((v) => `${v}:${res.counts[v] || 0}`).join(", ")}`;
     }
   } catch (e) { alert(e.message); }
+  finally { btn.disabled = false; }
 });
+
+// Bank & Server Merge Event Bindings
+if ($("bank-sync-tg-btn")) $("bank-sync-tg-btn").onclick = async () => {
+  const btn = $("bank-sync-tg-btn");
+  btn.disabled = true;
+  try {
+    $("fm-msg").textContent = "Menarik semua /output VPS -> gabung Server Bank...";
+    const res = await api("/api/v1/bank/sync-backup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ vps_ids: checkedIds(), send_telegram: Boolean($("bank-sync-send-tg") && $("bank-sync-send-tg").checked) }),
+    });
+    const tgTxt = res.tg_sent ? "Telegram Backup terkirim ✓" : (res.tg_error ? `Telegram skipped/err: ${res.tg_error}` : "Telegram off");
+    $("fm-msg").textContent = `Cek File OK ✓ Synced ${res.queued_vps.length} VPS | +${res.ingest.inserted} baru, ${res.ingest.updated} updated | Bank: ${res.summary.total} akun | ${tgTxt}`;
+    await Promise.all([loadFileManager(true), loadCollectors()]);
+  } catch (e) { alert(e.message); }
+  finally { btn.disabled = false; }
+};
+
+if ($("bank-rank-basis")) $("bank-rank-basis").onchange = () => loadFileManager(false);
+if ($("bank-filter-btn")) $("bank-filter-btn").onclick = () => loadBankItems(false).catch((e) => alert(e.message));
+if ($("bank-more-btn")) $("bank-more-btn").onclick = async () => {
+  const b = $("bank-more-btn");
+  b.disabled = true;
+  try { await loadBankItems(true); } catch (e) { alert(e.message); }
+  finally { b.disabled = false; }
+};
+const _scheduleBankFilter = () => {
+  if (state.bankFilterTimer) clearTimeout(state.bankFilterTimer);
+  state.bankFilterTimer = setTimeout(() => { state.bankFilterTimer = null; loadBankItems(false).catch(() => {}); }, 220);
+};
+if ($("bank-search")) $("bank-search").addEventListener("input", _scheduleBankFilter);
+if ($("bank-min-skins")) $("bank-min-skins").addEventListener("input", _scheduleBankFilter);
+if ($("fm-panel-bank")) $("fm-panel-bank").addEventListener("change", (ev) => {
+  if (ev.target.classList.contains("bk-col-chk")) {
+    if (ev.target.checked) state.bankSelCols.add(ev.target.value);
+    else state.bankSelCols.delete(ev.target.value);
+    loadBankItems(false).catch(() => {});
+  } else if (ev.target.classList.contains("bk-rank-chk")) {
+    if (ev.target.checked) state.bankSelRanks.add(ev.target.value);
+    else state.bankSelRanks.delete(ev.target.value);
+    loadBankItems(false).catch(() => {});
+  } else if (ev.target.id === "bank-unbind" || ev.target.id === "bank-full-only") {
+    loadBankItems(false).catch(() => {});
+  }
+});
+
+if ($("bk-col-amateur-world")) $("bk-col-amateur-world").onclick = () => {
+  state.bankSelCols = new Set([
+    "01_world_collector.txt", "02_mega_collector.txt", "03_exalted_collector.txt",
+    "04_renowned_collector.txt", "05_expert_collector.txt", "06_seasoned_collector.txt",
+    "07_junior_collector.txt", "08_amateur_collector.txt",
+  ]);
+  renderBankSummary();
+  loadBankItems(false).catch(() => {});
+};
+if ($("bk-col-all")) $("bk-col-all").onclick = () => {
+  state.bankSelCols = new Set(((state.bankSummary && state.bankSummary.collectors) || []).map((c) => c.key));
+  renderBankSummary();
+  loadBankItems(false).catch(() => {});
+};
+if ($("bk-col-none")) $("bk-col-none").onclick = () => {
+  state.bankSelCols.clear();
+  renderBankSummary();
+  loadBankItems(false).catch(() => {});
+};
+if ($("bk-rank-mythic")) $("bk-rank-mythic").onclick = () => {
+  state.bankSelRanks = new Set(["Mythical Immortal", "Mythical Glory", "Mythical Honor", "Mythic"]);
+  renderBankSummary();
+  loadBankItems(false).catch(() => {});
+};
+if ($("bk-rank-all")) $("bk-rank-all").onclick = () => {
+  state.bankSelRanks = new Set(((state.bankSummary && state.bankSummary.ranks) || []).map((r) => r.rank));
+  renderBankSummary();
+  loadBankItems(false).catch(() => {});
+};
+if ($("bk-rank-none")) $("bk-rank-none").onclick = () => {
+  state.bankSelRanks.clear();
+  renderBankSummary();
+  loadBankItems(false).catch(() => {});
+};
+
+async function _execBankWithdraw(format) {
+  const rawQty = ($("bank-take-qty") && $("bank-take-qty").value) || "0";
+  if (Number(rawQty) < 0) return alert("Qty tidak boleh negatif.");
+  const btns = ["bank-take-preview-btn", "bank-take-dl-btn", "bank-take-tg-btn"].map((id) => $(id)).filter(Boolean);
+  btns.forEach((b) => { b.disabled = true; });
+  try {
+    const f = _readBankFilters();
+    const limit = Math.max(0, parseInt(rawQty, 10) || 0);
+    const pre = await api("/api/v1/bank/withdraw", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...f, limit, format: "zip", dry_run: true }),
+    });
+    if (!pre.count) return alert("Tidak ada akun di Bank yang cocok dengan filter.");
+    if (format === "preview") {
+      $("bank-take-note").textContent = `Akan terambil: ${pre.count} dari ${pre.total_matching} akun (${pre.with_full_info} punya Full Info). Contoh: ${pre.sample.slice(0, 5).map((x) => x.upas).join(", ")}`;
+      return;
+    }
+    const destLbl = format === "telegram" ? "Kirim ke Telegram" : "Download ZIP (upas + full_info)";
+    if (!confirm(`${destLbl}: ${pre.count} akun (${pre.with_full_info} Full Info)?\n\nPERINGATAN: Akun yang sudah diambil akan DIHAPUS dari Bank & arsip server agar tidak dobel.`)) return;
+    if (format === "telegram") {
+      const res = await api("/api/v1/bank/withdraw", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...f, limit, format: "telegram", dry_run: false }),
+      });
+      $("fm-msg").textContent = `Bank Take -> Telegram ✓ (${res.taken} upas, ${res.full_info} full info, dihapus dari Bank)`;
+    } else {
+      const dlRes = await _downloadBlob(
+        "/api/v1/bank/withdraw",
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...f, limit, format: "zip", dry_run: false }) },
+        "bank_withdraw.zip"
+      );
+      const taken = dlRes.headers.get("x-bank-withdrawn-count") || String(pre.count);
+      const fullCnt = dlRes.headers.get("x-bank-full-count") || String(pre.with_full_info);
+      $("fm-msg").textContent = `Bank Take -> ZIP ✓ (${taken} upas, ${fullCnt} full info diambil & dihapus dari Bank)`;
+    }
+    await Promise.all([loadFileManager(true), loadCollectors(), loadJobs()]);
+  } finally {
+    btns.forEach((b) => { b.disabled = false; });
+  }
+}
+
+if ($("bank-take-preview-btn")) $("bank-take-preview-btn").onclick = () => _execBankWithdraw("preview").catch((e) => alert(e.message));
+if ($("bank-take-dl-btn")) $("bank-take-dl-btn").onclick = () => _execBankWithdraw("zip").catch((e) => alert(e.message));
+if ($("bank-take-tg-btn")) $("bank-take-tg-btn").onclick = () => _execBankWithdraw("telegram").catch((e) => alert(e.message));
+
+if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
+  const targets = checkedIds();
+  if (!targets.length) return alert("Centang minimal 1 VPS di tabel utama atas untuk Recheck Hits.");
+  if ($("bank-min-skins") && Number($("bank-min-skins").value || "0") < 0) return alert("Min Skin tidak boleh negatif.");
+  const btn = $("bank-rc-run-btn");
+  btn.disabled = true;
+  try {
+    const f = _readBankFilters();
+    const preset = ($("bank-rc-preset") && $("bank-rc-preset").value) || "amateur_to_world";
+    const source = ($("bank-rc-source") && $("bank-rc-source").value) || "bank";
+    const opts = _readRunOpts();
+    const payload = {
+      preset,
+      source,
+      rank_basis: f.rank_basis,
+      ...(preset === "custom" ? {
+        collector_buckets: f.collector_buckets,
+        rank_groups: f.rank_groups,
+        min_skins: f.min_skins,
+        require_full_info: f.require_full_info,
+        unbind_only: f.unbind_only,
+        search: f.search,
+      } : {}),
+      vps_ids: targets,
+      workers: opts.workers,
+      two_tab: opts.two_tab,
+      args: opts.args,
+    };
+    const pre = await api("/api/v1/bank/recheck", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, dry_run: true }),
+    });
+    if (!pre.count) return alert("Tidak ada akun valid yang cocok dengan preset/filter recheck ini.");
+    if (!confirm(`Recheck ${pre.count} akun [${preset}, sumber=${source}] di ${targets.length} VPS (${targets.join(", ")})?\n\nFile: ${pre.filename}\nOutput Folder: ${pre.output_name}`)) return;
+    const res = await api("/api/v1/bank/recheck", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, dry_run: false }),
+    });
+    $("fm-msg").textContent = `Recheck job ${res.job.job_id} dimulai pada ${res.job.queued.length} VPS (${res.count} akun -> folder ${res.output_name})`;
+    await Promise.all([loadJobs(), loadCollectors(), loadFileManager(true)]);
+  } catch (e) { alert(e.message); }
+  finally { btn.disabled = false; }
+};
+
+if ($("bank-clear-btn")) $("bank-clear-btn").onclick = async () => {
+  if (!confirm("Kosongkan seluruh stok Bank saat ini? (Withdrawn ledger tetap dipertahankan agar akun lama VPS tidak masuk ulang.)")) return;
+  const clrAll = confirm("Sekalian reset ledger 'Sudah Diambil' (OK = reset semua biar Sync berikutnya masuk ulang dari awal, Cancel = hanya kosongkan stok Bank aktif)?");
+  try {
+    const res = await api(`/api/v1/bank?include_withdrawn=${clrAll ? "true" : "false"}`, { method: "DELETE" });
+    $("fm-msg").textContent = `Bank dibersihkan: ${res.bank_items} item (${res.bank_withdrawn} ledger dihapus)`;
+    await loadFileManager(true);
+  } catch (e) { alert(e.message); }
+};
+
+if ($("fm-panel-server")) $("fm-panel-server").addEventListener("change", (ev) => {
+  if (ev.target.id === "fm-srv-all") {
+    state.fmSrvSelected = ev.target.checked ? (state.fmServerFiles || []).map((f) => f.name) : [];
+    document.querySelectorAll(".fm-srv-chk").forEach((c) => { c.checked = ev.target.checked; });
+  } else if (ev.target.classList.contains("fm-srv-chk")) {
+    const fn = ev.target.dataset.fn;
+    if (!fn) return;
+    if (ev.target.checked) {
+      if (!state.fmSrvSelected.includes(fn)) state.fmSrvSelected.push(fn);
+    } else {
+      state.fmSrvSelected = state.fmSrvSelected.filter((x) => x !== fn);
+    }
+    const files = state.fmServerFiles || [];
+    if ($("fm-srv-all")) $("fm-srv-all").checked = files.length > 0 && state.fmSrvSelected.length === files.length;
+  }
+});
+
+async function _execSrvMerge(mode) {
+  const btns = ["fm-srv-merge-btn", "fm-srv-sub-btn"].map((id) => $(id)).filter(Boolean);
+  btns.forEach((b) => { b.disabled = true; });
+  try {
+    const domSet = new Set([...document.querySelectorAll(".fm-srv-chk:checked")].map((c) => c.dataset.fn).filter(Boolean));
+    const checked = (state.fmSrvSelected || []).filter((fn) => domSet.has(fn));
+    domSet.forEach((fn) => { if (!checked.includes(fn)) checked.push(fn); });
+    if (checked.length < 2) return alert("Centang minimal 2 file di Server Library.");
+    let defName = "merged_combo.txt";
+    if (mode === "subtract") {
+      const stem = `diff_${checked[0]}`.replace(/\.txt$/i, "").slice(0, 96);
+      defName = `${stem}.txt`;
+    }
+    const outName = prompt(`Nama file hasil ${mode.toUpperCase()} (${checked.join(", ")}):`, defName);
+    if (!outName || !outName.trim()) return;
+    const res = await api("/api/v1/files/server/merge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filenames: checked, output_name: outName.trim(), mode, dedup: true }),
+    });
+    $("fm-msg").textContent = `${mode.toUpperCase()} OK -> ${res.filename} (${res.lines} lines)`;
+    await loadFileManager(true);
+  } finally {
+    btns.forEach((b) => { b.disabled = false; });
+  }
+}
+if ($("fm-srv-merge-btn")) $("fm-srv-merge-btn").onclick = () => _execSrvMerge("merge").catch((e) => alert(e.message));
+if ($("fm-srv-sub-btn")) $("fm-srv-sub-btn").onclick = () => _execSrvMerge("subtract").catch((e) => alert(e.message));
 
 setAuthUi(Boolean(state.uiToken));
 if (state.uiToken) { loadVps().then(connectWs).catch(() => {}); }

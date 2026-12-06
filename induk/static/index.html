@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ufasproxy Induk Controller</title>
-  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
 </head>
 <body>
   <header class="topbar">
@@ -196,25 +196,123 @@
 
     <section class="card" id="file-mgr-card">
       <div class="card-head">
-        <h2>Web File Manager</h2>
+        <h2>Web File Manager &amp; Bank Data</h2>
         <div class="tabs">
-          <button type="button" class="tab active" data-fm-tab="server">Server Library</button>
+          <button type="button" class="tab active" data-fm-tab="bank">Bank &amp; Rank</button>
+          <button type="button" class="tab" data-fm-tab="server">Server Library</button>
           <button type="button" class="tab" data-fm-tab="vps">VPS input/</button>
           <button type="button" class="tab" data-fm-tab="outputs">Output Files</button>
           <button type="button" id="fm-refresh-btn">Refresh</button>
         </div>
       </div>
 
-      <div id="fm-panel-server">
+      <div id="fm-panel-bank">
+        <div class="row" style="justify-content:space-between">
+          <div class="row">
+            <button type="button" class="primary" id="bank-sync-tg-btn">Cek File (Gabung /output VPS -&gt; Bank &amp; Backup Telegram)</button>
+            <label class="chk"><input type="checkbox" id="bank-sync-send-tg" checked /> Kirim Backup ZIP ke Telegram</label>
+          </div>
+          <div class="row">
+            <select id="bank-rank-basis">
+              <option value="now">Filter Rank: Now (Saat Ini)</option>
+              <option value="max">Filter Rank: Max (Tertinggi)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="kpis tier-kpis" id="bank-kpis">
+          <div class="kpi"><span class="k-lbl">STOK BANK VALID</span><strong class="ok" id="bk-total">0</strong></div>
+          <div class="kpi"><span class="k-lbl">WITH FULL INFO</span><strong id="bk-full">0</strong></div>
+          <div class="kpi"><span class="k-lbl">PURE UNBIND / NO 2FA</span><strong class="ok" id="bk-unbind">0</strong></div>
+          <div class="kpi"><span class="k-lbl">SUDAH DIAMBIL</span><strong class="muted" id="bk-taken">0</strong></div>
+        </div>
+
+        <div class="bank-box">
+          <div class="card-head">
+            <strong>1. Collector Tiers (Centang &amp; Jumlah)</strong>
+            <div class="bulk-bar">
+              <button type="button" class="btn-sm" id="bk-col-amateur-world">Amateur -&gt; World</button>
+              <button type="button" class="btn-sm" id="bk-col-all">Semua</button>
+              <button type="button" class="btn-sm" id="bk-col-none">Reset</button>
+            </div>
+          </div>
+          <div id="bank-col-filters" class="chip-list"></div>
+
+          <div class="card-head">
+            <strong>2. Rank MLBB (Centang &amp; Jumlah)</strong>
+            <div class="bulk-bar">
+              <button type="button" class="btn-sm" id="bk-rank-mythic">Mythic+</button>
+              <button type="button" class="btn-sm" id="bk-rank-all">Semua</button>
+              <button type="button" class="btn-sm" id="bk-rank-none">Reset</button>
+            </div>
+          </div>
+          <div id="bank-rank-filters" class="chip-list"></div>
+
+          <div class="row">
+            <input type="text" id="bank-search" placeholder="Cari account / nick / Role ID / folder..." style="min-width:220px" />
+            <input type="number" id="bank-min-skins" min="0" max="5000" placeholder="Min Skin" style="width:110px" />
+            <label class="chk"><input type="checkbox" id="bank-unbind" /> Unbind Only (No 2FA)</label>
+            <label class="chk"><input type="checkbox" id="bank-full-only" /> Wajib Ada Full Info</label>
+            <button type="button" id="bank-filter-btn">Terapkan Filter</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="bank-box">
+            <strong>Ambil Custom dari Bank (Otomatis Hapus Stok Server)</strong>
+            <div class="row">
+              <input type="number" id="bank-take-qty" min="0" max="50000" value="0" placeholder="Qty (0 = ambil semua)" style="width:140px" />
+              <button type="button" id="bank-take-preview-btn">Cek Jumlah</button>
+              <button type="button" class="primary" id="bank-take-dl-btn">Ambil ZIP &amp; Hapus Bank</button>
+              <button type="button" id="bank-take-tg-btn">Kirim TG &amp; Hapus Bank</button>
+            </div>
+            <div class="muted" id="bank-take-note">Mengunduh upas.txt + full_info.txt terfilter lalu menghapusnya dari Bank &amp; arsip server.</div>
+          </div>
+
+          <div class="bank-box">
+            <strong>Recheck Hits (Auto-Nama -&gt; Run di VPS Kecentang)</strong>
+            <div class="row">
+              <select id="bank-rc-preset">
+                <option value="amateur_to_world">Amateur -&gt; World Collector</option>
+                <option value="all">Semua Valid (All Tiers + Basic)</option>
+                <option value="custom">Sesuai Filter Centang Kiri</option>
+              </select>
+              <select id="bank-rc-source">
+                <option value="bank">Dari Stok Bank Aktif</option>
+                <option value="outputs">Dari Semua Output VPS</option>
+              </select>
+              <button type="button" class="primary" id="bank-rc-run-btn">Recheck ke VPS Kecentang</button>
+            </div>
+            <div class="muted" id="bank-rc-note">File &amp; folder output dibuat unik otomatis (rc_*) lalu hasil otomatis kembali masuk Server Bank.</div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Account</th><th>Collector</th><th>Rank Now / Max</th><th>Skin</th><th>Unbind / 2FA</th><th>Folder</th><th>Action</th></tr>
+            </thead>
+            <tbody id="bank-tbody"></tbody>
+          </table>
+        </div>
+        <div class="row" style="justify-content:space-between">
+          <button type="button" class="btn-sm hidden" id="bank-more-btn">Muat +100 Lagi</button>
+          <button type="button" class="btn-sm danger" id="bank-clear-btn">Kosongkan Stok Bank...</button>
+        </div>
+      </div>
+
+      <div id="fm-panel-server" class="hidden">
         <div class="row">
           <input type="file" id="fm-srv-upload" accept=".txt" />
           <button type="button" class="primary" id="fm-srv-upload-btn">Upload to Server</button>
           <button type="button" id="fm-srv-new-btn">New .txt</button>
+          <button type="button" id="fm-srv-merge-btn">Merge Checked</button>
+          <button type="button" id="fm-srv-sub-btn">Subtract (1st - Others)</button>
         </div>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>File</th><th>Size</th><th>Lines</th><th>Modified</th><th>Actions</th></tr>
+              <tr><th><input type="checkbox" id="fm-srv-all" /></th><th>File</th><th>Size</th><th>Lines</th><th>Modified</th><th>Actions</th></tr>
             </thead>
             <tbody id="fm-srv-tbody"></tbody>
           </table>
@@ -293,6 +391,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=22"></script>
+  <script src="/static/app.js?v=24"></script>
 </body>
 </html>

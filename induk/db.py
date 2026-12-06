@@ -12,6 +12,7 @@ import time
 import uuid
 
 
+from induk.card_parser import COLLECTOR_TIERS, RANK_GROUPS, merge_bank_records
 from induk.combo_split import extract_done_key_from_line
 
 
@@ -22,6 +23,94 @@ def _hash_token(raw_token: str) -> str:
 def _extract_account_key(raw_line: str, hit_type: str = "") -> str:
     fname = "hit_valid.txt" if hit_type == "VALID" else ("hit_2fa.txt" if hit_type == "OTP" else "")
     return extract_done_key_from_line(fname, raw_line)
+
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS nodes (
+    vps_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    os_info TEXT NOT NULL DEFAULT '',
+    token_hash TEXT NOT NULL,
+    default_workers INTEGER NOT NULL DEFAULT 4,
+    benchmark_json TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL DEFAULT 'OFFLINE',
+    last_seen REAL NOT NULL DEFAULT 0,
+    last_telemetry_at REAL NOT NULL DEFAULT 0,
+    telemetry_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'CREATED',
+    config_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS commands (
+    cmd_id TEXT PRIMARY KEY,
+    vps_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    ack_message TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    delivered_at REAL,
+    acked_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_cmd_vps_status
+    ON commands(vps_id, status, created_at);
+CREATE TABLE IF NOT EXISTS hits (
+    job_id TEXT NOT NULL,
+    hit_type TEXT NOT NULL,
+    account_key TEXT NOT NULL,
+    raw_line TEXT NOT NULL,
+    vps_id TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (job_id, hit_type, account_key)
+);
+CREATE TABLE IF NOT EXISTS bank_items (
+    norm_key TEXT PRIMARY KEY,
+    upas TEXT NOT NULL,
+    collector_bucket TEXT NOT NULL DEFAULT '99_basic_valid.txt',
+    collector_raw TEXT NOT NULL DEFAULT '',
+    rank_now TEXT NOT NULL DEFAULT '',
+    rank_now_group TEXT NOT NULL DEFAULT 'Unknown',
+    rank_max TEXT NOT NULL DEFAULT '',
+    rank_max_group TEXT NOT NULL DEFAULT 'Unknown',
+    skin_count INTEGER NOT NULL DEFAULT 0,
+    nick TEXT NOT NULL DEFAULT '',
+    role_id TEXT NOT NULL DEFAULT '',
+    fa_active INTEGER NOT NULL DEFAULT 0,
+    unbind_clean INTEGER NOT NULL DEFAULT 0,
+    not_banned INTEGER NOT NULL DEFAULT 1,
+    full_card TEXT NOT NULL DEFAULT '',
+    hit_line TEXT NOT NULL DEFAULT '',
+    source_folder TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bank_bucket_rank
+    ON bank_items(collector_bucket, rank_now_group, rank_max_group);
+CREATE TABLE IF NOT EXISTS bank_withdrawn (
+    norm_key TEXT PRIMARY KEY,
+    upas TEXT NOT NULL DEFAULT '',
+    batch_tag TEXT NOT NULL DEFAULT '',
+    withdrawn_at REAL NOT NULL
+);
+"""
+
+
+def _norm_key(raw: str) -> str:
+    s = str(raw or "").strip()
+    if ":" in s:
+        u, p = s.split(":", 1)
+        return f"{u.strip().lower()}:{p}"
+    return s.lower()
+
+
+def _chunks(seq: list[str], size: int = 400):
+    for i in range(0, len(seq), size):
+        yield seq[i : i + size]
 
 
 class IndukDB:
@@ -41,11 +130,15 @@ class IndukDB:
             if parent:
                 os.makedirs(parent, exist_ok=True)
             conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=5.0)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.execute("PRAGMA busy_timeout=5000;")
-            conn.execute("PRAGMA foreign_keys=ON;")
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.execute("PRAGMA busy_timeout=5000;")
+                conn.execute("PRAGMA foreign_keys=ON;")
+            except Exception:
+                conn.close()
+                raise
             self._conn = conn
         return self._conn
 
@@ -54,53 +147,8 @@ class IndukDB:
 
         def _init() -> None:
             conn = self._ensure_conn()
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS nodes (
-                    vps_id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    os_info TEXT NOT NULL DEFAULT '',
-                    token_hash TEXT NOT NULL,
-                    default_workers INTEGER NOT NULL DEFAULT 4,
-                    benchmark_json TEXT NOT NULL DEFAULT '{}',
-                    state TEXT NOT NULL DEFAULT 'OFFLINE',
-                    last_seen REAL NOT NULL DEFAULT 0,
-                    last_telemetry_at REAL NOT NULL DEFAULT 0,
-                    telemetry_json TEXT NOT NULL DEFAULT '{}',
-                    created_at REAL NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS jobs (
-                    job_id TEXT PRIMARY KEY,
-                    mode TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'CREATED',
-                    config_json TEXT NOT NULL DEFAULT '{}',
-                    created_at REAL NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS commands (
-                    cmd_id TEXT PRIMARY KEY,
-                    vps_id TEXT NOT NULL,
-                    type TEXT NOT NULL,
-                    payload_json TEXT NOT NULL DEFAULT '{}',
-                    status TEXT NOT NULL DEFAULT 'PENDING',
-                    ack_message TEXT NOT NULL DEFAULT '',
-                    created_at REAL NOT NULL,
-                    delivered_at REAL,
-                    acked_at REAL
-                );
-                CREATE INDEX IF NOT EXISTS idx_cmd_vps_status
-                    ON commands(vps_id, status, created_at);
-                CREATE TABLE IF NOT EXISTS hits (
-                    job_id TEXT NOT NULL,
-                    hit_type TEXT NOT NULL,
-                    account_key TEXT NOT NULL,
-                    raw_line TEXT NOT NULL,
-                    vps_id TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    PRIMARY KEY (job_id, hit_type, account_key)
-                );
-                """
-            )
-            conn.commit()
+            with conn:
+                conn.executescript(_SCHEMA_SQL)
 
         async with self._lock:
             await asyncio.to_thread(_init)
@@ -119,17 +167,45 @@ class IndukDB:
         import shutil
 
         def _replace() -> None:
+            if not os.path.isfile(src_db_path):
+                raise ValueError("Source backup DB does not exist")
+            chk_conn = sqlite3.connect(src_db_path)
+            try:
+                qc = chk_conn.execute("PRAGMA quick_check;").fetchone()
+                if not qc or str(qc[0]).lower() != "ok":
+                    raise ValueError(f"Corrupt backup DB: {qc}")
+                tbl = chk_conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='nodes'").fetchone()
+                if tbl is None:
+                    raise ValueError("Invalid backup DB: missing nodes table")
+            finally:
+                chk_conn.close()
+
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
-            for suffix in ("", "-wal", "-shm"):
-                p = self.db_path + suffix
-                if os.path.exists(p):
-                    os.remove(p)
-            shutil.copy2(src_db_path, self.db_path)
-            self._closed = False
-            conn = self._ensure_conn()
-            conn.execute("SELECT 1").fetchone()
+            bak_path = f"{self.db_path}.bak_swap"
+            if os.path.exists(self.db_path):
+                shutil.copy2(self.db_path, bak_path)
+            try:
+                for suffix in ("", "-wal", "-shm"):
+                    p = self.db_path + suffix
+                    if os.path.exists(p):
+                        os.remove(p)
+                shutil.copy2(src_db_path, self.db_path)
+                self._closed = False
+                conn = self._ensure_conn()
+                with conn:
+                    conn.executescript(_SCHEMA_SQL)
+            except Exception:
+                if self._conn is not None:
+                    self._conn.close()
+                    self._conn = None
+                if os.path.exists(bak_path):
+                    shutil.copy2(bak_path, self.db_path)
+                raise
+            finally:
+                if os.path.exists(bak_path):
+                    os.remove(bak_path)
 
         async with self._lock:
             await asyncio.to_thread(_replace)
@@ -221,11 +297,11 @@ class IndukDB:
     async def restore_node(self, snap: dict) -> None:
         def _op() -> None:
             conn = self._ensure_conn()
-            conn.execute(
-                "UPDATE nodes SET name=?, os_info=?, token_hash=?, default_workers=?, benchmark_json=? WHERE vps_id=?",
-                (snap["name"], snap["os_info"], snap["token_hash"], snap["default_workers"], snap["benchmark_json"], snap["vps_id"]),
-            )
-            conn.commit()
+            with conn:
+                conn.execute(
+                    "UPDATE nodes SET name=?, os_info=?, token_hash=?, default_workers=?, benchmark_json=? WHERE vps_id=?",
+                    (snap["name"], snap["os_info"], snap["token_hash"], snap["default_workers"], snap["benchmark_json"], snap["vps_id"]),
+                )
 
         async with self._lock:
             await asyncio.to_thread(_op)
@@ -233,9 +309,9 @@ class IndukDB:
     async def delete_node(self, vps_id: str) -> bool:
         def _op() -> bool:
             conn = self._ensure_conn()
-            conn.execute("DELETE FROM commands WHERE vps_id = ?", (vps_id,))
-            cur = conn.execute("DELETE FROM nodes WHERE vps_id = ?", (vps_id,))
-            conn.commit()
+            with conn:
+                conn.execute("DELETE FROM commands WHERE vps_id = ?", (vps_id,))
+                cur = conn.execute("DELETE FROM nodes WHERE vps_id = ?", (vps_id,))
             return cur.rowcount > 0
 
         async with self._lock:
@@ -438,12 +514,13 @@ class IndukDB:
 
         def _op() -> None:
             conn = self._ensure_conn()
-            placeholders = ",".join("?" for _ in cmd_ids)
-            conn.execute(
-                f"UPDATE commands SET status = 'DELIVERED', delivered_at = ? WHERE cmd_id IN ({placeholders}) AND status = 'PENDING'",
-                [now, *cmd_ids],
-            )
-            conn.commit()
+            with conn:
+                for chunk in _chunks(cmd_ids, 400):
+                    placeholders = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"UPDATE commands SET status = 'DELIVERED', delivered_at = ? WHERE cmd_id IN ({placeholders}) AND status = 'PENDING'",
+                        [now, *chunk],
+                    )
 
         async with self._lock:
             await asyncio.to_thread(_op)
@@ -580,7 +657,7 @@ class IndukDB:
                 ORDER BY j.created_at DESC
                 LIMIT ?
                 """,
-                (max(1, min(100, int(limit))),),
+                (max(1, min(2000, int(limit))),),
             ).fetchall()
             out: list[dict] = []
             for r in rows:
@@ -611,19 +688,19 @@ class IndukDB:
 
         def _op() -> tuple[int, int]:
             conn = self._ensure_conn()
-            conn.execute(
-                "INSERT OR IGNORE INTO jobs(job_id, mode, status, config_json, created_at) VALUES(?, 'manual', 'RUNNING', '{}', ?)",
-                (job_id, now),
-            )
-            inserted = 0
-            for ln in cleaned:
-                key = _extract_account_key(ln, hit_type=ht)
-                cur = conn.execute(
-                    "INSERT OR IGNORE INTO hits(job_id, hit_type, account_key, raw_line, vps_id, created_at) VALUES(?, ?, ?, ?, ?, ?)",
-                    (job_id, ht, key, ln, vps_id, now),
+            with conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO jobs(job_id, mode, status, config_json, created_at) VALUES(?, 'manual', 'RUNNING', '{}', ?)",
+                    (job_id, now),
                 )
-                inserted += cur.rowcount
-            conn.commit()
+                inserted = 0
+                for ln in cleaned:
+                    key = _extract_account_key(ln, hit_type=ht)
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO hits(job_id, hit_type, account_key, raw_line, vps_id, created_at) VALUES(?, ?, ?, ?, ?, ?)",
+                        (job_id, ht, key, ln, vps_id, now),
+                    )
+                    inserted += cur.rowcount
             return inserted, len(cleaned)
 
         async with self._lock:
@@ -672,19 +749,29 @@ class IndukDB:
 
         def _op() -> list[dict]:
             conn = self._ensure_conn()
-            vp = ",".join("?" for _ in vps_ids)
-            if job_ids:
-                jp = ",".join("?" for _ in job_ids)
-                rows = conn.execute(
-                    f"SELECT account_key, raw_line, vps_id, job_id, created_at FROM hits WHERE hit_type = ? AND vps_id IN ({vp}) AND job_id IN ({jp}) ORDER BY created_at ASC",
-                    [ht, *vps_ids, *job_ids],
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"SELECT account_key, raw_line, vps_id, job_id, created_at FROM hits WHERE hit_type = ? AND vps_id IN ({vp}) ORDER BY created_at ASC",
-                    [ht, *vps_ids],
-                ).fetchall()
-            return [dict(r) for r in rows]
+            out: list[dict] = []
+            for vchunk in _chunks(vps_ids, 200):
+                vp = ",".join("?" for _ in vchunk)
+                if job_ids:
+                    for jchunk in _chunks(job_ids, 200):
+                        jp = ",".join("?" for _ in jchunk)
+                        out.extend(
+                            dict(r)
+                            for r in conn.execute(
+                                f"SELECT account_key, raw_line, vps_id, job_id, created_at FROM hits WHERE hit_type = ? AND vps_id IN ({vp}) AND job_id IN ({jp})",
+                                [ht, *vchunk, *jchunk],
+                            ).fetchall()
+                        )
+                else:
+                    out.extend(
+                        dict(r)
+                        for r in conn.execute(
+                            f"SELECT account_key, raw_line, vps_id, job_id, created_at FROM hits WHERE hit_type = ? AND vps_id IN ({vp})",
+                            [ht, *vchunk],
+                        ).fetchall()
+                    )
+            out.sort(key=lambda r: float(r.get("created_at") or 0.0))
+            return out
 
         async with self._lock:
             return await asyncio.to_thread(_op)
@@ -704,17 +791,20 @@ class IndukDB:
     async def clear_outputs_and_history(self, vps_ids: list[str] | None = None) -> dict:
         def _op() -> dict:
             conn = self._ensure_conn()
-            if vps_ids:
-                vp = ",".join("?" for _ in vps_ids)
-                del_hits = conn.execute(f"DELETE FROM hits WHERE vps_id IN ({vp})", vps_ids).rowcount
-                del_cmds = conn.execute(f"DELETE FROM commands WHERE vps_id IN ({vp})", vps_ids).rowcount
-                del_jobs = 0
-            else:
-                del_hits = conn.execute("DELETE FROM hits").rowcount
-                del_jobs = conn.execute("DELETE FROM jobs").rowcount
-                del_cmds = conn.execute("DELETE FROM commands").rowcount
-            conn.commit()
-            return {"hits": int(del_hits or 0), "jobs": int(del_jobs or 0), "commands": int(del_cmds or 0)}
+            with conn:
+                if vps_ids:
+                    del_hits = 0
+                    del_cmds = 0
+                    for vchunk in _chunks(vps_ids, 400):
+                        vp = ",".join("?" for _ in vchunk)
+                        del_hits += int(conn.execute(f"DELETE FROM hits WHERE vps_id IN ({vp})", vchunk).rowcount or 0)
+                        del_cmds += int(conn.execute(f"DELETE FROM commands WHERE vps_id IN ({vp})", vchunk).rowcount or 0)
+                    del_jobs = 0
+                else:
+                    del_hits = int(conn.execute("DELETE FROM hits").rowcount or 0)
+                    del_jobs = int(conn.execute("DELETE FROM jobs").rowcount or 0)
+                    del_cmds = int(conn.execute("DELETE FROM commands").rowcount or 0)
+            return {"hits": del_hits, "jobs": del_jobs, "commands": del_cmds}
 
         async with self._lock:
             return await asyncio.to_thread(_op)
@@ -732,21 +822,322 @@ class IndukDB:
 
         def _op() -> int:
             conn = self._ensure_conn()
-            clauses: list[str] = []
-            params: list[str] = []
-            if hit_type:
-                clauses.append("hit_type = ?")
-                params.append(hit_type.upper())
-            if job_ids:
-                clauses.append(f"job_id IN ({','.join('?' for _ in job_ids)})")
-                params.extend(job_ids)
-            if vps_ids:
-                clauses.append(f"vps_id IN ({','.join('?' for _ in vps_ids)})")
-                params.extend(vps_ids)
-            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-            cnt = conn.execute(f"DELETE FROM hits{where}", params).rowcount
-            conn.commit()
-            return int(cnt or 0)
+            ht = hit_type.upper() if hit_type else ""
+            j_batches = list(_chunks(job_ids, 200)) if job_ids else [None]
+            v_batches = list(_chunks(vps_ids, 200)) if vps_ids else [None]
+            total = 0
+            with conn:
+                for jc in j_batches:
+                    for vc in v_batches:
+                        clauses: list[str] = []
+                        params: list[str] = []
+                        if ht:
+                            clauses.append("hit_type = ?")
+                            params.append(ht)
+                        if jc:
+                            clauses.append(f"job_id IN ({','.join('?' for _ in jc)})")
+                            params.extend(jc)
+                        if vc:
+                            clauses.append(f"vps_id IN ({','.join('?' for _ in vc)})")
+                            params.extend(vc)
+                        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+                        total += int(conn.execute(f"DELETE FROM hits{where}", params).rowcount or 0)
+            return total
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def delete_hits_by_account_keys(self, norm_keys: list[str], hit_type: str = "VALID") -> int:
+        clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
+        if not clean_keys:
+            return 0
+
+        def _op() -> int:
+            conn = self._ensure_conn()
+            total = 0
+            ht = (hit_type or "VALID").upper()
+            with conn:
+                for chunk in _chunks(clean_keys, 400):
+                    ph = ",".join("?" for _ in chunk)
+                    total += int(conn.execute(f"DELETE FROM hits WHERE hit_type = ? AND account_key IN ({ph})", [ht, *chunk]).rowcount or 0)
+            return total
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def list_withdrawn_keys(self) -> set[str]:
+        def _op() -> set[str]:
+            conn = self._ensure_conn()
+            return {_norm_key(str(r["norm_key"])) for r in conn.execute("SELECT norm_key FROM bank_withdrawn").fetchall()}
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def unmark_withdrawn(self, norm_keys: list[str]) -> int:
+        clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
+        if not clean_keys:
+            return 0
+
+        def _op() -> int:
+            conn = self._ensure_conn()
+            removed = 0
+            with conn:
+                for chunk in _chunks(clean_keys, 400):
+                    ph = ",".join("?" for _ in chunk)
+                    removed += int(conn.execute(f"DELETE FROM bank_withdrawn WHERE norm_key IN ({ph})", chunk).rowcount or 0)
+            return removed
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def upsert_bank_items(
+        self,
+        records: list[dict],
+        *,
+        skip_withdrawn: bool = True,
+        prefer_newer: bool = False,
+    ) -> dict:
+        if not records:
+            return {"inserted": 0, "updated": 0, "skipped_withdrawn": 0}
+
+        def _op() -> dict:
+            conn = self._ensure_conn()
+            withdrawn: set[str] = set()
+            if skip_withdrawn:
+                withdrawn = {_norm_key(str(r["norm_key"])) for r in conn.execute("SELECT norm_key FROM bank_withdrawn").fetchall()}
+            dedup_inc: dict[str, dict] = {}
+            skipped = 0
+            for rec in records:
+                nk = _norm_key(str(rec.get("norm_key") or rec.get("upas") or ""))
+                if not nk:
+                    continue
+                if skip_withdrawn and nk in withdrawn:
+                    skipped += 1
+                    continue
+                rec_n = dict(rec)
+                rec_n["norm_key"] = nk
+                dedup_inc[nk] = merge_bank_records(dedup_inc.get(nk), rec_n, prefer_newer=prefer_newer)
+            if not dedup_inc:
+                return {"inserted": 0, "updated": 0, "skipped_withdrawn": skipped}
+
+            now = time.time()
+            existing_map: dict[str, dict] = {}
+            keys = list(dedup_inc.keys())
+            for chunk in _chunks(keys, 400):
+                ph = ",".join("?" for _ in chunk)
+                for row in conn.execute(f"SELECT * FROM bank_items WHERE norm_key IN ({ph})", chunk).fetchall():
+                    existing_map[str(row["norm_key"])] = dict(row)
+
+            inserted = 0
+            updated = 0
+            with conn:
+                for nk, inc in dedup_inc.items():
+                    ex = existing_map.get(nk)
+                    m = merge_bank_records(ex, inc, prefer_newer=prefer_newer)
+                    if ex is None:
+                        inserted += 1
+                        created_at = now
+                    else:
+                        if all(m.get(k) == ex.get(k) for k in (
+                            "upas", "collector_bucket", "collector_raw", "rank_now", "rank_now_group",
+                            "rank_max", "rank_max_group", "skin_count", "nick", "role_id",
+                            "fa_active", "unbind_clean", "not_banned", "full_card", "hit_line", "source_folder",
+                        )):
+                            continue
+                        updated += 1
+                        created_at = float(ex.get("created_at") or now)
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO bank_items (
+                            norm_key, upas, collector_bucket, collector_raw,
+                            rank_now, rank_now_group, rank_max, rank_max_group,
+                            skin_count, nick, role_id, fa_active, unbind_clean,
+                            not_banned, full_card, hit_line, source_folder, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            nk,
+                            str(m.get("upas") or ""),
+                            str(m.get("collector_bucket") or "99_basic_valid.txt"),
+                            str(m.get("collector_raw") or ""),
+                            str(m.get("rank_now") or ""),
+                            str(m.get("rank_now_group") or "Unknown"),
+                            str(m.get("rank_max") or ""),
+                            str(m.get("rank_max_group") or "Unknown"),
+                            int(m.get("skin_count") or 0),
+                            str(m.get("nick") or ""),
+                            str(m.get("role_id") or ""),
+                            int(m.get("fa_active") or 0),
+                            int(m.get("unbind_clean") or 0),
+                            int(m.get("not_banned") if m.get("not_banned") is not None else 1),
+                            str(m.get("full_card") or ""),
+                            str(m.get("hit_line") or ""),
+                            str(m.get("source_folder") or ""),
+                            created_at,
+                            now,
+                        ),
+                    )
+            return {"inserted": inserted, "updated": updated, "skipped_withdrawn": skipped}
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    @staticmethod
+    def _build_bank_where(
+        *,
+        collector_buckets: list[str] | None = None,
+        rank_groups: list[str] | None = None,
+        rank_basis: str = "now",
+        min_skins: int = 0,
+        require_full_info: bool = False,
+        unbind_only: bool = False,
+        not_banned_only: bool = False,
+        folder: str = "",
+        search: str = "",
+    ) -> tuple[str, list]:
+        clauses: list[str] = []
+        params: list = []
+        if collector_buckets:
+            ph = ",".join("?" for _ in collector_buckets)
+            clauses.append(f"collector_bucket IN ({ph})")
+            params.extend(collector_buckets)
+        if rank_groups:
+            rcol = "rank_max_group" if rank_basis == "max" else "rank_now_group"
+            ph = ",".join("?" for _ in rank_groups)
+            clauses.append(f"{rcol} IN ({ph})")
+            params.extend(rank_groups)
+        if min_skins > 0:
+            clauses.append("skin_count >= ?")
+            params.append(int(min_skins))
+        if require_full_info:
+            clauses.append("full_card != ''")
+        if unbind_only:
+            clauses.append("unbind_clean = 1")
+        if not_banned_only:
+            clauses.append("not_banned = 1")
+        if folder:
+            clauses.append("source_folder = ?")
+            params.append(folder)
+        if search:
+            q = f"%{search.strip().lower()}%"
+            clauses.append("(LOWER(upas) LIKE ? OR LOWER(nick) LIKE ? OR LOWER(role_id) LIKE ? OR LOWER(rank_now) LIKE ? OR LOWER(collector_raw) LIKE ? OR LOWER(source_folder) LIKE ?)")
+            params.extend([q, q, q, q, q, q])
+        return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+    async def query_bank_summary(self, rank_basis: str = "now") -> dict:
+        basis = "max" if str(rank_basis).lower() == "max" else "now"
+        rcol = "rank_max_group" if basis == "max" else "rank_now_group"
+
+        def _op() -> dict:
+            conn = self._ensure_conn()
+            tot = int(conn.execute("SELECT COUNT(*) FROM bank_items").fetchone()[0])
+            full_cnt = int(conn.execute("SELECT COUNT(*) FROM bank_items WHERE full_card != ''").fetchone()[0])
+            unbind_cnt = int(conn.execute("SELECT COUNT(*) FROM bank_items WHERE unbind_clean = 1").fetchone()[0])
+            wd_cnt = int(conn.execute("SELECT COUNT(*) FROM bank_withdrawn").fetchone()[0])
+
+            collector_totals: dict[str, int] = {k: 0 for k, _ in COLLECTOR_TIERS}
+            rank_totals: dict[str, int] = {r: 0 for r in RANK_GROUPS}
+            matrix: dict[str, dict[str, int]] = {k: {} for k, _ in COLLECTOR_TIERS}
+
+            for row in conn.execute(
+                f"SELECT collector_bucket, {rcol} AS rg, COUNT(*) AS c FROM bank_items GROUP BY collector_bucket, {rcol}"
+            ).fetchall():
+                cb = str(row["collector_bucket"])
+                rg = str(row["rg"])
+                c = int(row["c"])
+                collector_totals[cb] = collector_totals.get(cb, 0) + c
+                rank_totals[rg] = rank_totals.get(rg, 0) + c
+                matrix.setdefault(cb, {})[rg] = c
+
+            return {
+                "rank_basis": basis,
+                "total": tot,
+                "full_info_count": full_cnt,
+                "unbind_clean_count": unbind_cnt,
+                "withdrawn_count": wd_cnt,
+                "collectors": [
+                    {"key": k, "label": lbl, "count": collector_totals.get(k, 0), "by_rank": matrix.get(k, {})}
+                    for k, lbl in COLLECTOR_TIERS
+                ],
+                "ranks": [{"rank": r, "count": rank_totals.get(r, 0)} for r in RANK_GROUPS],
+            }
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def query_bank_items(
+        self,
+        *,
+        collector_buckets: list[str] | None = None,
+        rank_groups: list[str] | None = None,
+        rank_basis: str = "now",
+        min_skins: int = 0,
+        require_full_info: bool = False,
+        unbind_only: bool = False,
+        not_banned_only: bool = False,
+        folder: str = "",
+        search: str = "",
+        limit: int = 200,
+        offset: int = 0,
+    ) -> tuple[list[dict], int]:
+        where, params = self._build_bank_where(
+            collector_buckets=collector_buckets,
+            rank_groups=rank_groups,
+            rank_basis="max" if str(rank_basis).lower() == "max" else "now",
+            min_skins=min_skins,
+            require_full_info=require_full_info,
+            unbind_only=unbind_only,
+            not_banned_only=not_banned_only,
+            folder=folder,
+            search=search,
+        )
+
+        def _op() -> tuple[list[dict], int]:
+            conn = self._ensure_conn()
+            total = int(conn.execute(f"SELECT COUNT(*) FROM bank_items{where}", params).fetchone()[0])
+            order = " ORDER BY collector_bucket ASC, skin_count DESC, created_at ASC"
+            if limit > 0:
+                q_params = [*params, int(limit), max(0, int(offset))]
+                rows = conn.execute(f"SELECT * FROM bank_items{where}{order} LIMIT ? OFFSET ?", q_params).fetchall()
+            else:
+                rows = conn.execute(f"SELECT * FROM bank_items{where}{order}", params).fetchall()
+            return [dict(r) for r in rows], total
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def withdraw_bank_items(self, norm_keys: list[str], batch_tag: str = "") -> int:
+        clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
+        if not clean_keys:
+            return 0
+
+        def _op() -> int:
+            conn = self._ensure_conn()
+            now = time.time()
+            deleted = 0
+            with conn:
+                for chunk in _chunks(clean_keys, 400):
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"""
+                        INSERT OR REPLACE INTO bank_withdrawn (norm_key, upas, batch_tag, withdrawn_at)
+                        SELECT norm_key, upas, ?, ? FROM bank_items WHERE norm_key IN ({ph})
+                        """,
+                        [batch_tag[:80], now, *chunk],
+                    )
+                    deleted += int(conn.execute(f"DELETE FROM bank_items WHERE norm_key IN ({ph})", chunk).rowcount or 0)
+            return deleted
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def clear_bank_data(self, clear_withdrawn: bool = False) -> dict:
+        def _op() -> dict:
+            conn = self._ensure_conn()
+            with conn:
+                bi = int(conn.execute("DELETE FROM bank_items").rowcount or 0)
+                bw = int(conn.execute("DELETE FROM bank_withdrawn").rowcount or 0) if clear_withdrawn else 0
+            return {"bank_items": bi, "bank_withdrawn": bw}
 
         async with self._lock:
             return await asyncio.to_thread(_op)

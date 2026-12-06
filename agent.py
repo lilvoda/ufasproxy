@@ -636,8 +636,12 @@ class MuseAgent:
     def _http_request_raw(
         self, method: str, path_or_url: str, data: bytes | None = None, content_type: str = "", timeout: float = 15.0
     ) -> bytes:
-        url = path_or_url if path_or_url.startswith(("http://", "https://")) else f"{self.induk_url}{path_or_url}"
-        headers = {"Authorization": f"Bearer {self.token}"}
+        is_abs = path_or_url.startswith(("http://", "https://"))
+        url = path_or_url if is_abs else f"{self.induk_url}{path_or_url}"
+        same_origin = (not is_abs) or (
+            urllib.parse.urlsplit(url).netloc == urllib.parse.urlsplit(self.induk_url).netloc
+        )
+        headers: dict[str, str] = {"Authorization": f"Bearer {self.token}"} if same_origin else {}
         if content_type:
             headers["Content-Type"] = content_type
         last_exc: Exception | None = None
@@ -794,10 +798,11 @@ class MuseAgent:
                         dst_txt = dfh.read()
                     if fn.startswith("full_info"):
                         sep = "\n\n" + ("-" * 60) + "\n\n"
-                        d_cards = [c.strip() for c in re.split(r"\r?\n-{20,}\r?\n", dst_txt.strip()) if c.strip()]
+                        card_split = re.compile(r"(?m)^-{20,}[ \t]*$")
+                        d_cards = [c.strip() for c in card_split.split(dst_txt.replace("\r\n", "\n")) if c.strip()]
                         seen_c = set(d_cards)
                         added = False
-                        for c in [b.strip() for b in re.split(r"\r?\n-{20,}\r?\n", src_txt.strip()) if b.strip()]:
+                        for c in [b.strip() for b in card_split.split(src_txt.replace("\r\n", "\n")) if b.strip()]:
                             if c not in seen_c:
                                 seen_c.add(c)
                                 d_cards.append(c)
@@ -1135,6 +1140,8 @@ class MuseAgent:
                 if scope != "input":
                     return False, "PUT_FILE only supports input scope"
                 target = self._resolve_scoped_path(scope, str(payload.get("path") or ""))
+                if self._is_path_in_active_job(target, scope):
+                    return False, "cannot overwrite file used by active running job"
                 if not payload.get("overwrite", True) and os.path.exists(target):
                     return False, "file already exists"
                 furl = str(payload.get("file_url") or "").strip()
@@ -1518,6 +1525,8 @@ class MuseAgent:
             pass
 
     def _safe_sync_partial_output(self) -> None:
+        if not self._lifecycle_lock.acquire(blocking=False):
+            return
         try:
             with self._job_lock:
                 job = dict(self.active_job) if self.active_job else None
@@ -1531,6 +1540,9 @@ class MuseAgent:
             if not any(sig) or sig == tuple(job.get("_last_partial_sig") or ()):
                 return
             zbytes = self._build_output_zip_bytes(out_dir)
+            with self._job_lock:
+                if not self.active_job or self.active_job.get("job_id") != job.get("job_id") or self.active_job.get("output_uploaded"):
+                    return
             self._http_request_raw(
                 "POST",
                 f"/api/v1/agent/output/{job['job_id']}?partial=1",
@@ -1543,6 +1555,8 @@ class MuseAgent:
                     self.active_job["_last_partial_sig"] = list(sig)
         except Exception:
             pass
+        finally:
+            self._lifecycle_lock.release()
 
     def upload_finished_output_sync(self, force: bool = False) -> bool:
         if not force and not self._lifecycle_lock.acquire(blocking=False):
