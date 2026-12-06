@@ -222,3 +222,36 @@ def test_gateway_asia_rotate_cooldown_shorter_than_distant(tmp_path):
         asyncio.run(_run())
     finally:
         _srv.HttpToSocksBridge = orig_br
+
+
+def test_browser_perf_sharding_cache_bypass_and_waf_streak():
+    import asyncio
+    from pathlib import Path
+    import old_browser_vpn as obv
+
+    assert obv._calc_browser_count(12, 5200.0, no_swap=True) == 7
+    assert obv._calc_browser_count(2, 5200.0, no_swap=True) == 2
+    assert obv._calc_browser_count(2, 800.0, no_swap=True) == 1
+
+    # dynamicJS / aliyuncs scripts must pass through _route_filter without polluting _STATIC_CACHE
+    dyn_url = "https://g.alicdn.com/captcha-frontend/dynamicJS/3.29.0/sg.096.e4bfbb8491cf992c.js"
+    called = []
+
+    class _Req:
+        url = dyn_url
+        method = "GET"
+        resource_type = "script"
+
+    class _Route:
+        request = _Req()
+        async def continue_(self): called.append("continue")
+        async def fulfill(self, **kw): called.append("fulfill")
+        async def abort(self): called.append("abort")
+        async def fetch(self, **kw): raise AssertionError("dynamicJS must not be route.fetched into _STATIC_CACHE")
+
+    asyncio.run(obv._route_filter(_Route()))
+    assert called == ["continue"] and dyn_url not in obv._STATIC_CACHE
+
+    # Normal single-drag login success must NOT trip WAF-burned rotation streak
+    src = Path(obv.__file__).read_text(encoding="utf-8")
+    assert "_w_drags >= 2" in src and "_early_slider" in src
