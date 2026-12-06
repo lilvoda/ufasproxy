@@ -2,52 +2,116 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import os
+import posixpath
 import shutil
 import tarfile
 import tempfile
+import zipfile
 
+from induk.card_parser import parse_full_card, parse_hit_2fa_line, parse_hit_valid_line, split_full_cards
 from induk.db import IndukDB
 
 
 _BUNDLE_SUBDIRS = ("jobs", "vpn_pool", "vps_outputs", "files")
 
 
+def _validate_rel_member(name: str) -> str:
+    rel = posixpath.normpath((name or "").replace("\\", "/"))
+    first = rel.split("/", 1)[0]
+    if rel.startswith("..") or rel.startswith("/") or os.path.isabs(rel) or ":" in first:
+        raise ValueError(f"Unsafe archive path: {name}")
+    return rel
+
+
 def _safe_extract_tar(tar_bytes: bytes, dest_dir: str) -> None:
     try:
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
             safe_members: list[tarfile.TarInfo] = []
             for member in tf.getmembers():
-                norm = os.path.normpath(member.name)
-                if norm.startswith("..") or os.path.isabs(norm) or norm == ".":
+                rel = _validate_rel_member(member.name)
+                if rel in (".", "") and member.isdir():
+                    continue
+                if rel in (".", ""):
                     raise ValueError(f"Unsafe archive path: {member.name}")
-                if not (member.isreg() or member.isdir()):
+                if member.issym() or member.islnk() or not (member.isreg() or member.isdir()):
                     raise ValueError(f"Unsafe archive entry type: {member.name}")
-                member.mode &= 0o777
+                member.name = rel
+                member.mode = (member.mode & 0o777) | (0o700 if member.isdir() else 0o600)
                 safe_members.append(member)
-            tf.extractall(dest_dir, members=safe_members)
+            kw = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+            tf.extractall(dest_dir, members=safe_members, **kw)
     except (tarfile.TarError, EOFError, OSError) as exc:
         raise ValueError(f"Invalid backup archive: {exc}") from exc
 
 
+def _safe_extract_zip(zip_bytes: bytes, dest_dir: str) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                rel = _validate_rel_member(info.filename)
+                if rel in (".", ""):
+                    continue
+                data = zf.read(info.filename)
+                out[rel] = data
+                target = os.path.join(dest_dir, *rel.split("/"))
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target, "wb") as f:
+                    f.write(data)
+    except (zipfile.BadZipFile, OSError, EOFError) as exc:
+        raise ValueError(f"Invalid zip backup: {exc}") from exc
+    return out
+
+
+def _locate_extracted_base(tmpd: str) -> str:
+    for cand in (tmpd, os.path.join(tmpd, "induk_data")):
+        if os.path.isfile(os.path.join(cand, "induk.db")):
+            return cand
+    for entry in sorted(os.listdir(tmpd)):
+        sub = os.path.join(tmpd, entry)
+        if os.path.isdir(sub) and os.path.isfile(os.path.join(sub, "induk.db")):
+            return sub
+    raise ValueError("Invalid backup bundle: missing induk.db")
+
+
+def _copy_bundle_subdirs(base_src: str, data_dir: str) -> list[str]:
+    copied: list[str] = []
+    for sub in _BUNDLE_SUBDIRS:
+        src = os.path.join(base_src, sub)
+        dst = os.path.join(data_dir, sub)
+        if os.path.isdir(src):
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(src, dst)
+            copied.append(sub)
+    return copied
+
+
 async def export_induk_bundle(db: IndukDB, data_dir: str) -> bytes:
     """Create .tar.gz bundle containing consistent SQLite backup + jobs + vpn_pool + vps_outputs + files."""
-    buf = io.BytesIO()
     with tempfile.TemporaryDirectory() as tmpd:
         snap_db = os.path.join(tmpd, "induk.db")
         await db.backup_to(snap_db)
-        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            tf.add(snap_db, arcname="induk.db")
-            for sub in _BUNDLE_SUBDIRS:
-                sp = os.path.join(data_dir, sub)
-                if os.path.isdir(sp):
-                    tf.add(sp, arcname=sub)
-    return buf.getvalue()
+
+        def _pack() -> bytes:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                tf.add(snap_db, arcname="induk.db")
+                for sub in _BUNDLE_SUBDIRS:
+                    sp = os.path.join(data_dir, sub)
+                    if os.path.isdir(sp):
+                        tf.add(sp, arcname=sub)
+            return buf.getvalue()
+
+        return await asyncio.to_thread(_pack)
 
 
 async def restore_induk_bundle(raw_bytes: bytes, data_dir: str, db: IndukDB) -> dict:
-    """Safely validate and restore full backup (.tar.gz flat or induk_data/ nested, or raw SQLite .db)."""
+    """Safely validate and restore full backup (.tar.gz/.tgz flat or induk_data/ nested, .db, or bank .zip)."""
     if not raw_bytes:
         raise ValueError("Empty restore file")
     os.makedirs(data_dir, exist_ok=True)
@@ -55,26 +119,44 @@ async def restore_induk_bundle(raw_bytes: bytes, data_dir: str, db: IndukDB) -> 
     with tempfile.TemporaryDirectory() as tmpd:
         if raw_bytes[:16] == b"SQLite format 3\x00":
             raw_db = os.path.join(tmpd, "induk.db")
-            with open(raw_db, "wb") as f:
-                f.write(raw_bytes)
+            await asyncio.to_thread(lambda: open(raw_db, "wb").write(raw_bytes))
             await db.replace_from_file(raw_db)
-        else:
-            _safe_extract_tar(raw_bytes, tmpd)
-            if os.path.isfile(os.path.join(tmpd, "induk.db")):
-                base_src = tmpd
-            elif os.path.isfile(os.path.join(tmpd, "induk_data", "induk.db")):
-                base_src = os.path.join(tmpd, "induk_data")
+        elif raw_bytes[:4] == b"PK\x03\x04":
+            entries = await asyncio.to_thread(_safe_extract_zip, raw_bytes, tmpd)
+            if any(k == "induk.db" or k.endswith("/induk.db") for k in entries):
+                base_src = await asyncio.to_thread(_locate_extracted_base, tmpd)
+                await db.replace_from_file(os.path.join(base_src, "induk.db"))
+                restored_subdirs = await asyncio.to_thread(_copy_bundle_subdirs, base_src, data_dir)
             else:
-                raise ValueError("Invalid backup bundle: missing induk.db")
+                def _parse_bank_zip() -> list[dict]:
+                    recs: list[dict] = []
+                    for rel, raw in entries.items():
+                        base = rel.rsplit("/", 1)[-1]
+                        txt = raw.decode("utf-8", errors="ignore")
+                        if base == "hit_valid.txt":
+                            for ln in txt.splitlines():
+                                if r := parse_hit_valid_line(ln, source_folder="tg_backup"):
+                                    recs.append(r)
+                        elif base == "full_info_upas_valid.txt" or rel.startswith("full_info_by_collector/"):
+                            fb = rel if rel.startswith("full_info_by_collector/") else ""
+                            for card in split_full_cards(txt):
+                                if r := parse_full_card(card, fallback_bucket=fb, source_folder="tg_backup"):
+                                    recs.append(r)
+                        elif base == "hit_2fa.txt":
+                            for ln in txt.splitlines():
+                                if r := parse_hit_2fa_line(ln, source_folder="tg_backup"):
+                                    recs.append(r)
+                    return recs
 
+                recs = await asyncio.to_thread(_parse_bank_zip)
+                if not recs:
+                    raise ValueError("Invalid backup archive: missing induk.db or bank data")
+                await db.upsert_bank_items(recs, skip_withdrawn=False, prefer_newer=False)
+                restored_subdirs = ["bank_zip"]
+        else:
+            base_src = await asyncio.to_thread(lambda: (_safe_extract_tar(raw_bytes, tmpd), _locate_extracted_base(tmpd))[1])
             await db.replace_from_file(os.path.join(base_src, "induk.db"))
-            for sub in _BUNDLE_SUBDIRS:
-                src = os.path.join(base_src, sub)
-                dst = os.path.join(data_dir, sub)
-                if os.path.isdir(src):
-                    shutil.rmtree(dst, ignore_errors=True)
-                    shutil.copytree(src, dst)
-                    restored_subdirs.append(sub)
+            restored_subdirs = await asyncio.to_thread(_copy_bundle_subdirs, base_src, data_dir)
 
     await db.init()
     nodes, _ = await db.list_nodes()

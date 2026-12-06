@@ -69,7 +69,7 @@ if os.path.isfile(src_p):
         src.close()
 PY
 
-for sub in vpn_pool vps_outputs; do
+for sub in vpn_pool vps_outputs files; do
   if [[ -d "$APP_DIR/induk_data/$sub" ]]; then
     cp -a "$APP_DIR/induk_data/$sub" "$STAGE/data/induk_data/"
   fi

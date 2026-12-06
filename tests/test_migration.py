@@ -61,14 +61,26 @@ def test_backup_restore_preserves_tokens_hits_and_migrate_push(tmp_path):
         # Corrupt restore returns clean 400
         assert c2.post("/api/v1/system/restore", files={"bundle": ("bad.tar.gz", b"not-a-tar", "application/gzip")}, headers=hdr).status_code == 400
 
-    # 2) Also supports state_backup.tar.gz format (nested under induk_data/) and raw SQLite .db restore
+    # 2) Also supports GNU-tar Telegram state_backup.tar.gz format (leading '.' + './etc/' + './induk_data/'), bank .zip, and raw .db
     nested_buf = io.BytesIO()
     with tarfile.open(fileobj=io.BytesIO(bundle), mode="r:gz") as tf_in, tarfile.open(fileobj=nested_buf, mode="w:gz") as tf_out:
+        root_dir = tarfile.TarInfo(name=".")
+        root_dir.type = tarfile.DIRTYPE
+        root_dir.mode = 0o755
+        tf_out.addfile(root_dir)
+        etc_dir = tarfile.TarInfo(name="./etc")
+        etc_dir.type = tarfile.DIRTYPE
+        etc_dir.mode = 0o700
+        tf_out.addfile(etc_dir)
+        data_dir_ti = tarfile.TarInfo(name="./induk_data")
+        data_dir_ti.type = tarfile.DIRTYPE
+        data_dir_ti.mode = 0o700
+        tf_out.addfile(data_dir_ti)
         raw_db_bytes = b""
         for m in tf_in.getmembers():
-            m_new = tarfile.TarInfo(name=f"induk_data/{m.name.lstrip('./')}")
+            m_new = tarfile.TarInfo(name=f"./induk_data/{m.name.lstrip('./')}")
             m_new.type = m.type
-            m_new.mode = m.mode
+            m_new.mode = 0o500 if m.isdir() else 0o400
             m_new.size = m.size
             if m.isreg():
                 fobj = tf_in.extractfile(m)
@@ -94,3 +106,12 @@ def test_backup_restore_preserves_tokens_hits_and_migrate_push(tmp_path):
         assert sqlite3 is not None and raw_db_bytes[:16] == b"SQLite format 3\x00"
         rd = c3.post("/api/v1/system/restore", files={"bundle": ("induk.db", raw_db_bytes, "application/octet-stream")}, headers=hdr)
         assert rd.status_code == 200 and rd.json()["bank_valid"] == 1 and rd.json()["bank_2fa"] == 1
+
+        # Bank Telegram backup .zip (hit_valid.txt + hit_2fa.txt) also restores directly
+        import zipfile
+        zb = io.BytesIO()
+        with zipfile.ZipFile(zb, "w") as zf:
+            zf.writestr("hit_valid.txt", "z1:p1|tok1|1|ZNick|2026-12-06 01:00:00\n")
+            zf.writestr("hit_2fa.txt", "z2:p2|x@g.com|2026-12-06 01:00:01\n")
+        rz = c3.post("/api/v1/system/restore", files={"bundle": ("bank_backup.zip", zb.getvalue(), "application/zip")}, headers=hdr)
+        assert rz.status_code == 200 and rz.json()["bank_valid"] >= 2 and rz.json()["bank_2fa"] >= 2
