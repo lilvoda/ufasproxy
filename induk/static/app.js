@@ -1387,37 +1387,76 @@ function renderBankSummary() {
   }
 }
 
+function _hasBankFilter(f) {
+  return Boolean(
+    f.collector_buckets.length || f.rank_groups.length || f.unbind_only || f.require_full_info || f.min_skins > 0 || f.search
+  );
+}
+
+function _shortCol(r) {
+  const raw = String(r.collector_raw || "").replace(/\s*\([^)]*\)/g, "").replace(/\s*Collector\b/i, "").trim();
+  if (raw) return raw;
+  const b = String(r.collector_bucket || "").replace(/^\d+_/, "").replace(/\.txt$/i, "").replace(/_/g, " ").trim();
+  return b || "-";
+}
+
 function renderBankItems() {
   const tb = $("bank-tbody");
   if (!tb) return;
   const rows = state.bankItems || [];
-  if ($("bank-more-btn")) {
-    const rem = Math.max(0, (state.bankTotal || 0) - rows.length);
-    $("bank-more-btn").classList.toggle("hidden", rem <= 0);
-    $("bank-more-btn").textContent = rem > 0 ? `Muat +${Math.min(100, rem)} Lagi (Sisa ${rem})` : "Muat +100 Lagi";
+  const total = state.bankTotal || 0;
+  const page = state.bankOffset || 0;
+  const pages = Math.max(1, Math.ceil(total / 10));
+  if ($("bank-pager")) {
+    $("bank-pager").classList.toggle("hidden", total <= 0);
+    if ($("bank-page-info")) $("bank-page-info").textContent = `Hal ${page + 1} / ${pages} (${total})`;
+    if ($("bank-prev-btn")) $("bank-prev-btn").disabled = page <= 0;
+    if ($("bank-next-btn")) $("bank-next-btn").disabled = page + 1 >= pages;
   }
-  if (!rows.length) {
-    tb.innerHTML = '<tr><td colspan="7" class="muted">Tidak ada data di Bank yang cocok dengan filter ini (atau klik Cek File terlebih dahulu).</td></tr>';
+  const active = _hasBankFilter(_readBankFilters());
+  if (!active) {
+    tb.innerHTML = '<tr><td colspan="6" class="muted">Centang Collector Tier / Rank di atas untuk menampilkan list.</td></tr>';
     return;
   }
-  tb.innerHTML = rows.map((r, idx) => `
-    <tr>
-      <td><strong>${esc(r.upas)}</strong>${r.nick ? `<div class="muted">${esc(r.nick)} · ${esc(r.role_id)}</div>` : ""}</td>
-      <td>${esc(r.collector_raw || r.collector_bucket)}</td>
-      <td>${esc(r.rank_now || "-")}<div class="muted">Max: ${esc(r.rank_max || "-")}</div></td>
-      <td>${esc(r.skin_count)}</td>
-      <td>${r.unbind_clean ? '<span class="badge UP_TO_DATE">Unbind Clean</span>' : (r.fa_active ? '<span class="badge ERROR">2FA ON</span>' : '<span class="badge">Bind/Mixed</span>')}${r.not_banned ? "" : ' <span class="badge ERROR">BANNED</span>'}</td>
-      <td class="muted">${esc(r.source_folder || "-")}</td>
-      <td>${r.has_full_card ? `<button type="button" class="btn-sm" data-fm-act="bank-card" data-idx="${idx}">View Card</button>` : '<span class="muted">Basic</span>'}</td>
-    </tr>
-  `).join("");
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="muted">Tidak ada data yang cocok dengan filter yang dicentang.</td></tr>';
+    return;
+  }
+  const basis = ($("bank-rank-basis") && $("bank-rank-basis").value) || "now";
+  tb.innerHTML = rows.map((r, idx) => {
+    const rankLbl = basis === "max" ? (r.rank_max_group || r.rank_max || "-") : (r.rank_now_group || r.rank_now || "-");
+    const stHtml = r.unbind_clean
+      ? '<span class="badge UP_TO_DATE">Unbind</span>'
+      : (r.fa_active ? '<span class="badge ERROR">2FA</span>' : '<span class="badge">Bind</span>');
+    const banHtml = r.not_banned ? "" : ' <span class="badge ERROR">BAN</span>';
+    return `
+      <tr>
+        <td><code>${esc(r.upas)}</code></td>
+        <td>${esc(_shortCol(r))}</td>
+        <td>${esc(rankLbl)}</td>
+        <td>${esc(r.skin_count)}</td>
+        <td>${stHtml}${banHtml}</td>
+        <td>${r.has_full_card ? `<button type="button" class="btn-sm" data-fm-act="bank-card" data-idx="${idx}">View</button>` : '<span class="muted">-</span>'}</td>
+      </tr>
+    `;
+  }).join("");
 }
 
-async function loadBankItems(append = false) {
+async function loadBankItems(page = 0) {
   if (!$("bank-tbody") || !state.uiToken) return;
-  const seq = ++state.bankLoadSeq;
-  const offset = append ? (state.bankItems || []).length : 0;
   const f = _readBankFilters();
+  if (!_hasBankFilter(f)) {
+    ++state.bankLoadSeq;
+    state.bankTotal = 0;
+    state.bankOffset = 0;
+    state.bankItems = [];
+    renderBankItems();
+    const bankTot = (state.bankSummary && state.bankSummary.total) || 0;
+    if ($("bank-take-note")) $("bank-take-note").textContent = `Total Bank: ${bankTot} akun. Centang Collector/Rank untuk preview (atau langsung Ambil = semua Bank).`;
+    return;
+  }
+  const seq = ++state.bankLoadSeq;
+  const safePage = Math.max(0, Number(page) || 0);
   const qs = new URLSearchParams();
   if (f.collector_buckets.length) qs.set("collector", f.collector_buckets.join(","));
   if (f.rank_groups.length) qs.set("rank", f.rank_groups.join(","));
@@ -1426,15 +1465,18 @@ async function loadBankItems(append = false) {
   if (f.require_full_info) qs.set("require_full_info", "true");
   if (f.unbind_only) qs.set("unbind_only", "true");
   if (f.search) qs.set("search", f.search);
-  qs.set("limit", "100");
-  qs.set("offset", String(offset));
+  qs.set("limit", "10");
+  qs.set("offset", String(safePage * 10));
   const res = await api(`/api/v1/bank/items?${qs.toString()}`);
   if (seq !== state.bankLoadSeq) return;
-  state.bankTotal = num(res.total, 0);
-  state.bankOffset = offset;
-  state.bankItems = append ? [...(state.bankItems || []), ...(res.items || [])] : (res.items || []);
+  const total = num(res.total, 0);
+  const lastPage = Math.max(0, Math.ceil(total / 10) - 1);
+  if (total > 0 && safePage > lastPage) return loadBankItems(lastPage);
+  state.bankTotal = total;
+  state.bankOffset = safePage;
+  state.bankItems = res.items || [];
   renderBankItems();
-  if ($("bank-take-note")) $("bank-take-note").textContent = `Cocok filter: ${state.bankTotal} akun di Bank (akan otomatis dihapus dari Server saat diambil).`;
+  if ($("bank-take-note")) $("bank-take-note").textContent = `Cocok filter: ${state.bankTotal} akun (hal ${safePage + 1}/${Math.max(1, Math.ceil(state.bankTotal / 10))}).`;
 }
 
 async function loadFileManager(silent = false) {
@@ -1449,7 +1491,7 @@ async function loadFileManager(silent = false) {
       if (seq !== state.fmLoadSeq || state.fmTab !== tab) return;
       state.bankSummary = sum;
       renderBankSummary();
-      await loadBankItems(false);
+      await loadBankItems(state.bankOffset || 0);
     } else if (tab === "server") {
       const res = await api("/api/v1/files/server");
       if (seq !== state.fmLoadSeq || state.fmTab !== tab) return;
@@ -1778,17 +1820,20 @@ if ($("bank-sync-tg-btn")) $("bank-sync-tg-btn").onclick = async () => {
   finally { btn.disabled = false; }
 };
 
-if ($("bank-rank-basis")) $("bank-rank-basis").onchange = () => loadFileManager(false);
-if ($("bank-filter-btn")) $("bank-filter-btn").onclick = () => loadBankItems(false).catch((e) => alert(e.message));
-if ($("bank-more-btn")) $("bank-more-btn").onclick = async () => {
-  const b = $("bank-more-btn");
-  b.disabled = true;
-  try { await loadBankItems(true); } catch (e) { alert(e.message); }
-  finally { b.disabled = false; }
+if ($("bank-rank-basis")) $("bank-rank-basis").onchange = () => { state.bankOffset = 0; loadFileManager(false); };
+if ($("bank-filter-btn")) $("bank-filter-btn").onclick = () => loadBankItems(0).catch((e) => alert(e.message));
+const _goBankPage = async (delta, btn) => {
+  if (!btn) return;
+  btn.disabled = true;
+  try { await loadBankItems((state.bankOffset || 0) + delta); }
+  catch (e) { alert(e.message); }
+  finally { renderBankItems(); }
 };
+if ($("bank-prev-btn")) $("bank-prev-btn").onclick = () => _goBankPage(-1, $("bank-prev-btn"));
+if ($("bank-next-btn")) $("bank-next-btn").onclick = () => _goBankPage(1, $("bank-next-btn"));
 const _scheduleBankFilter = () => {
   if (state.bankFilterTimer) clearTimeout(state.bankFilterTimer);
-  state.bankFilterTimer = setTimeout(() => { state.bankFilterTimer = null; loadBankItems(false).catch(() => {}); }, 220);
+  state.bankFilterTimer = setTimeout(() => { state.bankFilterTimer = null; loadBankItems(0).catch(() => {}); }, 220);
 };
 if ($("bank-search")) $("bank-search").addEventListener("input", _scheduleBankFilter);
 if ($("bank-min-skins")) $("bank-min-skins").addEventListener("input", _scheduleBankFilter);
@@ -1796,13 +1841,13 @@ if ($("fm-panel-bank")) $("fm-panel-bank").addEventListener("change", (ev) => {
   if (ev.target.classList.contains("bk-col-chk")) {
     if (ev.target.checked) state.bankSelCols.add(ev.target.value);
     else state.bankSelCols.delete(ev.target.value);
-    loadBankItems(false).catch(() => {});
+    loadBankItems(0).catch(() => {});
   } else if (ev.target.classList.contains("bk-rank-chk")) {
     if (ev.target.checked) state.bankSelRanks.add(ev.target.value);
     else state.bankSelRanks.delete(ev.target.value);
-    loadBankItems(false).catch(() => {});
+    loadBankItems(0).catch(() => {});
   } else if (ev.target.id === "bank-unbind" || ev.target.id === "bank-full-only") {
-    loadBankItems(false).catch(() => {});
+    loadBankItems(0).catch(() => {});
   }
 });
 
@@ -1813,32 +1858,32 @@ if ($("bk-col-amateur-world")) $("bk-col-amateur-world").onclick = () => {
     "07_junior_collector.txt", "08_amateur_collector.txt",
   ]);
   renderBankSummary();
-  loadBankItems(false).catch(() => {});
+  loadBankItems(0).catch(() => {});
 };
 if ($("bk-col-all")) $("bk-col-all").onclick = () => {
   state.bankSelCols = new Set(((state.bankSummary && state.bankSummary.collectors) || []).map((c) => c.key));
   renderBankSummary();
-  loadBankItems(false).catch(() => {});
+  loadBankItems(0).catch(() => {});
 };
 if ($("bk-col-none")) $("bk-col-none").onclick = () => {
   state.bankSelCols.clear();
   renderBankSummary();
-  loadBankItems(false).catch(() => {});
+  loadBankItems(0).catch(() => {});
 };
 if ($("bk-rank-mythic")) $("bk-rank-mythic").onclick = () => {
   state.bankSelRanks = new Set(["Mythical Immortal", "Mythical Glory", "Mythical Honor", "Mythic"]);
   renderBankSummary();
-  loadBankItems(false).catch(() => {});
+  loadBankItems(0).catch(() => {});
 };
 if ($("bk-rank-all")) $("bk-rank-all").onclick = () => {
   state.bankSelRanks = new Set(((state.bankSummary && state.bankSummary.ranks) || []).map((r) => r.rank));
   renderBankSummary();
-  loadBankItems(false).catch(() => {});
+  loadBankItems(0).catch(() => {});
 };
 if ($("bk-rank-none")) $("bk-rank-none").onclick = () => {
   state.bankSelRanks.clear();
   renderBankSummary();
-  loadBankItems(false).catch(() => {});
+  loadBankItems(0).catch(() => {});
 };
 
 async function _execBankWithdraw(format) {

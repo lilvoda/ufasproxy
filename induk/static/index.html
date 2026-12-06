@@ -290,13 +290,17 @@
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Account</th><th>Collector</th><th>Rank Now / Max</th><th>Skin</th><th>Unbind / 2FA</th><th>Folder</th><th>Action</th></tr>
+              <tr><th>Account</th><th>Collector</th><th>Rank</th><th>Skin</th><th>Status</th><th>Card</th></tr>
             </thead>
             <tbody id="bank-tbody"></tbody>
           </table>
         </div>
-        <div class="row" style="justify-content:space-between">
-          <button type="button" class="btn-sm hidden" id="bank-more-btn">Muat +100 Lagi</button>
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <div class="bulk-bar hidden" id="bank-pager">
+            <button type="button" class="btn-sm" id="bank-prev-btn">&lt; Prev</button>
+            <span class="muted" id="bank-page-info">Hal 1 / 1</span>
+            <button type="button" class="btn-sm" id="bank-next-btn">Next &gt;</button>
+          </div>
           <button type="button" class="btn-sm danger" id="bank-clear-btn">Kosongkan Stok Bank...</button>
         </div>
       </div>
@@ -391,6 +395,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=24"></script>
+  <script src="/static/app.js?v=25"></script>
 </body>
 </html>

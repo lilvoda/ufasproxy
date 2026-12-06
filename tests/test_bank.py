@@ -406,6 +406,7 @@ def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch)
         root = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (root / "index.html").read_text(encoding="utf-8")
         js_txt = (root / "app.js").read_text(encoding="utf-8")
-        assert "app.js?v=24" in html_txt and "bank-more-btn" in html_txt and 'max="50000"' in html_txt
+        assert "app.js?v=25" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and 'max="50000"' in html_txt
         assert js_txt.count("function _fmtBytes(") == 1
+        assert "_hasBankFilter" in js_txt and 'qs.set("limit", "10")' in js_txt
         assert "fmSrvSelected" in js_txt and 'kind === "bank_card"' in js_txt and "wsPingTimer" in js_txt and "state.provTarget" in js_txt
