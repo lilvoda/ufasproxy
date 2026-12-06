@@ -92,8 +92,6 @@ CREATE TABLE IF NOT EXISTS bank_items (
 );
 CREATE INDEX IF NOT EXISTS idx_bank_bucket_rank
     ON bank_items(collector_bucket, rank_now_group, rank_max_group);
-CREATE INDEX IF NOT EXISTS idx_bank_status
-    ON bank_items(status, collector_bucket);
 CREATE TABLE IF NOT EXISTS bank_withdrawn (
     norm_key TEXT PRIMARY KEY,
     upas TEXT NOT NULL DEFAULT '',
@@ -150,7 +148,9 @@ class IndukDB:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(bank_items)").fetchall()}
         if "status" not in cols:
             conn.execute("ALTER TABLE bank_items ADD COLUMN status TEXT NOT NULL DEFAULT 'valid'")
-        conn.executescript(_SCHEMA_SQL)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bank_status ON bank_items(status, collector_bucket)"
+        )
 
     async def init(self) -> None:
         self._closed = False

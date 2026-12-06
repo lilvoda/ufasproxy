@@ -488,3 +488,51 @@ def test_twofa_bank_and_recheck_transition(tmp_path, monkeypatch):
         clr = client.delete("/api/v1/bank?bank_status=2fa&include_withdrawn=false", headers=hdr).json()
         assert clr["bank_items"] == 1
         assert client.get("/api/v1/bank/summary?bank_status=2fa", headers=hdr).json()["twofa_count"] == 0
+
+
+def test_existing_db_migration_adds_bank_status(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    raw = sqlite3.connect(str(db_path))
+    raw.execute(
+        """
+        CREATE TABLE bank_items (
+            norm_key TEXT PRIMARY KEY,
+            upas TEXT NOT NULL,
+            collector_bucket TEXT NOT NULL DEFAULT '99_basic_valid.txt',
+            collector_raw TEXT NOT NULL DEFAULT '',
+            rank_now TEXT NOT NULL DEFAULT '',
+            rank_now_group TEXT NOT NULL DEFAULT 'Unknown',
+            rank_max TEXT NOT NULL DEFAULT '',
+            rank_max_group TEXT NOT NULL DEFAULT 'Unknown',
+            skin_count INTEGER NOT NULL DEFAULT 0,
+            nick TEXT NOT NULL DEFAULT '',
+            role_id TEXT NOT NULL DEFAULT '',
+            fa_active INTEGER NOT NULL DEFAULT 0,
+            unbind_clean INTEGER NOT NULL DEFAULT 0,
+            not_banned INTEGER NOT NULL DEFAULT 1,
+            full_card TEXT NOT NULL DEFAULT '',
+            hit_line TEXT NOT NULL DEFAULT '',
+            source_folder TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+    raw.execute(
+        "INSERT INTO bank_items (norm_key, upas, created_at, updated_at) VALUES ('leg:1', 'leg:1', 1.0, 1.0)"
+    )
+    raw.commit()
+    raw.close()
+
+    async def _run():
+        db = IndukDB(str(db_path))
+        await db.init()
+        try:
+            s = await db.query_bank_summary()
+            assert s["total"] == 1 and s["twofa_count"] == 0
+        finally:
+            await db.close()
+
+    asyncio.run(_run())
