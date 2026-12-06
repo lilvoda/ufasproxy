@@ -1433,9 +1433,10 @@ function renderBankItems() {
   const basis = ($("bank-rank-basis") && $("bank-rank-basis").value) || "now";
   tb.innerHTML = rows.map((r, idx) => {
     const rankLbl = basis === "max" ? (r.rank_max_group || r.rank_max || "-") : (r.rank_now_group || r.rank_now || "-");
-    const stHtml = r.unbind_clean
-      ? '<span class="badge UP_TO_DATE">Unbind</span>'
-      : (r.fa_active ? '<span class="badge ERROR">2FA</span>' : '<span class="badge">Bind</span>');
+    const is2fa = r.fa_active || r.status === "2fa";
+    const stHtml = is2fa
+      ? '<span class="badge ERROR">2FA</span>'
+      : '<span class="badge UP_TO_DATE">Valid</span>';
     const banHtml = r.not_banned ? "" : ' <span class="badge ERROR">BAN</span>';
     return `
       <tr>

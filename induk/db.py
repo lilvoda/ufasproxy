@@ -12,7 +12,7 @@ import time
 import uuid
 
 
-from induk.card_parser import COLLECTOR_TIERS, RANK_GROUPS, merge_bank_records
+from induk.card_parser import COLLECTOR_TIERS, RANK_GROUPS, merge_bank_records, parse_full_card
 from induk.combo_split import extract_done_key_from_line
 
 
@@ -151,6 +151,16 @@ class IndukDB:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_bank_status ON bank_items(status, collector_bucket)"
         )
+        uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if uv < 2:
+            for nrk, fc in conn.execute("SELECT norm_key, full_card FROM bank_items WHERE full_card != ''").fetchall():
+                rec = parse_full_card(str(fc))
+                if rec:
+                    conn.execute(
+                        "UPDATE bank_items SET fa_active = ?, unbind_clean = ? WHERE norm_key = ?",
+                        (int(rec["fa_active"]), int(rec["unbind_clean"]), str(nrk)),
+                    )
+            conn.execute("PRAGMA user_version = 2")
 
     async def init(self) -> None:
         self._closed = False

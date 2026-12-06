@@ -24,6 +24,7 @@ def _sample_card(
     skins: int = 420,
     collector: str = "Mega Collector (185,000)",
     google: str = "Unbind",
+    moonton: str = "Connected (Active Moonton Account)",
     fa: str = "INACTIVE",
     banned: bool = False,
 ) -> str:
@@ -39,7 +40,7 @@ def _sample_card(
             "  Level      : 80",
             "",
             "BINDS (UNMASKED)",
-            "  Moonton    : Connected (a@b.com)",
+            f"  Moonton    : {moonton}",
             f"  Google     : {google}",
             "  Facebook   : Unbind",
             "  Vk         : Unbind",
@@ -124,7 +125,7 @@ def test_bank_sync_backup_withdraw_recheck_and_file_tools(tmp_path, monkeypatch)
 
         c_world = _sample_card("w1:pw1", nick="WorldKing", rank_now="Mythical Glory 60", rank_max="Mythical Immortal 120", skins=650, collector="World Collector (300,000)")
         c_amt = _sample_card("am1:pw2", nick="AmtGuy", rank_now="Legend III", rank_max="Mythic 10", skins=80, collector="Amateur Collector (1,500)", google="Connected (g@m.com)")
-        c_low = _sample_card("low1:pw3", nick="LowCol", rank_now="Epic IV", rank_max="Epic I", skins=12, collector="Collector (400)")
+        c_low = _sample_card("low1:pw3", nick="LowCol", rank_now="Epic IV", rank_max="Epic I", skins=12, collector="Collector (400)", moonton="Connected (low@mail.com)")
 
         abuf = io.BytesIO()
         sep = f"\n\n{'-' * 60}\n\n"
@@ -406,9 +407,12 @@ def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch)
         root = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (root / "index.html").read_text(encoding="utf-8")
         js_txt = (root / "app.js").read_text(encoding="utf-8")
-        assert "app.js?v=26" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
+        assert "app.js?v=27" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
+        assert "Valid Only" in html_txt and "Unbind Only" not in html_txt
         assert js_txt.count("function _fmtBytes(") == 1
         assert "_hasBankFilter" in js_txt and 'qs.set("limit", "10")' in js_txt and "bankStatus" in js_txt
+        assert '<span class="badge ERROR">2FA</span>' in js_txt and '<span class="badge UP_TO_DATE">Valid</span>' in js_txt
+        assert '>Unbind<' not in js_txt and '>Bind<' not in js_txt
         assert "fmSrvSelected" in js_txt and 'kind === "bank_card"' in js_txt and "wsPingTimer" in js_txt and "state.provTarget" in js_txt
 
 
@@ -520,8 +524,18 @@ def test_existing_db_migration_adds_bank_status(tmp_path):
         )
         """
     )
+    legacy_fc = _sample_card("leg2:pw2", google="Connected (g@m.com)", moonton="Connected (Active Moonton Account)", fa="INACTIVE")
+    legacy_mt = _sample_card("leg3:pw3", moonton="Connected (foo****@gmail.com)", fa="INACTIVE")
     raw.execute(
         "INSERT INTO bank_items (norm_key, upas, created_at, updated_at) VALUES ('leg:1', 'leg:1', 1.0, 1.0)"
+    )
+    raw.execute(
+        "INSERT INTO bank_items (norm_key, upas, fa_active, unbind_clean, full_card, created_at, updated_at) VALUES ('leg2:pw2', 'leg2:pw2', 0, 0, ?, 1.0, 1.0)",
+        (legacy_fc,),
+    )
+    raw.execute(
+        "INSERT INTO bank_items (norm_key, upas, fa_active, unbind_clean, full_card, created_at, updated_at) VALUES ('leg3:pw3', 'leg3:pw3', 0, 1, ?, 1.0, 1.0)",
+        (legacy_mt,),
     )
     raw.commit()
     raw.close()
@@ -531,7 +545,9 @@ def test_existing_db_migration_adds_bank_status(tmp_path):
         await db.init()
         try:
             s = await db.query_bank_summary()
-            assert s["total"] == 1 and s["twofa_count"] == 0
+            assert s["total"] == 3 and s["twofa_count"] == 0 and s["unbind_clean_count"] == 1
+            rows, tot = await db.query_bank_items(unbind_only=True)
+            assert tot == 1 and rows[0]["upas"] == "leg2:pw2"
         finally:
             await db.close()
 

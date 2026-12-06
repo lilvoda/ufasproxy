@@ -47,7 +47,6 @@ _SKIN_INT_RE = re.compile(r"(\d+)")
 _HIT_SKIN_RE = re.compile(r"\|Skin:(\d+)")
 _HIT_RANK_RE = re.compile(r"\|Rank:([^|\r\n]+)")
 _HIT_ID_RE = re.compile(r"\|ID:([^|\r\n]+)")
-_THIRD_PARTY_BINDS = ("Google", "Facebook", "Vk", "Tiktok", "Apple", "Whatsapp", "Telegram")
 
 
 def split_full_cards(text: str) -> list[str]:
@@ -186,10 +185,10 @@ def parse_full_card(card: str, *, fallback_bucket: str = "", source_folder: str 
 
     m_skin = _SKIN_INT_RE.search(fields.get("Skin", ""))
     skin_count = int(m_skin.group(1)) if m_skin else 0
-    fa_active = 1 if fields.get("2FA", "").upper() == "ACTIVE" else 0
-    has_all_binds = "2FA" in fields and all(b in fields for b in _THIRD_PARTY_BINDS)
-    third_party_clean = has_all_binds and all(fields[b].lower().startswith("unbind") for b in _THIRD_PARTY_BINDS)
-    unbind_clean = 1 if (third_party_clean and not fa_active) else 0
+    has_mt_email = "@" in fields.get("Moonton", "")
+    fa_active = 1 if (fields.get("2FA", "").upper() == "ACTIVE" or has_mt_email) else 0
+    # Valid (no 2FA / email moonton gada): Moonton + 2FA fields present, 2FA INACTIVE, and no '@' email bound
+    unbind_clean = 1 if ("Moonton" in fields and "2FA" in fields and not fa_active) else 0
 
     return {
         "norm_key": norm_key,
