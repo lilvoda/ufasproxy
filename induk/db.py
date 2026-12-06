@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS hits (
 CREATE TABLE IF NOT EXISTS bank_items (
     norm_key TEXT PRIMARY KEY,
     upas TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'valid',
     collector_bucket TEXT NOT NULL DEFAULT '99_basic_valid.txt',
     collector_raw TEXT NOT NULL DEFAULT '',
     rank_now TEXT NOT NULL DEFAULT '',
@@ -91,6 +92,8 @@ CREATE TABLE IF NOT EXISTS bank_items (
 );
 CREATE INDEX IF NOT EXISTS idx_bank_bucket_rank
     ON bank_items(collector_bucket, rank_now_group, rank_max_group);
+CREATE INDEX IF NOT EXISTS idx_bank_status
+    ON bank_items(status, collector_bucket);
 CREATE TABLE IF NOT EXISTS bank_withdrawn (
     norm_key TEXT PRIMARY KEY,
     upas TEXT NOT NULL DEFAULT '',
@@ -142,6 +145,13 @@ class IndukDB:
             self._conn = conn
         return self._conn
 
+    @staticmethod
+    def _migrate_schema(conn: sqlite3.Connection) -> None:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(bank_items)").fetchall()}
+        if "status" not in cols:
+            conn.execute("ALTER TABLE bank_items ADD COLUMN status TEXT NOT NULL DEFAULT 'valid'")
+        conn.executescript(_SCHEMA_SQL)
+
     async def init(self) -> None:
         self._closed = False
 
@@ -149,6 +159,7 @@ class IndukDB:
             conn = self._ensure_conn()
             with conn:
                 conn.executescript(_SCHEMA_SQL)
+                self._migrate_schema(conn)
 
         async with self._lock:
             await asyncio.to_thread(_init)
@@ -196,6 +207,7 @@ class IndukDB:
                 conn = self._ensure_conn()
                 with conn:
                     conn.executescript(_SCHEMA_SQL)
+                    self._migrate_schema(conn)
             except Exception:
                 if self._conn is not None:
                     self._conn.close()
@@ -939,7 +951,7 @@ class IndukDB:
                         created_at = now
                     else:
                         if all(m.get(k) == ex.get(k) for k in (
-                            "upas", "collector_bucket", "collector_raw", "rank_now", "rank_now_group",
+                            "upas", "status", "collector_bucket", "collector_raw", "rank_now", "rank_now_group",
                             "rank_max", "rank_max_group", "skin_count", "nick", "role_id",
                             "fa_active", "unbind_clean", "not_banned", "full_card", "hit_line", "source_folder",
                         )):
@@ -949,15 +961,16 @@ class IndukDB:
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO bank_items (
-                            norm_key, upas, collector_bucket, collector_raw,
+                            norm_key, upas, status, collector_bucket, collector_raw,
                             rank_now, rank_now_group, rank_max, rank_max_group,
                             skin_count, nick, role_id, fa_active, unbind_clean,
                             not_banned, full_card, hit_line, source_folder, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             nk,
                             str(m.get("upas") or ""),
+                            str(m.get("status") or "valid"),
                             str(m.get("collector_bucket") or "99_basic_valid.txt"),
                             str(m.get("collector_raw") or ""),
                             str(m.get("rank_now") or ""),
@@ -994,9 +1007,14 @@ class IndukDB:
         not_banned_only: bool = False,
         folder: str = "",
         search: str = "",
+        bank_status: str = "valid",
     ) -> tuple[str, list]:
         clauses: list[str] = []
         params: list = []
+        bs = str(bank_status or "valid").strip().lower()
+        if bs in ("valid", "2fa"):
+            clauses.append("status = ?")
+            params.append(bs)
         if collector_buckets:
             ph = ",".join("?" for _ in collector_buckets)
             clauses.append(f"collector_bucket IN ({ph})")
@@ -1024,15 +1042,17 @@ class IndukDB:
             params.extend([q, q, q, q, q, q])
         return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
 
-    async def query_bank_summary(self, rank_basis: str = "now") -> dict:
+    async def query_bank_summary(self, rank_basis: str = "now", bank_status: str = "valid") -> dict:
         basis = "max" if str(rank_basis).lower() == "max" else "now"
         rcol = "rank_max_group" if basis == "max" else "rank_now_group"
+        bs = "2fa" if str(bank_status).lower() == "2fa" else "valid"
 
         def _op() -> dict:
             conn = self._ensure_conn()
-            tot = int(conn.execute("SELECT COUNT(*) FROM bank_items").fetchone()[0])
-            full_cnt = int(conn.execute("SELECT COUNT(*) FROM bank_items WHERE full_card != ''").fetchone()[0])
-            unbind_cnt = int(conn.execute("SELECT COUNT(*) FROM bank_items WHERE unbind_clean = 1").fetchone()[0])
+            tot_valid = int(conn.execute("SELECT COUNT(*) FROM bank_items WHERE status = 'valid'").fetchone()[0])
+            tot_2fa = int(conn.execute("SELECT COUNT(*) FROM bank_items WHERE status = '2fa'").fetchone()[0])
+            full_cnt = int(conn.execute("SELECT COUNT(*) FROM bank_items WHERE status = ? AND full_card != ''", (bs,)).fetchone()[0])
+            unbind_cnt = int(conn.execute("SELECT COUNT(*) FROM bank_items WHERE status = 'valid' AND unbind_clean = 1").fetchone()[0])
             wd_cnt = int(conn.execute("SELECT COUNT(*) FROM bank_withdrawn").fetchone()[0])
 
             collector_totals: dict[str, int] = {k: 0 for k, _ in COLLECTOR_TIERS}
@@ -1040,7 +1060,8 @@ class IndukDB:
             matrix: dict[str, dict[str, int]] = {k: {} for k, _ in COLLECTOR_TIERS}
 
             for row in conn.execute(
-                f"SELECT collector_bucket, {rcol} AS rg, COUNT(*) AS c FROM bank_items GROUP BY collector_bucket, {rcol}"
+                f"SELECT collector_bucket, {rcol} AS rg, COUNT(*) AS c FROM bank_items WHERE status = ? GROUP BY collector_bucket, {rcol}",
+                (bs,),
             ).fetchall():
                 cb = str(row["collector_bucket"])
                 rg = str(row["rg"])
@@ -1051,7 +1072,10 @@ class IndukDB:
 
             return {
                 "rank_basis": basis,
-                "total": tot,
+                "bank_status": bs,
+                "total": tot_valid,
+                "twofa_count": tot_2fa,
+                "active_total": tot_2fa if bs == "2fa" else tot_valid,
                 "full_info_count": full_cnt,
                 "unbind_clean_count": unbind_cnt,
                 "withdrawn_count": wd_cnt,
@@ -1077,6 +1101,7 @@ class IndukDB:
         not_banned_only: bool = False,
         folder: str = "",
         search: str = "",
+        bank_status: str = "valid",
         limit: int = 200,
         offset: int = 0,
     ) -> tuple[list[dict], int]:
@@ -1090,6 +1115,7 @@ class IndukDB:
             not_banned_only=not_banned_only,
             folder=folder,
             search=search,
+            bank_status=bank_status,
         )
 
         def _op() -> tuple[list[dict], int]:
@@ -1131,11 +1157,16 @@ class IndukDB:
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def clear_bank_data(self, clear_withdrawn: bool = False) -> dict:
+    async def clear_bank_data(self, clear_withdrawn: bool = False, bank_status: str = "") -> dict:
+        bs = str(bank_status or "").strip().lower()
+
         def _op() -> dict:
             conn = self._ensure_conn()
             with conn:
-                bi = int(conn.execute("DELETE FROM bank_items").rowcount or 0)
+                if bs in ("valid", "2fa"):
+                    bi = int(conn.execute("DELETE FROM bank_items WHERE status = ?", (bs,)).rowcount or 0)
+                else:
+                    bi = int(conn.execute("DELETE FROM bank_items").rowcount or 0)
                 bw = int(conn.execute("DELETE FROM bank_withdrawn").rowcount or 0) if clear_withdrawn else 0
             return {"bank_items": bi, "bank_withdrawn": bw}
 

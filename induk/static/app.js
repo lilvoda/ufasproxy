@@ -28,6 +28,7 @@ const state = {
   fmViewer: null,
   fmRefreshTimer: null,
   fmLoadSeq: 0,
+  bankStatus: "valid",
   bankSummary: null,
   bankItems: [],
   bankOffset: 0,
@@ -1348,6 +1349,7 @@ function fmCloseViewer() {
 
 function _readBankFilters() {
   return {
+    bank_status: state.bankStatus || "valid",
     collector_buckets: [...state.bankSelCols],
     rank_groups: [...state.bankSelRanks],
     rank_basis: ($("bank-rank-basis") && $("bank-rank-basis").value) || "now",
@@ -1363,9 +1365,15 @@ function renderBankSummary() {
   const s = state.bankSummary;
   if (!s) return;
   if ($("bk-total")) $("bk-total").textContent = String(s.total || 0);
+  if ($("bk-twofa")) $("bk-twofa").textContent = String(s.twofa_count || 0);
+  if ($("bk-tab-valid")) $("bk-tab-valid").textContent = String(s.total || 0);
+  if ($("bk-tab-2fa")) $("bk-tab-2fa").textContent = String(s.twofa_count || 0);
   if ($("bk-full")) $("bk-full").textContent = String(s.full_info_count || 0);
   if ($("bk-unbind")) $("bk-unbind").textContent = String(s.unbind_clean_count || 0);
   if ($("bk-taken")) $("bk-taken").textContent = String(s.withdrawn_count || 0);
+  document.querySelectorAll("[data-bank-mode]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.bankMode === (state.bankStatus || "valid"));
+  });
 
   if ($("bank-col-filters")) {
     $("bank-col-filters").innerHTML = (s.collectors || []).map((c) => `
@@ -1451,13 +1459,15 @@ async function loadBankItems(page = 0) {
     state.bankOffset = 0;
     state.bankItems = [];
     renderBankItems();
-    const bankTot = (state.bankSummary && state.bankSummary.total) || 0;
-    if ($("bank-take-note")) $("bank-take-note").textContent = `Total Bank: ${bankTot} akun. Centang Collector/Rank untuk preview (atau langsung Ambil = semua Bank).`;
+    const bankTot = state.bankStatus === "2fa" ? ((state.bankSummary && state.bankSummary.twofa_count) || 0) : ((state.bankSummary && state.bankSummary.total) || 0);
+    const bankLbl = state.bankStatus === "2fa" ? "2FA Bank" : "Bank Valid";
+    if ($("bank-take-note")) $("bank-take-note").textContent = `[${bankLbl}: ${bankTot} akun]. Centang Collector/Rank untuk preview (atau langsung Ambil = semua ${bankLbl}).`;
     return;
   }
   const seq = ++state.bankLoadSeq;
   const safePage = Math.max(0, Number(page) || 0);
   const qs = new URLSearchParams();
+  qs.set("bank_status", f.bank_status);
   if (f.collector_buckets.length) qs.set("collector", f.collector_buckets.join(","));
   if (f.rank_groups.length) qs.set("rank", f.rank_groups.join(","));
   qs.set("rank_basis", f.rank_basis);
@@ -1487,7 +1497,7 @@ async function loadFileManager(silent = false) {
     renderFmVpsOptions();
     if (tab === "bank") {
       const basis = ($("bank-rank-basis") && $("bank-rank-basis").value) || "now";
-      const sum = await api(`/api/v1/bank/summary?rank_basis=${encodeURIComponent(basis)}`);
+      const sum = await api(`/api/v1/bank/summary?rank_basis=${encodeURIComponent(basis)}&bank_status=${encodeURIComponent(state.bankStatus || "valid")}`);
       if (seq !== state.fmLoadSeq || state.fmTab !== tab) return;
       state.bankSummary = sum;
       renderBankSummary();
@@ -1814,11 +1824,19 @@ if ($("bank-sync-tg-btn")) $("bank-sync-tg-btn").onclick = async () => {
       body: JSON.stringify({ vps_ids: checkedIds(), send_telegram: Boolean($("bank-sync-send-tg") && $("bank-sync-send-tg").checked) }),
     });
     const tgTxt = res.tg_sent ? "Telegram Backup terkirim ✓" : (res.tg_error ? `Telegram skipped/err: ${res.tg_error}` : "Telegram off");
-    $("fm-msg").textContent = `Cek File OK ✓ Synced ${res.queued_vps.length} VPS | +${res.ingest.inserted} baru, ${res.ingest.updated} updated | Bank: ${res.summary.total} akun | ${tgTxt}`;
+    $("fm-msg").textContent = `Cek File OK ✓ Synced ${res.queued_vps.length} VPS | +${res.ingest.inserted} baru, ${res.ingest.updated} updated | Valid: ${res.summary.total} · 2FA: ${res.summary.twofa_count || 0} | ${tgTxt}`;
     await Promise.all([loadFileManager(true), loadCollectors()]);
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
+
+document.querySelectorAll("[data-bank-mode]").forEach((btn) => {
+  btn.onclick = () => {
+    state.bankStatus = btn.dataset.bankMode === "2fa" ? "2fa" : "valid";
+    state.bankOffset = 0;
+    loadFileManager(false);
+  };
+});
 
 if ($("bank-rank-basis")) $("bank-rank-basis").onchange = () => { state.bankOffset = 0; loadFileManager(false); };
 if ($("bank-filter-btn")) $("bank-filter-btn").onclick = () => loadBankItems(0).catch((e) => alert(e.message));
@@ -1945,6 +1963,7 @@ if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
     const source = ($("bank-rc-source") && $("bank-rc-source").value) || "bank";
     const opts = _readRunOpts();
     const payload = {
+      bank_status: f.bank_status,
       preset,
       source,
       rank_basis: f.rank_basis,
@@ -1966,8 +1985,8 @@ if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...payload, dry_run: true }),
     });
-    if (!pre.count) return alert("Tidak ada akun valid yang cocok dengan preset/filter recheck ini.");
-    if (!confirm(`Recheck ${pre.count} akun [${preset}, sumber=${source}] di ${targets.length} VPS (${targets.join(", ")})?\n\nFile: ${pre.filename}\nOutput Folder: ${pre.output_name}`)) return;
+    if (!pre.count) return alert("Tidak ada akun yang cocok dengan preset/filter recheck ini.");
+    if (!confirm(`Recheck ${pre.count} akun [${f.bank_status === "2fa" ? "2FA Bank" : "Bank Valid"}, ${preset}, sumber=${source}] di ${targets.length} VPS (${targets.join(", ")})?\n\nFile: ${pre.filename}\nOutput Folder: ${pre.output_name}`)) return;
     const res = await api("/api/v1/bank/recheck", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1980,11 +1999,13 @@ if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
 };
 
 if ($("bank-clear-btn")) $("bank-clear-btn").onclick = async () => {
-  if (!confirm("Kosongkan seluruh stok Bank saat ini? (Withdrawn ledger tetap dipertahankan agar akun lama VPS tidak masuk ulang.)")) return;
+  const bs = state.bankStatus || "valid";
+  const lbl = bs === "2fa" ? "2FA Bank" : "Bank Valid";
+  if (!confirm(`Kosongkan seluruh stok ${lbl} saat ini? (Withdrawn ledger tetap dipertahankan agar akun lama VPS tidak masuk ulang.)`)) return;
   const clrAll = confirm("Sekalian reset ledger 'Sudah Diambil' (OK = reset semua biar Sync berikutnya masuk ulang dari awal, Cancel = hanya kosongkan stok Bank aktif)?");
   try {
-    const res = await api(`/api/v1/bank?include_withdrawn=${clrAll ? "true" : "false"}`, { method: "DELETE" });
-    $("fm-msg").textContent = `Bank dibersihkan: ${res.bank_items} item (${res.bank_withdrawn} ledger dihapus)`;
+    const res = await api(`/api/v1/bank?include_withdrawn=${clrAll ? "true" : "false"}&bank_status=${encodeURIComponent(bs)}`, { method: "DELETE" });
+    $("fm-msg").textContent = `${lbl} dibersihkan: ${res.bank_items} item (${res.bank_withdrawn} ledger dihapus)`;
     await loadFileManager(true);
   } catch (e) { alert(e.message); }
 };

@@ -42,6 +42,7 @@ from induk.card_parser import (
     merge_bank_records,
     normalize_collector_bucket,
     parse_full_card,
+    parse_hit_2fa_line,
     parse_hit_valid_line,
     split_full_cards as _split_full_cards_helper,
 )
@@ -262,6 +263,7 @@ class BankSyncBackupBody(BaseModel):
 
 
 class BankWithdrawBody(BaseModel):
+    bank_status: str = "valid"  # "valid" | "2fa"
     collector_buckets: list[str] = Field(default_factory=list)
     rank_groups: list[str] = Field(default_factory=list)
     rank_basis: str = "now"  # "now" | "max"
@@ -276,6 +278,7 @@ class BankWithdrawBody(BaseModel):
 
 
 class BankRecheckBody(BaseModel):
+    bank_status: str = "valid"  # "valid" | "2fa"
     preset: str = "amateur_to_world"  # "amateur_to_world" | "all" | "custom"
     collector_buckets: list[str] = Field(default_factory=list)
     rank_groups: list[str] = Field(default_factory=list)
@@ -1565,7 +1568,13 @@ def create_app(
         return {"ok": True, "job_id": jid}
 
     @staticmethod
-    def _filter_zip_parsed_by_withdrawn(parsed: dict[str, str], withdrawn: set[str], *, archive_mode: bool) -> tuple[dict[str, str], bool]:
+    def _filter_zip_parsed_by_withdrawn(
+        parsed: dict[str, str],
+        withdrawn: set[str],
+        *,
+        archive_mode: bool,
+        preserve_rc_folders: bool = True,
+    ) -> tuple[dict[str, str], bool]:
         if not withdrawn:
             return parsed, False
         kept: dict[str, str] = {}
@@ -1573,18 +1582,18 @@ def create_app(
         for k, v in parsed.items():
             if archive_mode:
                 raw_fd, rel = k.split("/", 1)
-                if raw_fd.startswith(("rc_", "recheck_")):
+                if preserve_rc_folders and raw_fd.startswith(("rc_", "recheck_")):
                     kept[k] = v
                     continue
             else:
                 rel = k
-            if rel == "hit_valid.txt":
+            if rel in ("hit_valid.txt", "hit_2fa.txt"):
                 out_lines = []
                 for ln in v.splitlines():
                     s = ln.strip()
                     if not s:
                         continue
-                    pair = _extract_upas_pair("hit_valid.txt", s)
+                    pair = _extract_upas_pair(rel, s)
                     nk = f"{pair[0].lower()}:{pair[1]}" if pair and pair[1] else ""
                     if nk and nk in withdrawn:
                         changed = True
@@ -1611,63 +1620,89 @@ def create_app(
         return kept, changed
 
     async def _ingest_parsed_zip_to_bank(parsed: dict[str, str], *, default_folder: str = "", prefer_newer: bool = False) -> dict:
-        normal_recs: list[dict] = []
-        rc_recs: list[dict] = []
+        norm_valid: list[dict] = []
+        norm_otp: list[dict] = []
+        rc_by_folder: dict[str, list[dict]] = {}
+        rc_otp_by_folder: dict[str, list[dict]] = {}
         for entry_name, raw_text in parsed.items():
             if "/" in entry_name and not entry_name.startswith("full_info_by_collector/"):
                 fd, rel = entry_name.split("/", 1)
             else:
                 fd, rel = default_folder, entry_name
-            dst = rc_recs if (prefer_newer or fd.startswith(("rc_", "recheck_"))) else normal_recs
+            is_rc = prefer_newer or fd.startswith(("rc_", "recheck_"))
             if rel == "hit_valid.txt":
+                target = rc_by_folder.setdefault(fd, []) if is_rc else norm_valid
                 for ln in raw_text.splitlines():
-                    rec = parse_hit_valid_line(ln, source_folder=fd)
-                    if rec:
-                        dst.append(rec)
+                    if r := parse_hit_valid_line(ln, source_folder=fd):
+                        target.append(r)
             elif rel == "full_info_upas_valid.txt" or rel.startswith("full_info_by_collector/"):
                 fb = rel if rel.startswith("full_info_by_collector/") else ""
+                target = rc_by_folder.setdefault(fd, []) if is_rc else norm_valid
                 for card in _split_full_cards(raw_text):
-                    rec = parse_full_card(card, fallback_bucket=fb, source_folder=fd)
-                    if rec:
-                        dst.append(rec)
+                    if r := parse_full_card(card, fallback_bucket=fb, source_folder=fd):
+                        target.append(r)
+            elif rel == "hit_2fa.txt":
+                target = rc_otp_by_folder.setdefault(fd, []) if is_rc else norm_otp
+                for ln in raw_text.splitlines():
+                    if r := parse_hit_2fa_line(ln, source_folder=fd):
+                        target.append(r)
+        rc_recs: list[dict] = []
+        for fd in sorted(set(rc_by_folder) | set(rc_otp_by_folder)):
+            rc_recs.extend(rc_by_folder.get(fd) or ())
+            rc_recs.extend(rc_otp_by_folder.get(fd) or ())
         tot = {"inserted": 0, "updated": 0, "skipped_withdrawn": 0}
-        if normal_recs:
-            r1 = await db.upsert_bank_items(normal_recs, skip_withdrawn=True, prefer_newer=prefer_newer)
+        for batch, newer_flag in ((norm_valid + norm_otp, prefer_newer), (rc_recs, True)):
+            if not batch:
+                continue
+            r = await db.upsert_bank_items(batch, skip_withdrawn=True, prefer_newer=newer_flag)
             for k in tot:
-                tot[k] += r1[k]
-        if rc_recs:
-            r2 = await db.upsert_bank_items(rc_recs, skip_withdrawn=True, prefer_newer=True)
-            for k in tot:
-                tot[k] += r2[k]
+                tot[k] += r[k]
         return tot
 
     async def _sync_all_outputs_into_bank(*, prefer_newer: bool = False) -> dict:
         _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
 
         def _build_records() -> tuple[list[dict], list[dict]]:
-            norm_recs: list[dict] = []
+            norm_valid: list[dict] = []
+            norm_otp: list[dict] = []
             rc_recs: list[dict] = []
-            ordered_folders = [f for f in folders if not f.startswith(("rc_", "recheck_"))] + [f for f in folders if f.startswith(("rc_", "recheck_"))]
-            for fd in ordered_folders:
-                dst = rc_recs if fd.startswith(("rc_", "recheck_")) else norm_recs
+            norm_fds = [f for f in folders if not f.startswith(("rc_", "recheck_"))]
+            rc_fds = [f for f in folders if f.startswith(("rc_", "recheck_"))]
+            for fd in norm_fds:
                 fl = folder_lines.get(fd) or {}
                 fc = folder_cards.get(fd) or {}
                 for ln in fl.get("hit_valid.txt") or ():
-                    r = parse_hit_valid_line(ln, source_folder=fd)
-                    if r:
-                        dst.append(r)
+                    if r := parse_hit_valid_line(ln, source_folder=fd):
+                        norm_valid.append(r)
                 for card in fc.get("full_info_upas_valid.txt") or ():
-                    r = parse_full_card(card, source_folder=fd)
-                    if r:
-                        dst.append(r)
+                    if r := parse_full_card(card, source_folder=fd):
+                        norm_valid.append(r)
                 for rel, cards in fc.items():
-                    if not rel.startswith("full_info_by_collector/"):
-                        continue
-                    for card in cards:
-                        r = parse_full_card(card, fallback_bucket=rel, source_folder=fd)
-                        if r:
-                            dst.append(r)
-            return norm_recs, rc_recs
+                    if rel.startswith("full_info_by_collector/"):
+                        for card in cards:
+                            if r := parse_full_card(card, fallback_bucket=rel, source_folder=fd):
+                                norm_valid.append(r)
+                for ln in fl.get("hit_2fa.txt") or ():
+                    if r := parse_hit_2fa_line(ln, source_folder=fd):
+                        norm_otp.append(r)
+            for fd in rc_fds:
+                fl = folder_lines.get(fd) or {}
+                fc = folder_cards.get(fd) or {}
+                for ln in fl.get("hit_valid.txt") or ():
+                    if r := parse_hit_valid_line(ln, source_folder=fd):
+                        rc_recs.append(r)
+                for card in fc.get("full_info_upas_valid.txt") or ():
+                    if r := parse_full_card(card, source_folder=fd):
+                        rc_recs.append(r)
+                for rel, cards in fc.items():
+                    if rel.startswith("full_info_by_collector/"):
+                        for card in cards:
+                            if r := parse_full_card(card, fallback_bucket=rel, source_folder=fd):
+                                rc_recs.append(r)
+                for ln in fl.get("hit_2fa.txt") or ():
+                    if r := parse_hit_2fa_line(ln, source_folder=fd):
+                        rc_recs.append(r)
+            return norm_valid + norm_otp, rc_recs
 
         norm_recs, rc_recs = await asyncio.to_thread(_build_records)
         tot = {"inserted": 0, "updated": 0, "skipped_withdrawn": 0}
@@ -1684,13 +1719,19 @@ def create_app(
     @app.post("/api/v1/agent/hits")
     async def upload_hits(body: HitsBatchBody, vps_id: str = Depends(require_agent_auth)):
         jid = _validate_safe_id(body.job_id, "job_id")
-        is_valid = body.hit_type.strip().upper() == "VALID" and bool(body.lines)
-        if is_valid:
+        htype = body.hit_type.strip().upper()
+        if htype in ("VALID", "OTP") and bool(body.lines):
+            parser = parse_hit_valid_line if htype == "VALID" else parse_hit_2fa_line
             async with bank_lock:
                 inserted, received = await db.insert_hits(jid, vps_id, body.hit_type, body.lines)
-                recs = [r for ln in body.lines if (r := parse_hit_valid_line(ln, source_folder=jid))]
+                job = await db.get_job(jid)
+                jcfg = (job or {}).get("config") or {}
+                fname_j = str(jcfg.get("output_name_override") or jcfg.get("filename") or "")
+                folder_hint = _canon_folder_name(fname_j or jid, {})
+                is_rc_job = jid.startswith(("rc_", "recheck_")) or folder_hint.startswith(("rc_", "recheck_"))
+                recs = [r for ln in body.lines if (r := parser(ln, source_folder=folder_hint))]
                 if recs:
-                    await db.upsert_bank_items(recs, skip_withdrawn=True, prefer_newer=jid.startswith(("rc_", "recheck_")))
+                    await db.upsert_bank_items(recs, skip_withdrawn=True, prefer_newer=is_rc_job)
         else:
             inserted, received = await db.insert_hits(jid, vps_id, body.hit_type, body.lines)
         await db.touch_seen(vps_id)
@@ -1839,8 +1880,10 @@ def create_app(
                     await db.set_job_status(jid, "DONE")
                 await db.touch_seen(vps_id)
 
-            folder_name = str((job.get("config") or {}).get("filename") or jid)
-            await _ingest_parsed_zip_to_bank(filtered_out, default_folder=folder_name, prefer_newer=jid.startswith(("rc_", "recheck_")))
+            jcfg = (job.get("config") or {}) if job else {}
+            folder_name = _canon_folder_name(str(jcfg.get("output_name_override") or jcfg.get("filename") or jid), {})
+            is_rc_out = jid.startswith(("rc_", "recheck_")) or folder_name.startswith(("rc_", "recheck_"))
+            await _ingest_parsed_zip_to_bank(filtered_out, default_folder=folder_name, prefer_newer=is_rc_out)
 
         if not partial:
             await hub.broadcast_ui({"type": "job_output_ready", "job_id": jid, "vps_id": vps_id, "tg_sent": False})
@@ -2848,40 +2891,9 @@ def create_app(
                     parsed = _validate_and_read_output_zip(f.read(), entry_checker=checker)
             except Exception:
                 return False
-            kept: dict[str, str] = {}
-            changed = False
-            for k, v in parsed.items():
-                rel = k.split("/", 1)[1] if archive_mode else k
-                if rel == "hit_valid.txt":
-                    out_lines = []
-                    for ln in v.splitlines():
-                        s = ln.strip()
-                        if not s:
-                            continue
-                        pair = _extract_upas_pair("hit_valid.txt", s)
-                        nk = f"{pair[0].lower()}:{pair[1]}" if pair and pair[1] else ""
-                        if nk and nk in rm_keys:
-                            changed = True
-                            continue
-                        out_lines.append(s)
-                    if out_lines:
-                        kept[k] = "\n".join(out_lines) + "\n"
-                    elif v.strip():
-                        changed = True
-                elif rel == "full_info_upas_valid.txt" or rel.startswith("full_info_by_collector/"):
-                    out_cards = []
-                    for card in _split_full_cards(v):
-                        up = extract_upas_from_card(card)
-                        if up and up[0] in rm_keys:
-                            changed = True
-                            continue
-                        out_cards.append(card)
-                    if out_cards:
-                        kept[k] = f"\n\n{_CARD_SEP}\n\n".join(out_cards) + f"\n\n{_CARD_SEP}\n"
-                    elif v.strip():
-                        changed = True
-                else:
-                    kept[k] = v
+            kept, changed = _filter_zip_parsed_by_withdrawn(
+                parsed, rm_keys, archive_mode=archive_mode, preserve_rc_folders=False
+            )
             if not changed:
                 return False
             if not kept:
@@ -3020,16 +3032,16 @@ def create_app(
         async with bank_lock:
             bank_state["cleared"] = False
             ingest_res = await _sync_all_outputs_into_bank()
-            items, _ = await db.query_bank_items(limit=0)
-            summary = await db.query_bank_summary(rank_basis="now")
-            _, folders, folder_lines, _ = await _collect_merged_outputs(None)
+            items, _ = await db.query_bank_items(bank_status="valid", limit=0)
+            items_2fa, _ = await db.query_bank_items(bank_status="2fa", limit=0)
+            summary = await db.query_bank_summary(rank_basis="now", bank_status="valid")
             otp_seen: set[str] = set()
             otp_lines: list[str] = []
-            for fd in folders:
-                for ln in (folder_lines.get(fd) or {}).get("hit_2fa.txt") or ():
-                    if ln not in otp_seen:
-                        otp_seen.add(ln)
-                        otp_lines.append(ln)
+            for r in items_2fa:
+                ln = str(r.get("hit_line") or r.get("upas") or "").strip()
+                if ln and ln not in otp_seen:
+                    otp_seen.add(ln)
+                    otp_lines.append(ln)
             zip_name, zbytes, counts = await asyncio.to_thread(
                 _build_bank_backup_zip_sync, items, summary, otp_lines, [q["vps_id"] for q in queued], slim_for_tg=body.send_telegram
             )
@@ -3055,14 +3067,26 @@ def create_app(
             "tg_error": tg_error,
         }
 
+    @staticmethod
+    def _validate_bank_status(raw: str) -> str:
+        bs = str(raw or "valid").strip().lower()
+        if bs not in ("valid", "2fa"):
+            raise HTTPException(status_code=400, detail="bank_status must be 'valid' or '2fa'")
+        return bs
+
     @app.get("/api/v1/bank/summary", dependencies=[Depends(require_ui_auth)])
-    async def get_bank_summary(rank_basis: str = Query(default="now"), sync: bool = Query(default=False)):
+    async def get_bank_summary(
+        rank_basis: str = Query(default="now"),
+        bank_status: str = Query(default="valid"),
+        sync: bool = Query(default=False),
+    ):
         basis = "max" if str(rank_basis).lower() == "max" else "now"
+        bs = _validate_bank_status(bank_status)
         async with bank_lock:
-            cur = await db.query_bank_summary(rank_basis=basis)
-            if sync or (not bank_state["cleared"] and cur["total"] == 0 and cur["withdrawn_count"] == 0):
+            cur = await db.query_bank_summary(rank_basis=basis, bank_status=bs)
+            if sync or (not bank_state["cleared"] and cur["total"] == 0 and cur["twofa_count"] == 0 and cur["withdrawn_count"] == 0):
                 await _sync_all_outputs_into_bank()
-                cur = await db.query_bank_summary(rank_basis=basis)
+                cur = await db.query_bank_summary(rank_basis=basis, bank_status=bs)
         return cur
 
     @app.get("/api/v1/bank/items", dependencies=[Depends(require_ui_auth)])
@@ -3070,6 +3094,7 @@ def create_app(
         collector: str = Query(default=""),
         rank: str = Query(default=""),
         rank_basis: str = Query(default="now"),
+        bank_status: str = Query(default="valid"),
         min_skins: int = Query(default=0, ge=0),
         require_full_info: bool = Query(default=False),
         unbind_only: bool = Query(default=False),
@@ -3081,6 +3106,7 @@ def create_app(
         c_list = [x.strip() for x in collector.split(",") if x.strip()] if collector else []
         r_list = [x.strip() for x in rank.split(",") if x.strip()] if rank else []
         cb, rg, basis = _validate_bank_filters(c_list, r_list, rank_basis)
+        bs = _validate_bank_status(bank_status)
         rows, total = await db.query_bank_items(
             collector_buckets=cb or None,
             rank_groups=rg or None,
@@ -3090,6 +3116,7 @@ def create_app(
             unbind_only=unbind_only,
             not_banned_only=not_banned_only,
             search=search,
+            bank_status=bs,
             limit=limit,
             offset=offset,
         )
@@ -3097,6 +3124,7 @@ def create_app(
             {
                 "norm_key": r["norm_key"],
                 "upas": r["upas"],
+                "status": r.get("status") or "valid",
                 "collector_bucket": r["collector_bucket"],
                 "collector_raw": r["collector_raw"],
                 "rank_now": r["rank_now"] or r["rank_now_group"],
@@ -3115,13 +3143,14 @@ def create_app(
             }
             for r in rows
         ]
-        return {"total": total, "items": items, "rank_basis": basis}
+        return {"total": total, "items": items, "rank_basis": basis, "bank_status": bs}
 
     @app.post("/api/v1/bank/withdraw", dependencies=[Depends(require_ui_auth)])
     async def withdraw_from_bank(body: BankWithdrawBody):
         fmt = (body.format or "zip").strip().lower()
         if fmt not in ("zip", "telegram"):
             raise HTTPException(status_code=400, detail="format must be 'zip' or 'telegram'")
+        bs = _validate_bank_status(body.bank_status)
         cb, rg, basis = _validate_bank_filters(body.collector_buckets, body.rank_groups, body.rank_basis)
         rows: list[dict] = []
         rm_keys: list[str] = []
@@ -3136,6 +3165,7 @@ def create_app(
                 unbind_only=body.unbind_only,
                 not_banned_only=body.not_banned_only,
                 search=body.search,
+                bank_status=bs,
                 limit=fetch_lim,
                 offset=0,
             )
@@ -3161,7 +3191,8 @@ def create_app(
             in_flight_withdraw.update(rm_keys)
 
         ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
-        tag = f"bank_take_{len(rows)}_{ts}"
+        tag_prefix = "2fa_take" if bs == "2fa" else "bank_take"
+        tag = f"{tag_prefix}_{len(rows)}_{ts}"
         upas_lines = [str(r["upas"]).strip() for r in rows if str(r.get("upas") or "").strip()]
         full_cards = [str(r["full_card"]).strip() for r in rows if str(r.get("full_card") or "").strip()]
 
@@ -3169,14 +3200,15 @@ def create_app(
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 if upas_lines:
-                    zf.writestr(f"upas_{len(rows)}_{ts}.txt", ("\n".join(upas_lines) + "\n").encode("utf-8"))
+                    fname_up = f"upas_2fa_{len(rows)}_{ts}.txt" if bs == "2fa" else f"upas_{len(rows)}_{ts}.txt"
+                    zf.writestr(fname_up, ("\n".join(upas_lines) + "\n").encode("utf-8"))
                 if full_cards:
                     zf.writestr(
                         f"full_info_{len(full_cards)}_{ts}.txt",
                         (f"\n\n{_CARD_SEP}\n\n".join(full_cards) + f"\n\n{_CARD_SEP}\n").encode("utf-8"),
                     )
                 summary = [
-                    f"Bank Withdraw : {tag}",
+                    f"Bank Withdraw : {tag} ({bs})",
                     f"Accounts Taken: {len(rows)}",
                     f"Full Info Cards: {len(full_cards)}",
                     f"Collectors    : {', '.join(cb) if cb else 'ALL'}",
@@ -3191,11 +3223,16 @@ def create_app(
                 await _send_zip_to_telegram(
                     zip_name,
                     zbytes,
-                    {"hit_valid.txt": len(upas_lines), "hit_2fa.txt": 0, "invalid.txt": 0, "err.txt": 0},
+                    {
+                        "hit_valid.txt": 0 if bs == "2fa" else len(upas_lines),
+                        "hit_2fa.txt": len(upas_lines) if bs == "2fa" else 0,
+                        "invalid.txt": 0,
+                        "err.txt": 0,
+                    },
                 )
             async with bank_lock:
                 deleted_bank = await db.withdraw_bank_items(rm_keys, batch_tag=tag)
-                deleted_hits = await db.delete_hits_by_account_keys(rm_keys, hit_type="VALID")
+                deleted_hits = await db.delete_hits_by_account_keys(rm_keys, hit_type="OTP" if bs == "2fa" else "VALID")
                 mod_zips = await _strip_keys_from_server_zips(set(rm_keys))
         finally:
             async with bank_lock:
@@ -3225,6 +3262,7 @@ def create_app(
 
     @app.post("/api/v1/bank/recheck", dependencies=[Depends(require_ui_auth)])
     async def recheck_bank_hits(body: BankRecheckBody):
+        bs = _validate_bank_status(body.bank_status)
         preset = (body.preset or "amateur_to_world").strip().lower()
         if preset not in ("amateur_to_world", "all", "custom"):
             raise HTTPException(status_code=400, detail="preset must be 'amateur_to_world', 'all', or 'custom'")
@@ -3290,6 +3328,7 @@ def create_app(
                     unbind_only=unbind_only,
                     not_banned_only=not_banned_only,
                     search=q_search,
+                    bank_status=bs,
                     limit=0,
                 )
         else:
@@ -3316,11 +3355,17 @@ def create_app(
                                 r = parse_full_card(card, fallback_bucket=rel, source_folder=fd)
                                 if r:
                                     merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
+                    for ln in fl.get("hit_2fa.txt") or ():
+                        r = parse_hit_2fa_line(ln, source_folder=fd)
+                        if r:
+                            merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
                 b_set = set(buckets) if buckets else None
                 r_set = set(rg) if rg else None
                 s_low = q_search.strip().lower()
                 out_rows = []
                 for rec in merged_map.values():
+                    if (rec.get("status") or "valid") != bs:
+                        continue
                     if b_set and rec.get("collector_bucket") not in b_set:
                         continue
                     r_val = rec.get("rank_max_group") if basis == "max" else rec.get("rank_now_group")
@@ -3344,7 +3389,8 @@ def create_app(
 
         combos = extract_recheck_combos([str(r.get("upas") or "") for r in rows], fname="upas")
         ts_short = time.strftime("%m%d_%H%M%S", time.gmtime())
-        stem = f"rc_{scope_slug}_{ts_short}"[:36]
+        rc_tag = f"2fa_{scope_slug}" if bs == "2fa" else scope_slug
+        stem = f"rc_{rc_tag}_{ts_short}"[:36]
         fname = f"{stem}.txt"
 
         if body.dry_run:
@@ -3395,10 +3441,14 @@ def create_app(
         }
 
     @app.delete("/api/v1/bank", dependencies=[Depends(require_ui_auth)])
-    async def clear_bank_endpoint(include_withdrawn: bool = Query(default=False)):
+    async def clear_bank_endpoint(include_withdrawn: bool = Query(default=False), bank_status: str = Query(default="")):
+        bs = str(bank_status or "").strip().lower()
+        if bs and bs not in ("valid", "2fa"):
+            raise HTTPException(status_code=400, detail="bank_status must be 'valid', '2fa', or empty")
         async with bank_lock:
-            bank_state["cleared"] = True
-            res = await db.clear_bank_data(clear_withdrawn=include_withdrawn)
+            if bs != "2fa":
+                bank_state["cleared"] = True
+            res = await db.clear_bank_data(clear_withdrawn=include_withdrawn, bank_status=bs)
         await hub.broadcast_ui({"type": "bank_updated"})
         return {"ok": True, **res}
 

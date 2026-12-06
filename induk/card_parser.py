@@ -194,6 +194,7 @@ def parse_full_card(card: str, *, fallback_bucket: str = "", source_folder: str 
     return {
         "norm_key": norm_key,
         "upas": upas,
+        "status": "valid",
         "collector_bucket": collector_bucket,
         "collector_raw": collector_raw or COLLECTOR_LABEL_MAP.get(collector_bucket, ""),
         "rank_now": rank_now_raw,
@@ -229,6 +230,7 @@ def parse_hit_valid_line(raw_line: str, *, source_folder: str = "") -> dict | No
     return {
         "norm_key": norm_key,
         "upas": upas,
+        "status": "valid",
         "collector_bucket": "99_basic_valid.txt",
         "collector_raw": COLLECTOR_LABEL_MAP["99_basic_valid.txt"],
         "rank_now": rank_raw,
@@ -239,6 +241,34 @@ def parse_hit_valid_line(raw_line: str, *, source_folder: str = "") -> dict | No
         "nick": "",
         "role_id": m_id.group(1).strip() if m_id else "",
         "fa_active": 0,
+        "unbind_clean": 0,
+        "not_banned": 1,
+        "full_card": "",
+        "hit_line": raw_line.strip(),
+        "source_folder": source_folder,
+    }
+
+
+def parse_hit_2fa_line(raw_line: str, *, source_folder: str = "") -> dict | None:
+    """Parse a hit_2fa.txt / OTP line into a 2FA Bank record."""
+    pair = _extract_upas_pair("hit_2fa.txt", raw_line)
+    if not pair or not pair[1]:
+        return None
+    u, p = pair
+    return {
+        "norm_key": f"{u.lower()}:{p}",
+        "upas": f"{u}:{p}",
+        "status": "2fa",
+        "collector_bucket": "99_basic_valid.txt",
+        "collector_raw": COLLECTOR_LABEL_MAP["99_basic_valid.txt"],
+        "rank_now": "",
+        "rank_now_group": "Unknown",
+        "rank_max": "",
+        "rank_max_group": "Unknown",
+        "skin_count": 0,
+        "nick": "",
+        "role_id": "",
+        "fa_active": 1,
         "unbind_clean": 0,
         "not_banned": 1,
         "full_card": "",
@@ -320,6 +350,20 @@ def merge_bank_records(existing: dict | None, incoming: dict, *, prefer_newer: b
         if merged.get("collector_bucket") == "99_basic_valid.txt" and inc_b != "99_basic_valid.txt":
             merged["collector_bucket"] = inc_b
             merged["collector_raw"] = incoming.get("collector_raw", "")
+
+    inc_status = str(incoming.get("status") or "valid")
+    ex_status = str(existing.get("status") or "valid")
+    if prefer_newer:
+        merged["status"] = inc_status
+        if inc_status == "2fa":
+            merged["fa_active"] = 1
+            merged["unbind_clean"] = 0
+            if incoming.get("source_folder"):
+                merged["source_folder"] = incoming["source_folder"]
+    elif ex_status == "2fa" and inc_status == "valid":
+        merged["status"] = "valid"
+    else:
+        merged["status"] = ex_status
 
     inc_hl = str(incoming.get("hit_line") or "").strip()
     ex_hl = str(merged.get("hit_line") or "").strip()

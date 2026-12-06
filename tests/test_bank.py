@@ -406,7 +406,85 @@ def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch)
         root = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (root / "index.html").read_text(encoding="utf-8")
         js_txt = (root / "app.js").read_text(encoding="utf-8")
-        assert "app.js?v=25" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and 'max="50000"' in html_txt
+        assert "app.js?v=26" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
         assert js_txt.count("function _fmtBytes(") == 1
-        assert "_hasBankFilter" in js_txt and 'qs.set("limit", "10")' in js_txt
+        assert "_hasBankFilter" in js_txt and 'qs.set("limit", "10")' in js_txt and "bankStatus" in js_txt
         assert "fmSrvSelected" in js_txt and 'kind === "bank_card"' in js_txt and "wsPingTimer" in js_txt and "state.provTarget" in js_txt
+
+
+def test_twofa_bank_and_recheck_transition(tmp_path, monkeypatch):
+    import induk.app as _app_mod
+
+    monkeypatch.setattr(_app_mod, "_send_telegram_zip_sync", lambda *a, **kw: {"ok": True})
+    app = create_app(
+        db_path=str(tmp_path / "twofa.db"),
+        api_key="k",
+        data_dir=str(tmp_path / "data"),
+        repo_dir=str(tmp_path),
+    )
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "k"}
+        t1 = client.post("/api/v1/vps", json={"vps_id": "vps-1"}, headers=hdr).json()["agent_token"]
+        ah1 = {"Authorization": f"Bearer {t1}"}
+        assert client.post("/api/v1/agent/register-job", json={"job_id": "manual_init", "filename": "init.txt"}, headers=ah1).status_code == 200
+
+        # Initial archive has valid Amateur account (u1:p1) and initial 2FA account (o1:p2)
+        sep = f"\n\n{'-' * 60}\n\n"
+        c_amt = _sample_card("u1:p1", nick="AmtUser", collector="Amateur Collector (1,500)")
+        init_buf = io.BytesIO()
+        with zipfile.ZipFile(init_buf, "w") as zf:
+            zf.writestr("init/hit_valid.txt", "u1:p1|tok1|1|AmtUser|2026-12-06 01:00:00\n")
+            zf.writestr("init/full_info_upas_valid.txt", c_amt + sep)
+            zf.writestr("init/hit_2fa.txt", "o1:p2|x***@g.com|2026-12-06 01:00:01\n")
+        assert client.post("/api/v1/agent/outputs-archive", content=init_buf.getvalue(), headers=ah1).status_code == 200
+
+        sum_v = client.get("/api/v1/bank/summary?bank_status=valid", headers=hdr).json()
+        sum_2 = client.get("/api/v1/bank/summary?bank_status=2fa", headers=hdr).json()
+        assert sum_v["total"] == 1 and sum_v["twofa_count"] == 1
+        assert sum_2["active_total"] == 1
+        assert client.get("/api/v1/bank/items?bank_status=2fa", headers=hdr).json()["items"][0]["upas"] == "o1:p2"
+
+        # Recheck dispatches rc_* job, live OTP hit moves u1:p1 to 2FA Bank WHILE preserving its Amateur Collector & full_card
+        rc = client.post("/api/v1/bank/recheck", json={"preset": "amateur_to_world", "vps_ids": ["vps-1"]}, headers=hdr)
+        assert rc.status_code == 200
+        rc_jid = rc.json()["job"]["job_id"]
+        rc_out = rc.json()["output_name"]
+
+        assert client.post(
+            "/api/v1/agent/hits",
+            json={"job_id": rc_jid, "hit_type": "OTP", "lines": ["u1:p1|x***@g.com|2026-12-06 02:00:00"]},
+            headers=ah1,
+        ).status_code == 200
+
+        # Valid Bank now empty, 2FA Bank now holds both u1:p1 (with Amateur metadata preserved) & o1:p2
+        s_after = client.get("/api/v1/bank/summary?bank_status=2fa", headers=hdr).json()
+        assert s_after["total"] == 0 and s_after["twofa_count"] == 2
+        items_2fa = client.get("/api/v1/bank/items?bank_status=2fa", headers=hdr).json()
+        u1_row = next(x for x in items_2fa["items"] if x["upas"] == "u1:p1")
+        assert u1_row["collector_bucket"] == "08_amateur_collector.txt" and u1_row["nick"] == "AmtUser" and u1_row["has_full_card"]
+
+        # Final recheck archive upload containing hit_2fa.txt keeps u1:p1 in 2FA Bank across sync
+        rc_buf = io.BytesIO()
+        with zipfile.ZipFile(rc_buf, "w") as zf:
+            zf.writestr(f"{rc_out}/hit_2fa.txt", "u1:p1|x***@g.com|2026-12-06 02:00:00\n")
+        assert client.post("/api/v1/agent/outputs-archive", content=rc_buf.getvalue(), headers=ah1).status_code == 200
+        assert client.get("/api/v1/bank/summary?sync=true", headers=hdr).json()["twofa_count"] == 2
+
+        # Withdraw from 2FA Bank deletes only taken 2FA item, strips archive hit_2fa.txt, keeps o1:p2
+        wd2 = client.post(
+            "/api/v1/bank/withdraw",
+            json={"bank_status": "2fa", "collector_buckets": ["08_amateur_collector.txt"], "format": "zip"},
+            headers=hdr,
+        )
+        assert wd2.status_code == 200 and wd2.headers["x-bank-withdrawn-count"] == "1"
+        with zipfile.ZipFile(io.BytesIO(wd2.content), "r") as zf:
+            up2 = next(n for n in zf.namelist() if n.startswith("upas_2fa_"))
+            assert zf.read(up2).decode("utf-8").strip() == "u1:p1"
+        assert client.get("/api/v1/bank/summary?bank_status=2fa", headers=hdr).json()["twofa_count"] == 1
+        assert client.get(f"/api/v1/files/outputs/file?folder={rc_out}&filename=hit_2fa.txt", headers=hdr).status_code == 404
+        assert client.get("/api/v1/bank/summary?sync=true&bank_status=2fa", headers=hdr).json()["twofa_count"] == 1
+
+        # Clear 2FA Bank specifically does NOT wipe withdrawn ledger
+        clr = client.delete("/api/v1/bank?bank_status=2fa&include_withdrawn=false", headers=hdr).json()
+        assert clr["bank_items"] == 1
+        assert client.get("/api/v1/bank/summary?bank_status=2fa", headers=hdr).json()["twofa_count"] == 0

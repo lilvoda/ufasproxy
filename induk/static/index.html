@@ -213,6 +213,10 @@
             <label class="chk"><input type="checkbox" id="bank-sync-send-tg" checked /> Kirim Backup ZIP ke Telegram</label>
           </div>
           <div class="row">
+            <div class="tabs">
+              <button type="button" class="tab active" data-bank-mode="valid">Bank Valid (<span id="bk-tab-valid">0</span>)</button>
+              <button type="button" class="tab" data-bank-mode="2fa">2FA Bank (<span id="bk-tab-2fa">0</span>)</button>
+            </div>
             <select id="bank-rank-basis">
               <option value="now">Filter Rank: Now (Saat Ini)</option>
               <option value="max">Filter Rank: Max (Tertinggi)</option>
@@ -222,6 +226,7 @@
 
         <div class="kpis tier-kpis" id="bank-kpis">
           <div class="kpi"><span class="k-lbl">STOK BANK VALID</span><strong class="ok" id="bk-total">0</strong></div>
+          <div class="kpi"><span class="k-lbl">2FA BANK</span><strong class="err" id="bk-twofa">0</strong></div>
           <div class="kpi"><span class="k-lbl">WITH FULL INFO</span><strong id="bk-full">0</strong></div>
           <div class="kpi"><span class="k-lbl">PURE UNBIND / NO 2FA</span><strong class="ok" id="bk-unbind">0</strong></div>
           <div class="kpi"><span class="k-lbl">SUDAH DIAMBIL</span><strong class="muted" id="bk-taken">0</strong></div>
@@ -395,6 +400,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=25"></script>
+  <script src="/static/app.js?v=26"></script>
 </body>
 </html>
