@@ -483,12 +483,13 @@ class MuseAgent:
             return ""
         return clean if clean.startswith(("http://", "https://")) else ""
 
-    def _persist_env_var(self, key: str, value: str) -> None:
+    def _persist_env_var(self, key: str, value: str, path: str | None = None) -> None:
         if any(c in ("\n", "\r", "\x00") or ord(c) < 32 for c in value):
             raise ValueError(f"Unsafe control char in {key}")
-        if not (self.env_file and os.path.isfile(self.env_file)):
+        target = self.env_file if path is None else path
+        if not (target and os.path.isfile(target)):
             return
-        lines = open(self.env_file, "r", encoding="utf-8").read().splitlines()
+        lines = open(target, "r", encoding="utf-8").read().splitlines()
         out: list[str] = []
         found = False
         prefix = f"{key}="
@@ -500,14 +501,14 @@ class MuseAgent:
                 out.append(ln)
         if not found:
             out.append(f"{prefix}{value}")
-        parent = os.path.dirname(os.path.abspath(self.env_file)) or "."
+        parent = os.path.dirname(os.path.abspath(target)) or "."
         fd, tmp = tempfile.mkstemp(dir=parent, prefix=".agent_env_")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write("\n".join(out) + "\n")
             with contextlib.suppress(OSError):
                 os.chmod(tmp, 0o600)
-            os.replace(tmp, self.env_file)
+            os.replace(tmp, target)
         finally:
             if os.path.exists(tmp):
                 with contextlib.suppress(OSError):
@@ -530,6 +531,9 @@ class MuseAgent:
             return False
         self.ufasproxy_url = clean
         self._persist_env_var("UFASPROXY_URL", clean)
+        tok_env = os.path.join(self.work_dir, "token.env") if self.work_dir else ""
+        if tok_env and os.path.isfile(tok_env):
+            self._persist_env_var("UFASPROXY_URL", clean, path=tok_env)
         if os.name != "nt" and sys.platform.startswith("linux"):
             self._ensure_linux_bypass_route(clean)
         return True
@@ -565,9 +569,12 @@ class MuseAgent:
         if not pointer_url:
             return {}
         try:
-            req = urllib.request.Request(pointer_url, headers={"User-Agent": "ufasproxy-agent/1.0"})
-            with urllib.request.urlopen(req, timeout=8) as r:
-                data = json.loads(r.read().decode("utf-8"))
+            req = urllib.request.Request(
+                pointer_url,
+                headers={"User-Agent": "ufasproxy-agent/1.0", "Cache-Control": "no-cache"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.loads(r.read().decode("utf-8-sig"))
             out: dict[str, str] = {}
             for k in ("induk_url", "ufasproxy_url"):
                 clean = self._is_valid_http_url(str(data.get(k) or ""))
@@ -1457,7 +1464,8 @@ class MuseAgent:
                         await asyncio.to_thread(self.apply_new_ufasproxy, cfg["ufasproxy_url"])
                     cand = cfg.get("induk_url")
                     if cand and cand != self.induk_url:
-                        await asyncio.to_thread(self.apply_new_induk, cand)
+                        if await asyncio.to_thread(self.apply_new_induk, cand):
+                            backoff = 1.0
                         disconnected_since = time.monotonic()
                 await asyncio.sleep(backoff)
                 backoff = min(30.0, backoff * 1.5)

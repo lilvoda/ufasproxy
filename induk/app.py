@@ -625,6 +625,12 @@ def create_app(
         if tg_chat_id is not None
         else (os.environ.get("INDUK_TG_CHAT_ID") or os.environ.get("UFASPROXY_TG_CHAT_ID") or "")
     ).strip()
+    _env_ptr = os.environ.get("INDUK_POINTER_URL")
+    default_pointer_url = (
+        ""
+        if (_env_ptr is not None and _env_ptr.strip().lower() in ("off", "none"))
+        else (_env_ptr.strip() if _env_ptr is not None else "https://raw.githubusercontent.com/lilvoda/ufasproxy/pointer/pointer.json")
+    )
     offline_s = float(os.environ.get("INDUK_OFFLINE_S", "45.0"))
     stall_s = float(os.environ.get("INDUK_STALL_S", "180.0"))
 
@@ -3819,10 +3825,11 @@ def create_app(
                 port_s = f":{ipr.port}" if ipr.port else ""
                 induk_url = f"{ipr.scheme}://{gpr.hostname}{port_s}"
         eff_name = body.name.strip() or ((prev_snap or {}).get("name") or "") or vid
+        eff_ptr_url = (body.pointer_url or default_pointer_url).strip()
         if mode == "bootstrap":
             try:
                 script = render_bootstrap_script(
-                    induk_url, vid, raw_token, body.repo_url, body.pointer_url, eff_gw_url, eff_gw_tok,
+                    induk_url, vid, raw_token, body.repo_url, eff_ptr_url, eff_gw_url, eff_gw_tok,
                     tg_token=resolved_tg_tok, tg_chat_id=resolved_tg_chat,
                 )
             except ValueError as ve:
@@ -3871,7 +3878,7 @@ def create_app(
                     token=raw_token,
                     induk_url=induk_url,
                     repo_url=body.repo_url,
-                    pointer_url=body.pointer_url,
+                    pointer_url=eff_ptr_url,
                     ufasproxy_url=eff_gw_url,
                     ufasproxy_token=eff_gw_tok,
                     tg_token=resolved_tg_tok,

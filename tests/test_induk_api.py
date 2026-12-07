@@ -301,14 +301,23 @@ def test_replace_vps_restores_state_outputs_and_resumes_job(tmp_path, monkeypatc
         assert r_cmds_fail.status_code == 200
         assert [c["type"] for c in r_cmds_fail.json()["commands"]] == ["START", "STOP"]
 
-        # Successful SSH replace keeps node name, expires stale STOP, queues RESTORE_OUTPUTS then START
+        # Successful SSH replace keeps node name, expires stale STOP, inherits default pointer_url, queues RESTORE_OUTPUTS then START
+        seen_prov_kw = {}
+
         async def _ok_prov(**kw):
+            seen_prov_kw.update(kw)
             await kw["on_log"](f"[{kw['vps_id']}] provisioned on {kw['host']}")
             await kw["on_ready"]("ubuntu-24.04", {"recommended_workers": 4})
 
         monkeypatch.setattr(_app, "provision_via_ssh", _ok_prov)
         r_ok = client.post("/api/v1/vps/vps-1/replace", json={"host": "10.20.30.40", "password": "pw"}, headers=hdr)
         assert r_ok.status_code == 200 and r_ok.json()["status"] == "REPLACING"
+        assert "pointer.json" in str(seen_prov_kw.get("pointer_url") or "")
+        boot = client.post("/api/v1/vps/provision", json={"vps_id": "vps-boot", "mode": "bootstrap"}, headers=hdr)
+        assert boot.status_code == 200
+        import base64 as _b64
+        boot_raw = _b64.b64decode(boot.json()["bootstrap_script"].split()[2]).decode("utf-8")
+        assert "INDUK_POINTER_URL=" in boot_raw and "pointer.json" in boot_raw
         new_tok = r_ok.json()["agent_token"]
         new_ahdr = {"Authorization": f"Bearer {new_tok}"}
         for _ in range(30):

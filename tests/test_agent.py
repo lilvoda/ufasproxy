@@ -261,6 +261,8 @@ def test_pointer_config_and_set_induk_updates_both_urls(tmp_path, monkeypatch):
         "VPS_ID=vps-9\nINDUK_URL=http://1.1.1.1:8000\nUFASPROXY_URL=http://1.1.1.1:8080\nAGENT_TOKEN=t\n",
         encoding="utf-8",
     )
+    tok_file = tmp_path / "token.env"
+    tok_file.write_text("UFASPROXY_URL=http://1.1.1.1:8080\nUFASPROXY_TOKEN=gw-secret\n", encoding="utf-8")
     ag = MuseAgent(
         vps_id="vps-9",
         induk_url="http://1.1.1.1:8000",
@@ -277,7 +279,7 @@ def test_pointer_config_and_set_induk_updates_both_urls(tmp_path, monkeypatch):
         def do_GET(self):
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(b'{"induk_url":"http://9.9.9.9:8000/","ufasproxy_url":"http://8.8.8.8:8080/"}')
+            self.wfile.write(b'\xef\xbb\xbf{"induk_url":"http://9.9.9.9:8000/","ufasproxy_url":"http://8.8.8.8:8080/"}')
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Ptr)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -298,6 +300,8 @@ def test_pointer_config_and_set_induk_updates_both_urls(tmp_path, monkeypatch):
     assert ag.induk_url == "http://3.3.3.3:8000" and ag.ufasproxy_url == "http://4.4.4.4:8080"
     env_txt = env_file.read_text(encoding="utf-8")
     assert "INDUK_URL=http://3.3.3.3:8000" in env_txt and "UFASPROXY_URL=http://4.4.4.4:8080" in env_txt
+    tok_txt = tok_file.read_text(encoding="utf-8")
+    assert "UFASPROXY_URL=http://4.4.4.4:8080" in tok_txt and "UFASPROXY_TOKEN=gw-secret" in tok_txt
 
     ok_gw_only, _ = ag.execute_command({"type": "SET_INDUK", "payload": {"new_ufasproxy_url": "http://5.5.5.5:8080"}})
     assert ok_gw_only is True and ag.induk_url == "http://3.3.3.3:8000" and ag.ufasproxy_url == "http://5.5.5.5:8080"
