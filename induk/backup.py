@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import os
 import posixpath
@@ -79,14 +80,25 @@ def _locate_extracted_base(tmpd: str) -> str:
     raise ValueError("Invalid backup bundle: missing induk.db")
 
 
-def _copy_bundle_subdirs(base_src: str, data_dir: str) -> list[str]:
+def _locate_subdir_base(tmpd: str) -> str | None:
+    """Locate extracted directory containing _BUNDLE_SUBDIRS for split extras archives."""
+    cands = [tmpd, os.path.join(tmpd, "induk_data")]
+    cands.extend(os.path.join(tmpd, e) for e in sorted(os.listdir(tmpd)) if os.path.isdir(os.path.join(tmpd, e)))
+    for cand in cands:
+        if any(os.path.isdir(os.path.join(cand, sub)) for sub in _BUNDLE_SUBDIRS):
+            return cand
+    return None
+
+
+def _copy_bundle_subdirs(base_src: str, data_dir: str, *, merge: bool = False) -> list[str]:
     copied: list[str] = []
     for sub in _BUNDLE_SUBDIRS:
         src = os.path.join(base_src, sub)
         dst = os.path.join(data_dir, sub)
         if os.path.isdir(src):
-            shutil.rmtree(dst, ignore_errors=True)
-            shutil.copytree(src, dst)
+            if not merge:
+                shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(src, dst, dirs_exist_ok=merge)
             copied.append(sub)
     return copied
 
@@ -154,9 +166,18 @@ async def restore_induk_bundle(raw_bytes: bytes, data_dir: str, db: IndukDB) -> 
                 await db.upsert_bank_items(recs, skip_withdrawn=False, prefer_newer=False)
                 restored_subdirs = ["bank_zip"]
         else:
-            base_src = await asyncio.to_thread(lambda: (_safe_extract_tar(raw_bytes, tmpd), _locate_extracted_base(tmpd))[1])
-            await db.replace_from_file(os.path.join(base_src, "induk.db"))
-            restored_subdirs = await asyncio.to_thread(_copy_bundle_subdirs, base_src, data_dir)
+            await asyncio.to_thread(lambda: _safe_extract_tar(raw_bytes, tmpd))
+            db_base: str | None = None
+            with contextlib.suppress(ValueError):
+                db_base = _locate_extracted_base(tmpd)
+            if db_base is not None:
+                await db.replace_from_file(os.path.join(db_base, "induk.db"))
+                restored_subdirs = await asyncio.to_thread(_copy_bundle_subdirs, db_base, data_dir)
+            else:
+                sub_base = _locate_subdir_base(tmpd)
+                if sub_base is None:
+                    raise ValueError("Invalid backup bundle: missing induk.db")
+                restored_subdirs = await asyncio.to_thread(_copy_bundle_subdirs, sub_base, data_dir, merge=True)
 
     await db.init()
     nodes, _ = await db.list_nodes()

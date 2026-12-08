@@ -115,3 +115,25 @@ def test_backup_restore_preserves_tokens_hits_and_migrate_push(tmp_path):
             zf.writestr("hit_2fa.txt", "z2:p2|x@g.com|2026-12-06 01:00:01\n")
         rz = c3.post("/api/v1/system/restore", files={"bundle": ("bank_backup.zip", zb.getvalue(), "application/zip")}, headers=hdr)
         assert rz.status_code == 200 and rz.json()["bank_valid"] >= 2 and rz.json()["bank_2fa"] >= 2
+
+        # Split extras archive (jobs/ or vps_outputs/ without induk.db) & .tar.xz core restore directly
+        jobs_buf = io.BytesIO()
+        with tarfile.open(fileobj=jobs_buf, mode="w:gz") as jtf:
+            ti = tarfile.TarInfo(name="./induk_data/jobs/extra_job_1/hit_note.txt")
+            raw_note = b"restored-job-note\n"
+            ti.size = len(raw_note)
+            ti.mode = 0o644
+            jtf.addfile(ti, io.BytesIO(raw_note))
+        rj_extra = c3.post("/api/v1/system/restore", files={"bundle": ("server_backup_jobs.tar.gz", jobs_buf.getvalue(), "application/gzip")}, headers=hdr)
+        assert rj_extra.status_code == 200 and "jobs" in rj_extra.json()["restored_subdirs"]
+        assert (d3 / "jobs" / "extra_job_1" / "hit_note.txt").read_text(encoding="utf-8") == "restored-job-note\n"
+        assert (d3 / "files" / "srv_keep.txt").exists()  # existing data_dir files preserved during merge
+
+        xz_buf = io.BytesIO()
+        with tarfile.open(fileobj=xz_buf, mode="w:xz") as xtf:
+            xti = tarfile.TarInfo(name="./induk_data/induk.db")
+            xti.size = len(raw_db_bytes)
+            xti.mode = 0o600
+            xtf.addfile(xti, io.BytesIO(raw_db_bytes))
+        rxz = c3.post("/api/v1/system/restore", files={"bundle": ("state_backup.tar.xz", xz_buf.getvalue(), "application/x-xz")}, headers=hdr)
+        assert rxz.status_code == 200 and rxz.json()["restored_nodes"] == 1 and rxz.json()["bank_valid"] == 1
