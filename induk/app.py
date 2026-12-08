@@ -631,6 +631,7 @@ def create_app(
         if (_env_ptr is not None and _env_ptr.strip().lower() in ("off", "none"))
         else (_env_ptr.strip() if _env_ptr is not None else "https://raw.githubusercontent.com/lilvoda/ufasproxy/pointer/pointer.json")
     )
+    resolved_public_url = (os.environ.get("INDUK_PUBLIC_URL") or "").strip().rstrip("/")
     offline_s = float(os.environ.get("INDUK_OFFLINE_S", "45.0"))
     stall_s = float(os.environ.get("INDUK_STALL_S", "180.0"))
 
@@ -1896,7 +1897,8 @@ def create_app(
         return {"ok": True, "job_id": jid, "tg_auto_sent": False}
 
     def _resolve_gw_cfg(loopback: bool = True) -> tuple[str, str]:
-        u = (os.environ.get("INDUK_GATEWAY_URL") or os.environ.get("UFASPROXY_URL") or "").strip()
+        explicit_gw = (os.environ.get("INDUK_GATEWAY_URL") or "").strip()
+        u = (explicit_gw or os.environ.get("UFASPROXY_URL") or "").strip()
         t = (os.environ.get("INDUK_GATEWAY_TOKEN") or os.environ.get("UFASPROXY_TOKEN") or "").strip()
         tok_env = os.path.join(resolved_repo, "token.env")
         if (not u or not t) and os.path.isfile(tok_env):
@@ -1912,7 +1914,7 @@ def create_app(
                             u = v
                         elif k == "UFASPROXY_TOKEN" and not t:
                             t = v
-        if loopback and u:
+        if loopback and u and not explicit_gw:
             import urllib.parse as _up
             pr = _up.urlsplit(u)
             if pr.port:
@@ -3816,8 +3818,8 @@ def create_app(
         gw_pub_url, gw_pub_tok = _resolve_gw_cfg(loopback=False)
         eff_gw_url = (body.ufasproxy_url or gw_pub_url).strip()
         eff_gw_tok = (body.ufasproxy_token or gw_pub_tok).strip()
-        induk_url = (body.induk_url or str(request.base_url)).rstrip("/")
-        if not body.induk_url and eff_gw_url:
+        induk_url = (body.induk_url or resolved_public_url or str(request.base_url)).rstrip("/")
+        if not body.induk_url and not resolved_public_url and eff_gw_url:
             import urllib.parse as _up
             ipr = _up.urlsplit(induk_url)
             gpr = _up.urlsplit(eff_gw_url)

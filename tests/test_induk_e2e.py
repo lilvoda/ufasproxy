@@ -460,6 +460,23 @@ def test_vpn_gateway_proxy_reads_token_env_and_requires_auth(tmp_path, monkeypat
         assert body["providers"][0]["provider"] == "proton" and body["providers"][0]["active"] == 28
         assert seen_reqs == [("http://127.0.0.1:8080/status", "Bearer secret-gw-tok")]
 
+    # Explicit remote INDUK_GATEWAY_URL preserves external IP/host instead of rewriting to 127.0.0.1
+    seen_reqs.clear()
+    monkeypatch.setenv("INDUK_GATEWAY_URL", "http://146.190.100.160:8080")
+    monkeypatch.setenv("INDUK_GATEWAY_TOKEN", "remote-gw-tok")
+    monkeypatch.setenv("INDUK_PUBLIC_URL", "https://veil-store.web.id")
+    app_rem = create_app(db_path=str(tmp_path / "gw_rem.db"), api_key="k", data_dir=str(tmp_path), repo_dir=str(tmp_path))
+    with TestClient(app_rem) as client:
+        r_rem = client.get("/api/v1/vpn/gateway", headers={"X-API-Key": "k"})
+        assert r_rem.status_code == 200
+        assert seen_reqs == [("http://146.190.100.160:8080/status", "Bearer remote-gw-tok")]
+        boot = client.post("/api/v1/vps/provision", json={"vps_id": "vps-r", "mode": "bootstrap"}, headers={"X-API-Key": "k"})
+        assert boot.status_code == 200
+        import base64 as _b64
+        boot_raw = _b64.b64decode(boot.json()["bootstrap_script"].split()[2]).decode("utf-8")
+        assert "INDUK_URL='https://veil-store.web.id'" in boot_raw or "INDUK_URL=https://veil-store.web.id" in boot_raw
+        assert "UFASPROXY_URL='http://146.190.100.160:8080'" in boot_raw or "UFASPROXY_URL=http://146.190.100.160:8080" in boot_raw
+
 
 def test_provision_autofills_gateway_preserves_existing_on_failure_and_logs(tmp_path, monkeypatch):
     import time as _time
