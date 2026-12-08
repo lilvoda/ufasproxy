@@ -648,7 +648,9 @@ class MuseAgent:
         same_origin = (not is_abs) or (
             urllib.parse.urlsplit(url).netloc == urllib.parse.urlsplit(self.induk_url).netloc
         )
-        headers: dict[str, str] = {"Authorization": f"Bearer {self.token}"} if same_origin else {}
+        headers: dict[str, str] = {"User-Agent": "ufasproxy-agent/1.0"}
+        if same_origin:
+            headers["Authorization"] = f"Bearer {self.token}"
         if content_type:
             headers["Content-Type"] = content_type
         last_exc: Exception | None = None

@@ -4531,7 +4531,7 @@ def _gw_api_call_sync(url: str, token: str, method: str, path: str, payload: dic
     if not base.startswith(('http://', 'https://')):
         raise ValueError(f"Invalid gateway URL: {url!r}")
     target = f"{base}{path if path.startswith('/') else '/' + path}"
-    headers = {'Accept': 'application/json'}
+    headers = {'Accept': 'application/json', 'User-Agent': 'ufasproxy-agent/1.0'}
     if token:
         headers['Authorization'] = f"Bearer {token}"
     body = None
@@ -6413,12 +6413,14 @@ async def async_main():
         # 7. ufasproxy gateway client integration self-test
         import http.server as _http_srv
         _gw_calls = []
+        _gw_uas = []
         class _MockGwHandler(_http_srv.BaseHTTPRequestHandler):
             def log_message(self, fmt, *a): pass
             def do_POST(self):
                 ln = int(self.headers.get('Content-Length') or 0)
                 raw_b = self.rfile.read(ln).decode('utf-8') if ln > 0 else '{}'
                 _gw_calls.append((self.path, self.headers.get('Authorization', ''), json.loads(raw_b)))
+                _gw_uas.append(self.headers.get('User-Agent', ''))
                 if self.path == '/lease':
                     body_req = _gw_calls[-1][2]
                     if body_req.get('count') == 99:
@@ -6462,7 +6464,7 @@ async def async_main():
             assert st409 == 409 and d409.get('ok') is False
             st200, d200 = await _gw_api_call(_gw_url, 'tok-abc', 'POST', '/lease', {'count': 2, 'ttl_s': 180, 'client': 'selftest'})
             assert st200 == 200 and d200['lease_id'] == 'lease-test-1' and len(d200['proxies']) == 2
-            assert _gw_calls[-1][1] == 'Bearer tok-abc'
+            assert _gw_calls[-1][1] == 'Bearer tok-abc' and _gw_uas[-1] == 'ufasproxy-agent/1.0'
             _raw_api_p = d200['proxies'][0]
             _parsed_api_p = parse_proxy(_raw_api_p)
             assert _parsed_api_p is not None

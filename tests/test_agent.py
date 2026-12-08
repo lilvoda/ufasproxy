@@ -471,10 +471,12 @@ def test_agent_http_retry_and_stale_resume_reset(tmp_path, monkeypatch):
     assert can_res is True and eff_res == 0
 
     calls = [0]
+    seen_ua: list[str] = []
 
     class _FlakyHandler(_hs.BaseHTTPRequestHandler):
         def do_GET(self):
             calls[0] += 1
+            seen_ua.append(str(self.headers.get("User-Agent") or ""))
             code = 503 if calls[0] == 1 else 200
             body = b"err" if code == 503 else b'{"ok":true}'
             self.send_response(code)
@@ -491,6 +493,7 @@ def test_agent_http_retry_and_stale_resume_reset(tmp_path, monkeypatch):
         ag.induk_url = f"http://127.0.0.1:{srv.server_port}"
         res = ag._http_request_raw("GET", "/ping", timeout=2.0)
         assert res == b'{"ok":true}' and calls[0] == 2
+        assert seen_ua == ["ufasproxy-agent/1.0", "ufasproxy-agent/1.0"]
     finally:
         srv.shutdown()
         srv.server_close()
