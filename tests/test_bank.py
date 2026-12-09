@@ -587,9 +587,11 @@ def test_recheck_outputs_and_rc_uploads_never_erase_or_resurrect_withdrawn(tmp_p
         assert client.post("/api/v1/agent/outputs-archive", content=rc_arc.getvalue(), headers=ah1).status_code == 200
         assert "taken1:pw1" not in client.get("/api/v1/files/outputs/file?folder=rc_old&filename=hit_valid.txt", headers=hdr).json()["content"]
 
+        rc_pre = client.post("/api/v1/bank/recheck", json={"preset": "all", "source": "outputs", "vps_ids": ["vps-1"], "dry_run": True}, headers=hdr)
+        assert rc_pre.status_code == 200 and rc_pre.json()["count"] == 1 and rc_pre.json()["preview"] == ["keep1:pw2"]
         rc_job = client.post("/api/v1/bank/recheck", json={"preset": "all", "source": "outputs", "vps_ids": ["vps-1"]}, headers=hdr)
         assert rc_job.status_code == 200 and rc_job.json()["count"] == 1
-        assert rc_job.json()["preview"] == ["keep1:pw2"]
+        assert client.get(f"/api/v1/files/server/{rc_job.json()['filename']}/content", headers=hdr).json()["content"].strip() == "keep1:pw2"
         assert client.get("/api/v1/bank/summary", headers=hdr).json()["withdrawn_count"] == 1
 
         rc_jid = rc_job.json()["job"]["job_id"]
