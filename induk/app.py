@@ -1580,20 +1580,13 @@ def create_app(
         withdrawn: set[str],
         *,
         archive_mode: bool,
-        preserve_rc_folders: bool = True,
     ) -> tuple[dict[str, str], bool]:
         if not withdrawn:
             return parsed, False
         kept: dict[str, str] = {}
         changed = False
         for k, v in parsed.items():
-            if archive_mode:
-                raw_fd, rel = k.split("/", 1)
-                if preserve_rc_folders and raw_fd.startswith(("rc_", "recheck_")):
-                    kept[k] = v
-                    continue
-            else:
-                rel = k
+            rel = k.split("/", 1)[1] if archive_mode else k
             if rel in ("hit_valid.txt", "hit_2fa.txt"):
                 out_lines = []
                 for ln in v.splitlines():
@@ -1730,13 +1723,17 @@ def create_app(
         if htype in ("VALID", "OTP") and bool(body.lines):
             parser = parse_hit_valid_line if htype == "VALID" else parse_hit_2fa_line
             async with bank_lock:
-                inserted, received = await db.insert_hits(jid, vps_id, body.hit_type, body.lines)
+                withdrawn = await db.list_withdrawn_keys()
                 job = await db.get_job(jid)
                 jcfg = (job or {}).get("config") or {}
                 fname_j = str(jcfg.get("output_name_override") or jcfg.get("filename") or "")
                 folder_hint = _canon_folder_name(fname_j or jid, {})
                 is_rc_job = jid.startswith(("rc_", "recheck_")) or folder_hint.startswith(("rc_", "recheck_"))
-                recs = [r for ln in body.lines if (r := parser(ln, source_folder=folder_hint))]
+                parsed_pairs = [(ln, parser(ln, source_folder=folder_hint)) for ln in body.lines]
+                raw_lines = [ln for ln, r in parsed_pairs if not r or r["norm_key"] not in withdrawn]
+                recs = [r for _, r in parsed_pairs if r and r["norm_key"] not in withdrawn]
+                inserted, _ = await db.insert_hits(jid, vps_id, body.hit_type, raw_lines)
+                received = len(body.lines)
                 if recs:
                     await db.upsert_bank_items(recs, skip_withdrawn=True, prefer_newer=is_rc_job)
         else:
@@ -1852,7 +1849,7 @@ def create_app(
             if expected and vps_id not in expected:
                 raise HTTPException(status_code=403, detail="VPS not assigned to this job")
 
-            withdrawn = await db.list_withdrawn_keys() if not jid.startswith(("rc_", "recheck_")) else set()
+            withdrawn = await db.list_withdrawn_keys()
             async with _get_job_lock(jid):
                 filtered_out, was_stripped = await asyncio.to_thread(
                     _filter_zip_parsed_by_withdrawn, parsed_out, withdrawn, archive_mode=False
@@ -2900,7 +2897,7 @@ def create_app(
             except Exception:
                 return False
             kept, changed = _filter_zip_parsed_by_withdrawn(
-                parsed, rm_keys, archive_mode=archive_mode, preserve_rc_folders=False
+                parsed, rm_keys, archive_mode=archive_mode
             )
             if not changed:
                 return False
@@ -3341,6 +3338,7 @@ def create_app(
                 )
         else:
             _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
+            withdrawn_out = await db.list_withdrawn_keys()
 
             def _scan_outputs() -> list[dict]:
                 merged_map: dict[str, dict] = {}
@@ -3372,6 +3370,8 @@ def create_app(
                 s_low = q_search.strip().lower()
                 out_rows = []
                 for rec in merged_map.values():
+                    if rec.get("norm_key") in withdrawn_out:
+                        continue
                     if (rec.get("status") or "valid") != bs:
                         continue
                     if b_set and rec.get("collector_bucket") not in b_set:
@@ -3435,11 +3435,6 @@ def create_app(
             )
         )
         await asyncio.to_thread(_write_bytes_atomic, save_fp, ("\n".join(combos) + "\n").encode("utf-8"))
-        if src == "outputs":
-            norm_keys = [f"{c.split(':', 1)[0].lower()}:{c.split(':', 1)[1]}" for c in combos if ":" in c]
-            async with bank_lock:
-                bank_state["cleared"] = False
-                await db.unmark_withdrawn(norm_keys)
         return {
             "ok": True,
             "count": len(combos),

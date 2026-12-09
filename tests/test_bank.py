@@ -553,3 +553,56 @@ def test_existing_db_migration_adds_bank_status(tmp_path):
             await db.close()
 
     asyncio.run(_run())
+
+
+def test_recheck_outputs_and_rc_uploads_never_erase_or_resurrect_withdrawn(tmp_path):
+    app = create_app(
+        db_path=str(tmp_path / "wd_guard.db"),
+        api_key="k",
+        data_dir=str(tmp_path / "data"),
+        repo_dir=str(tmp_path),
+    )
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "k"}
+        t1 = client.post("/api/v1/vps", json={"vps_id": "vps-1"}, headers=hdr).json()["agent_token"]
+        ah1 = {"Authorization": f"Bearer {t1}"}
+        assert client.post("/api/v1/agent/register-job", json={"job_id": "manual_init", "filename": "init.txt"}, headers=ah1).status_code == 200
+
+        sep = f"\n\n{'-' * 60}\n\n"
+        c_wd = _sample_card("taken1:pw1", nick="TakenUser", collector="World Collector (310,000)")
+        c_keep = _sample_card("keep1:pw2", nick="KeepUser", collector="Amateur Collector (1,500)")
+        abuf = io.BytesIO()
+        with zipfile.ZipFile(abuf, "w") as zf:
+            zf.writestr("init/hit_valid.txt", "taken1:pw1|tok1|1|TakenUser|2026-12-06 01:00:00\nkeep1:pw2|tok2|2|KeepUser|2026-12-06 01:00:01\n")
+            zf.writestr("init/full_info_upas_valid.txt", c_wd + sep + c_keep + sep)
+        assert client.post("/api/v1/agent/outputs-archive", content=abuf.getvalue(), headers=ah1).status_code == 200
+
+        assert client.post("/api/v1/bank/withdraw", json={"collector_buckets": ["01_world_collector.txt"], "format": "zip"}, headers=hdr).status_code == 200
+
+        # Re-uploading an rc_* folder in outputs-archive, /agent/output/rc_*, or /agent/hits must filter withdrawn taken1:pw1
+        rc_arc = io.BytesIO()
+        with zipfile.ZipFile(rc_arc, "w") as zf:
+            zf.writestr("rc_old/hit_valid.txt", "taken1:pw1|tok1|1|TakenUser|2026-12-06 02:00:00\nkeep1:pw2|tok2|2|KeepUser|2026-12-06 02:00:01\n")
+            zf.writestr("rc_old/full_info_upas_valid.txt", c_wd + sep + c_keep + sep)
+        assert client.post("/api/v1/agent/outputs-archive", content=rc_arc.getvalue(), headers=ah1).status_code == 200
+        assert "taken1:pw1" not in client.get("/api/v1/files/outputs/file?folder=rc_old&filename=hit_valid.txt", headers=hdr).json()["content"]
+
+        rc_job = client.post("/api/v1/bank/recheck", json={"preset": "all", "source": "outputs", "vps_ids": ["vps-1"]}, headers=hdr)
+        assert rc_job.status_code == 200 and rc_job.json()["count"] == 1
+        assert rc_job.json()["preview"] == ["keep1:pw2"]
+        assert client.get("/api/v1/bank/summary", headers=hdr).json()["withdrawn_count"] == 1
+
+        rc_jid = rc_job.json()["job"]["job_id"]
+        assert client.post(
+            "/api/v1/agent/hits",
+            json={"job_id": rc_jid, "hit_type": "VALID", "lines": ["taken1:pw1|tok1|1|TakenUser|2026-12-06 03:00:00"]},
+            headers=ah1,
+        ).status_code == 200
+        j_zip = io.BytesIO()
+        with zipfile.ZipFile(j_zip, "w") as zf:
+            zf.writestr("hit_valid.txt", "taken1:pw1|tok1|1|TakenUser|2026-12-06 03:00:00\n")
+        assert client.post(f"/api/v1/agent/output/{rc_jid}", content=j_zip.getvalue(), headers=ah1).status_code == 200
+
+        s_end = client.get("/api/v1/bank/summary", headers=hdr).json()
+        assert s_end["withdrawn_count"] == 1 and s_end["total"] == 1
+        assert client.get(f"/api/v1/results/{rc_jid}?hit_type=VALID", headers=hdr).json()["count"] == 0
