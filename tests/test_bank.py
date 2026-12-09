@@ -608,3 +608,67 @@ def test_recheck_outputs_and_rc_uploads_never_erase_or_resurrect_withdrawn(tmp_p
         s_end = client.get("/api/v1/bank/summary", headers=hdr).json()
         assert s_end["withdrawn_count"] == 1 and s_end["total"] == 1
         assert client.get(f"/api/v1/results/{rc_jid}?hit_type=VALID", headers=hdr).json()["count"] == 0
+
+
+def test_recheck_prunes_invalid_chronologically_and_results_recheck_skips_withdrawn(tmp_path):
+    app = create_app(
+        db_path=str(tmp_path / "rc_prune.db"),
+        api_key="k",
+        data_dir=str(tmp_path / "data"),
+        repo_dir=str(tmp_path),
+    )
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "k"}
+        t1 = client.post("/api/v1/vps", json={"vps_id": "vps-1"}, headers=hdr).json()["agent_token"]
+        ah1 = {"Authorization": f"Bearer {t1}"}
+        assert client.post("/api/v1/agent/register-job", json={"job_id": "manual_init", "filename": "init.txt"}, headers=ah1).status_code == 200
+
+        sep = f"\n\n{'-' * 60}\n\n"
+        c_wd = _sample_card("taken1:pw1", nick="TakenUser", collector="World Collector (310,000)")
+        c_dead = _sample_card("dead1:pw2", nick="DeadUser", collector="Amateur Collector (1,500)")
+        c_live = _sample_card("live1:pw3", nick="LiveUser", collector="Junior Collector (5,000)")
+        abuf = io.BytesIO()
+        with zipfile.ZipFile(abuf, "w") as zf:
+            zf.writestr(
+                "init/hit_valid.txt",
+                "taken1:pw1|tok1|1|TakenUser|2026-12-06 01:00:00\ndead1:pw2|tok2|2|DeadUser|2026-12-06 01:00:01\nlive1:pw3|tok3|3|LiveUser|2026-12-06 01:00:02\n",
+            )
+            zf.writestr("init/full_info_upas_valid.txt", c_wd + sep + c_dead + sep + c_live + sep)
+        assert client.post("/api/v1/agent/outputs-archive", content=abuf.getvalue(), headers=ah1).status_code == 200
+        assert client.post("/api/v1/bank/withdraw", json={"collector_buckets": ["01_world_collector.txt"], "format": "zip"}, headers=hdr).status_code == 200
+
+        # Recheck marks dead1:pw2 invalid -> pruned from Bank even if init/hit_valid.txt stays present in archive
+        rc_job = client.post("/api/v1/bank/recheck", json={"preset": "all", "vps_ids": ["vps-1"]}, headers=hdr)
+        assert rc_job.status_code == 200
+        rc_jid = rc_job.json()["job"]["job_id"]
+        rc_out = rc_job.json()["output_name"]
+
+        rc_zip = io.BytesIO()
+        with zipfile.ZipFile(rc_zip, "w") as zf:
+            zf.writestr("hit_valid.txt", "live1:pw3|tok3|3|LiveUser|2026-12-08 02:00:00\n")
+            zf.writestr("full_info_upas_valid.txt", c_live + sep)
+            zf.writestr("invalid.txt", "dead1:pw2|2026-12-08 02:00:01\n")
+        assert client.post(f"/api/v1/agent/output/{rc_jid}", content=rc_zip.getvalue(), headers=ah1).status_code == 200
+
+        assert client.get("/api/v1/bank/summary", headers=hdr).json()["total"] == 1
+        assert client.get("/api/v1/bank/items?search=dead1", headers=hdr).json()["total"] == 0
+        # outputs recheck excludes dead1:pw2 too
+        pre_out = client.post("/api/v1/bank/recheck", json={"preset": "all", "source": "outputs", "vps_ids": ["vps-1"], "dry_run": True}, headers=hdr)
+        assert pre_out.status_code == 200 and pre_out.json()["preview"] == ["live1:pw3"]
+
+        # Re-uploading full archive (init + rc_* invalid + later rc_2 valid) keeps dead1 pruned while newer rc_* wins
+        arc2 = io.BytesIO()
+        with zipfile.ZipFile(arc2, "w") as zf:
+            zf.writestr("init/hit_valid.txt", "taken1:pw1|tok1|1|TakenUser|2026-12-06 01:00:00\ndead1:pw2|tok2|2|DeadUser|2026-12-06 01:00:01\nlive1:pw3|tok3|3|LiveUser|2026-12-06 01:00:02\n")
+            zf.writestr("init/full_info_upas_valid.txt", c_wd + sep + c_dead + sep + c_live + sep)
+            zf.writestr(f"{rc_out}/invalid.txt", "dead1:pw2|2026-12-08 02:00:01\n")
+            zf.writestr("rc_all_1209_235959/hit_valid.txt", "dead1:pw2|tok2|2|DeadUser|2026-12-09 23:59:59\n")
+            zf.writestr("rc_all_1209_235959/full_info_upas_valid.txt", c_dead + sep)
+        assert client.post("/api/v1/agent/outputs-archive", content=arc2.getvalue(), headers=ah1).status_code == 200
+        # Newer rc_all_1209_235959 beats older rc_* invalid; sync-from-outputs only deletes dead1 when no newer rc revives it
+        assert client.get("/api/v1/bank/summary?sync=true", headers=hdr).json()["total"] == 2
+
+        # Withdrawn taken1:pw1 injected into hits/outputs must still be excluded by results/recheck-valid and files/outputs/recheck
+        rv = client.post("/api/v1/results/recheck-valid", json={"run_now": False}, headers=hdr).json()
+        assert rv["preview"] and "taken1:pw1" not in rv["preview"]
+        assert "taken1:pw1" not in client.post("/api/v1/files/outputs/recheck", json={"folder": "init", "filename": "hit_valid.txt", "run_now": False}, headers=hdr).json()["preview"]

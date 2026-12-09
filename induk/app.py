@@ -50,12 +50,13 @@ from induk.combo_split import (
     _extract_upas_pair,
     assign_per_vps,
     clean_combos,
+    extract_done_key_from_line,
     extract_done_keys_from_texts,
     extract_recheck_combos,
     filter_remaining_combos,
     split_combos,
 )
-from induk.db import IndukDB
+from induk.db import IndukDB, _norm_key
 from induk.provisioner import UnsupportedOSError, provision_via_ssh, render_bootstrap_script
 from induk.vpn_pool import build_vpn_tarball, interleave_and_shard, scan_vpn_folders
 
@@ -321,6 +322,11 @@ class ServerFilesMergeBody(BaseModel):
 
 
 _COLLECTOR_TIERS = _ALL_COLLECTOR_TIERS[:10]
+
+
+def _rc_sort_key(fd: str) -> tuple[str, str]:
+    m = re.search(r"(\d{4}_\d{6})", fd)
+    return (m.group(1) if m else "", fd)
 
 
 def _infer_tier_bucket(card: str) -> str:
@@ -1619,102 +1625,96 @@ def create_app(
                 kept[k] = v
         return kept, changed
 
+    async def _commit_bank_batches(
+        norm_recs: list[dict],
+        rc_recs_by_fd: dict[str, list[dict]],
+        rc_inv_by_fd: dict[str, set[str]],
+        *,
+        prefer_newer_norm: bool = False,
+    ) -> dict:
+        tot = {"inserted": 0, "updated": 0, "skipped_withdrawn": 0, "pruned_invalid": 0}
+        if norm_recs:
+            r = await db.upsert_bank_items(norm_recs, skip_withdrawn=True, prefer_newer=prefer_newer_norm)
+            for k in ("inserted", "updated", "skipped_withdrawn"):
+                tot[k] += r[k]
+        for fd in sorted(set(rc_recs_by_fd) | set(rc_inv_by_fd), key=_rc_sort_key):
+            recs = rc_recs_by_fd.get(fd) or []
+            live_k = {r["norm_key"] for r in recs}
+            inv_k = sorted((rc_inv_by_fd.get(fd) or set()) - live_k)
+            if inv_k:
+                tot["pruned_invalid"] += await db.delete_bank_items_by_keys(inv_k)
+            if recs:
+                r = await db.upsert_bank_items(recs, skip_withdrawn=True, prefer_newer=True)
+                for k in ("inserted", "updated", "skipped_withdrawn"):
+                    tot[k] += r[k]
+        return tot
+
     async def _ingest_parsed_zip_to_bank(parsed: dict[str, str], *, default_folder: str = "", prefer_newer: bool = False) -> dict:
-        norm_valid: list[dict] = []
-        norm_otp: list[dict] = []
+        norm_recs: list[dict] = []
         rc_by_folder: dict[str, list[dict]] = {}
-        rc_otp_by_folder: dict[str, list[dict]] = {}
+        rc_inv_by_folder: dict[str, set[str]] = {}
         for entry_name, raw_text in parsed.items():
             if "/" in entry_name and not entry_name.startswith("full_info_by_collector/"):
                 fd, rel = entry_name.split("/", 1)
             else:
                 fd, rel = default_folder, entry_name
             is_rc = prefer_newer or fd.startswith(("rc_", "recheck_"))
+            target = rc_by_folder.setdefault(fd, []) if is_rc else norm_recs
             if rel == "hit_valid.txt":
-                target = rc_by_folder.setdefault(fd, []) if is_rc else norm_valid
                 for ln in raw_text.splitlines():
                     if r := parse_hit_valid_line(ln, source_folder=fd):
                         target.append(r)
             elif rel == "full_info_upas_valid.txt" or rel.startswith("full_info_by_collector/"):
                 fb = rel if rel.startswith("full_info_by_collector/") else ""
-                target = rc_by_folder.setdefault(fd, []) if is_rc else norm_valid
                 for card in _split_full_cards(raw_text):
                     if r := parse_full_card(card, fallback_bucket=fb, source_folder=fd):
                         target.append(r)
             elif rel == "hit_2fa.txt":
-                target = rc_otp_by_folder.setdefault(fd, []) if is_rc else norm_otp
                 for ln in raw_text.splitlines():
                     if r := parse_hit_2fa_line(ln, source_folder=fd):
                         target.append(r)
-        rc_recs: list[dict] = []
-        for fd in sorted(set(rc_by_folder) | set(rc_otp_by_folder)):
-            rc_recs.extend(rc_by_folder.get(fd) or ())
-            rc_recs.extend(rc_otp_by_folder.get(fd) or ())
-        tot = {"inserted": 0, "updated": 0, "skipped_withdrawn": 0}
-        for batch, newer_flag in ((norm_valid + norm_otp, prefer_newer), (rc_recs, True)):
-            if not batch:
-                continue
-            r = await db.upsert_bank_items(batch, skip_withdrawn=True, prefer_newer=newer_flag)
-            for k in tot:
-                tot[k] += r[k]
-        return tot
+            elif rel == "invalid.txt" and is_rc:
+                s_inv = rc_inv_by_folder.setdefault(fd, set())
+                for ln in raw_text.splitlines():
+                    if inv_k := extract_done_key_from_line("invalid.txt", ln):
+                        s_inv.add(inv_k)
+        return await _commit_bank_batches(norm_recs, rc_by_folder, rc_inv_by_folder, prefer_newer_norm=prefer_newer)
 
     async def _sync_all_outputs_into_bank(*, prefer_newer: bool = False) -> dict:
         _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
 
-        def _build_records() -> tuple[list[dict], list[dict]]:
-            norm_valid: list[dict] = []
-            norm_otp: list[dict] = []
-            rc_recs: list[dict] = []
-            norm_fds = [f for f in folders if not f.startswith(("rc_", "recheck_"))]
-            rc_fds = [f for f in folders if f.startswith(("rc_", "recheck_"))]
-            for fd in norm_fds:
+        def _build_records() -> tuple[list[dict], dict[str, list[dict]], dict[str, set[str]]]:
+            norm_recs: list[dict] = []
+            rc_by_folder: dict[str, list[dict]] = {}
+            rc_inv_by_folder: dict[str, set[str]] = {}
+            for fd in folders:
+                is_rc = fd.startswith(("rc_", "recheck_"))
+                target = rc_by_folder.setdefault(fd, []) if is_rc else norm_recs
                 fl = folder_lines.get(fd) or {}
                 fc = folder_cards.get(fd) or {}
                 for ln in fl.get("hit_valid.txt") or ():
                     if r := parse_hit_valid_line(ln, source_folder=fd):
-                        norm_valid.append(r)
+                        target.append(r)
                 for card in fc.get("full_info_upas_valid.txt") or ():
                     if r := parse_full_card(card, source_folder=fd):
-                        norm_valid.append(r)
+                        target.append(r)
                 for rel, cards in fc.items():
                     if rel.startswith("full_info_by_collector/"):
                         for card in cards:
                             if r := parse_full_card(card, fallback_bucket=rel, source_folder=fd):
-                                norm_valid.append(r)
+                                target.append(r)
                 for ln in fl.get("hit_2fa.txt") or ():
                     if r := parse_hit_2fa_line(ln, source_folder=fd):
-                        norm_otp.append(r)
-            for fd in rc_fds:
-                fl = folder_lines.get(fd) or {}
-                fc = folder_cards.get(fd) or {}
-                for ln in fl.get("hit_valid.txt") or ():
-                    if r := parse_hit_valid_line(ln, source_folder=fd):
-                        rc_recs.append(r)
-                for card in fc.get("full_info_upas_valid.txt") or ():
-                    if r := parse_full_card(card, source_folder=fd):
-                        rc_recs.append(r)
-                for rel, cards in fc.items():
-                    if rel.startswith("full_info_by_collector/"):
-                        for card in cards:
-                            if r := parse_full_card(card, fallback_bucket=rel, source_folder=fd):
-                                rc_recs.append(r)
-                for ln in fl.get("hit_2fa.txt") or ():
-                    if r := parse_hit_2fa_line(ln, source_folder=fd):
-                        rc_recs.append(r)
-            return norm_valid + norm_otp, rc_recs
+                        target.append(r)
+                if is_rc:
+                    s_inv = rc_inv_by_folder.setdefault(fd, set())
+                    for ln in fl.get("invalid.txt") or ():
+                        if inv_k := extract_done_key_from_line("invalid.txt", ln):
+                            s_inv.add(inv_k)
+            return norm_recs, rc_by_folder, rc_inv_by_folder
 
-        norm_recs, rc_recs = await asyncio.to_thread(_build_records)
-        tot = {"inserted": 0, "updated": 0, "skipped_withdrawn": 0}
-        if norm_recs:
-            r1 = await db.upsert_bank_items(norm_recs, skip_withdrawn=True, prefer_newer=prefer_newer)
-            for k in tot:
-                tot[k] += r1[k]
-        if rc_recs:
-            r2 = await db.upsert_bank_items(rc_recs, skip_withdrawn=True, prefer_newer=True)
-            for k in tot:
-                tot[k] += r2[k]
-        return tot
+        norm_recs, rc_by_folder, rc_inv_by_folder = await asyncio.to_thread(_build_records)
+        return await _commit_bank_batches(norm_recs, rc_by_folder, rc_inv_by_folder, prefer_newer_norm=prefer_newer)
 
     @app.post("/api/v1/agent/hits")
     async def upload_hits(body: HitsBatchBody, vps_id: str = Depends(require_agent_auth)):
@@ -2266,7 +2266,8 @@ def create_app(
         stem_hint: str,
         body: RecheckValidBody,
     ) -> dict:
-        combos = extract_recheck_combos(raw_lines, fname=fname_hint)
+        withdrawn = await db.list_withdrawn_keys()
+        combos = [c for c in extract_recheck_combos(raw_lines, fname=fname_hint) if _norm_key(c) not in withdrawn]
         if not combos:
             raise HTTPException(status_code=400, detail="No checkable user:pass combos found")
         if body.run_now:
@@ -3342,29 +3343,41 @@ def create_app(
 
             def _scan_outputs() -> list[dict]:
                 merged_map: dict[str, dict] = {}
-                ordered_fds = [f for f in folders if not f.startswith(("rc_", "recheck_"))] + [f for f in folders if f.startswith(("rc_", "recheck_"))]
+                ordered_fds = [f for f in folders if not f.startswith(("rc_", "recheck_"))] + sorted(
+                    (f for f in folders if f.startswith(("rc_", "recheck_"))), key=_rc_sort_key
+                )
                 for fd in ordered_fds:
                     is_rc = fd.startswith(("rc_", "recheck_"))
                     fl = folder_lines.get(fd) or {}
                     fc = folder_cards.get(fd) or {}
+                    fd_live: set[str] = set()
                     for ln in fl.get("hit_valid.txt") or ():
                         r = parse_hit_valid_line(ln, source_folder=fd)
                         if r:
+                            fd_live.add(r["norm_key"])
                             merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
                     for card in fc.get("full_info_upas_valid.txt") or ():
                         r = parse_full_card(card, source_folder=fd)
                         if r:
+                            fd_live.add(r["norm_key"])
                             merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
                     for rel, cards in fc.items():
                         if rel.startswith("full_info_by_collector/"):
                             for card in cards:
                                 r = parse_full_card(card, fallback_bucket=rel, source_folder=fd)
                                 if r:
+                                    fd_live.add(r["norm_key"])
                                     merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
                     for ln in fl.get("hit_2fa.txt") or ():
                         r = parse_hit_2fa_line(ln, source_folder=fd)
                         if r:
+                            fd_live.add(r["norm_key"])
                             merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
+                    if is_rc:
+                        for ln in fl.get("invalid.txt") or ():
+                            inv_k = extract_done_key_from_line("invalid.txt", ln)
+                            if inv_k and inv_k not in fd_live:
+                                merged_map.pop(inv_k, None)
                 b_set = set(buckets) if buckets else None
                 r_set = set(rg) if rg else None
                 s_low = q_search.strip().lower()
