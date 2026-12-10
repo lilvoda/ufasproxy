@@ -186,14 +186,15 @@ def parse_full_card(card: str, *, fallback_bucket: str = "", source_folder: str 
     m_skin = _SKIN_INT_RE.search(fields.get("Skin", ""))
     skin_count = int(m_skin.group(1)) if m_skin else 0
     has_mt_email = "@" in fields.get("Moonton", "")
-    fa_active = 1 if (fields.get("2FA", "").upper() == "ACTIVE" or has_mt_email) else 0
+    fa_val = fields.get("2FA", "").strip().upper()
+    fa_active = 1 if (fa_val in ("ACTIVE", "AKTIF") or has_mt_email) else 0
     # Valid (no 2FA / email moonton gada): Moonton + 2FA fields present, 2FA INACTIVE, and no '@' email bound
     unbind_clean = 1 if ("Moonton" in fields and "2FA" in fields and not fa_active) else 0
 
     return {
         "norm_key": norm_key,
         "upas": upas,
-        "status": "valid",
+        "status": "2fa" if fa_active else "valid",
         "collector_bucket": collector_bucket,
         "collector_raw": collector_raw or COLLECTOR_LABEL_MAP.get(collector_bucket, ""),
         "rank_now": rank_now_raw,
@@ -276,6 +277,15 @@ def parse_hit_2fa_line(raw_line: str, *, source_folder: str = "") -> dict | None
     }
 
 
+def rc_sort_key(fd: str) -> tuple[str, str]:
+    """Chronological sort key for rc_* / recheck_* folder names across nodes."""
+    m_full = re.search(r"(\d{8}_\d{6})", fd or "")
+    if m_full:
+        return (m_full.group(1), fd)
+    m = re.search(r"(\d{4}_\d{6})", fd or "")
+    return (m.group(1) if m else "", fd)
+
+
 def _is_rich_collector(b: str) -> bool:
     return bool(b) and b not in ("99_basic_valid.txt", "10_belum_buat_karakter.txt")
 
@@ -285,6 +295,12 @@ def merge_bank_records(existing: dict | None, incoming: dict, *, prefer_newer: b
     if not existing:
         return dict(incoming)
     merged = dict(existing)
+    ex_fd = str(existing.get("source_folder") or "")
+    inc_fd = str(incoming.get("source_folder") or "")
+    ex_is_rc = ex_fd.startswith(("rc_", "recheck_"))
+    inc_is_rc = inc_fd.startswith(("rc_", "recheck_"))
+    effective_newer = bool(prefer_newer) and not (ex_is_rc and inc_is_rc and rc_sort_key(inc_fd) < rc_sort_key(ex_fd))
+
     has_full_inc = bool(incoming.get("full_card"))
     has_full_ex = bool(existing.get("full_card"))
     inc_b = str(incoming.get("collector_bucket") or "99_basic_valid.txt")
@@ -296,7 +312,7 @@ def merge_bank_records(existing: dict | None, incoming: dict, *, prefer_newer: b
     if has_full_inc:
         if not has_full_ex:
             replace_card = True
-        elif prefer_newer and (_is_rich_collector(inc_b) or not _is_rich_collector(ex_b)):
+        elif effective_newer and (_is_rich_collector(inc_b) or not _is_rich_collector(ex_b)):
             replace_card = True
         elif inc_b < ex_b:
             replace_card = True
@@ -317,7 +333,7 @@ def merge_bank_records(existing: dict | None, incoming: dict, *, prefer_newer: b
             merged["collector_bucket"] = inc_b
             merged["collector_raw"] = incoming.get("collector_raw") or merged.get("collector_raw", "")
         if inc_skins > 0 or ex_skins == 0:
-            merged["skin_count"] = max(inc_skins, ex_skins) if not prefer_newer else inc_skins
+            merged["skin_count"] = max(inc_skins, ex_skins) if not effective_newer else inc_skins
         if str(incoming.get("rank_now_group") or "Unknown") not in ("Unknown", "No Character") or str(merged.get("rank_now_group") or "Unknown") in ("Unknown", "No Character"):
             if incoming.get("rank_now"):
                 merged["rank_now"] = incoming["rank_now"]
@@ -329,10 +345,10 @@ def merge_bank_records(existing: dict | None, incoming: dict, *, prefer_newer: b
             if incoming.get("rank_max_group"):
                 merged["rank_max_group"] = incoming["rank_max_group"]
         for k in ("nick", "role_id"):
-            if incoming.get(k) and (prefer_newer or not merged.get(k)):
+            if incoming.get(k) and (effective_newer or not merged.get(k)):
                 merged[k] = incoming[k]
-        if incoming.get("source_folder"):
-            merged["source_folder"] = incoming["source_folder"]
+        if inc_fd:
+            merged["source_folder"] = inc_fd
     else:
         if inc_skins > ex_skins and not has_full_ex:
             merged["skin_count"] = inc_skins
@@ -350,27 +366,32 @@ def merge_bank_records(existing: dict | None, incoming: dict, *, prefer_newer: b
             merged["collector_bucket"] = inc_b
             merged["collector_raw"] = incoming.get("collector_raw", "")
 
-    inc_status = str(incoming.get("status") or "valid")
+    inc_status = str(incoming.get("status") or ("2fa" if incoming.get("fa_active") else "valid"))
     ex_status = str(existing.get("status") or "valid")
-    if prefer_newer:
+    if effective_newer:
         merged["status"] = inc_status
-        if inc_status == "2fa":
-            merged["fa_active"] = 1
-            merged["unbind_clean"] = 0
-            if incoming.get("source_folder"):
-                merged["source_folder"] = incoming["source_folder"]
-    elif ex_status == "2fa" and inc_status == "valid":
-        merged["status"] = "valid"
+        if inc_fd:
+            merged["source_folder"] = inc_fd
+        if inc_status == "valid":
+            merged["fa_active"] = int(incoming.get("fa_active") or 0)
+            merged["unbind_clean"] = int(incoming.get("unbind_clean") or (0 if replace_card else existing.get("unbind_clean") or 0)) if not merged["fa_active"] else 0
+    elif inc_status == "2fa" and (not ex_is_rc or (inc_fd and inc_fd == ex_fd)):
+        # All 2FA/OTP accounts belong in 2FA Bank unless a newer recheck cleared them
+        merged["status"] = "2fa"
     else:
         merged["status"] = ex_status
+
+    if merged["status"] == "2fa":
+        merged["fa_active"] = 1
+        merged["unbind_clean"] = 0
 
     inc_hl = str(incoming.get("hit_line") or "").strip()
     ex_hl = str(merged.get("hit_line") or "").strip()
     if inc_hl:
         inc_tagged = "|ID:" in inc_hl or "|Skin:" in inc_hl
         ex_tagged = "|ID:" in ex_hl or "|Skin:" in ex_hl
-        if not ex_hl or prefer_newer or (inc_tagged and not ex_tagged) or (inc_tagged == ex_tagged and len(inc_hl) > len(ex_hl)):
+        if not ex_hl or effective_newer or (inc_tagged and not ex_tagged) or (inc_tagged == ex_tagged and len(inc_hl) > len(ex_hl)):
             merged["hit_line"] = inc_hl
-    if not merged.get("source_folder") and incoming.get("source_folder"):
-        merged["source_folder"] = incoming["source_folder"]
+    if not merged.get("source_folder") and inc_fd:
+        merged["source_folder"] = inc_fd
     return merged

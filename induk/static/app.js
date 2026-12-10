@@ -1543,7 +1543,6 @@ function _readBankFilters() {
     rank_basis: ($("bank-rank-basis") && $("bank-rank-basis").value) || "now",
     min_skins: Math.max(0, parseInt(($("bank-min-skins") && $("bank-min-skins").value) || "0", 10) || 0),
     require_full_info: Boolean($("bank-full-only") && $("bank-full-only").checked),
-    unbind_only: Boolean($("bank-unbind") && $("bank-unbind").checked),
     not_banned_only: false,
     search: ($("bank-search") && $("bank-search").value.trim()) || "",
   };
@@ -1557,7 +1556,6 @@ function renderBankSummary() {
   if ($("bk-tab-valid")) $("bk-tab-valid").textContent = String(s.total || 0);
   if ($("bk-tab-2fa")) $("bk-tab-2fa").textContent = String(s.twofa_count || 0);
   if ($("bk-full")) $("bk-full").textContent = String(s.full_info_count || 0);
-  if ($("bk-unbind")) $("bk-unbind").textContent = String(s.unbind_clean_count || 0);
   if ($("bk-taken")) $("bk-taken").textContent = String(s.withdrawn_count || 0);
   document.querySelectorAll("[data-bank-mode]").forEach((b) => {
     b.classList.toggle("active", b.dataset.bankMode === (state.bankStatus || "valid"));
@@ -1585,7 +1583,7 @@ function renderBankSummary() {
 
 function _hasBankFilter(f) {
   return Boolean(
-    f.collector_buckets.length || f.rank_groups.length || f.unbind_only || f.require_full_info || f.min_skins > 0 || f.search
+    f.collector_buckets.length || f.rank_groups.length || f.require_full_info || f.min_skins > 0 || f.search
   );
 }
 
@@ -1662,7 +1660,6 @@ async function loadBankItems(page = 0) {
   qs.set("rank_basis", f.rank_basis);
   if (f.min_skins > 0) qs.set("min_skins", String(f.min_skins));
   if (f.require_full_info) qs.set("require_full_info", "true");
-  if (f.unbind_only) qs.set("unbind_only", "true");
   if (f.search) qs.set("search", f.search);
   qs.set("limit", "10");
   qs.set("offset", String(safePage * 10));
@@ -2054,7 +2051,7 @@ if ($("fm-panel-bank")) $("fm-panel-bank").addEventListener("change", (ev) => {
     if (ev.target.checked) state.bankSelRanks.add(ev.target.value);
     else state.bankSelRanks.delete(ev.target.value);
     loadBankItems(0).catch(() => {});
-  } else if (ev.target.id === "bank-unbind" || ev.target.id === "bank-full-only") {
+  } else if (ev.target.id === "bank-full-only") {
     loadBankItems(0).catch(() => {});
   }
 });
@@ -2162,7 +2159,6 @@ if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
         rank_groups: f.rank_groups,
         min_skins: f.min_skins,
         require_full_info: f.require_full_info,
-        unbind_only: f.unbind_only,
         search: f.search,
       } : {}),
       vps_ids: targets,

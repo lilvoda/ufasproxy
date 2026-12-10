@@ -45,6 +45,7 @@ from induk.card_parser import (
     parse_full_card,
     parse_hit_2fa_line,
     parse_hit_valid_line,
+    rc_sort_key as _rc_sort_key,
     split_full_cards as _split_full_cards_helper,
 )
 from induk.combo_split import (
@@ -323,14 +324,6 @@ class ServerFilesMergeBody(BaseModel):
 
 
 _COLLECTOR_TIERS = _ALL_COLLECTOR_TIERS[:10]
-
-
-def _rc_sort_key(fd: str) -> tuple[str, str]:
-    m_full = re.search(r"(\d{8}_\d{6})", fd)
-    if m_full:
-        return (m_full.group(1), fd)
-    m = re.search(r"(\d{4}_\d{6})", fd)
-    return (m.group(1) if m else "", fd)
 
 
 def _infer_tier_bucket(card: str) -> str:

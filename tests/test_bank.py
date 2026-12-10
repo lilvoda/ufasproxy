@@ -153,14 +153,14 @@ def test_bank_sync_backup_withdraw_recheck_and_file_tools(tmp_path, monkeypatch)
 
         assert sync_box and sync_box[0].status_code == 200
         sj = sync_box[0].json()
-        assert sj["tg_sent"] is True and sj["summary"]["total"] == 3 and len(sent_tg) == 1
+        assert sj["tg_sent"] is True and sj["summary"]["total"] == 2 and sj["summary"]["twofa_count"] == 1 and len(sent_tg) == 1
         with zipfile.ZipFile(io.BytesIO(sent_tg[0]["bytes"]), "r") as zf:
             assert "full_info_upas_valid.txt" in zf.namelist() and "hit_valid.txt" in zf.namelist()
 
-        # Rank Explorer: Now vs Max summary + filter unbind
+        # Rank Explorer: Now vs Max summary + filter unbind (low1 with Moonton email went straight to 2FA Bank)
         sum_now = client.get("/api/v1/bank/summary?rank_basis=now", headers=hdr).json()
         sum_max = client.get("/api/v1/bank/summary?rank_basis=max", headers=hdr).json()
-        assert sum_now["total"] == 3 and sum_now["unbind_clean_count"] == 2
+        assert sum_now["total"] == 2 and sum_now["twofa_count"] == 1 and sum_now["unbind_clean_count"] == 2
         assert next(r["count"] for r in sum_now["ranks"] if r["rank"] == "Mythical Glory") == 1
         assert next(r["count"] for r in sum_max["ranks"] if r["rank"] == "Mythical Immortal") == 1
         unbind_items = client.get("/api/v1/bank/items?unbind_only=true&rank=Mythical%20Glory", headers=hdr).json()
@@ -173,7 +173,7 @@ def test_bank_sync_backup_withdraw_recheck_and_file_tools(tmp_path, monkeypatch)
         monkeypatch.setattr(_app_mod, "_send_telegram_zip_sync", _fail_tg)
         fail_wd = client.post("/api/v1/bank/withdraw", json={"collector_buckets": ["01_world_collector.txt"], "format": "telegram"}, headers=hdr)
         assert fail_wd.status_code == 502
-        assert client.get("/api/v1/bank/summary", headers=hdr).json()["total"] == 3
+        assert client.get("/api/v1/bank/summary", headers=hdr).json()["total"] == 2
 
         # Withdraw ZIP succeeds and deletes taken account from Bank + Server ZIPs + DB hits + resists stale archive re-import
         wd_zip = client.post("/api/v1/bank/withdraw", json={"collector_buckets": ["01_world_collector.txt"], "limit": 1, "format": "zip"}, headers=hdr)
@@ -185,13 +185,13 @@ def test_bank_sync_backup_withdraw_recheck_and_file_tools(tmp_path, monkeypatch)
             assert zf.read(up_file).decode("utf-8").splitlines() == ["w1:pw1"]
             assert "WorldKing" in zf.read(fi_file).decode("utf-8")
 
-        assert client.get("/api/v1/bank/summary", headers=hdr).json()["total"] == 2
+        assert client.get("/api/v1/bank/summary", headers=hdr).json()["total"] == 1
         assert client.get("/api/v1/bank/summary", headers=hdr).json()["withdrawn_count"] == 1
         assert client.get("/api/v1/results/manual_b1?hit_type=VALID", headers=hdr).json()["count"] == 2
 
         # Re-uploading stale VPS archive must NOT resurrect withdrawn w1:pw1 into Bank
         assert client.post("/api/v1/agent/outputs-archive", content=abuf.getvalue(), headers=ah1).status_code == 200
-        assert client.get("/api/v1/bank/summary", headers=hdr).json()["total"] == 2
+        assert client.get("/api/v1/bank/summary", headers=hdr).json()["total"] == 1
 
         # Recheck Hits: Amateur -> World picks only am1:pw2 (not low1:pw3 <1k collector), auto-names output rc_amt_wld_*, runs on checked VPS
         rc_pre = client.post("/api/v1/bank/recheck", json={"preset": "amateur_to_world", "dry_run": True}, headers=hdr)
@@ -407,9 +407,9 @@ def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch)
         root = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (root / "index.html").read_text(encoding="utf-8")
         js_txt = (root / "app.js").read_text(encoding="utf-8")
-        assert "app.js?v=30" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
+        assert "app.js?v=31" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
         assert "Full Restore Database" in html_txt and "download-zip-btn" not in html_txt
-        assert "Valid Only" in html_txt and "Unbind Only" not in html_txt
+        assert "Valid Only" not in html_txt and "bank-unbind" not in html_txt and "bk-unbind" not in html_txt and "Unbind Only" not in html_txt
         assert js_txt.count("function _fmtBytes(") == 1
         assert "_hasBankFilter" in js_txt and 'qs.set("limit", "10")' in js_txt and "bankStatus" in js_txt
         assert '<span class="badge ERROR">2FA</span>' in js_txt and '<span class="badge UP_TO_DATE">Valid</span>' in js_txt
@@ -468,12 +468,27 @@ def test_twofa_bank_and_recheck_transition(tmp_path, monkeypatch):
         u1_row = next(x for x in items_2fa["items"] if x["upas"] == "u1:p1")
         assert u1_row["collector_bucket"] == "08_amateur_collector.txt" and u1_row["nick"] == "AmtUser" and u1_row["has_full_card"]
 
-        # Final recheck archive upload containing hit_2fa.txt keeps u1:p1 in 2FA Bank across sync
+        # Final recheck archive upload containing hit_2fa.txt AND older non-recheck/older rc_* archives keep u1:p1 in 2FA Bank
+        t2 = client.post("/api/v1/vps", json={"vps_id": "vps-2"}, headers=hdr).json()["agent_token"]
+        ah2 = {"Authorization": f"Bearer {t2}"}
+        assert client.post("/api/v1/agent/outputs-archive", content=init_buf.getvalue(), headers=ah2).status_code == 200
+        rc_older = io.BytesIO()
+        with zipfile.ZipFile(rc_older, "w") as zf:
+            zf.writestr("rc_amt_wld_1205_010000/hit_valid.txt", "u1:p1|tok1|1|AmtUser|2026-12-05 01:00:00\n")
+        assert client.post("/api/v1/agent/outputs-archive", content=rc_older.getvalue(), headers=ah2).status_code == 200
         rc_buf = io.BytesIO()
         with zipfile.ZipFile(rc_buf, "w") as zf:
             zf.writestr(f"{rc_out}/hit_2fa.txt", "u1:p1|x***@g.com|2026-12-06 02:00:00\n")
         assert client.post("/api/v1/agent/outputs-archive", content=rc_buf.getvalue(), headers=ah1).status_code == 200
-        assert client.get("/api/v1/bank/summary?sync=true", headers=hdr).json()["twofa_count"] == 2
+        # Re-uploading stale init_buf & older rc_older AFTER rc_out must NOT pull u1:p1 back to Valid Bank
+        assert client.post("/api/v1/agent/outputs-archive", content=init_buf.getvalue(), headers=ah2).status_code == 200
+        assert client.post("/api/v1/agent/outputs-archive", content=rc_older.getvalue(), headers=ah2).status_code == 200
+        s_stay = client.get("/api/v1/bank/summary?sync=true", headers=hdr).json()
+        assert s_stay["total"] == 0 and s_stay["twofa_count"] == 2
+
+        # Direct full_card with 2FA ACTIVE/AKTIF also enters 2FA Bank automatically
+        assert parse_full_card(_sample_card("fa1:pw", fa="ACTIVE"))["status"] == "2fa"
+        assert parse_full_card(_sample_card("fa2:pw", fa="AKTIF"))["status"] == "2fa"
 
         # Withdraw from 2FA Bank deletes only taken 2FA item, strips archive hit_2fa.txt, keeps o1:p2
         wd2 = client.post(
@@ -546,7 +561,7 @@ def test_existing_db_migration_adds_bank_status(tmp_path):
         await db.init()
         try:
             s = await db.query_bank_summary()
-            assert s["total"] == 3 and s["twofa_count"] == 0 and s["unbind_clean_count"] == 1
+            assert s["total"] == 2 and s["twofa_count"] == 1 and s["unbind_clean_count"] == 1
             rows, tot = await db.query_bank_items(unbind_only=True)
             assert tot == 1 and rows[0]["upas"] == "leg2:pw2"
         finally:
