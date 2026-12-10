@@ -1,6 +1,6 @@
-cloakbrowser==0.6.5
-playwright==1.64.1
-pycryptodome
-zstandard
-colorama
-websockets>=13.0
+cloakbrowser>=0.6.5,<0.7
+playwright>=1.64.1,<1.65
+pycryptodome>=3.20,<4.0
+zstandard>=0.22,<1.0
+colorama>=0.4.6,<1.0
+websockets>=14.0,<16.0

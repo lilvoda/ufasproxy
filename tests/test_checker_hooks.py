@@ -882,10 +882,19 @@ def test_parallel_cdp_drag_waf_streak_and_graceful_signal(monkeypatch):
 
     _asyncio.run(_run_mouse())
 
-    # Shared/multi-tab drag lock protects CloakBrowser mouse state across concurrent tabs
+    # Drag lock only protects shared headful/stealth multi-tab mouse state; headless Chromium/Android stay unlocked
+    monkeypatch.setattr(obv, "HEADLESS", True)
+    monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", False)
+    assert obv._needs_browser_drag_lock(False, 2) == (False, False)
+    assert obv._needs_browser_drag_lock(True, 1) == (False, False)
+    monkeypatch.setattr(obv, "HEADLESS", False)
     assert obv._needs_browser_drag_lock(True, 1) == (True, True)
     assert obv._needs_browser_drag_lock(False, 2) == (True, True)
     assert obv._needs_browser_drag_lock(False, 1) == (True, False)
+    monkeypatch.setitem(obv._PLAT, "is_android", True)
+    assert obv._needs_browser_drag_lock(False, 2) == (False, False)
+    monkeypatch.setitem(obv._PLAT, "is_android", False)
+    monkeypatch.setattr(obv, "HEADLESS", True)
 
     # _should_rotate_waf_ctx rotates on VPN switch, unsolved WAF w/ pool, or >=2 hits/retries
     assert obv._should_rotate_waf_ctx(False, False, 1, 1, 4) is False

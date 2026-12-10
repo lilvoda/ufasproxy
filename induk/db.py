@@ -98,6 +98,28 @@ CREATE TABLE IF NOT EXISTS bank_withdrawn (
     batch_tag TEXT NOT NULL DEFAULT '',
     withdrawn_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS bank_tombstones (
+    norm_key TEXT PRIMARY KEY,
+    reason TEXT NOT NULL DEFAULT 'cleared',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bank_tombstones_reason
+    ON bank_tombstones(reason, created_at);
+CREATE TABLE IF NOT EXISTS revoked_ui_tokens (
+    token_hash TEXT PRIMARY KEY,
+    revoked_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hits_type_vps
+    ON hits(hit_type, vps_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_hits_type_key
+    ON hits(hit_type, account_key);
+CREATE INDEX IF NOT EXISTS idx_hits_vps
+    ON hits(vps_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_created
+    ON jobs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cmd_vps_type_created
+    ON commands(vps_id, type, created_at DESC);
 """
 
 
@@ -136,6 +158,8 @@ class IndukDB:
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.execute("PRAGMA busy_timeout=5000;")
+                conn.execute("PRAGMA journal_size_limit=33554432;")
+                conn.execute("PRAGMA cache_size=-8000;")
                 conn.execute("PRAGMA foreign_keys=ON;")
             except Exception:
                 conn.close()
@@ -670,14 +694,19 @@ class IndukDB:
             conn = self._ensure_conn()
             rows = conn.execute(
                 """
+                WITH recent_jobs AS (
+                    SELECT job_id, mode, status, config_json, created_at
+                    FROM jobs
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                )
                 SELECT j.job_id, j.mode, j.status, j.config_json, j.created_at,
                        COALESCE(SUM(CASE WHEN h.hit_type = 'VALID' THEN 1 ELSE 0 END), 0) AS valid_count,
                        COALESCE(SUM(CASE WHEN h.hit_type = 'OTP' THEN 1 ELSE 0 END), 0) AS otp_count
-                FROM jobs j
+                FROM recent_jobs j
                 LEFT JOIN hits h ON h.job_id = j.job_id
                 GROUP BY j.job_id
                 ORDER BY j.created_at DESC
-                LIMIT ?
                 """,
                 (max(1, min(2000, int(limit))),),
             ).fetchall()
@@ -691,6 +720,7 @@ class IndukDB:
                         "status": r["status"],
                         "created_at": r["created_at"],
                         "filename": str(cfg.get("filename") or ""),
+                        "per_vps_filenames": dict(cfg.get("per_vps_filenames") or {}),
                         "vps_ids": list(cfg.get("vps_ids") or []),
                         "workers": cfg.get("workers", "auto"),
                         "two_tab": cfg.get("two_tab"),
@@ -800,15 +830,82 @@ class IndukDB:
 
     async def backup_to(self, dest_path: str) -> None:
         def _op() -> None:
-            src = self._ensure_conn()
-            dst = sqlite3.connect(dest_path)
-            try:
-                src.backup(dst)
-            finally:
-                dst.close()
+            use_direct_ro = bool(self.db_path and self.db_path != ":memory:" and os.path.isfile(self.db_path))
+            if use_direct_ro:
+                src = sqlite3.connect(self.db_path, timeout=10.0)
+                try:
+                    dst = sqlite3.connect(dest_path)
+                    try:
+                        src.backup(dst)
+                    finally:
+                        dst.close()
+                finally:
+                    src.close()
+            else:
+                src = self._ensure_conn()
+                dst = sqlite3.connect(dest_path)
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+
+        if self.db_path and self.db_path != ":memory:" and os.path.isfile(self.db_path):
+            await asyncio.to_thread(_op)
+        else:
+            async with self._lock:
+                await asyncio.to_thread(_op)
+
+    async def checkpoint_wal(self) -> None:
+        def _op() -> None:
+            conn = self._ensure_conn()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
 
         async with self._lock:
             await asyncio.to_thread(_op)
+
+    async def prune_old_commands(self, max_age_s: float = 7 * 86400.0) -> int:
+        cutoff = time.time() - max(60.0, float(max_age_s))
+
+        def _op() -> int:
+            conn = self._ensure_conn()
+            with conn:
+                cur = conn.execute(
+                    "DELETE FROM commands WHERE status IN ('ACKED', 'FAILED') AND created_at < ?",
+                    (cutoff,),
+                )
+                return int(cur.rowcount or 0)
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def revoke_ui_token(self, raw_or_hash: str, expires_at: float, *, is_hash: bool = False) -> None:
+        th = raw_or_hash if is_hash else _hash_token(raw_or_hash)
+        now = time.time()
+
+        def _op() -> None:
+            conn = self._ensure_conn()
+            with conn:
+                conn.execute("DELETE FROM revoked_ui_tokens WHERE expires_at < ?", (now,))
+                conn.execute(
+                    "INSERT OR REPLACE INTO revoked_ui_tokens(token_hash, revoked_at, expires_at) VALUES(?, ?, ?)",
+                    (th, now, float(expires_at)),
+                )
+
+        async with self._lock:
+            await asyncio.to_thread(_op)
+
+    async def load_revoked_ui_tokens(self) -> dict[str, float]:
+        now = time.time()
+
+        def _op() -> dict[str, float]:
+            conn = self._ensure_conn()
+            with conn:
+                conn.execute("DELETE FROM revoked_ui_tokens WHERE expires_at < ?", (now,))
+            rows = conn.execute("SELECT token_hash, expires_at FROM revoked_ui_tokens").fetchall()
+            return {str(r["token_hash"]): float(r["expires_at"]) for r in rows}
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
 
     async def clear_outputs_and_history(self, vps_ids: list[str] | None = None) -> dict:
         def _op() -> dict:
@@ -917,6 +1014,7 @@ class IndukDB:
         records: list[dict],
         *,
         skip_withdrawn: bool = True,
+        skip_tombstones: bool = False,
         prefer_newer: bool = False,
     ) -> dict:
         if not records:
@@ -924,21 +1022,38 @@ class IndukDB:
 
         def _op() -> dict:
             conn = self._ensure_conn()
-            withdrawn: set[str] = set()
-            if skip_withdrawn:
-                withdrawn = {_norm_key(str(r["norm_key"])) for r in conn.execute("SELECT norm_key FROM bank_withdrawn").fetchall()}
-            dedup_inc: dict[str, dict] = {}
-            skipped = 0
+            pre_dedup: dict[str, dict] = {}
             for rec in records:
                 nk = _norm_key(str(rec.get("norm_key") or rec.get("upas") or ""))
                 if not nk:
                     continue
-                if skip_withdrawn and nk in withdrawn:
-                    skipped += 1
-                    continue
                 rec_n = dict(rec)
                 rec_n["norm_key"] = nk
-                dedup_inc[nk] = merge_bank_records(dedup_inc.get(nk), rec_n, prefer_newer=prefer_newer)
+                pre_dedup[nk] = merge_bank_records(pre_dedup.get(nk), rec_n, prefer_newer=prefer_newer)
+            if not pre_dedup:
+                return {"inserted": 0, "updated": 0, "skipped_withdrawn": 0}
+
+            cand_keys = list(pre_dedup.keys())
+            withdrawn: set[str] = set()
+            tombstoned: set[str] = set()
+            if skip_withdrawn:
+                for chunk in _chunks(cand_keys, 400):
+                    ph = ",".join("?" for _ in chunk)
+                    for row in conn.execute(f"SELECT norm_key FROM bank_withdrawn WHERE norm_key IN ({ph})", chunk).fetchall():
+                        withdrawn.add(_norm_key(str(row["norm_key"])))
+            if skip_tombstones:
+                for chunk in _chunks(cand_keys, 400):
+                    ph = ",".join("?" for _ in chunk)
+                    for row in conn.execute(f"SELECT norm_key FROM bank_tombstones WHERE norm_key IN ({ph})", chunk).fetchall():
+                        tombstoned.add(_norm_key(str(row["norm_key"])))
+
+            dedup_inc: dict[str, dict] = {}
+            skipped = 0
+            for nk, rec_n in pre_dedup.items():
+                if (skip_withdrawn and nk in withdrawn) or (skip_tombstones and nk in tombstoned):
+                    skipped += 1
+                    continue
+                dedup_inc[nk] = rec_n
             if not dedup_inc:
                 return {"inserted": 0, "updated": 0, "skipped_withdrawn": skipped}
 
@@ -1059,10 +1174,21 @@ class IndukDB:
 
         def _op() -> dict:
             conn = self._ensure_conn()
-            tot_valid = int(conn.execute("SELECT COUNT(*) FROM bank_items WHERE status = 'valid'").fetchone()[0])
-            tot_2fa = int(conn.execute("SELECT COUNT(*) FROM bank_items WHERE status = '2fa'").fetchone()[0])
-            full_cnt = int(conn.execute("SELECT COUNT(*) FROM bank_items WHERE status = ? AND full_card != ''", (bs,)).fetchone()[0])
-            unbind_cnt = int(conn.execute("SELECT COUNT(*) FROM bank_items WHERE status = 'valid' AND unbind_clean = 1").fetchone()[0])
+            agg = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN status = 'valid' THEN 1 ELSE 0 END), 0) AS tot_valid,
+                    COALESCE(SUM(CASE WHEN status = '2fa' THEN 1 ELSE 0 END), 0) AS tot_2fa,
+                    COALESCE(SUM(CASE WHEN status = ? AND full_card != '' THEN 1 ELSE 0 END), 0) AS full_cnt,
+                    COALESCE(SUM(CASE WHEN status = 'valid' AND unbind_clean = 1 THEN 1 ELSE 0 END), 0) AS unbind_cnt
+                FROM bank_items
+                """,
+                (bs,),
+            ).fetchone()
+            tot_valid = int(agg["tot_valid"] or 0)
+            tot_2fa = int(agg["tot_2fa"] or 0)
+            full_cnt = int(agg["full_cnt"] or 0)
+            unbind_cnt = int(agg["unbind_cnt"] or 0)
             wd_cnt = int(conn.execute("SELECT COUNT(*) FROM bank_withdrawn").fetchone()[0])
 
             collector_totals: dict[str, int] = {k: 0 for k, _ in COLLECTOR_TIERS}
@@ -1197,6 +1323,68 @@ class IndukDB:
                     bi = int(conn.execute("DELETE FROM bank_items").rowcount or 0)
                 bw = int(conn.execute("DELETE FROM bank_withdrawn").rowcount or 0) if clear_withdrawn else 0
             return {"bank_items": bi, "bank_withdrawn": bw}
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def record_bank_tombstones(self, norm_keys: list[str], reason: str = "cleared") -> int:
+        clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
+        if not clean_keys:
+            return 0
+        now = time.time()
+        rs = (reason or "cleared")[:32]
+
+        def _op() -> int:
+            conn = self._ensure_conn()
+            added = 0
+            with conn:
+                for chunk in _chunks(clean_keys, 400):
+                    for k in chunk:
+                        cur = conn.execute(
+                            "INSERT OR REPLACE INTO bank_tombstones(norm_key, reason, created_at) VALUES(?, ?, ?)",
+                            (k, rs, now),
+                        )
+                        added += int(cur.rowcount or 0)
+            return added
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def clear_bank_tombstones(self, norm_keys: list[str] | None = None, reason: str = "") -> int:
+        rs = str(reason or "").strip()
+
+        def _op() -> int:
+            conn = self._ensure_conn()
+            with conn:
+                if norm_keys is not None:
+                    clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
+                    if not clean_keys:
+                        return 0
+                    removed = 0
+                    for chunk in _chunks(clean_keys, 400):
+                        ph = ",".join("?" for _ in chunk)
+                        if rs:
+                            removed += int(conn.execute(f"DELETE FROM bank_tombstones WHERE reason = ? AND norm_key IN ({ph})", [rs, *chunk]).rowcount or 0)
+                        else:
+                            removed += int(conn.execute(f"DELETE FROM bank_tombstones WHERE norm_key IN ({ph})", chunk).rowcount or 0)
+                    return removed
+                if rs:
+                    return int(conn.execute("DELETE FROM bank_tombstones WHERE reason = ?", (rs,)).rowcount or 0)
+                return int(conn.execute("DELETE FROM bank_tombstones").rowcount or 0)
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def list_bank_tombstones(self, reason: str = "") -> set[str]:
+        rs = str(reason or "").strip()
+
+        def _op() -> set[str]:
+            conn = self._ensure_conn()
+            if rs:
+                rows = conn.execute("SELECT norm_key FROM bank_tombstones WHERE reason = ?", (rs,)).fetchall()
+            else:
+                rows = conn.execute("SELECT norm_key FROM bank_tombstones").fetchall()
+            return {_norm_key(str(r["norm_key"])) for r in rows}
 
         async with self._lock:
             return await asyncio.to_thread(_op)

@@ -17,6 +17,9 @@ from induk.db import IndukDB
 
 
 _BUNDLE_SUBDIRS = ("jobs", "vpn_pool", "vps_outputs", "files")
+_MAX_ARCHIVE_ENTRIES = 5000
+_MAX_ENTRY_BYTES = 256 * 1024 * 1024
+_MAX_TOTAL_BYTES = 512 * 1024 * 1024
 
 
 def _validate_rel_member(name: str) -> str:
@@ -31,7 +34,10 @@ def _safe_extract_tar(tar_bytes: bytes, dest_dir: str) -> None:
     try:
         with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
             safe_members: list[tarfile.TarInfo] = []
-            for member in tf.getmembers():
+            total_bytes = 0
+            for idx, member in enumerate(tf.getmembers()):
+                if idx >= _MAX_ARCHIVE_ENTRIES:
+                    raise ValueError("Archive exceeds entry count limit")
                 rel = _validate_rel_member(member.name)
                 if rel in (".", "") and member.isdir():
                     continue
@@ -39,6 +45,12 @@ def _safe_extract_tar(tar_bytes: bytes, dest_dir: str) -> None:
                     raise ValueError(f"Unsafe archive path: {member.name}")
                 if member.issym() or member.islnk() or not (member.isreg() or member.isdir()):
                     raise ValueError(f"Unsafe archive entry type: {member.name}")
+                if member.isreg():
+                    if member.size < 0 or member.size > _MAX_ENTRY_BYTES:
+                        raise ValueError(f"Archive entry too large: {member.name}")
+                    total_bytes += member.size
+                    if total_bytes > _MAX_TOTAL_BYTES:
+                        raise ValueError("Archive exceeds uncompressed size limit")
                 member.name = rel
                 member.mode = (member.mode & 0o777) | (0o700 if member.isdir() else 0o600)
                 safe_members.append(member)
@@ -52,13 +64,26 @@ def _safe_extract_zip(zip_bytes: bytes, dest_dir: str) -> dict[str, bytes]:
     out: dict[str, bytes] = {}
     try:
         with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-            for info in zf.infolist():
+            total_bytes = 0
+            infos = zf.infolist()
+            if len(infos) > _MAX_ARCHIVE_ENTRIES:
+                raise ValueError("Zip archive exceeds entry count limit")
+            for info in infos:
                 if info.is_dir():
                     continue
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    raise ValueError(f"Unsafe symlink in zip: {info.filename}")
+                if info.file_size > _MAX_ENTRY_BYTES:
+                    raise ValueError(f"Zip entry too large: {info.filename}")
+                total_bytes += info.file_size
+                if total_bytes > _MAX_TOTAL_BYTES:
+                    raise ValueError("Zip archive exceeds uncompressed size limit")
                 rel = _validate_rel_member(info.filename)
                 if rel in (".", ""):
                     continue
                 data = zf.read(info.filename)
+                if len(data) > _MAX_ENTRY_BYTES:
+                    raise ValueError(f"Zip entry payload exceeds limit: {info.filename}")
                 out[rel] = data
                 target = os.path.join(dest_dir, *rel.split("/"))
                 os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -103,23 +128,36 @@ def _copy_bundle_subdirs(base_src: str, data_dir: str, *, merge: bool = False) -
     return copied
 
 
-async def export_induk_bundle(db: IndukDB, data_dir: str) -> bytes:
-    """Create .tar.gz bundle containing consistent SQLite backup + jobs + vpn_pool + vps_outputs + files."""
-    with tempfile.TemporaryDirectory() as tmpd:
+async def export_induk_bundle_to_file(db: IndukDB, data_dir: str) -> str:
+    """Create .tar.gz bundle on disk inside a temp directory and return its file path."""
+    tmpd = tempfile.mkdtemp(prefix="induk_bak_")
+    try:
         snap_db = os.path.join(tmpd, "induk.db")
+        out_tgz = os.path.join(tmpd, "induk-backup.tar.gz")
         await db.backup_to(snap_db)
 
-        def _pack() -> bytes:
-            buf = io.BytesIO()
-            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        def _pack() -> str:
+            with tarfile.open(out_tgz, mode="w:gz") as tf:
                 tf.add(snap_db, arcname="induk.db")
                 for sub in _BUNDLE_SUBDIRS:
                     sp = os.path.join(data_dir, sub)
                     if os.path.isdir(sp):
                         tf.add(sp, arcname=sub)
-            return buf.getvalue()
+            return out_tgz
 
         return await asyncio.to_thread(_pack)
+    except Exception:
+        shutil.rmtree(tmpd, ignore_errors=True)
+        raise
+
+
+async def export_induk_bundle(db: IndukDB, data_dir: str) -> bytes:
+    """Create .tar.gz bundle containing consistent SQLite backup + jobs + vpn_pool + vps_outputs + files."""
+    out_tgz = await export_induk_bundle_to_file(db, data_dir)
+    try:
+        return await asyncio.to_thread(lambda: open(out_tgz, "rb").read())
+    finally:
+        shutil.rmtree(os.path.dirname(out_tgz), ignore_errors=True)
 
 
 async def restore_induk_bundle(raw_bytes: bytes, data_dir: str, db: IndukDB) -> dict:
@@ -163,6 +201,7 @@ async def restore_induk_bundle(raw_bytes: bytes, data_dir: str, db: IndukDB) -> 
                 recs = await asyncio.to_thread(_parse_bank_zip)
                 if not recs:
                     raise ValueError("Invalid backup archive: missing induk.db or bank data")
+                await db.clear_bank_tombstones([str(r.get("norm_key") or "") for r in recs if r.get("norm_key")])
                 await db.upsert_bank_items(recs, skip_withdrawn=False, prefer_newer=False)
                 restored_subdirs = ["bank_zip"]
         else:

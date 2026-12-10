@@ -554,7 +554,10 @@ def test_cross_os_env_defaults_os_info_and_venv_resolution(tmp_path, monkeypatch
     assert env["UFASPROXY_TOKEN"] == "gw-tok"
     assert env["ENV_FILE"] == str(ef)
 
-    vpy = tmp_path / ".venv_win" / "Scripts" / "python.exe"
+    if ag_mod.os.name == "nt":
+        vpy = tmp_path / ".venv_win" / "Scripts" / "python.exe"
+    else:
+        vpy = tmp_path / ".venv" / "bin" / "python"
     vpy.parent.mkdir(parents=True)
     vpy.write_text("", encoding="utf-8")
     ag = MuseAgent("win-1", "https://induk.test", "tok-1", work_dir=str(tmp_path))
@@ -564,10 +567,108 @@ def test_cross_os_env_defaults_os_info_and_venv_resolution(tmp_path, monkeypatch
     assert tot_mb >= 256 and 0.0 <= pct <= 100.0
     if ag_mod.os.name == "nt":
         assert ag_mod._read_os_info().startswith("windows-")
+        assert ag.read_host_metrics()["cpu_pct"] >= 0.0
     monkeypatch.setattr(ag_mod.os, "name", "posix")
+    # POSIX host must ignore Windows .venv_win even if synced
+    (tmp_path / ".venv_win" / "Scripts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".venv_win" / "Scripts" / "python.exe").write_text("", encoding="utf-8")
+    assert ".venv_win" not in ag._resolve_checker_python()
     monkeypatch.setenv("UFASPROXY_TERMUX_PROOT", "1")
     monkeypatch.setattr(ag_mod.os.path, "isfile", lambda _p: False)
     assert ag_mod._read_os_info() == "termux-android"
+
+
+def test_agent_throttle_chunking_resume_cap_and_pending_reconnect(tmp_path):
+    ag = MuseAgent("vps-adv", "https://induk.test", "tok", work_dir=str(tmp_path))
+
+    # 1) _can_auto_resume rejects ABORTED and caps lifetime resumes at 5
+    st = tmp_path / "status.json"
+    st.write_text(json.dumps({"stats": {"status": "ABORTED", "checked": 1, "total": 10}}))
+    combo_p = tmp_path / ".agent_state" / "jobs" / "j1" / "combo.txt"
+    combo_p.parent.mkdir(parents=True, exist_ok=True)
+    combo_p.write_text("u:p\n")
+    ok_aborted, _, _ = ag._can_auto_resume(
+        {"job_id": "j1", "status_json": str(st), "auto_resumes": 0, "payload": {"job_id": "j1"}}
+    )
+    assert ok_aborted is False
+    st.write_text(json.dumps({"stats": {"status": "STOPPED", "checked": 1, "total": 10}}))
+    ok_life, _, _ = ag._can_auto_resume(
+        {
+            "job_id": "j1",
+            "status_json": str(st),
+            "auto_resumes": 0,
+            "lifetime_resumes": 5,
+            "started_at": time.time() - 400,
+            "payload": {"job_id": "j1"},
+        }
+    )
+    assert ok_life is False
+
+    # 2) SET_INDUK defers reconnect until after cmd_ack and updates token
+    ok_set, _ = ag.execute_command(
+        {
+            "type": "SET_INDUK",
+            "payload": {
+                "new_induk_url": "https://induk2.test",
+                "new_ufasproxy_url": "http://10.0.0.2:8080",
+                "new_ufasproxy_token": "new-gw-tok",
+            },
+        }
+    )
+    assert ok_set is True
+    assert ag._pending_reconnect is True and ag._reconnect_needed is False
+    assert ag.ufasproxy_token == "new-gw-tok"
+
+    # 3) flush_hits_sync chunks >2000 lines and saves VALID offset even if OTP POST fails
+    out_d = tmp_path / "out_chunk"
+    out_d.mkdir()
+    (out_d / "hit_valid.txt").write_text("\n".join(f"u{i}:p|t|1|n|2026" for i in range(2505)) + "\n")
+    (out_d / "hit_2fa.txt").write_text("otp1:p\n")
+    ag.active_job = {"job_id": "jchunk", "output_dir": str(out_d), "offsets": {}, "payload": {"job_id": "jchunk"}}
+    posted = []
+
+    def _fake_http(method, path, body=None, timeout=15.0):
+        posted.append((body["hit_type"], len(body["lines"])))
+        if body["hit_type"] == "OTP":
+            raise RuntimeError("boom")
+        return b"{}"
+
+    ag._http_request = _fake_http
+    try:
+        ag.flush_hits_sync()
+        raise AssertionError("Expected OTP failure")
+    except RuntimeError:
+        pass
+    assert posted == [("VALID", 2000), ("VALID", 505), ("OTP", 1)]
+    assert ag.active_job["offsets"].get("hit_valid.txt") == (out_d / "hit_valid.txt").stat().st_size
+    assert "hit_2fa.txt" not in ag.active_job["offsets"]
+
+    # 4) _safe_sync_partial_output throttles inside 45s window; archive upload caches unchanged mtime/size
+    uploads = []
+    ag._http_request_raw = lambda m, p, data=None, content_type="", timeout=15.0: uploads.append(p) or b"{}"
+    ag._safe_sync_partial_output()
+    (out_d / "hit_valid.txt").write_text("extra\n")
+    ag._safe_sync_partial_output()
+    assert uploads == ["/api/v1/agent/output/jchunk?partial=1"]
+
+    arc_dir = tmp_path / "output" / "batch1"
+    arc_dir.mkdir(parents=True)
+    (arc_dir / "hit_valid.txt").write_text("v:1\n")
+    assert ag.collect_all_outputs_sync() is True
+    assert ag.collect_all_outputs_sync() is False
+    assert ag.collect_all_outputs_sync(force=True) is True
+    assert uploads.count("/api/v1/agent/outputs-archive") == 2
+
+    # 5) RESTORE_OUTPUTS refuses while job PID is alive
+    live_p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+    try:
+        ag.active_job = {"pid": live_p.pid, "job_id": "jrun", "output_dir": str(out_d), "offsets": {}}
+        ok_rest, msg_rest = ag.execute_command({"type": "RESTORE_OUTPUTS", "payload": {"restore_url": "https://induk2.test/r.zip"}})
+        assert ok_rest is False and "running" in msg_rest
+    finally:
+        live_p.terminate()
+        live_p.wait(timeout=5)
+
 
 
 

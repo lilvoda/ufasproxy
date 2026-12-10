@@ -21,6 +21,11 @@ const state = {
   wsReconnectTimer: null,
   wsPingTimer: null,
   provTarget: "",
+  provBootUnix: "",
+  provBootWin: "",
+  provMode: "ssh",
+  replaceTarget: "",
+  pollInFlight: false,
   fmTab: "bank",
   fmServerFiles: [],
   fmSrvSelected: [],
@@ -72,12 +77,18 @@ function setAuthUi(loggedIn) {
 function clearAuth(label = "Login required") {
   state.uiToken = "";
   sessionStorage.removeItem("muse_ui_token");
+  sessionStorage.removeItem("muse_ui_user");
   if (state.wsReconnectTimer) { clearTimeout(state.wsReconnectTimer); state.wsReconnectTimer = null; }
   if (state.wsPingTimer) { clearInterval(state.wsPingTimer); state.wsPingTimer = null; }
+  if (state.vpsRefreshTimer) { clearTimeout(state.vpsRefreshTimer); state.vpsRefreshTimer = null; }
   if (state.fmRefreshTimer) { clearTimeout(state.fmRefreshTimer); state.fmRefreshTimer = null; }
   if (state.bankFilterTimer) { clearTimeout(state.bankFilterTimer); state.bankFilterTimer = null; }
   stopProvPoll();
   if (state.ws) { state.ws.close(); state.ws = null; }
+  state.nodes = [];
+  state.jobs = [];
+  state.bankSummary = null;
+  state.bankItems = [];
   $("ws-dot").classList.remove("on");
   $("ws-label").textContent = label;
   setAuthUi(false);
@@ -608,16 +619,22 @@ async function connectWs() {
     let msg;
     try { msg = JSON.parse(ev.data); } catch (_) { return; }
     if (msg.type === "snapshot") {
-      state.nodes = msg.nodes || [];
+      const prevMap = new Map((state.nodes || []).map((n) => [n.vps_id, n]));
+      state.nodes = (msg.nodes || []).map((n) => {
+        const prev = prevMap.get(n.vps_id);
+        if (prev && prev.telemetry && prev.telemetry.local_inputs && n.telemetry && n.telemetry.local_inputs === undefined) {
+          n.telemetry.local_inputs = prev.telemetry.local_inputs;
+        }
+        return n;
+      });
       state.summary = msg.summary || {};
       if (msg.latest_version !== undefined) state.latestVersion = msg.latest_version;
       renderAll();
     }
-    else if (msg.type === "hits_added") { loadJobs(); if (state.fmTab === "bank") scheduleFmRefresh(400); }
+    else if (msg.type === "hits_added") { if (state.fmTab === "bank") scheduleFmRefresh(400); }
     else if (msg.type === "bank_updated") { if (state.fmTab === "bank") scheduleFmRefresh(350); }
     else if (msg.type === "job_output_ready") {
       if (msg.job_id === "output.zip" && msg.vps_id) $("sys-msg").textContent = `Archive output/ for VPS ${msg.vps_id} synced ✓`;
-      loadJobs();
       loadCollectors();
       if (state.fmTab === "outputs" || state.fmTab === "bank") scheduleFmRefresh(350);
     }
@@ -981,6 +998,7 @@ function setReplaceMode(vid) {
   const modeEl = $("prov-mode");
   if (state.replaceTarget) {
     const node = (state.nodes || []).find((n) => n.vps_id === state.replaceTarget);
+    if (!modeEl.disabled) state.provMode = modeEl.value || "ssh";
     pidEl.value = state.replaceTarget;
     pidEl.readOnly = true;
     $("prov-name").value = (node && node.name) || "";
@@ -995,6 +1013,8 @@ function setReplaceMode(vid) {
   } else {
     pidEl.readOnly = false;
     modeEl.disabled = false;
+    modeEl.value = state.provMode || "ssh";
+    $("ssh-fields").classList.toggle("hidden", modeEl.value !== "ssh");
     if (bar) bar.classList.add("hidden");
     $("prov-btn").textContent = "Setup Client VPS";
   }
@@ -1004,27 +1024,32 @@ if ($("replace-cancel-btn")) $("replace-cancel-btn").onclick = () => { $("prov-i
 
 function showProvBootstrapOs(osKind) {
   const txt = osKind === "win" ? (state.provBootWin || "") : (state.provBootUnix || "");
-  $("prov-log").textContent = txt;
+  if ($("prov-log")) $("prov-log").textContent = txt;
   if ($("prov-os-unix")) $("prov-os-unix").classList.toggle("primary", osKind !== "win");
   if ($("prov-os-win")) $("prov-os-win").classList.toggle("primary", osKind === "win");
 }
 if ($("prov-os-unix")) $("prov-os-unix").onclick = () => showProvBootstrapOs("unix");
 if ($("prov-os-win")) $("prov-os-win").onclick = () => showProvBootstrapOs("win");
 $("prov-mode").onchange = (e) => {
-  $("ssh-fields").classList.toggle("hidden", e.target.value !== "ssh");
+  state.provMode = e.target.value || "ssh";
+  $("ssh-fields").classList.toggle("hidden", state.provMode !== "ssh");
   if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
   if ($("prov-os-unix")) $("prov-os-unix").classList.add("hidden");
   if ($("prov-os-win")) $("prov-os-win").classList.add("hidden");
 };
 if ($("prov-copy-btn")) $("prov-copy-btn").onclick = async () => {
-  const txt = ($("prov-log").textContent || "").trim();
+  const txt = (($("prov-log") && $("prov-log").textContent) || "").trim();
   if (!txt) return;
-  try { await navigator.clipboard.writeText(txt); $("prov-copy-btn").textContent = "Copied ✓"; }
+  let ok = false;
+  try { await navigator.clipboard.writeText(txt); ok = true; }
   catch (_) {
-    const r = document.createRange(); r.selectNodeContents($("prov-log"));
-    const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
-    document.execCommand("copy"); $("prov-copy-btn").textContent = "Copied ✓";
+    try {
+      const r = document.createRange(); r.selectNodeContents($("prov-log"));
+      const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+      ok = Boolean(document.execCommand("copy"));
+    } catch (_e2) { ok = false; }
   }
+  $("prov-copy-btn").textContent = ok ? "Copied ✓" : "Copy failed";
   setTimeout(() => { if ($("prov-copy-btn")) $("prov-copy-btn").textContent = "Copy Command"; }, 1800);
 };
 $("prov-btn").onclick = async () => {
@@ -1392,7 +1417,7 @@ function renderBankItems() {
         <td>${esc(rankLbl)}</td>
         <td>${esc(r.skin_count)}</td>
         <td>${stHtml}${banHtml}</td>
-        <td>${r.has_full_card ? `<button type="button" class="btn-sm" data-fm-act="bank-card" data-idx="${idx}">View</button>` : '<span class="muted">-</span>'}</td>
+        <td>${r.has_full_card ? `<button type="button" class="btn-sm" data-fm-act="bank-card" data-idx="${idx}" data-norm-key="${esc(r.norm_key || "")}">View</button>` : '<span class="muted">-</span>'}</td>
       </tr>
     `;
   }).join("");
@@ -1712,7 +1737,8 @@ if ($("file-mgr-card")) $("file-mgr-card").addEventListener("click", async (ev) 
       $("fm-msg").textContent = `Deleted folder ${fd}/ (zips updated: ${res.modified_zips}, db hits deleted: ${res.deleted_hits})`;
       await Promise.all([loadFileManager(true), loadCollectors(), loadJobs()]);
     } else if (act === "bank-card") {
-      const item = (state.bankItems || [])[Number(btn.dataset.idx)];
+      const nkey = btn.dataset.normKey || "";
+      const item = (nkey && (state.bankItems || []).find((x) => x.norm_key === nkey)) || (state.bankItems || [])[Number(btn.dataset.idx)];
       if (!item || !item.full_card) return;
       fmOpenViewer({
         kind: "bank_card",
@@ -2006,4 +2032,8 @@ if ($("fm-srv-sub-btn")) $("fm-srv-sub-btn").onclick = () => _execSrvMerge("subt
 
 setAuthUi(Boolean(state.uiToken));
 if (state.uiToken) { loadVps().then(connectWs).catch(() => {}); }
-setInterval(() => { if (state.uiToken) { loadCollectors(); loadGateway(); } }, 5000);
+setInterval(() => {
+  if (!state.uiToken || document.hidden || state.pollInFlight) return;
+  state.pollInFlight = true;
+  Promise.allSettled([loadCollectors(), loadGateway()]).finally(() => { state.pollInFlight = false; });
+}, 5000);

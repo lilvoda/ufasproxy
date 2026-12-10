@@ -70,8 +70,7 @@ def test_multidistro_os_validation_and_auto_benchmark():
     assert validate_supported_os_release('ID=debian\nVERSION_ID="12"\n') == ("debian-12", "apt-get")
     assert validate_supported_os_release('ID=arch\nBUILD_ID=rolling\n') == ("arch", "pacman")
     assert validate_supported_os_release('ID=fedora\nVERSION_ID="41"\n') == ("fedora-41", "dnf")
-    assert validate_supported_os_release('ID=alpine\nVERSION_ID="3.20"\n') == ("alpine-3.20", "apk")
-    for bad in ("", "VERSION_ID=1.0\n", "ID=unknownos\n"):
+    for bad in ("", "VERSION_ID=1.0\n", "ID=unknownos\n", 'ID=alpine\nVERSION_ID="3.20"\n'):
         with pytest.raises(UnsupportedOSError):
             validate_supported_os_release(bad)
 
@@ -94,6 +93,10 @@ def test_multidistro_os_validation_and_auto_benchmark():
     assert "--agent-token" not in raw_script and "chmod 600" in raw_script
     assert "proot-distro" in raw_script and "UFASPROXY_TERMUX_PROOT=1" in raw_script
     assert "start-ufasproxy-agent.sh" in raw_script
+    assert "git clone -- " in raw_script
+    assert "mkdir -p \"$BOOT_TMP\"" in raw_script
+    assert '[ -f "$PD_ROOT/etc/os-release" ]' in raw_script
+    assert "termux-wake-unlock" in raw_script
 
     from induk.provisioner import render_bootstrap_windows
     win_cmd = render_bootstrap_windows(
@@ -108,6 +111,8 @@ def test_multidistro_os_validation_and_auto_benchmark():
     raw_ps = base64.b64decode(win_cmd.split()[-1]).decode("utf-16-le")
     assert "tok-$''abc" in raw_ps and "install.ps1" in raw_ps and "-StartAgent" in raw_ps
     assert "$env:INDUK_URL=" in raw_ps and "$env:AGENT_TOKEN=" in raw_ps
+    assert "$env:GIT_TERMINAL_PROMPT='0'" in raw_ps
+    assert "safe.directory=$wds" in raw_ps
     with pytest.raises(ValueError):
         render_bootstrap_windows("https://induk.test", "win-1", "bad\ntok")
 

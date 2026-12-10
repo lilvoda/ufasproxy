@@ -29,7 +29,6 @@ _DISTRO_PKG_MGR = {
     "almalinux": "dnf",
     "centos": "dnf",
     "ol": "dnf",
-    "alpine": "apk",
     "opensuse-leap": "zypper",
     "opensuse-tumbleweed": "zypper",
     "sles": "zypper",
@@ -37,7 +36,7 @@ _DISTRO_PKG_MGR = {
 
 
 def validate_supported_os_release(os_release_text: str) -> tuple[str, str]:
-    """Parse /etc/os-release and return (os_tag, pkg_mgr) across major Linux distros."""
+    """Parse /etc/os-release and return (os_tag, pkg_mgr) across glibc Linux distros."""
     kv: dict[str, str] = {}
     for ln in (os_release_text or "").splitlines():
         if "=" in ln:
@@ -47,6 +46,8 @@ def validate_supported_os_release(os_release_text: str) -> tuple[str, str]:
     ver = kv.get("VERSION_ID", "")
     if not os_id:
         raise UnsupportedOSError("Unsupported OS: missing ID in /etc/os-release")
+    if os_id == "alpine":
+        raise UnsupportedOSError("Unsupported OS: alpine (musl libc is incompatible with Chromium/CloakBrowser client)")
     pkg_mgr = _DISTRO_PKG_MGR.get(os_id, "")
     if not pkg_mgr:
         id_like = kv.get("ID_LIKE", "").lower().split()
@@ -119,8 +120,13 @@ def _render_bootstrap_body(
     linux_body = f"""#!/usr/bin/env sh
 set -eu
 SUDO=""
-if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
-  SUDO="sudo"
+if [ "$(id -u)" -ne 0 ]; then
+  if command -v sudo >/dev/null 2>&1; then
+    SUDO="sudo"
+  else
+    echo "[!] root or passwordless sudo required" >&2
+    exit 1
+  fi
 fi
 if command -v apt-get >/dev/null 2>&1; then
   $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 update -y
@@ -144,9 +150,10 @@ if [ -d "$WORK_DIR" ] && [ ! -d "$WORK_DIR/.git" ]; then
   $SUDO rm -rf "$WORK_DIR"
 fi
 if [ ! -d "$WORK_DIR/.git" ]; then
-  $SUDO git clone {shlex.quote(repo_url)} "$WORK_DIR"
+  $SUDO git clone -- {shlex.quote(repo_url)} "$WORK_DIR"
   $SUDO chown -R "$(id -un):$(id -gn)" "$WORK_DIR"
 else
+  $SUDO chown -R "$(id -un):$(id -gn)" "$WORK_DIR" || true
   git -c safe.directory="$WORK_DIR" -C "$WORK_DIR" pull --ff-only || true
 fi
 cd "$WORK_DIR"
@@ -172,6 +179,7 @@ if [ "$IS_TERMUX_NATIVE" -eq 1 ]; then
 else
   BOOT_TMP="${{TMPDIR:-/tmp}}"
 fi
+mkdir -p "$BOOT_TMP"
 INNER="$(mktemp "$BOOT_TMP/ufp_boot.XXXXXX")"
 chmod 600 "$INNER"
 trap 'rm -f "$INNER"' EXIT
@@ -182,13 +190,19 @@ if [ "$IS_TERMUX_NATIVE" -eq 1 ]; then
   pkg update -y
   pkg install -y proot-distro
   PD_ROOT="${{PREFIX:-/data/data/com.termux/files/usr}}/var/lib/proot-distro/installed-rootfs/ubuntu"
-  [ -d "$PD_ROOT" ] || proot-distro install ubuntu
-  proot-distro login ubuntu --shared-tmp -- env UFASPROXY_TERMUX_PROOT=1 sh -eu "/tmp/$(basename "$INNER")"
+  [ -f "$PD_ROOT/etc/os-release" ] || proot-distro install ubuntu
+  proot-distro login ubuntu --shared-tmp -- env DEBIAN_FRONTEND=noninteractive UFASPROXY_TERMUX_PROOT=1 sh -eu "/tmp/$(basename "$INNER")"
   rm -f "$INNER"
   cat > "$HOME/start-ufasproxy-agent.sh" <<'UFP_START'
 #!/usr/bin/env sh
+trap 'command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock || true' EXIT INT TERM
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
-exec proot-distro login ubuntu -- env UFASPROXY_TERMUX_PROOT=1 /opt/ufasproxy/.venv/bin/python /opt/ufasproxy/agent.py
+while true; do
+  proot-distro login ubuntu -- env UFASPROXY_TERMUX_PROOT=1 /opt/ufasproxy/.venv/bin/python /opt/ufasproxy/agent.py || rc=$?
+  rc=${{rc:-0}}
+  [ "$rc" -eq 42 ] && continue
+  break
+done
 UFP_START
   chmod 700 "$HOME/start-ufasproxy-agent.sh"
   echo "[OK] Termux ready! Start agent: ~/start-ufasproxy-agent.sh"
@@ -235,8 +249,10 @@ def _render_bootstrap_windows_body(
         env_set.append(f"$env:UFASPROXY_TOKEN={_ps_quote(ufasproxy_token.strip())}")
     return (
         "if(-not(Get-Command git -EA SilentlyContinue)){Write-Error 'git missing: winget install Git.Git';exit 1}\n"
+        "$env:GIT_TERMINAL_PROMPT='0'\n"
         "$wd=if((Test-Path '.\\agent.py')-and(Test-Path '.\\.git')){(Get-Location).Path}else{Join-Path $env:USERPROFILE 'ufasproxy'}\n"
-        f"if(-not(Test-Path(Join-Path $wd '.git'))){{if(Test-Path $wd){{Remove-Item -Recurse -Force $wd}};& git clone {_ps_quote(repo_url)} $wd;if($LASTEXITCODE -ne 0){{exit $LASTEXITCODE}}}}else{{& git -c \"safe.directory=$wd\" -C $wd pull --ff-only}}\n"
+        "$wds=$wd.Replace('\\','/')\n"
+        f"if(-not(Test-Path(Join-Path $wd '.git'))){{if(Test-Path $wd){{Remove-Item -Recurse -Force $wd}};& git clone -- {_ps_quote(repo_url)} $wd;if($LASTEXITCODE -ne 0){{exit $LASTEXITCODE}}}}else{{& git -c \"safe.directory=$wds\" -C $wd pull --ff-only;if($LASTEXITCODE -ne 0){{exit $LASTEXITCODE}}}}\n"
         + ";".join(env_set) + "\n"
         "& (Join-Path $wd 'install.ps1') -StartAgent\n"
     )
@@ -296,8 +312,10 @@ async def provision_via_ssh(
     tg_chat_id: str = "",
     on_log: Callable[[str], Awaitable[None]] | None = None,
     on_ready: Callable[[str, dict], Awaitable[None]] | None = None,
+    known_hosts_path: str = "",
 ) -> dict:
     import asyncssh
+    import os
 
     async def _log(msg: str) -> None:
         if on_log is not None:
@@ -305,11 +323,39 @@ async def provision_via_ssh(
 
     host = (host or "").strip()
     username = (username or "root").strip() or "root"
+    ssh_port = int(port or 22)
+    kh_arg: object = None
+    if known_hosts_path:
+        host_tag = host if ssh_port == 22 else f"[{host}]:{ssh_port}"
+        has_entry = False
+        if os.path.isfile(known_hosts_path):
+            try:
+                has_entry = any(
+                    ln.strip() and not ln.lstrip().startswith("#") and host_tag in ln.split(None, 1)[0].split(",")
+                    for ln in open(known_hosts_path, encoding="utf-8", errors="ignore")
+                )
+            except OSError:
+                has_entry = False
+        if not has_entry:
+            srv_key = await asyncssh.get_server_host_key(host, port=ssh_port)
+            if srv_key is not None:
+                os.makedirs(os.path.dirname(os.path.abspath(known_hosts_path)), exist_ok=True)
+                with open(known_hosts_path, "a", encoding="utf-8", newline="\n") as khf:
+                    khf.write(f"{host_tag} {srv_key.export_public_key('openssh').decode('ascii').strip()}\n")
+                if os.name != "nt":
+                    try:
+                        os.chmod(known_hosts_path, 0o600)
+                    except OSError:
+                        pass
+                await _log(f"[{vps_id}] Pinned SSH host key (TOFU) -> {known_hosts_path}")
+        if os.path.isfile(known_hosts_path):
+            kh_arg = known_hosts_path
+
     conn_kw: dict = {
         "host": host,
-        "port": int(port or 22),
+        "port": ssh_port,
         "username": username,
-        "known_hosts": None,
+        "known_hosts": kh_arg,
         "connect_timeout": 20,
         "login_timeout": 30,
     }

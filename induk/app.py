@@ -29,8 +29,9 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, 
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
-from induk.backup import export_induk_bundle, restore_induk_bundle
+from induk.backup import export_induk_bundle, export_induk_bundle_to_file, restore_induk_bundle
 from induk.card_parser import (
     AMATEUR_TO_WORLD_BUCKETS,
     CARD_SEP as _CARD_SEP,
@@ -325,6 +326,9 @@ _COLLECTOR_TIERS = _ALL_COLLECTOR_TIERS[:10]
 
 
 def _rc_sort_key(fd: str) -> tuple[str, str]:
+    m_full = re.search(r"(\d{8}_\d{6})", fd)
+    if m_full:
+        return (m_full.group(1), fd)
     m = re.search(r"(\d{4}_\d{6})", fd)
     return (m.group(1) if m else "", fd)
 
@@ -501,8 +505,30 @@ class LoginBody(BaseModel):
     password: str = ""
 
 
+def _trusted_forwarded_ip(hdrs, direct_host: str) -> str:
+    if direct_host in ("127.0.0.1", "::1"):
+        cf = (hdrs.get("cf-connecting-ip") or "").strip()
+        if cf:
+            return cf[:64]
+        xff = (hdrs.get("x-forwarded-for") or "").strip()
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            for p in reversed(parts):
+                if p not in ("127.0.0.1", "::1"):
+                    return p[:64]
+            if parts:
+                return parts[0][:64]
+    return direct_host or "unknown"
+
+
 def _client_ip(request: Request) -> str:
-    return request.client.host if request.client else "unknown"
+    direct = request.client.host if request.client else "unknown"
+    return _trusted_forwarded_ip(request.headers, direct)
+
+
+def _ws_client_ip(ws: WebSocket) -> str:
+    direct = ws.client.host if ws.client else "unknown"
+    return _trusted_forwarded_ip(ws.headers, direct)
 
 
 def _bearer_token(auth_header: str | None) -> str:
@@ -647,17 +673,50 @@ def create_app(
     agent_limiter = _RateLimiter()
     ws_tickets: dict[str, float] = {}
     revoked_ui_tokens: dict[str, float] = {}
-    _ui_sign_key = hashlib.sha256(f"{resolved_user}\0{resolved_pass}\0{resolved_key}\0ufasproxy-ui".encode("utf-8")).digest()
+    token_hash_cache: dict[str, str] = {}
+    live_nodes: dict[str, dict] = {}
+    lookup_sem = asyncio.Semaphore(24)
+    collector_tier_cache: dict[tuple[str, int, int], dict[str, list[str]]] = {}
+    bcast_state: dict[str, object] = {"last_t": 0.0, "timer": None, "last_inputs": {}}
+
+    def _load_or_create_ui_secret() -> bytes:
+        os.makedirs(base_data, exist_ok=True)
+        sec_path = os.path.join(base_data, ".ui_secret")
+        if os.path.isfile(sec_path):
+            with contextlib.suppress(OSError):
+                raw_s = open(sec_path, "rb").read(128)
+                if len(raw_s) >= 16:
+                    return raw_s[:64]
+        new_sec = secrets.token_bytes(32)
+        tmp_s = f"{sec_path}.tmp.{secrets.token_hex(4)}"
+        with open(tmp_s, "wb") as sf:
+            sf.write(new_sec)
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_s, 0o600)
+        os.replace(tmp_s, sec_path)
+        return new_sec
+
+    _ui_secret_bytes = _load_or_create_ui_secret()
+    _ui_sign_key = hashlib.sha256(
+        f"{resolved_user}\0{resolved_pass}\0{resolved_key}\0ufasproxy-ui\0".encode("utf-8") + _ui_secret_bytes
+    ).digest()
     ssh_tasks: set[asyncio.Task[None]] = set()
     prov_jobs: dict[str, dict] = {}
     job_locks: dict[str, asyncio.Lock] = {}
     bank_lock = asyncio.Lock()
     in_flight_withdraw: set[str] = set()
-    bank_state: dict[str, bool] = {"cleared": False}
     pending_file_rpcs: dict[str, tuple[str, asyncio.Future]] = {}
     pending_cmd_acks: dict[str, tuple[str, asyncio.Event]] = {}
-    _lookup_state: dict[str, object] = {"exec": None, "dm": None, "closing": False}
+    _lookup_state: dict[str, object] = {"exec": None, "dm": None, "dm_mtime": -1.0, "closing": False}
     _lookup_init_lock = __import__("threading").Lock()
+
+    def _invalidate_token_cache(vid: str | None = None) -> None:
+        if vid is None:
+            token_hash_cache.clear()
+        else:
+            for th, owner in [item for item in token_hash_cache.items() if item[1] == vid]:
+                token_hash_cache.pop(th, None)
 
     def _run_server_valid_lookup(guid: int, sess: str, upas: str) -> dict | None:
         """Execute Moonton game-server info & ban lookup on Induk so worker IPs never connect directly."""
@@ -672,13 +731,19 @@ def create_app(
             dev_cand = os.path.join(resolved_repo, "devices.txt")
             if not os.path.isfile(dev_cand):
                 dev_cand = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "devices.txt")
-            if dm_inst is None or (len(getattr(dm_inst, "devices", ())) <= 1 and os.path.isfile(dev_cand)):
+            dev_mtime = os.path.getmtime(dev_cand) if os.path.isfile(dev_cand) else -1.0
+            if (
+                dm_inst is None
+                or _lookup_state.get("dm_mtime") != dev_mtime
+                or (len(getattr(dm_inst, "devices", ())) <= 1 and os.path.isfile(dev_cand))
+            ):
                 try:
                     dm_inst = _info_mod.DeviceManager(dev_cand)
                 except Exception as exc:
                     LOG.warning("server DeviceManager load failed (%s): %s", dev_cand, exc)
                     dm_inst = _info_mod.DeviceManager("")
                 _lookup_state["dm"] = dm_inst
+                _lookup_state["dm_mtime"] = dev_mtime
         res_info = None
         gfui = getattr(_info_mod, "get_full_upas_info", None)
         gpi = getattr(_info_mod, "get_player_info", None)
@@ -716,9 +781,17 @@ def create_app(
     async def lifespan(app: FastAPI):
         os.makedirs(base_data, exist_ok=True)
         await db.init()
+        with contextlib.suppress(Exception):
+            revoked_ui_tokens.update(await db.load_revoked_ui_tokens())
+        with contextlib.suppress(Exception):
+            await db.prune_old_commands()
         try:
             yield
         finally:
+            t_bcast = bcast_state.get("timer")
+            if t_bcast is not None:
+                with contextlib.suppress(Exception):
+                    t_bcast.cancel()
             for t in list(ssh_tasks):
                 t.cancel()
             if ssh_tasks:
@@ -730,9 +803,17 @@ def create_app(
             if isinstance(lexec, ThreadPoolExecutor):
                 lexec.shutdown(wait=False, cancel_futures=True)
             await hub.close_all()
+            with contextlib.suppress(Exception):
+                await db.checkpoint_wal()
             await db.close()
 
     app = FastAPI(title="ufasproxy Induk Controller", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next):
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return resp
     app.state.db = db
     app.state.hub = hub
     app.state.data_dir = base_data
@@ -763,18 +844,23 @@ def create_app(
         return _verify_credentials(u, p)
 
     def _issue_ui_token(ttl_s: float = 86400.0) -> str:
-        exp = int(time.time() + ttl_s)
+        exp = int(time.time() + min(86400.0, max(60.0, float(ttl_s))))
         payload = f"{exp}.{secrets.token_hex(8)}"
         sig = hmac.new(_ui_sign_key, payload.encode("ascii"), hashlib.sha256).hexdigest()
         return f"{payload}.{sig}"
 
     def _verify_ui_token(tok: str | None) -> bool:
-        if not tok or tok in revoked_ui_tokens:
+        if not tok:
+            return False
+        th = hashlib.sha256(tok.encode("utf-8")).hexdigest()
+        if tok in revoked_ui_tokens or th in revoked_ui_tokens:
             return False
         parts = tok.split(".")
         if len(parts) != 3 or not parts[0].isdigit() or not parts[1] or not parts[2]:
             return False
-        if int(parts[0]) <= int(time.time()):
+        now_i = int(time.time())
+        exp_i = int(parts[0])
+        if exp_i <= now_i or (exp_i - now_i) > 86460:
             return False
         payload = f"{parts[0]}.{parts[1]}".encode("ascii")
         expected_sig = hmac.new(_ui_sign_key, payload, hashlib.sha256).hexdigest()
@@ -797,6 +883,33 @@ def create_app(
             raise HTTPException(status_code=401, detail="Invalid credentials")
         limiter.reset(ip)
 
+    async def _verify_agent_token_cached(raw_tok: str) -> str | None:
+        if not raw_tok:
+            return None
+        cand = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()
+        matched_vid: str | None = None
+        for th, vid in list(token_hash_cache.items()):
+            if hmac.compare_digest(th, cand):
+                matched_vid = vid
+        if matched_vid is not None:
+            return matched_vid
+        vid = await db.verify_agent_token(raw_tok)
+        if vid:
+            token_hash_cache[cand] = vid
+        return vid
+
+    async def _touch_seen_throttled(vid: str, state: str | None = None) -> None:
+        now = time.time()
+        entry = live_nodes.setdefault(vid, {})
+        prev_st = entry.get("state")
+        entry["last_seen"] = now
+        if state:
+            entry["state"] = state
+        last_db = float(entry.get("last_db_seen") or 0.0)
+        if state != prev_st or (now - last_db) >= 20.0:
+            entry["last_db_seen"] = now
+            await db.touch_seen(vid, state=state)
+
     async def require_agent_auth(
         request: Request,
         authorization: str | None = Header(default=None, alias="Authorization"),
@@ -804,7 +917,7 @@ def create_app(
         ip = _client_ip(request)
         agent_limiter.check(ip)
         tok = _bearer_token(authorization)
-        vps_id = await db.verify_agent_token(tok)
+        vps_id = await _verify_agent_token_cached(tok)
         if not vps_id:
             agent_limiter.record_fail(ip)
             raise HTTPException(status_code=401, detail="Invalid agent token")
@@ -853,11 +966,17 @@ def create_app(
         tok = x_ui_token or _bearer_token(authorization)
         if tok:
             now = time.time()
+            th = hashlib.sha256(tok.encode("utf-8")).hexdigest()
+            exp_ts = now + 86400.0
+            parts = tok.split(".")
+            if len(parts) == 3 and parts[0].isdigit():
+                exp_ts = min(exp_ts, float(parts[0]))
             for k in [k for k, exp in revoked_ui_tokens.items() if exp <= now]:
                 revoked_ui_tokens.pop(k, None)
-            if len(revoked_ui_tokens) >= 128:
+            if len(revoked_ui_tokens) >= 512:
                 revoked_ui_tokens.pop(next(iter(revoked_ui_tokens)), None)
-            revoked_ui_tokens[tok] = now + 86400.0
+            revoked_ui_tokens[th] = exp_ts
+            await db.revoke_ui_token(th, exp_ts, is_hash=True)
         return {"ok": True}
 
     @app.post("/api/v1/ui/ws-ticket", dependencies=[Depends(require_ui_auth)])
@@ -895,26 +1014,130 @@ def create_app(
         _latest_ver_cache["val"] = res
         return dict(res)
 
-    async def _build_snapshot() -> dict:
+    async def _list_nodes_live(self_db=None) -> tuple[list[dict], dict]:
         nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        if not live_nodes:
+            return nodes, summary
+        now = time.time()
+        online = 0
+        running = 0
+        agg = {k: 0 for k in ("checked", "total", "valid", "otp", "invalid", "error", "waf", "waf_solved", "workers_live", "workers_total")}
+        rate_sum = 0.0
+        for n in nodes:
+            vid = n["vps_id"]
+            ln = live_nodes.get(vid)
+            if ln:
+                if float(ln.get("last_seen") or 0.0) > float(n.get("last_seen") or 0.0):
+                    n["last_seen"] = float(ln["last_seen"])
+                    n["last_seen_ago_s"] = round(max(0.0, now - n["last_seen"]), 1)
+                if ln.get("telemetry") is not None and float(ln.get("last_tel_recv") or 0.0) >= float(n.get("last_seen") or 0.0) - 0.1:
+                    n["telemetry"] = ln["telemetry"]
+                    n["state"] = str(ln.get("state") or n["state"]).upper()
+                    if ln.get("os_info"):
+                        n["os_info"] = ln["os_info"]
+                    last_tel = float(ln.get("last_telemetry_at") or 0.0)
+                else:
+                    last_tel = float((ln or {}).get("last_telemetry_at") or 0.0)
+                last_seen = float(n.get("last_seen") or 0.0)
+                raw_st = str(n.get("state") or "OFFLINE").upper()
+                if last_seen <= 0 or (now - last_seen) > offline_s:
+                    n["effective_state"] = "OFFLINE"
+                elif raw_st in ("RUNNING", "ROTATING", "STARTING") and last_tel > 0 and (now - last_tel) > stall_s:
+                    n["effective_state"] = "STALLED"
+                else:
+                    n["effective_state"] = raw_st
+            eff_st = n["effective_state"]
+            if eff_st != "OFFLINE":
+                online += 1
+                prog = (n.get("telemetry") or {}).get("progress") or {}
+                for k in agg:
+                    agg[k] += int(prog.get(k) or 0)
+                if eff_st in ("RUNNING", "ROTATING"):
+                    rate_sum += float(prog.get("rate_per_sec") or 0.0)
+            if eff_st in ("RUNNING", "ROTATING", "STARTING"):
+                running += 1
+        summary = {
+            "total_nodes": len(nodes),
+            "online_nodes": online,
+            "running_nodes": running,
+            **agg,
+            "rate_per_sec": round(rate_sum, 2),
+        }
+        return nodes, summary
+
+    async def _build_snapshot(*, strip_unchanged_inputs: bool = False) -> dict:
+        nodes, summary = await _list_nodes_live()
+        if strip_unchanged_inputs and nodes:
+            last_inputs: dict = bcast_state["last_inputs"]  # type: ignore[assignment]
+            trimmed: list[dict] = []
+            for n in nodes:
+                vid = n["vps_id"]
+                tel = n.get("telemetry") or {}
+                li = tel.get("local_inputs")
+                if isinstance(li, list):
+                    sig = tuple((str(x.get("path") or ""), int(x.get("size") or 0), int(x.get("mtime") or 0)) for x in li if isinstance(x, dict))
+                    if last_inputs.get(vid) == sig:
+                        tel_c = dict(tel)
+                        tel_c.pop("local_inputs", None)
+                        n_c = dict(n)
+                        n_c["telemetry"] = tel_c
+                        trimmed.append(n_c)
+                        continue
+                    last_inputs[vid] = sig
+                trimmed.append(n)
+            nodes = trimmed
         latest = await asyncio.to_thread(_read_latest_repo_version)
         return {"type": "snapshot", "nodes": nodes, "summary": summary, "latest_version": latest}
 
-    async def _broadcast_snapshot() -> None:
-        await hub.broadcast_ui(await _build_snapshot())
+    async def _broadcast_snapshot(*, strip_unchanged_inputs: bool = False) -> None:
+        if not hub.ui_sockets:
+            return
+        bcast_state["last_t"] = time.monotonic()
+        await hub.broadcast_ui(await _build_snapshot(strip_unchanged_inputs=strip_unchanged_inputs))
+
+    def _schedule_snapshot_broadcast() -> None:
+        if not hub.ui_sockets:
+            return
+        now_m = time.monotonic()
+        elapsed = now_m - float(bcast_state.get("last_t") or 0.0)
+        pending_t = bcast_state.get("timer")
+        if pending_t is not None and not pending_t.done():
+            return
+
+        async def _emit_later(delay: float) -> None:
+            try:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                bcast_state["last_t"] = time.monotonic()
+                if hub.ui_sockets:
+                    await hub.broadcast_ui(await _build_snapshot(strip_unchanged_inputs=True))
+            except asyncio.CancelledError:
+                pass
+            finally:
+                bcast_state["timer"] = None
+
+        delay = 0.0 if elapsed >= 0.9 else max(0.05, 0.9 - elapsed)
+        bcast_state["timer"] = asyncio.create_task(_emit_later(delay))
 
     @app.get("/api/v1/vps", dependencies=[Depends(require_ui_auth)])
     async def list_vps():
-        snap = await _build_snapshot()
+        snap = await _build_snapshot(strip_unchanged_inputs=False)
         return {"nodes": snap["nodes"], "summary": snap["summary"], "latest_version": snap["latest_version"]}
 
     @app.post("/api/v1/vps", status_code=201, dependencies=[Depends(require_ui_auth)])
     async def register_vps(body: RegisterNodeBody):
         vid = _validate_safe_id(body.vps_id, "vps_id")
+        old_ws = hub.agent_sockets.pop(vid, None)
+        if old_ws is not None:
+            with contextlib.suppress(Exception):
+                await old_ws.close(code=4001)
+        _invalidate_token_cache(vid)
+        live_nodes.pop(vid, None)
         raw_token = secrets.token_urlsafe(32)
         node = await db.register_node(
             vid, body.name.strip() or vid, body.default_workers, raw_token, os_info=body.os_info
         )
+        await _broadcast_snapshot()
         return {**node, "agent_token": raw_token}
 
     @app.post("/api/v1/vps/{vps_id}/rotate-token", dependencies=[Depends(require_ui_auth)])
@@ -923,6 +1146,7 @@ def create_app(
         raw_token = secrets.token_urlsafe(32)
         if not await db.rotate_node_token(vid, raw_token):
             raise HTTPException(status_code=404, detail="VPS not found")
+        _invalidate_token_cache(vid)
         old_ws = hub.agent_sockets.pop(vid, None)
         if old_ws is not None:
             with contextlib.suppress(Exception):
@@ -932,6 +1156,9 @@ def create_app(
     @app.delete("/api/v1/vps/{vps_id}", dependencies=[Depends(require_ui_auth)])
     async def remove_vps(vps_id: str):
         vid = _validate_safe_id(vps_id, "vps_id")
+        _invalidate_token_cache(vid)
+        live_nodes.pop(vid, None)
+        bcast_state["last_inputs"].pop(vid, None)  # type: ignore[union-attr]
         old_ws = hub.agent_sockets.pop(vid, None)
         if old_ws is not None:
             with contextlib.suppress(Exception):
@@ -947,12 +1174,28 @@ def create_app(
         ctype = body.type.strip().upper()
         if ctype not in _ALLOWED_COMMANDS:
             raise HTTPException(status_code=400, detail=f"Unknown command type: {ctype}")
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        payload = dict(body.payload or {})
+        if isinstance(payload.get("args"), list):
+            payload["args"] = _validate_checker_args([str(x) for x in payload["args"]])
+        if ctype == "SET_INDUK":
+            for k in ("new_induk_url", "new_ufasproxy_url"):
+                u = str(payload.get(k) or "").strip()
+                if u and (any(ch.isspace() or ord(ch) < 32 for ch in u) or not u.startswith(("http://", "https://"))):
+                    raise HTTPException(status_code=400, detail=f"Invalid {k}")
+        if ctype == "START":
+            w_p = payload.get("workers")
+            if w_p is not None and str(w_p).strip().lower() not in ("", "auto"):
+                if not str(w_p).isdigit() or not (1 <= int(w_p) <= 30):
+                    raise HTTPException(status_code=400, detail="workers must be 1..30 or auto")
+            lc_p = str(payload.get("local_combo_path") or "").strip().replace("\\", "/")
+            if lc_p and (lc_p.startswith(("/", "~")) or ".." in lc_p.split("/") or not lc_p.startswith("input/")):
+                raise HTTPException(status_code=400, detail="Invalid local_combo_path")
+        nodes, _ = await _list_nodes_live()
         known = {n["vps_id"] for n in nodes}
         unknown = [vid for vid in body.vps_ids if vid not in known]
         if unknown:
             raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
-        queued = [await _push_command_to_node(vid, ctype, body.payload) for vid in body.vps_ids]
+        queued = [await _push_command_to_node(vid, ctype, payload) for vid in body.vps_ids]
         return {"ok": True, "queued": queued}
 
     @app.get("/api/v1/jobs", dependencies=[Depends(require_ui_auth)])
@@ -1203,7 +1446,7 @@ def create_app(
     async def _collect_merged_outputs(
         vps_ids: list[str] | None = None,
     ) -> tuple[list[str], list[str], dict[str, dict[str, list[str]]], dict[str, dict[str, list[str]]]]:
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        nodes, _ = await _list_nodes_live()
         known = {n["vps_id"] for n in nodes}
         if vps_ids:
             clean_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in vps_ids))
@@ -1213,10 +1456,14 @@ def create_app(
         else:
             clean_ids = [n["vps_id"] for n in nodes]
         jobs = await db.list_jobs(limit=2000)
-        job_folder_map = {
-            j["job_id"]: (j.get("filename") or j["job_id"])
-            for j in jobs
-        }
+        job_folder_map: dict[str, str] = {}
+        for j in jobs:
+            job_folder_map[j["job_id"]] = j.get("filename") or j["job_id"]
+            for pvid, pfn in (j.get("per_vps_filenames") or {}).items():
+                if pfn:
+                    pstem = os.path.splitext(str(pfn))[0]
+                    if pstem:
+                        job_folder_map.setdefault(f"{j['job_id']}:{pvid}", pstem)
 
         valid_rows = await db.export_hits_for_vps(clean_ids, "VALID") if clean_ids else []
         otp_rows = await db.export_hits_for_vps(clean_ids, "OTP") if clean_ids else []
@@ -1373,7 +1620,7 @@ def create_app(
 
     @app.post("/api/v1/results/collectors", dependencies=[Depends(require_ui_auth)])
     async def collector_tier_counts(body: OutputZipBody):
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        nodes, _ = await _list_nodes_live()
         known = {n["vps_id"] for n in nodes}
         if body.vps_ids:
             clean_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in body.vps_ids))
@@ -1400,23 +1647,33 @@ def create_app(
             jobs_dir = os.path.join(base_data, "jobs")
             for vid, jid in running_pairs:
                 zp = os.path.join(jobs_dir, jid, "outputs", f"{vid}.zip")
-                if not os.path.isfile(zp):
-                    continue
                 try:
-                    with open(zp, "rb") as f:
-                        parsed = _validate_and_read_output_zip(f.read(), entry_checker=_is_allowed_output_entry)
-                except Exception:
+                    st_z = os.stat(zp)
+                except OSError:
                     continue
+                ckey = (zp, getattr(st_z, "st_mtime_ns", int(st_z.st_mtime * 1e9)), st_z.st_size)
+                cached_fc = collector_tier_cache.get(ckey)
+                if cached_fc is None:
+                    try:
+                        with open(zp, "rb") as f:
+                            parsed = _validate_and_read_output_zip(f.read(), entry_checker=_is_allowed_output_entry)
+                    except Exception:
+                        continue
+                    cached_fc = {}
+                    for rel, raw_text in parsed.items():
+                        if rel == "full_info_upas_valid.txt" or rel.startswith("full_info_by_collector/"):
+                            cards = _split_full_cards(raw_text)
+                            if cards:
+                                cached_fc[rel] = cards
+                    if len(collector_tier_cache) >= 128:
+                        collector_tier_cache.pop(next(iter(collector_tier_cache)), None)
+                    collector_tier_cache[ckey] = cached_fc
                 fc: dict[str, list[str]] = {}
-                for rel, raw_text in parsed.items():
-                    if rel == "full_info_upas_valid.txt" or rel.startswith("full_info_by_collector/"):
-                        cards = _split_full_cards(raw_text)
-                        if not cards:
-                            continue
-                        seen = seen_per_job.setdefault((jid, rel), set())
-                        uniq = [c for c in cards if c not in seen and not seen.add(c)]
-                        if uniq:
-                            fc[rel] = uniq
+                for rel, cards in cached_fc.items():
+                    seen = seen_per_job.setdefault((jid, rel), set())
+                    uniq = [c for c in cards if c not in seen and not seen.add(c)]
+                    if uniq:
+                        fc[rel] = uniq
                 for tkey, cnt in _folder_tier_counts(fc).items():
                     if tkey in tier_counts:
                         tier_counts[tkey] += cnt
@@ -1562,7 +1819,7 @@ def create_app(
     async def pending_commands(vps_id: str = Depends(require_agent_auth)):
         cmds = await db.get_unacked_commands(vps_id)
         await db.mark_delivered([c["cmd_id"] for c in cmds])
-        await db.touch_seen(vps_id)
+        await _touch_seen_throttled(vps_id)
         return {"commands": cmds}
 
     @app.post("/api/v1/agent/register-job")
@@ -1576,7 +1833,7 @@ def create_app(
             raise HTTPException(status_code=403, detail="Job already belongs to another VPS")
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(body.filename or "")[0]).strip("._-")[:40]
         await db.upsert_manual_job(jid, vps_id, stem)
-        await db.touch_seen(vps_id)
+        await _touch_seen_throttled(vps_id)
         await hub.broadcast_ui({"type": "job_output_ready", "job_id": jid, "vps_id": vps_id, "tg_sent": False})
         return {"ok": True, "job_id": jid}
 
@@ -1625,16 +1882,28 @@ def create_app(
                 kept[k] = v
         return kept, changed
 
+    async def _is_bank_cleared() -> bool:
+        return "__meta__:bank_cleared" in await db.list_bank_tombstones("meta")
+
+    async def _set_bank_cleared(flag: bool) -> None:
+        if flag:
+            await db.record_bank_tombstones(["__meta__:bank_cleared"], reason="meta")
+        else:
+            await db.clear_bank_tombstones(["__meta__:bank_cleared"], reason="meta")
+
     async def _commit_bank_batches(
         norm_recs: list[dict],
         rc_recs_by_fd: dict[str, list[dict]],
         rc_inv_by_fd: dict[str, set[str]],
         *,
         prefer_newer_norm: bool = False,
+        skip_tombstones: bool = True,
     ) -> dict:
         tot = {"inserted": 0, "updated": 0, "skipped_withdrawn": 0, "pruned_invalid": 0}
         if norm_recs:
-            r = await db.upsert_bank_items(norm_recs, skip_withdrawn=True, prefer_newer=prefer_newer_norm)
+            r = await db.upsert_bank_items(
+                norm_recs, skip_withdrawn=True, skip_tombstones=skip_tombstones, prefer_newer=prefer_newer_norm
+            )
             for k in ("inserted", "updated", "skipped_withdrawn"):
                 tot[k] += r[k]
         for fd in sorted(set(rc_recs_by_fd) | set(rc_inv_by_fd), key=_rc_sort_key):
@@ -1643,7 +1912,9 @@ def create_app(
             inv_k = sorted((rc_inv_by_fd.get(fd) or set()) - live_k)
             if inv_k:
                 tot["pruned_invalid"] += await db.delete_bank_items_by_keys(inv_k)
+                await db.record_bank_tombstones(inv_k, reason="invalidated")
             if recs:
+                await db.clear_bank_tombstones([r["norm_key"] for r in recs], reason="invalidated")
                 r = await db.upsert_bank_items(recs, skip_withdrawn=True, prefer_newer=True)
                 for k in ("inserted", "updated", "skipped_withdrawn"):
                     tot[k] += r[k]
@@ -1678,7 +1949,9 @@ def create_app(
                 for ln in raw_text.splitlines():
                     if inv_k := extract_done_key_from_line("invalid.txt", ln):
                         s_inv.add(inv_k)
-        return await _commit_bank_batches(norm_recs, rc_by_folder, rc_inv_by_folder, prefer_newer_norm=prefer_newer)
+        return await _commit_bank_batches(
+            norm_recs, rc_by_folder, rc_inv_by_folder, prefer_newer_norm=prefer_newer, skip_tombstones=True
+        )
 
     async def _sync_all_outputs_into_bank(*, prefer_newer: bool = False) -> dict:
         _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
@@ -1720,11 +1993,19 @@ def create_app(
     async def upload_hits(body: HitsBatchBody, vps_id: str = Depends(require_agent_auth)):
         jid = _validate_safe_id(body.job_id, "job_id")
         htype = body.hit_type.strip().upper()
+        if htype not in ("VALID", "OTP", "INVALID", "ERR"):
+            raise HTTPException(status_code=400, detail=f"Invalid hit_type: {htype}")
+        if len(body.lines) > 10000:
+            raise HTTPException(status_code=413, detail="Hit batch exceeds 10,000 lines limit")
+        job = await db.get_job(jid)
+        if job:
+            expected_vps = set((job.get("config") or {}).get("vps_ids") or [])
+            if expected_vps and vps_id not in expected_vps:
+                raise HTTPException(status_code=403, detail="VPS not assigned to this job")
         if htype in ("VALID", "OTP") and bool(body.lines):
             parser = parse_hit_valid_line if htype == "VALID" else parse_hit_2fa_line
             async with bank_lock:
                 withdrawn = await db.list_withdrawn_keys()
-                job = await db.get_job(jid)
                 jcfg = (job or {}).get("config") or {}
                 fname_j = str(jcfg.get("output_name_override") or jcfg.get("filename") or "")
                 folder_hint = _canon_folder_name(fname_j or jid, {})
@@ -1735,10 +2016,11 @@ def create_app(
                 inserted, _ = await db.insert_hits(jid, vps_id, body.hit_type, raw_lines)
                 received = len(body.lines)
                 if recs:
+                    await db.clear_bank_tombstones([r["norm_key"] for r in recs], reason="invalidated")
                     await db.upsert_bank_items(recs, skip_withdrawn=True, prefer_newer=is_rc_job)
         else:
             inserted, received = await db.insert_hits(jid, vps_id, body.hit_type, body.lines)
-        await db.touch_seen(vps_id)
+        await _touch_seen_throttled(vps_id)
         if inserted > 0:
             await hub.broadcast_ui({"type": "hits_added", "job_id": jid, "vps_id": vps_id, "hit_type": body.hit_type, "inserted": inserted})
         return {"ok": True, "inserted": inserted, "received": received}
@@ -1748,25 +2030,26 @@ def create_app(
         if any(c in body.session for c in ("\r", "\n", "\x00", "&")):
             raise HTTPException(status_code=422, detail="Invalid characters in session")
         safe_upas = body.upas.replace("\r", "").replace("\n", "").replace("\x00", "")
-        await db.touch_seen(vps_id)
-        with _lookup_init_lock:
-            if _lookup_state.get("closing"):
-                raise HTTPException(status_code=503, detail="Server shutting down")
-            lexec = _lookup_state.get("exec")
-            if not isinstance(lexec, ThreadPoolExecutor):
-                lexec = ThreadPoolExecutor(max_workers=24, thread_name_prefix="induk_info")
-                _lookup_state["exec"] = lexec
-        loop = asyncio.get_running_loop()
-        try:
-            info_res = await asyncio.wait_for(
-                loop.run_in_executor(lexec, _run_server_valid_lookup, body.guid, body.session, safe_upas),
-                timeout=34.0,
-            )
-        except (ModuleNotFoundError, ImportError, RuntimeError) as exc:
-            raise HTTPException(status_code=503, detail=f"Server lookup unavailable: {exc}") from exc
-        except asyncio.TimeoutError:
-            return {"ok": False, "error": "lookup_timeout", "info_res": None}
-        return {"ok": True, "info_res": info_res}
+        await _touch_seen_throttled(vps_id)
+        async with lookup_sem:
+            with _lookup_init_lock:
+                if _lookup_state.get("closing"):
+                    raise HTTPException(status_code=503, detail="Server shutting down")
+                lexec = _lookup_state.get("exec")
+                if not isinstance(lexec, ThreadPoolExecutor):
+                    lexec = ThreadPoolExecutor(max_workers=24, thread_name_prefix="induk_info")
+                    _lookup_state["exec"] = lexec
+            loop = asyncio.get_running_loop()
+            try:
+                info_res = await asyncio.wait_for(
+                    loop.run_in_executor(lexec, _run_server_valid_lookup, body.guid, body.session, safe_upas),
+                    timeout=34.0,
+                )
+            except (ModuleNotFoundError, ImportError, RuntimeError) as exc:
+                raise HTTPException(status_code=503, detail=f"Server lookup unavailable: {exc}") from exc
+            except asyncio.TimeoutError:
+                return {"ok": False, "error": "lookup_timeout", "info_res": None}
+            return {"ok": True, "info_res": info_res}
 
     @app.post("/api/v1/agent/outputs-archive")
     async def upload_agent_outputs_archive(request: Request, vps_id: str = Depends(require_agent_auth)):
@@ -1810,7 +2093,7 @@ def create_app(
                 save_raw = (await asyncio.to_thread(_pack_filtered_bytes, filtered_parsed)) if was_stripped else raw
                 await asyncio.to_thread(_save_archive, save_raw)
             await _ingest_parsed_zip_to_bank(filtered_parsed)
-        await db.touch_seen(vps_id)
+        await _touch_seen_throttled(vps_id)
         await hub.broadcast_ui({"type": "job_output_ready", "job_id": "output.zip", "vps_id": vps_id, "tg_sent": False})
         return {"ok": True, "vps_id": vps_id, "files": len(filtered_parsed)}
 
@@ -1838,6 +2121,13 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid output zip") from exc
 
+        def _pack_out_bytes(kept: dict[str, str]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for rel_k, content in kept.items():
+                    zf.writestr(rel_k, content.encode("utf-8"))
+            return buf.getvalue()
+
         async with bank_lock:
             job = await db.get_job(jid)
             if jid.startswith("manual_") and (not job or not (job.get("config") or {}).get("vps_ids")):
@@ -1854,14 +2144,7 @@ def create_app(
                 filtered_out, was_stripped = await asyncio.to_thread(
                     _filter_zip_parsed_by_withdrawn, parsed_out, withdrawn, archive_mode=False
                 )
-                if was_stripped:
-                    buf = io.BytesIO()
-                    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                        for rel_k, content in filtered_out.items():
-                            zf.writestr(rel_k, content.encode("utf-8"))
-                    save_raw = buf.getvalue()
-                else:
-                    save_raw = raw
+                save_raw = (await asyncio.to_thread(_pack_out_bytes, filtered_out)) if was_stripped else raw
 
                 def _save_and_check() -> tuple[set[str], bool]:
                     jdir = os.path.join(base_data, "jobs", jid)
@@ -1882,7 +2165,7 @@ def create_app(
                 done_vps, _ = await asyncio.to_thread(_save_and_check)
                 if not partial and (not expected or expected.issubset(done_vps)):
                     await db.set_job_status(jid, "DONE")
-                await db.touch_seen(vps_id)
+                await _touch_seen_throttled(vps_id)
 
             jcfg = (job.get("config") or {}) if job else {}
             folder_name = _canon_folder_name(str(jcfg.get("output_name_override") or jcfg.get("filename") or jid), {})
@@ -2161,6 +2444,8 @@ def create_app(
                 or bool(re.match(r"^[A-Za-z]:", local_path))
                 or ".." in local_path.split("/")
                 or any(c in local_path for c in ("\n", "\r", "\x00"))
+                or not local_path.startswith("input/")
+                or not local_path.lower().endswith(".txt")
             ):
                 raise HTTPException(status_code=400, detail="Invalid local_combo_path")
             assignments = {vid: [local_path] for vid in dedup_ids}
@@ -2482,7 +2767,7 @@ def create_app(
 
     @app.get("/api/v1/files/vps/input", dependencies=[Depends(require_ui_auth)])
     async def list_vps_input_files(vps_id: str = Query(default="")):
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        nodes, _ = await _list_nodes_live()
         if vps_id.strip():
             vid = _validate_safe_id(vps_id, "vps_id")
             nodes = [n for n in nodes if n["vps_id"] == vid]
@@ -2784,7 +3069,7 @@ def create_app(
         fname = filename.strip()
         if fname and not _is_allowed_output_entry(fname):
             raise HTTPException(status_code=422, detail="Disallowed output filename")
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+        nodes, _ = await _list_nodes_live()
         jobs = await db.list_jobs(limit=2000)
         job_folder_map = {j["job_id"]: (j.get("filename") or j["job_id"]) for j in jobs}
         for n in nodes:
@@ -2797,7 +3082,7 @@ def create_app(
         for j in jobs:
             if _canon_folder_name(j["job_id"], job_folder_map) == fd or j["job_id"] == fd:
                 matched_jids.add(j["job_id"])
-            pv_map = (j.get("config") or {}).get("per_vps_filenames") or {}
+            pv_map = j.get("per_vps_filenames") or (j.get("config") or {}).get("per_vps_filenames") or {}
             if any(_canon_folder_name(os.path.splitext(v)[0], {}) == fd for v in pv_map.values() if v):
                 matched_jids.add(j["job_id"])
 
@@ -3036,7 +3321,7 @@ def create_app(
                     pending_cmd_acks.pop(cid, None)
 
         async with bank_lock:
-            bank_state["cleared"] = False
+            await _set_bank_cleared(False)
             ingest_res = await _sync_all_outputs_into_bank()
             items, _ = await db.query_bank_items(bank_status="valid", limit=0)
             items_2fa, _ = await db.query_bank_items(bank_status="2fa", limit=0)
@@ -3090,7 +3375,7 @@ def create_app(
         bs = _validate_bank_status(bank_status)
         async with bank_lock:
             cur = await db.query_bank_summary(rank_basis=basis, bank_status=bs)
-            if sync or (not bank_state["cleared"] and cur["total"] == 0 and cur["twofa_count"] == 0 and cur["withdrawn_count"] == 0):
+            if sync or (not await _is_bank_cleared() and cur["total"] == 0 and cur["twofa_count"] == 0 and cur["withdrawn_count"] == 0):
                 await _sync_all_outputs_into_bank()
                 cur = await db.query_bank_summary(rank_basis=basis, bank_status=bs)
         return cur
@@ -3238,7 +3523,8 @@ def create_app(
                 )
             async with bank_lock:
                 deleted_bank = await db.withdraw_bank_items(rm_keys, batch_tag=tag)
-                deleted_hits = await db.delete_hits_by_account_keys(rm_keys, hit_type="OTP" if bs == "2fa" else "VALID")
+                deleted_hits = await db.delete_hits_by_account_keys(rm_keys, hit_type="VALID")
+                deleted_hits += await db.delete_hits_by_account_keys(rm_keys, hit_type="OTP")
                 mod_zips = await _strip_keys_from_server_zips(set(rm_keys))
         finally:
             async with bank_lock:
@@ -3323,7 +3609,7 @@ def create_app(
 
         if src == "bank":
             async with bank_lock:
-                if not bank_state["cleared"]:
+                if not await _is_bank_cleared():
                     await _sync_all_outputs_into_bank()
                 rows, _ = await db.query_bank_items(
                     collector_buckets=buckets or None,
@@ -3463,7 +3749,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="bank_status must be 'valid', '2fa', or empty")
         async with bank_lock:
             if bs != "2fa":
-                bank_state["cleared"] = True
+                await _set_bank_cleared(True)
             res = await db.clear_bank_data(clear_withdrawn=include_withdrawn, bank_status=bs)
         await hub.broadcast_ui({"type": "bank_updated"})
         return {"ok": True, **res}
@@ -3877,6 +4163,7 @@ def create_app(
             async def _pre_register(os_tag: str, bench: dict) -> None:
                 if prev_snap is None:
                     pre_created[0] = True
+                _invalidate_token_cache(vid)
                 await db.register_node(
                     vid,
                     eff_name,
@@ -3904,6 +4191,7 @@ def create_app(
                     tg_chat_id=resolved_tg_chat,
                     on_log=_emit,
                     on_ready=_pre_register,
+                    known_hosts_path=os.path.join(base_data, "known_hosts"),
                 )
                 if replace_state:
                     await db.expire_unacked_commands(vid, reason="replaced")
@@ -3968,11 +4256,12 @@ def create_app(
 
     @app.get("/api/v1/system/backup", dependencies=[Depends(require_ui_auth)])
     async def download_backup():
-        bundle = await export_induk_bundle(db, base_data)
-        return Response(
-            bundle,
+        bak_path = await export_induk_bundle_to_file(db, base_data)
+        return FileResponse(
+            bak_path,
             media_type="application/gzip",
-            headers={"Content-Disposition": 'attachment; filename="induk-backup.tar.gz"'},
+            filename="induk-backup.tar.gz",
+            background=BackgroundTask(shutil.rmtree, os.path.dirname(bak_path), True),
         )
 
     @app.post("/api/v1/system/restore", dependencies=[Depends(require_ui_auth)])
@@ -3992,7 +4281,10 @@ def create_app(
         try:
             async with bank_lock:
                 res = await restore_induk_bundle(raw, base_data, db)
-                bank_state["cleared"] = False
+                _invalidate_token_cache(None)
+                live_nodes.clear()
+                bcast_state["last_inputs"] = {}
+                collector_tier_cache.clear()
                 in_flight_withdraw.clear()
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
@@ -4115,14 +4407,14 @@ def create_app(
 
     @app.websocket("/ws/agent")
     async def ws_agent(ws: WebSocket):
-        ip = ws.client.host if ws.client else "unknown"
+        ip = _ws_client_ip(ws)
         try:
             agent_limiter.check(ip)
         except HTTPException:
             await ws.close(code=4429)
             return
-        tok = _bearer_token(ws.headers.get("authorization")) or ws.query_params.get("token", "")
-        vps_id = await db.verify_agent_token(tok)
+        tok = _bearer_token(ws.headers.get("authorization"))
+        vps_id = await _verify_agent_token_cached(tok)
         if not vps_id:
             agent_limiter.record_fail(ip)
             await ws.close(code=4401)
@@ -4152,8 +4444,53 @@ def create_app(
                     continue
                 mtype = str(data.get("type") or "")
                 if mtype == "telemetry":
-                    await db.update_telemetry(vps_id, data)
-                    await _broadcast_snapshot()
+                    now_t = time.time()
+                    ln = live_nodes.setdefault(vps_id, {})
+                    prev_st = str(ln.get("state") or "").upper()
+                    prev_tel = ln.get("telemetry") if isinstance(ln.get("telemetry"), dict) else {}
+                    prev_job = str(prev_tel.get("job_id") or "")
+                    prev_prog = prev_tel.get("progress") if isinstance(prev_tel.get("progress"), dict) else {}
+                    prev_chk = int(prev_prog.get("checked") or 0)
+                    prev_tel_at = float(ln.get("last_telemetry_at") or 0.0)
+                    new_st = str(data.get("agent_state") or "ONLINE").upper()
+                    new_prog = data.get("progress") if isinstance(data.get("progress"), dict) else {}
+                    new_chk = int(new_prog.get("checked") or 0)
+                    new_job = str(data.get("job_id") or "")
+                    tel_at = now_t
+                    if (
+                        prev_tel_at > 0
+                        and new_st in ("RUNNING", "ROTATING")
+                        and prev_st in ("RUNNING", "ROTATING")
+                        and new_job
+                        and new_job == prev_job
+                        and new_chk > 0
+                        and new_chk <= prev_chk
+                    ):
+                        tel_at = prev_tel_at
+                    clean_t = dict(data)
+                    if isinstance(clean_t.get("log_tail"), list):
+                        clean_t["log_tail"] = [str(x)[:220] for x in clean_t["log_tail"][-50:]]
+                    ln.update(
+                        {
+                            "state": new_st,
+                            "last_seen": now_t,
+                            "last_tel_recv": now_t,
+                            "last_telemetry_at": tel_at,
+                            "telemetry": clean_t,
+                            "os_info": str(clean_t.get("os_info") or ln.get("os_info") or ""),
+                            "dirty_tel": clean_t,
+                        }
+                    )
+                    last_flush = float(ln.get("last_db_flush") or 0.0)
+                    has_bench = isinstance(clean_t.get("benchmark"), dict) and bool(clean_t["benchmark"].get("recommended_workers")) and not ln.get("bench_flushed")
+                    if last_flush <= 0.0 or (now_t - last_flush) >= 20.0 or new_st != prev_st or new_job != prev_job or has_bench:
+                        await db.update_telemetry(vps_id, clean_t)
+                        ln["last_db_flush"] = now_t
+                        ln["last_db_seen"] = now_t
+                        ln["dirty_tel"] = None
+                        if has_bench:
+                            ln["bench_flushed"] = True
+                    _schedule_snapshot_broadcast()
                 elif mtype == "cmd_ack":
                     cmd_id = str(data.get("cmd_id") or "")
                     ok = bool(data.get("ok", True))
@@ -4163,16 +4500,22 @@ def create_app(
                     ack_entry = pending_cmd_acks.pop(cmd_id, None)
                     if ack_entry is not None:
                         ack_entry[1].set()
-                    await db.touch_seen(vps_id)
+                    await _touch_seen_throttled(vps_id)
                     await hub.broadcast_ui({"type": "cmd_ack", "vps_id": vps_id, "cmd_id": cmd_id, "cmd_type": cmd_type, "ok": ok, "message": msg})
                 elif mtype == "ping":
-                    await db.touch_seen(vps_id)
+                    await _touch_seen_throttled(vps_id)
                     await ws.send_json({"type": "pong", "ts": time.time()})
         except (WebSocketDisconnect, Exception):
             pass
         finally:
             if hub.agent_sockets.get(vps_id) is ws:
                 hub.agent_sockets.pop(vps_id, None)
+            ln_fin = live_nodes.get(vps_id)
+            if ln_fin and ln_fin.get("dirty_tel") is not None:
+                with contextlib.suppress(Exception):
+                    await db.update_telemetry(vps_id, ln_fin["dirty_tel"])
+                    ln_fin["last_db_flush"] = time.time()
+                    ln_fin["dirty_tel"] = None
             if hub.agent_sockets.get(vps_id) is None:
                 for rid, (exp_vid, fut) in list(pending_file_rpcs.items()):
                     if exp_vid == vps_id and not fut.done():
@@ -4186,14 +4529,14 @@ def create_app(
 
     @app.websocket("/ws/ui")
     async def ws_ui(ws: WebSocket):
-        ip = ws.client.host if ws.client else "unknown"
+        ip = _ws_client_ip(ws)
         try:
             limiter.check(ip)
         except HTTPException:
             await ws.close(code=4429)
             return
         ticket = ws.query_params.get("ticket", "")
-        key = ws.headers.get("x-api-key") or ws.query_params.get("api_key", "")
+        key = ws.headers.get("x-api-key") or ""
         ticket_ok = bool(ticket and ws_tickets.pop(ticket, 0.0) > time.monotonic())
         key_ok = bool(resolved_key and key and hmac.compare_digest(key, resolved_key))
         if not (ticket_ok or key_ok):
@@ -4204,7 +4547,7 @@ def create_app(
         await ws.accept()
         hub.ui_sockets.add(ws)
         try:
-            await ws.send_json(await _build_snapshot())
+            await ws.send_json(await _build_snapshot(strip_unchanged_inputs=False))
             while True:
                 msg = await ws.receive_text()
                 if msg == "ping":

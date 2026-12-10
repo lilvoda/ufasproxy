@@ -689,6 +689,9 @@ class GameConnection(BaseConnection):
 
     def get_account_info(self, guid: int, session: str,
                          account_type: str = "and", deadline: Optional[float] = None) -> Optional[SdpStruct]:
+        prev_dl = getattr(self, "_deadline", None)
+        if deadline is not None:
+            self._deadline = min(prev_dl, deadline) if prev_dl is not None else deadline
         try:
             payloads = [
                 SdpStruct({
@@ -729,6 +732,8 @@ class GameConnection(BaseConnection):
                         break
         except Exception:
             pass
+        finally:
+            self._deadline = prev_dl
         return None
 
     def get_highest_level_role(self, account_result) -> Tuple[Optional[int], Optional[int]]:
@@ -849,6 +854,7 @@ def get_player_info(
         rconn: Optional[GameConnection] = None
         try:
             rconn = GameConnection(device_id=rdev, device_manager=device_manager)
+            rconn._deadline = deadline
             rconn.connect()
             if not (rconn.login_to_login_server() and rconn.get_game_server() and rconn.connect_to_game_server(max_retries=2, deadline=deadline)):
                 continue
@@ -892,6 +898,7 @@ def get_player_info(
 
         try:
             conn = GameConnection(device_id=device_id, device_manager=device_manager)
+            conn._deadline = deadline
             conn.connect()
 
             if not conn.login_to_login_server():
@@ -1216,7 +1223,7 @@ def _ban_from_login_msg(msg: Any) -> Optional[Dict]:
     for v in msg.values():
         if isinstance(v, str):
             vl = v.lower()
-            if any(w in vl for w in ("ban", "suspend", "freeze")):
+            if re.search(r"\b(?:ban|banned|suspend|suspended|freeze|frozen)\b", vl):
                 return {"ban_status_raw": v, "reason_name": v.strip()[:120] or "Banned"}
     return None
 
@@ -1391,16 +1398,18 @@ def get_full_upas_info(
     zid = 0
     roles_sorted: List = []
 
-    def _fetch_role_packets(conn: GameConnection, cap_dl: float) -> None:
-        nonlocal rd, ri, ban_seen
+    def _fetch_role_packets(conn: GameConnection, cap_dl: float) -> bool:
+        """Fetch target role info/detail; never taint target ban status with helper device kicks."""
+        nonlocal rd, ri
         if ri is None and time.monotonic() < cap_dl:
             ri = conn.get_role_info(rid, zid, deadline=cap_dl)
-            if _merge_ban_info(ban_info, getattr(conn, "_last_ban", None)):
-                ban_seen = True
+            if getattr(conn, "_last_ban", None):
+                return True
         if rd is None and time.monotonic() < cap_dl:
             rd = conn.get_role_detail(rid, deadline=cap_dl)
-            if _merge_ban_info(ban_info, getattr(conn, "_last_ban", None)):
-                ban_seen = True
+            if getattr(conn, "_last_ban", None):
+                return True
+        return False
 
     # Rotate diverse devices from devices.txt (low-latency SG game servers) first,
     # keeping _SESSION_RESOLVER_DEVICE in reserve rather than bottlenecking 100% on one US host.
@@ -1483,7 +1492,8 @@ def get_full_upas_info(
                         rid = _si(roles_sorted[0].get(1), 0) or None
                         zid = _si(roles_sorted[0].get(0), 0)
                         if rid:
-                            _fetch_role_packets(rc, deadline)
+                            if _fetch_role_packets(rc, deadline):
+                                device_manager.mark_device_failure(rdev)
                     break
         except Exception:
             pass
@@ -1560,7 +1570,9 @@ def get_full_upas_info(
                 device_manager.mark_device_failure(dev)
                 continue
             if conn.get_game_server() and conn.connect_to_game_server(max_retries=1, deadline=deadline):
-                _fetch_role_packets(conn, deadline)
+                if getattr(conn, "_last_ban", None) or _fetch_role_packets(conn, deadline):
+                    device_manager.mark_device_failure(dev)
+                    continue
         except Exception:
             pass
         finally:

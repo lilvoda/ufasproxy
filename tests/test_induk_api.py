@@ -401,3 +401,48 @@ def test_agent_lookup_valid_endpoint(tmp_path, monkeypatch):
         # Query-parameter injection in session and out-of-range guid rejected
         assert client.post("/api/v1/agent/lookup-valid", json={"guid": 999, "session": "s1&id=1", "upas": "u:p"}, headers=ahdr).status_code == 422
         assert client.post("/api/v1/agent/lookup-valid", json={"guid": 10**30, "session": "s1", "upas": "u:p"}, headers=ahdr).status_code == 422
+
+
+def test_ui_secret_revocation_tombstones_and_hits_guards(tmp_path):
+    import io
+    import zipfile
+
+    db_file = str(tmp_path / "sec.db")
+    data_dir = str(tmp_path / "data")
+    app1 = create_app(db_path=db_file, api_key="k", data_dir=data_dir)
+    with TestClient(app1) as c1:
+        hdr = {"X-API-Key": "k"}
+        t1 = c1.post("/api/v1/vps", json={"vps_id": "v1"}, headers=hdr).json()["agent_token"]
+        t2 = c1.post("/api/v1/vps", json={"vps_id": "v2"}, headers=hdr).json()["agent_token"]
+
+        lr1 = c1.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "adminvoda@"})
+        assert lr1.status_code == 200 and lr1.headers.get("x-content-type-options") == "nosniff"
+        ui_keep = lr1.json()["token"]
+        ui_revoked = c1.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "adminvoda@"}).json()["token"]
+        assert c1.post("/api/v1/auth/logout", headers={"X-UI-Token": ui_revoked}).status_code == 200
+        assert c1.get("/api/v1/vps", headers={"X-UI-Token": ui_revoked}).status_code == 401
+
+        # Upload hits guard: bad hit_type, wrong-VPS ownership
+        d = c1.post("/api/v1/jobs/dispatch", json={"vps_ids": ["v1"], "mode": "split", "combo_text": "u1:p1"}, headers=hdr).json()
+        jid = d["job_id"]
+        assert c1.post("/api/v1/agent/hits", json={"job_id": jid, "hit_type": "BOGUS", "lines": ["a:b"]}, headers={"Authorization": f"Bearer {t1}"}).status_code == 400
+        assert c1.post("/api/v1/agent/hits", json={"job_id": jid, "hit_type": "VALID", "lines": ["u1:p1|t|1|n|2026"]}, headers={"Authorization": f"Bearer {t2}"}).status_code == 403
+
+        # Archive valid account then invalidate via rc_ folder
+        zb1 = io.BytesIO()
+        with zipfile.ZipFile(zb1, "w") as zf:
+            zf.writestr("batch_1/hit_valid.txt", "dead1:p1|t|1|Nick|2026-12-01 00:00:00\n")
+            zf.writestr("rc_all_1201_010000/invalid.txt", "dead1:p1|2026-12-02 00:00:00\n")
+        assert c1.post("/api/v1/agent/outputs-archive", content=zb1.getvalue(), headers={"Authorization": f"Bearer {t1}"}).status_code == 200
+        assert c1.get("/api/v1/bank/summary", headers=hdr).json()["total"] == 0
+
+    # Restart Induk app on same data_dir: ui_keep still valid, ui_revoked stays revoked, stale archive does not resurrect invalidated account
+    app2 = create_app(db_path=db_file, api_key="k", data_dir=data_dir)
+    with TestClient(app2) as c2:
+        assert c2.get("/api/v1/vps", headers={"X-UI-Token": ui_keep}).status_code == 200
+        assert c2.get("/api/v1/vps", headers={"X-UI-Token": ui_revoked}).status_code == 401
+        zb_stale = io.BytesIO()
+        with zipfile.ZipFile(zb_stale, "w") as zf:
+            zf.writestr("batch_1/hit_valid.txt", "dead1:p1|t|1|Nick|2026-12-01 00:00:00\n")
+        assert c2.post("/api/v1/agent/outputs-archive", content=zb_stale.getvalue(), headers={"Authorization": f"Bearer {t1}"}).status_code == 200
+        assert c2.get("/api/v1/bank/summary", headers={"X-API-Key": "k"}).json()["total"] == 0

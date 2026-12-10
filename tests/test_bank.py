@@ -407,7 +407,7 @@ def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch)
         root = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (root / "index.html").read_text(encoding="utf-8")
         js_txt = (root / "app.js").read_text(encoding="utf-8")
-        assert "app.js?v=28" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
+        assert "app.js?v=29" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
         assert "Full Restore Database" in html_txt and "download-zip-btn" not in html_txt
         assert "Valid Only" in html_txt and "Unbind Only" not in html_txt
         assert js_txt.count("function _fmtBytes(") == 1
@@ -662,10 +662,10 @@ def test_recheck_prunes_invalid_chronologically_and_results_recheck_skips_withdr
             zf.writestr("init/hit_valid.txt", "taken1:pw1|tok1|1|TakenUser|2026-12-06 01:00:00\ndead1:pw2|tok2|2|DeadUser|2026-12-06 01:00:01\nlive1:pw3|tok3|3|LiveUser|2026-12-06 01:00:02\n")
             zf.writestr("init/full_info_upas_valid.txt", c_wd + sep + c_dead + sep + c_live + sep)
             zf.writestr(f"{rc_out}/invalid.txt", "dead1:pw2|2026-12-08 02:00:01\n")
-            zf.writestr("rc_all_1209_235959/hit_valid.txt", "dead1:pw2|tok2|2|DeadUser|2026-12-09 23:59:59\n")
-            zf.writestr("rc_all_1209_235959/full_info_upas_valid.txt", c_dead + sep)
+            zf.writestr("rc_all_1231_235959/hit_valid.txt", "dead1:pw2|tok2|2|DeadUser|2026-12-31 23:59:59\n")
+            zf.writestr("rc_all_1231_235959/full_info_upas_valid.txt", c_dead + sep)
         assert client.post("/api/v1/agent/outputs-archive", content=arc2.getvalue(), headers=ah1).status_code == 200
-        # Newer rc_all_1209_235959 beats older rc_* invalid; sync-from-outputs only deletes dead1 when no newer rc revives it
+        # Newer rc_all_1231_235959 beats older rc_* invalid; sync-from-outputs only deletes dead1 when no newer rc revives it
         assert client.get("/api/v1/bank/summary?sync=true", headers=hdr).json()["total"] == 2
 
         # Withdrawn taken1:pw1 injected into hits/outputs must still be excluded by results/recheck-valid and files/outputs/recheck

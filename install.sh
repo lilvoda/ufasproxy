@@ -259,8 +259,13 @@ _norm_url() {
   [[ -n "$u" ]] || return 0
   [[ "$u" =~ ^https?:// ]] || u="http://$u"
   u="${u%/}"
-  if [[ "$u" == http://* && "${u#http://}" != *:* ]]; then
-    u="$u:$def_port"
+  if [[ "$u" == http://* ]]; then
+    local hostport="${u#http://}"
+    hostport="${hostport%%/*}"
+    if [[ "$hostport" != *:* ]]; then
+      local rest="${u#http://"$hostport"}"
+      u="http://${hostport}:${def_port}${rest}"
+    fi
   fi
   printf '%s' "$u"
 }
@@ -528,7 +533,7 @@ install_induk() {
   echo "[1/4] Checking Python 3.10+, venv, git, and curl..."
   local py_bin
   py_bin="$(command -v python3 || command -v python || true)"
-  if [[ -z "$py_bin" ]] || ! "$py_bin" -c "import ensurepip" >/dev/null 2>&1; then
+  if [[ -z "$py_bin" ]] || ! "$py_bin" -m ensurepip --version >/dev/null 2>&1; then
     pkg_install_group python
     py_bin="$(command -v python3 || command -v python || true)"
   fi
@@ -668,8 +673,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 KillMode=process
-WorkingDirectory=$SCRIPT_DIR
-EnvironmentFile=$env_file
+WorkingDirectory="$SCRIPT_DIR"
+EnvironmentFile="$env_file"
 ExecStart="$SCRIPT_DIR/.venv_induk/bin/uvicorn" induk.app:app --host 0.0.0.0 --port $INDUK_PORT
 Restart=always
 RestartSec=5
@@ -694,11 +699,12 @@ install_client() {
     pkg update -y
     pkg install -y proot-distro
     local pd_root="${PREFIX:-/data/data/com.termux/files/usr}/var/lib/proot-distro/installed-rootfs/ubuntu"
-    [[ -d "$pd_root" ]] || proot-distro install ubuntu
+    [[ -f "$pd_root/etc/os-release" ]] || proot-distro install ubuntu
+    local t_dir="${PREFIX:-/data/data/com.termux/files/usr}/tmp"
+    mkdir -p "$t_dir"
     local t_env
-    t_env="$(mktemp "${PREFIX:-/data/data/com.termux/files/usr}/tmp/ufp_termux.XXXXXX")"
+    t_env="$(mktemp "$t_dir/ufp_termux.XXXXXX")"
     chmod 600 "$t_env"
-    trap "rm -f $(printf %q "$t_env")" RETURN
     {
       printf 'UFASPROXY_TERMUX_PROOT=1\n'
       [[ -n "$INDUK_URL" ]] && printf 'INDUK_URL=%q\n' "$INDUK_URL"
@@ -708,14 +714,22 @@ install_client() {
       [[ -n "${ARG_URL:-${UFASPROXY_URL:-}}" ]] && printf 'UFASPROXY_URL=%q\n' "${ARG_URL:-${UFASPROXY_URL:-}}"
       [[ -n "${ARG_TOKEN:-${UFASPROXY_TOKEN:-}}" ]] && printf 'UFASPROXY_TOKEN=%q\n' "${ARG_TOKEN:-${UFASPROXY_TOKEN:-}}"
     } > "$t_env"
+    local q_dir
+    q_dir="$(printf '%q' "$SCRIPT_DIR")"
     proot-distro login ubuntu --shared-tmp --bind "$SCRIPT_DIR:/opt/ufasproxy" -- bash -ec \
       'set -a; source "/tmp/$1"; set +a; rm -f "/tmp/$1"; exec bash /opt/ufasproxy/install.sh --client --no-git-push' \
-      _ "$(basename "$t_env")"
+      _ "$(basename "$t_env")" || { rm -f "$t_env"; exit 1; }
     rm -f "$t_env"
     cat > "$HOME/start-ufasproxy-agent.sh" <<EOF
 #!/usr/bin/env sh
+trap 'command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock || true' EXIT INT TERM
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
-exec proot-distro login ubuntu --bind "$SCRIPT_DIR:/opt/ufasproxy" -- env UFASPROXY_TERMUX_PROOT=1 /opt/ufasproxy/.venv/bin/python /opt/ufasproxy/agent.py
+while true; do
+  proot-distro login ubuntu --bind ${q_dir}:/opt/ufasproxy -- env UFASPROXY_TERMUX_PROOT=1 /opt/ufasproxy/.venv/bin/python /opt/ufasproxy/agent.py || rc=\$?
+  rc=\${rc:-0}
+  [ "\$rc" -eq 42 ] && continue
+  break
+done
 EOF
     chmod 700 "$HOME/start-ufasproxy-agent.sh"
     echo "[OK] Termux ready! Start agent: ~/start-ufasproxy-agent.sh"
@@ -723,10 +737,13 @@ EOF
   fi
   echo "[*] Installing ufasproxy CLIENT checker prerequisites..."
 
-  echo "[1/4] Checking Python 3.10+, venv, and pip..."
+  echo "[1/4] Checking Python 3.10+, venv, git, and pip..."
+  if ! command -v git >/dev/null 2>&1; then
+    pkg_install git
+  fi
   local py_bin
   py_bin="$(command -v python3 || command -v python || true)"
-  if [[ -z "$py_bin" ]] || ! "$py_bin" -c "import ensurepip" >/dev/null 2>&1; then
+  if [[ -z "$py_bin" ]] || ! "$py_bin" -m ensurepip --version >/dev/null 2>&1; then
     pkg_install_group python
     py_bin="$(command -v python3 || command -v python || true)"
   fi
@@ -779,6 +796,11 @@ EOF
   [[ -n "$cli_tok" ]] || cli_tok="$DEFAULT_TOKEN"
   if [[ "${cli_url,,}" == "off" || "${cli_url,,}" == "none" ]]; then
     cli_url=""
+    cli_tok=""
+    if [[ -f "$TOKEN_FILE" ]]; then
+      sed -i.bak -E '/^[[:space:]]*(UFASPROXY_URL|UFASPROXY_TOKEN)=/d' "$TOKEN_FILE" 2>/dev/null || true
+      rm -f "$TOKEN_FILE.bak" 2>/dev/null || true
+    fi
   fi
   if [[ -n "$cli_url" ]]; then
     write_token_env "$cli_url" "$cli_tok"
@@ -810,7 +832,7 @@ EOF
     AGENT_TOKEN="${AGENT_TOKEN//$'\r'/}"; AGENT_TOKEN="${AGENT_TOKEN//$'\n'/}"
     INDUK_POINTER_URL="${INDUK_POINTER_URL//$'\r'/}"; INDUK_POINTER_URL="${INDUK_POINTER_URL//$'\n'/}"
 
-    "$vpy" -m pip install --upgrade "websockets>=13.0"
+    "$vpy" -m pip install --upgrade "websockets>=14.0,<16.0"
     git config --global --add safe.directory "$SCRIPT_DIR" 2>/dev/null || true
     local vid="${VPS_ID:-$(hostname 2>/dev/null || echo worker-1)}"
     local ag_dir="/etc/ufasproxy-agent"
@@ -843,8 +865,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 KillMode=process
-WorkingDirectory=$SCRIPT_DIR
-EnvironmentFile=$ag_env
+WorkingDirectory="$SCRIPT_DIR"
+EnvironmentFile="$ag_env"
 ExecStart="$SCRIPT_DIR/.venv/bin/python" "$SCRIPT_DIR/agent.py"
 Restart=always
 RestartSec=5
@@ -900,7 +922,7 @@ install_login_notify() {
 
   $SUDO install -m 755 "$src_script" /usr/local/bin/login-notify.sh
   # Wire PAM only when pam_exec.so and target PAM service file both exist
-  if find /lib /lib64 /usr/lib /usr/lib64 -name 'pam_exec.so' 2>/dev/null | grep -q 'pam_exec.so'; then
+  if [[ -n "$(find /lib /lib64 /usr/lib /usr/lib64 -name 'pam_exec.so' -print -quit 2>/dev/null)" ]]; then
     for pam_f in /etc/pam.d/sshd /etc/pam.d/login; do
       if [[ -f "$pam_f" ]] && ! $SUDO grep -q '/usr/local/bin/login-notify.sh' "$pam_f"; then
         echo 'session optional pam_exec.so seteuid /usr/local/bin/login-notify.sh' | $SUDO tee -a "$pam_f" >/dev/null
@@ -908,7 +930,7 @@ install_login_notify() {
     done
   fi
   if [[ -d /etc/profile.d ]]; then
-    printf '[ -n "${PS1:-}" ] && /usr/local/bin/login-notify.sh\n' | $SUDO tee /etc/profile.d/login-notify.sh >/dev/null
+    printf '[ -n "${PS1:-}" ] && /usr/local/bin/login-notify.sh || true\n' | $SUDO tee /etc/profile.d/login-notify.sh >/dev/null
     $SUDO chmod 755 /etc/profile.d/login-notify.sh
   fi
   echo "[OK] VPS SSH/Console login alert installed -> /usr/local/bin/login-notify.sh ✓"
