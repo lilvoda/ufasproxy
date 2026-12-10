@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ufasproxy Induk Controller</title>
-  <link rel="stylesheet" href="/static/styles.css?v=13" />
+  <link rel="stylesheet" href="/static/styles.css?v=14" />
 </head>
 <body>
   <header class="topbar">
@@ -62,86 +62,6 @@
     </section>
 
     <div class="workbench">
-      <section class="card" id="sec-vps">
-        <div class="card-head">
-          <h2>VPS Progress List</h2>
-          <div class="bulk-bar">
-            <button type="button" onclick="bulkCmd('STOP')">Stop Checked</button>
-            <button type="button" onclick="bulkCmd('RESTART')">Restart Checked</button>
-            <button type="button" onclick="bulkCmd('UPDATE_CODE')">Git Pull</button>
-          </div>
-        </div>
-        <div class="table-wrap" role="region" aria-label="VPS Progress List" tabindex="0">
-          <table>
-            <thead>
-              <tr>
-                <th><input type="checkbox" id="chk-all" aria-label="Select all VPS" /></th>
-                <th>VPS</th>
-                <th>Status</th>
-                <th>Progress</th>
-                <th>Speed / ETA</th>
-                <th>Valid / 2FA</th>
-                <th>WAF</th>
-                <th>Workers</th>
-                <th>VPN / Gateway</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody id="vps-tbody"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <div class="stack-col" id="sec-run">
-        <section class="card">
-          <div class="card-head">
-            <h2>Send Input &amp; Run</h2>
-            <span class="muted">1 File -&gt; 1 VPS | Multi File -&gt; Multi VPS</span>
-          </div>
-          <div class="row row-inline">
-            <button type="button" id="check-input-btn">Check input/</button>
-            <label class="sr-only" for="input-num">List number</label>
-            <input type="number" id="input-num" min="1" placeholder="List no. (e.g. 1)" />
-          </div>
-          <div class="row">
-            <label for="combo-file">Upload .txt (multi-batch supported):
-              <input type="file" id="combo-file" accept=".txt" multiple />
-            </label>
-            <span class="muted" id="combo-fname"></span>
-            <button type="button" id="dl-combo-btn" class="hidden">Download .txt</button>
-          </div>
-          <label class="sr-only" for="combo-text">Combo list text</label>
-          <textarea id="combo-text" rows="5" placeholder="Preview uploaded file / input/ list or paste user:pass combos per line..."></textarea>
-          <div class="row">
-            <label for="run-workers">Workers:
-              <select id="run-workers">
-                <option value="auto">auto</option>
-              </select>
-            </label>
-            <label for="run-two-tab">Tabs:
-              <select id="run-two-tab">
-                <option value="auto">Auto</option>
-                <option value="1">1 Tab</option>
-                <option value="2">2 Tab</option>
-                <option value="3">3 Tab</option>
-              </select>
-            </label>
-            <label for="run-browsers">Browsers:
-              <select id="run-browsers">
-                <option value="0">Auto</option>
-                <option value="1">1</option>
-                <option value="2">2</option>
-                <option value="3">3</option>
-                <option value="4">4</option>
-                <option value="5">5</option>
-                <option value="6">6</option>
-              </select>
-            </label>
-          </div>
-          <button type="button" class="primary" id="dispatch-btn">Send Input &amp; Run</button>
-        </section>
-      </div>
-
       <section class="seeker-shell" id="sec-live" aria-label="Seeker Combined Live Dashboard">
         <div class="sk-head">
           <div class="sk-title">
@@ -200,7 +120,7 @@
             <div class="sk-div"></div>
             <div class="sk-sec-title">| TIERS &amp; PEAKS</div>
             <div class="sk-kv-list" id="sk-tiers-peaks"></div>
-            <div class="sk-sec-title" style="margin-top:6px">| TOP HITS</div>
+            <div class="sk-sec-title" style="margin-top:4px">| TOP HITS</div>
             <div class="sk-top-hits" id="sk-top-hits">No valid hits yet</div>
           </div>
           <div class="sk-col">
@@ -214,6 +134,84 @@
             <div id="live-logs" class="sk-feed" aria-live="polite"></div>
           </div>
         </div>
+      </section>
+
+      <section class="card" id="sec-vps">
+        <div class="card-head">
+          <h2>VPS Progress List</h2>
+          <div class="bulk-bar">
+            <button type="button" onclick="bulkCmd('STOP')">Stop Checked</button>
+            <button type="button" onclick="bulkCmd('RESTART')">Restart Checked</button>
+            <button type="button" onclick="bulkCmd('UPDATE_CODE')">Git Pull</button>
+          </div>
+        </div>
+        <div class="table-wrap" role="region" aria-label="VPS Progress List" tabindex="0">
+          <table>
+            <thead>
+              <tr>
+                <th><input type="checkbox" id="chk-all" aria-label="Select all VPS" /></th>
+                <th>VPS</th>
+                <th>Status</th>
+                <th>Progress</th>
+                <th>Speed / ETA</th>
+                <th>Valid / 2FA</th>
+                <th>WAF</th>
+                <th>Workers</th>
+                <th>VPN / Gateway</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="vps-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card" id="sec-run">
+        <div class="card-head">
+          <h2>Send Input &amp; Run</h2>
+          <span class="muted">1 File -&gt; 1 VPS | Multi File -&gt; Multi VPS</span>
+        </div>
+        <div class="row row-inline">
+          <button type="button" id="check-input-btn">Check input/</button>
+          <label class="sr-only" for="input-num">List number</label>
+          <input type="number" id="input-num" min="1" placeholder="List no. (e.g. 1)" />
+        </div>
+        <div class="row">
+          <label for="combo-file">Upload .txt (multi-batch supported):
+            <input type="file" id="combo-file" accept=".txt" multiple />
+          </label>
+          <span class="muted" id="combo-fname"></span>
+          <button type="button" id="dl-combo-btn" class="hidden">Download .txt</button>
+        </div>
+        <label class="sr-only" for="combo-text">Combo list text</label>
+        <textarea id="combo-text" rows="5" placeholder="Preview uploaded file / input/ list or paste user:pass combos per line..."></textarea>
+        <div class="row">
+          <label for="run-workers">Workers:
+            <select id="run-workers">
+              <option value="auto">auto</option>
+            </select>
+          </label>
+          <label for="run-two-tab">Tabs:
+            <select id="run-two-tab">
+              <option value="auto">Auto</option>
+              <option value="1">1 Tab</option>
+              <option value="2">2 Tab</option>
+              <option value="3">3 Tab</option>
+            </select>
+          </label>
+          <label for="run-browsers">Browsers:
+            <select id="run-browsers">
+              <option value="0">Auto</option>
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+              <option value="5">5</option>
+              <option value="6">6</option>
+            </select>
+          </label>
+        </div>
+        <button type="button" class="primary" id="dispatch-btn">Send Input &amp; Run</button>
       </section>
     </div>
 
