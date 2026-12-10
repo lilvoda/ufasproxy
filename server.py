@@ -321,6 +321,7 @@ async def _upgrade_tls(
     proto._over_ssl = True
     sr = getattr(proto, "_stream_reader", None)
     if sr is not None:
+        sr._transport = None  # Python 3.10 set_transport() asserts _transport is None
         sr.set_transport(new_tr)
 
 
@@ -4043,6 +4044,24 @@ async def _selftest_gateway_async() -> None:
             finally:
                 await gw_tg.stop()
             assert tg_calls[-1][0] == "editMessageText" and "OFFLINE" in tg_calls[-1][1]["text"], tg_calls[-1]
+
+    # Python 3.10 _upgrade_tls fallback must replace existing StreamReader._transport without AssertionError
+    sr_310 = asyncio.StreamReader()
+    sr_310.set_transport("old_tr")  # type: ignore[arg-type]
+    proto_310 = type("_P", (), {"_stream_reader": sr_310, "_transport": "old_tr", "_over_ssl": False})()
+    w_310 = type("_W", (), {
+        "_transport": "old_tr",
+        "_protocol": proto_310,
+        "drain": lambda self: asyncio.sleep(0),
+    })()
+    orig_loop = asyncio.get_running_loop()
+    orig_start_tls = orig_loop.start_tls
+    orig_loop.start_tls = lambda tr, pr, ctx, **kw: asyncio.sleep(0, result="new_tr")  # type: ignore[method-assign]
+    try:
+        await _upgrade_tls(w_310, _get_mt_ssl_ctx(), "example.com")  # type: ignore[arg-type]
+        assert sr_310._transport == "new_tr" and w_310._transport == "new_tr" and proto_310._over_ssl is True
+    finally:
+        orig_loop.start_tls = orig_start_tls  # type: ignore[method-assign]
 
 
 def _run_selftest() -> int:
