@@ -407,7 +407,7 @@ def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch)
         root = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (root / "index.html").read_text(encoding="utf-8")
         js_txt = (root / "app.js").read_text(encoding="utf-8")
-        assert "app.js?v=35" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
+        assert "app.js?v=36" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
         assert "login-screen" in html_txt and "dash-grid" in html_txt and "win-bar" in html_txt and "onclick=" not in html_txt
         assert "Gabungan" not in html_txt and "Gabungan" not in js_txt and "Kosongkan" not in html_txt and "Semua" not in html_txt
         assert "Full Restore Database" in html_txt and "download-zip-btn" not in html_txt
@@ -419,6 +419,7 @@ def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch)
         assert "fmSrvSelected" in js_txt and 'kind === "bank_card"' in js_txt and "wsPingTimer" in js_txt and "state.provTarget" in js_txt
         assert "ufas_layout_v1" in js_txt and 'sessionStorage.setItem("muse_ui_token"' not in js_txt and "/api/v1/auth/me" in js_txt
         assert "ResizeObserver" in js_txt and "job_created_at" in js_txt and "elapsed_sec" in js_txt
+        assert 'mode: "none"' in js_txt and '0 VPS selected' in js_txt and "Check VPS to view live feed..." in js_txt
 
 
 def test_twofa_bank_and_recheck_transition(tmp_path, monkeypatch):

@@ -284,15 +284,20 @@ function _diffTail(prev, cur) {
 
 function syncLogStream() {
   const seedQueue = [];
-  const hasRunning = (state.nodes || []).some((n) => {
-    const e = String(n.effective_state || "").toUpperCase();
-    return e === "RUNNING" || e === "ROTATING" || e === "STARTING";
-  });
   const checkedSet = new Set(checkedIds());
+  if (!checkedSet.size) {
+    state.logSeen.clear();
+    state.logStream = [];
+    return;
+  }
+  state.logStream = state.logStream.filter((e) => checkedSet.has(e.vid));
+  for (const vid of [...state.logSeen.keys()]) {
+    if (!checkedSet.has(vid)) state.logSeen.delete(vid);
+  }
   for (const n of state.nodes) {
+    if (!checkedSet.has(n.vps_id)) continue;
     const eff = String(n.effective_state || "").toUpperCase();
-    const isRun = eff === "RUNNING" || eff === "ROTATING" || eff === "STARTING";
-    if (eff === "OFFLINE" || (hasRunning && !isRun && !checkedSet.has(n.vps_id))) {
+    if (eff === "OFFLINE") {
       state.logSeen.delete(n.vps_id);
       continue;
     }
@@ -327,20 +332,18 @@ function syncLogStream() {
 function _liveScope() {
   const nodes = state.nodes || [];
   const ids = checkedIds();
-  if (ids.length) {
-    const allow = new Set(ids);
+  if (!ids.length) {
     return {
-      mode: "checked",
-      label: `${ids.length} VPS selected`,
-      nodes: nodes.filter((n) => allow.has(n.vps_id)),
+      mode: "none",
+      label: "0 VPS selected",
+      nodes: [],
     };
   }
-  const online = nodes.filter((n) => String(n.effective_state || "").toUpperCase() !== "OFFLINE");
-  const scoped = online.length ? online : nodes;
+  const allow = new Set(ids);
   return {
-    mode: "all",
-    label: `${online.length}/${nodes.length} online`,
-    nodes: scoped,
+    mode: "checked",
+    label: `${ids.length} VPS selected`,
+    nodes: nodes.filter((n) => allow.has(n.vps_id)),
   };
 }
 
@@ -494,7 +497,7 @@ function renderSeeker(scope) {
   $("sk-k-rate").textContent = `${rate.toFixed(1)}/s`;
   $("sk-k-eta").textContent = `ETA ${etaStr}`;
   $("sk-k-wrk").textContent = `${wrkLive}/${wrkTot}`;
-  const modeTag = modes.size ? [...modes].join("/") : "Proxy";
+  const modeTag = modes.size ? [...modes].join("/") : (list.length ? "Proxy" : "-");
   $("sk-k-mode").textContent = `${runCnt}/${list.length} VPS · ${modeTag}`;
 
   $("sk-prog-pct").textContent = `${pct.toFixed(1)}%`;
@@ -550,17 +553,13 @@ function renderLiveLogs(scope = _liveScope()) {
   const hint = $("live-log-hint");
   const logBox = $("live-logs");
   const nodes = scope.nodes || [];
-  const running = nodes.filter((n) => {
-    const e = String(n.effective_state || "").toUpperCase();
-    return e === "RUNNING" || e === "ROTATING" || e === "STARTING";
-  });
-  const srcNodes = (scope.mode === "all" && running.length) ? running : nodes;
-  const allow = new Set(srcNodes.map((n) => n.vps_id));
-  if (hint) hint.textContent = scope.mode === "checked" ? scope.label : "";
+  const allow = new Set(nodes.map((n) => n.vps_id));
+  if (hint) hint.textContent = scope.label;
   if (!logBox) return;
-  const entries = state.logStream.filter((entry) => allow.has(entry.vid)).slice(-150);
+  const entries = allow.size ? state.logStream.filter((entry) => allow.has(entry.vid)).slice(-150) : [];
   const tail = entries.length ? entries[entries.length - 1] : null;
-  const rKey = `${[...allow].join(",")}|${entries.length}|${tail ? `${tail.vid}:${tail.text}` : ""}`;
+  const emptyMsg = nodes.length ? "Waiting for live feed..." : "Check VPS to view live feed...";
+  const rKey = `${[...allow].join(",")}|${entries.length}|${tail ? `${tail.vid}:${tail.text}` : ""}|${nodes.length ? 1 : 0}`;
   if (rKey === _lastLogRenderKey) return;
   _lastLogRenderKey = rKey;
   const wasUnset = !logBox.dataset.pinned;
@@ -570,7 +569,7 @@ function renderLiveLogs(scope = _liveScope()) {
         const cls = _feedLineClass(entry.text);
         return `<div class="sk-feed-ln"><span class="sk-muted">[${esc(entry.vid)}]</span> <span class="${esc(cls)}">${esc(entry.text)}</span></div>`;
       }).join("")
-    : '<div class="sk-feed-empty">Waiting for live feed...</div>';
+    : `<div class="sk-feed-empty">${emptyMsg}</div>`;
   logBox.dataset.pinned = entries.length ? "1" : "";
   if (atBottom) logBox.scrollTop = logBox.scrollHeight;
 }
@@ -617,13 +616,23 @@ function renderAll() {
     </tr>`;
   }).join("");
 
+  const syncChkAll = () => {
+    const chkAll = $("chk-all");
+    if (!chkAll) return;
+    const total = state.nodes.length;
+    const sel = state.nodes.filter((n) => state.selected.has(n.vps_id)).length;
+    chkAll.checked = total > 0 && sel === total;
+    chkAll.indeterminate = sel > 0 && sel < total;
+  };
   document.querySelectorAll(".row-chk").forEach((el) => {
     el.onchange = () => {
       if (el.checked) state.selected.add(el.dataset.id);
       else state.selected.delete(el.dataset.id);
+      syncLogStream();
       const scope = _liveScope();
       renderSeeker(scope);
       renderLiveLogs(scope);
+      syncChkAll();
       updateOutNote();
       loadCollectors();
     };
@@ -640,13 +649,7 @@ function renderAll() {
   renderLiveLogs(scope);
   updateOutNote();
   renderUpdateBoard();
-  const chkAll = $("chk-all");
-  if (chkAll) {
-    const total = state.nodes.length;
-    const sel = state.nodes.filter((n) => state.selected.has(n.vps_id)).length;
-    chkAll.checked = total > 0 && sel === total;
-    chkAll.indeterminate = sel > 0 && sel < total;
-  }
+  syncChkAll();
 }
 
 function updateOutNote() {
