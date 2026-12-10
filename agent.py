@@ -1657,12 +1657,13 @@ class MuseAgent:
 
 
 def load_agent_env_defaults(work_dir: str, environ: dict[str, str] | None = None) -> dict[str, str]:
-    """Populate missing agent env keys from .agent_state/agent.env, .env, or /etc/ufasproxy-agent/env."""
+    """Populate missing agent env keys from .agent_state/agent.env, .env, /etc/ufasproxy-agent/env, or token.env."""
     env = os.environ if environ is None else environ
     keys = ("VPS_ID", "INDUK_URL", "AGENT_TOKEN", "INDUK_POINTER_URL", "UFASPROXY_URL", "UFASPROXY_TOKEN", "WORK_DIR", "ENV_FILE")
     cands = [os.path.join(work_dir, ".agent_state", "agent.env"), os.path.join(work_dir, ".env")]
     if os.name != "nt":
         cands.append("/etc/ufasproxy-agent/env")
+    cands.append(os.path.join(work_dir, "token.env"))
     for fp in cands:
         if not os.path.isfile(fp):
             continue
@@ -1689,6 +1690,51 @@ def load_agent_env_defaults(work_dir: str, environ: dict[str, str] | None = None
 def main() -> None:
     work_dir = os.environ.get("WORK_DIR") or os.path.dirname(os.path.abspath(__file__))
     load_agent_env_defaults(work_dir)
+    missing = [k for k in ("INDUK_URL", "AGENT_TOKEN", "VPS_ID") if not os.environ.get(k)]
+    if missing:
+        if sys.stdin.isatty():
+            import socket as _sock
+            print("[*] Agent config missing — one-time setup (saved to .agent_state/agent.env)")
+            if not os.environ.get("INDUK_URL"):
+                os.environ["INDUK_URL"] = input("  INDUK_URL (e.g. https://veil-store.web.id): ").strip()
+            if not os.environ.get("AGENT_TOKEN"):
+                os.environ["AGENT_TOKEN"] = input("  AGENT_TOKEN (from Induk): ").strip()
+            if not os.environ.get("VPS_ID"):
+                def_id = re.sub(r"[^A-Za-z0-9._-]", "-", _sock.gethostname() or "worker").lower()[:32]
+                os.environ["VPS_ID"] = (input(f"  VPS_ID [{def_id}]: ").strip() or def_id)
+            if not os.environ.get("UFASPROXY_URL"):
+                gw = input("  UFASPROXY_URL (optional, Enter to skip): ").strip()
+                if gw:
+                    os.environ["UFASPROXY_URL"] = gw
+            if os.environ.get("UFASPROXY_URL") and not os.environ.get("UFASPROXY_TOKEN"):
+                gt = input("  UFASPROXY_TOKEN (optional): ").strip()
+                if gt:
+                    os.environ["UFASPROXY_TOKEN"] = gt
+            missing = [k for k in ("INDUK_URL", "AGENT_TOKEN", "VPS_ID") if not os.environ.get(k)]
+            if not missing:
+                st_dir = os.path.join(work_dir, ".agent_state")
+                os.makedirs(st_dir, exist_ok=True)
+                ef = os.path.join(st_dir, "agent.env")
+                os.environ.setdefault("ENV_FILE", ef)
+                lines = [
+                    f"VPS_ID={os.environ['VPS_ID']}",
+                    f"INDUK_URL={os.environ['INDUK_URL']}",
+                    f"AGENT_TOKEN={os.environ['AGENT_TOKEN']}",
+                    f"WORK_DIR={work_dir}",
+                    f"ENV_FILE={ef}",
+                ]
+                for opt in ("INDUK_POINTER_URL", "UFASPROXY_URL", "UFASPROXY_TOKEN"):
+                    if os.environ.get(opt):
+                        lines.append(f"{opt}={os.environ[opt]}")
+                with open(ef, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write("\n".join(lines) + "\n")
+                if os.name != "nt":
+                    with contextlib.suppress(OSError):
+                        os.chmod(ef, 0o600)
+                print(f"[*] Saved agent config -> {ef}")
+        if missing:
+            print(f"[!] Missing required agent env: {', '.join(missing)} (set env or create .agent_state/agent.env)", file=sys.stderr)
+            raise SystemExit(1)
     ag = MuseAgent(
         vps_id=os.environ["VPS_ID"],
         induk_url=os.environ["INDUK_URL"],

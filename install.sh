@@ -690,10 +690,36 @@ EOF
 
 install_client() {
   if [[ "$IS_TERMUX_NATIVE" -eq 1 ]]; then
-    echo "[!] Native Termux (Bionic) lacks glibc for Playwright/CloakBrowser." >&2
-    echo "    Run inside proot-distro Ubuntu (or use Induk Bootstrap command):" >&2
-    echo "      pkg update -y && pkg install -y proot-distro && proot-distro install ubuntu && proot-distro login ubuntu" >&2
-    exit 1
+    echo "[*] Native Termux detected — setting up proot-distro Ubuntu (glibc required for Playwright/CloakBrowser)..."
+    pkg update -y
+    pkg install -y proot-distro
+    local pd_root="${PREFIX:-/data/data/com.termux/files/usr}/var/lib/proot-distro/installed-rootfs/ubuntu"
+    [[ -d "$pd_root" ]] || proot-distro install ubuntu
+    local t_env
+    t_env="$(mktemp "${PREFIX:-/data/data/com.termux/files/usr}/tmp/ufp_termux.XXXXXX")"
+    chmod 600 "$t_env"
+    trap "rm -f $(printf %q "$t_env")" RETURN
+    {
+      printf 'UFASPROXY_TERMUX_PROOT=1\n'
+      [[ -n "$INDUK_URL" ]] && printf 'INDUK_URL=%q\n' "$INDUK_URL"
+      [[ -n "$AGENT_TOKEN" ]] && printf 'AGENT_TOKEN=%q\n' "$AGENT_TOKEN"
+      [[ -n "$VPS_ID" ]] && printf 'VPS_ID=%q\n' "$VPS_ID"
+      [[ -n "$INDUK_POINTER_URL" ]] && printf 'INDUK_POINTER_URL=%q\n' "$INDUK_POINTER_URL"
+      [[ -n "${ARG_URL:-${UFASPROXY_URL:-}}" ]] && printf 'UFASPROXY_URL=%q\n' "${ARG_URL:-${UFASPROXY_URL:-}}"
+      [[ -n "${ARG_TOKEN:-${UFASPROXY_TOKEN:-}}" ]] && printf 'UFASPROXY_TOKEN=%q\n' "${ARG_TOKEN:-${UFASPROXY_TOKEN:-}}"
+    } > "$t_env"
+    proot-distro login ubuntu --shared-tmp --bind "$SCRIPT_DIR:/opt/ufasproxy" -- bash -ec \
+      'set -a; source "/tmp/$1"; set +a; rm -f "/tmp/$1"; exec bash /opt/ufasproxy/install.sh --client --no-git-push' \
+      _ "$(basename "$t_env")"
+    rm -f "$t_env"
+    cat > "$HOME/start-ufasproxy-agent.sh" <<EOF
+#!/usr/bin/env sh
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
+exec proot-distro login ubuntu --bind "$SCRIPT_DIR:/opt/ufasproxy" -- env UFASPROXY_TERMUX_PROOT=1 /opt/ufasproxy/.venv/bin/python /opt/ufasproxy/agent.py
+EOF
+    chmod 700 "$HOME/start-ufasproxy-agent.sh"
+    echo "[OK] Termux ready! Start agent: ~/start-ufasproxy-agent.sh"
+    return 0
   fi
   echo "[*] Installing ufasproxy CLIENT checker prerequisites..."
 
@@ -796,8 +822,8 @@ install_client() {
       ag_sudo=0
     fi
     local ag_payload
-    ag_payload="$(printf 'VPS_ID=%s\nINDUK_URL=%s\nAGENT_TOKEN=%s\nWORK_DIR=%s\nENV_FILE=%s\nINDUK_POINTER_URL=%s\nUFASPROXY_URL=%s' \
-      "$vid" "$INDUK_URL" "$AGENT_TOKEN" "$SCRIPT_DIR" "$ag_env" "$INDUK_POINTER_URL" "$cli_url")"
+    ag_payload="$(printf 'VPS_ID=%s\nINDUK_URL=%s\nAGENT_TOKEN=%s\nWORK_DIR=%s\nENV_FILE=%s\nINDUK_POINTER_URL=%s\nUFASPROXY_URL=%s\nUFASPROXY_TOKEN=%s' \
+      "$vid" "$INDUK_URL" "$AGENT_TOKEN" "$SCRIPT_DIR" "$ag_env" "$INDUK_POINTER_URL" "$cli_url" "$cli_tok")"
     _write_secret_file "$ag_env" "$ag_payload" "$ag_sudo"
 
     if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] && [[ "$SUDO" != "__NEED_ROOT__" ]]; then
