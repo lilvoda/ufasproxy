@@ -86,7 +86,7 @@ function _syncMasonry() {
       if (card.style.gridRowEnd) card.style.gridRowEnd = "";
       return;
     }
-    const h = Math.ceil(card.getBoundingClientRect().height);
+    const h = Math.ceil(card.offsetHeight);
     if (h <= 0) return;
     const target = `span ${h + 12}`;
     if (card.style.gridRowEnd !== target) card.style.gridRowEnd = target;
