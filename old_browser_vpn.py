@@ -2932,6 +2932,7 @@ def _build_status_snapshot(
             'error': int(stats_dict.get('error') or 0),
             'waf': int(stats_dict.get('waf') or 0),
             'waf_solved': int(stats_dict.get('waf_solved') or 0),
+            'elapsed_sec': round(max(0.0, time.monotonic() - float(stats_dict.get('start') or time.monotonic())), 1) if stats_dict.get('start') else 0.0,
             'rate_per_sec': round(rate, 2),
             'cpm': int(round(rate * 60)),
             'eta_sec': eta_s,
@@ -4257,6 +4258,8 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                     sent_md5 = p_obj.get('md5pwd') or pd.get('md5pwd') or ''
                     if sent_md5 and str(sent_md5).lower() != expected_md5:
                         return
+                if not TRACK_BYTES:
+                    stats['bytes_used'] += len(post_raw.encode('utf-8', 'ignore')) + 420
                 req_sent.set()
             except Exception:
                 req_sent.set()
@@ -4290,14 +4293,20 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                     resp_event.set()
                     return
                 if resp.status == 405:
+                    if not TRACK_BYTES:
+                        stats['bytes_used'] += 520
                     api_result["had_waf"] = True
                     resp_event.set()
                     return
                 if resp.status == 429 or resp.status >= 500:
+                    if not TRACK_BYTES:
+                        stats['bytes_used'] += 520
                     api_result["proxy_err"] = True
                     resp_event.set()
                     return
                 body = await resp.text()
+                if not TRACK_BYTES:
+                    stats['bytes_used'] += len(body.encode('utf-8', 'ignore')) + 450
                 body_stripped = body.strip().lstrip('\ufeff').strip()
                 body_low = body_stripped.lower()
                 if not body_stripped.startswith('{'):
@@ -5045,7 +5054,7 @@ async def _route_filter(route):
                         return await _safe_continue(route)
                     live_hdrs = {k: v for k, v in resp.headers.items() if k.lower() not in ('content-encoding', 'content-length', 'transfer-encoding')}
                     cache_hdrs = {k: v for k, v in live_hdrs.items() if k.lower() != 'set-cookie'}
-                    if TRACK_BYTES and body:
+                    if body:
                         cl = resp.headers.get('content-length')
                         ce = (resp.headers.get('content-encoding') or '').lower()
                         wire_sz = int(cl) if (cl and str(cl).isdigit()) else (max(256, len(body) // 3) if ce else len(body))
@@ -5192,7 +5201,13 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 pass
         await p.route(_ROUTE_RE, _route_filter)
         p.set_default_timeout(15000)
-        await p.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=15000)
+        goto_resp = await p.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=15000)
+        if not TRACK_BYTES and goto_resp is not None:
+            try:
+                _cl_g = goto_resp.headers.get('content-length')
+                stats['bytes_used'] += (int(_cl_g) + 450) if (_cl_g and str(_cl_g).isdigit()) else 12000
+            except Exception:
+                pass
 
     async def open_context_and_page(max_attempts: int = 4, rotate_ip: bool = False) -> bool:
         """Open a new context on sticky proxy + navigate to login page."""

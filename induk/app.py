@@ -704,6 +704,7 @@ def create_app(
     revoked_ui_tokens: dict[str, float] = {}
     token_hash_cache: dict[str, str] = {}
     live_nodes: dict[str, dict] = {}
+    job_start_cache: dict[str, float] = {}
     lookup_sem = asyncio.Semaphore(24)
     collector_tier_cache: dict[tuple[str, int, int], dict[str, list[str]]] = {}
     bcast_state: dict[str, object] = {"last_t": 0.0, "timer": None, "last_inputs": {}}
@@ -1148,6 +1149,15 @@ def create_app(
                     rate_sum += float(prog.get("rate_per_sec") or 0.0)
             if eff_st in ("RUNNING", "ROTATING", "STARTING"):
                 running += 1
+            tel_jid = str((n.get("telemetry") or {}).get("job_id") or n.get("job_id") or "")
+            if tel_jid:
+                if tel_jid not in job_start_cache:
+                    jrow = await db.get_job(tel_jid)
+                    if len(job_start_cache) >= 512:
+                        job_start_cache.clear()
+                    job_start_cache[tel_jid] = float(jrow["created_at"]) if (jrow and jrow.get("created_at")) else 0.0
+                if job_start_cache[tel_jid] > 0:
+                    n["job_created_at"] = job_start_cache[tel_jid]
         summary = {
             "total_nodes": len(nodes),
             "online_nodes": online,

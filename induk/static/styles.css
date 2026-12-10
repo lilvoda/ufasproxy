@@ -147,13 +147,15 @@ body.authed #login-screen { display: none !important; }
 }
 section[id], .card[id] { scroll-margin-top: 66px; }
 
-/* Modular 2-Col / 1-Col Draggable Window Grid */
+/* Modular 2-Col / 1-Col Draggable Masonry Grid */
 .dash-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   grid-auto-flow: dense;
-  gap: 12px;
-  align-items: stretch;
+  grid-auto-rows: 1px;
+  column-gap: 12px;
+  row-gap: 0;
+  align-items: start;
 }
 .dash-card {
   grid-column: span 1;
@@ -567,8 +569,8 @@ details.card-collapse[open] > summary { margin-bottom: 6px; }
 }
 
 @media (max-width: 1080px) {
-  .dash-grid { grid-template-columns: minmax(0, 1fr); }
-  .dash-card, .dash-card[data-span="2"] { grid-column: span 1; }
+  .dash-grid { grid-template-columns: minmax(0, 1fr); grid-auto-rows: auto; row-gap: 12px; }
+  .dash-card, .dash-card[data-span="2"] { grid-column: span 1; grid-row-end: auto !important; }
   .win-span-btn { display: none; }
   .top-nav { display: none; }
 }
