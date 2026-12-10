@@ -996,3 +996,125 @@ def test_cross_os_platform_and_windows_chromium_detection(tmp_path, monkeypatch)
     monkeypatch.setattr(obv.shutil, "which", lambda _n: None)
     assert obv._find_system_chromium() == str(fake_chrome)
 
+
+def test_post_slider_callback_waits_for_req_sent_without_double_submit(monkeypatch):
+    import asyncio as _asyncio
+    import hashlib as _hashlib
+    import json as _json
+    import old_browser_vpn as obv
+
+    async def _run():
+        # 1. _wait_req_or_resp wakes promptly on req_sent and returns False on idle timeout
+        req_e, rsp_e = _asyncio.Event(), _asyncio.Event()
+        async def _fire():
+            await _asyncio.sleep(0.05)
+            req_e.set()
+        _t = _asyncio.create_task(_fire())
+        t0 = obv.time.monotonic()
+        assert await obv._wait_req_or_resp(req_e, rsp_e, timeout_s=2.0) is True
+        assert obv.time.monotonic() - t0 < 0.5
+        await _t
+        assert await obv._wait_req_or_resp(_asyncio.Event(), _asyncio.Event(), timeout_s=0.05) is False
+
+        # 2. do_login_via_browser waits past 0.35s for Aliyun ?u_atoken callback without double-submitting
+        class _FakeLoginReq:
+            def __init__(self, url, body):
+                self.method = "POST"
+                self.url = url
+                self.post_data = body
+
+        class _FakeLoginResp:
+            def __init__(self, req, status, body):
+                self.request = req
+                self.url = req.url
+                self.status = status
+                self._body = body
+            async def text(self):
+                return self._body
+
+        class _FakeLoginPage:
+            def __init__(self):
+                self.listeners = {}
+                self.submit_calls = 0
+                self.url = obv.LOGIN_PAGE
+                self._tasks = []
+                self._pw = "Pass1234!"
+                self._u = "user_cb"
+
+            def on(self, ev, fn):
+                self.listeners.setdefault(ev, []).append(fn)
+
+            def remove_listener(self, ev, fn):
+                if ev in self.listeners and fn in self.listeners[ev]:
+                    self.listeners[ev].remove(fn)
+
+            async def _emit(self, ev, obj):
+                for fn in list(self.listeners.get(ev, [])):
+                    res = fn(obj)
+                    if _asyncio.iscoroutine(res):
+                        await res
+
+            async def evaluate(self, js, *args):
+                if "formComp.submit()" in js:
+                    self.submit_calls += 1
+                    body = _json.dumps({"op": "new_login_pwd", "params": {"account": self._u, "md5pwd": _hashlib.md5(self._pw.encode()).hexdigest()}})
+                    req1 = _FakeLoginReq("https://accountmtapi.mobilelegends.com/?ssxmod_itna=test", body)
+                    await self._emit("request", req1)
+                    await self._emit("response", _FakeLoginResp(req1, 200, "<html>waf</html>"))
+                    return "OK"
+                if "vis" in js and "failed" in js:
+                    return {"vis": self.submit_calls >= 1, "failed": False}
+                return False
+
+            async def wait_for_selector(self, *a, **kw):
+                return None
+
+        page = _FakeLoginPage()
+        async def _fake_solve(p, ctx, **kw):
+            async def _delayed_cb():
+                await _asyncio.sleep(0.55)  # > old 0.35s regression timeout!
+                body = _json.dumps({"op": "new_login_pwd", "params": {"account": page._u, "md5pwd": _hashlib.md5(page._pw.encode()).hexdigest()}})
+                req2 = _FakeLoginReq("https://accountmtapi.mobilelegends.com/?u_atoken=tok1&u_asig=sig1", body)
+                await page._emit("request", req2)
+                await _asyncio.sleep(0.05)
+                await page._emit("response", _FakeLoginResp(req2, 200, '{"code":1001,"message":"Error_PasswdError"}'))
+            page._tasks.append(_asyncio.create_task(_delayed_cb()))
+            return True
+
+        monkeypatch.setattr(obv, "solve_waf", _fake_solve)
+        kind, res = await obv.do_login_via_browser(page, None, page._u, page._pw, wid=0)
+        if page._tasks:
+            await _asyncio.gather(*page._tasks, return_exceptions=True)
+        assert kind == "INVALID" and res.get("message") == "Error_PasswdError", (kind, res)
+        assert page.submit_calls == 1, f"unexpected double-submit: {page.submit_calls}"
+
+        # 3. _solve_waf_impl passes stuckRight=True on try 2 when knob moved right with no verdict
+        stuck_flags = []
+        class _StuckPage:
+            def __init__(self):
+                self.listeners = {}
+                self.calls = 0
+            def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+            def remove_listener(self, ev, fn): self.listeners.get(ev, []).remove(fn) if fn in self.listeners.get(ev, []) else None
+            async def evaluate(self, js, *args):
+                if "vis" in js and "failed" in js:
+                    return {"vis": True, "failed": False}
+                if "getBoundingClientRect" in js and "rawMt" in js:
+                    self.calls += 1
+                    return {"x": 480.0 if self.calls == 1 else 760.0, "tx": 480.0, "y": 346.0, "w": 40.0, "h": 40.0, "mt": 280}
+                if "stuckRight" in js:
+                    stuck_flags.append(bool(args[0]) if args else False)
+                    return None
+                return None
+
+        async def _no_drag(*a, **kw):
+            return False
+
+        sp = _StuckPage()
+        monkeypatch.setattr(obv, "_human_drag", _no_drag)
+        assert await obv._solve_waf_impl(sp, None) is False
+        assert stuck_flags == [True]
+
+    _asyncio.run(_run())
+
+
