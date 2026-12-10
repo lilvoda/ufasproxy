@@ -92,6 +92,24 @@ def test_multidistro_os_validation_and_auto_benchmark():
     assert "UFASPROXY_LOGIN_TG_TOKEN=" in raw_script and "UFASPROXY_LOGIN_TG_CHAT=" in raw_script
     assert "INDUK_PASS" not in raw_script and "INDUK_API_KEY" not in raw_script
     assert "--agent-token" not in raw_script and "chmod 600" in raw_script
+    assert "proot-distro" in raw_script and "UFASPROXY_TERMUX_PROOT=1" in raw_script
+    assert "start-ufasproxy-agent.sh" in raw_script
+
+    from induk.provisioner import render_bootstrap_windows
+    win_cmd = render_bootstrap_windows(
+        "https://induk.test", "win-1", "tok-$'abc",
+        "https://github.com/lilvoda/ufasproxy.git",
+        "https://ptr.test/induk.json",
+        "http://1.2.3.4:8080", "gw-tok",
+    )
+    assert "\n" not in win_cmd and "\r" not in win_cmd
+    assert win_cmd.startswith("powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ")
+    assert len(win_cmd) < 4000
+    raw_ps = base64.b64decode(win_cmd.split()[-1]).decode("utf-16-le")
+    assert "tok-$''abc" in raw_ps and "install.ps1" in raw_ps and "-StartAgent" in raw_ps
+    assert "$env:INDUK_URL=" in raw_ps and "$env:AGENT_TOKEN=" in raw_ps
+    with pytest.raises(ValueError):
+        render_bootstrap_windows("https://induk.test", "win-1", "bad\ntok")
 
     for bad_dir in ("../outside", "/etc", "."):
         with pytest.raises(ValueError):

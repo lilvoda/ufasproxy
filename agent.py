@@ -1,4 +1,4 @@
-"""Lightweight 2-way worker agent for Linux/Windows VPS running ufasproxy old_browser_vpn.py."""
+"""Lightweight 2-way worker agent for Linux/Windows/Android (Termux) running old_browser_vpn.py."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -81,6 +82,15 @@ def _is_checker_pid_alive(pid: int, cmd_marker: str = "") -> bool:
 
 
 def _read_os_info() -> str:
+    if os.name == "nt":
+        return f"windows-{platform.release() or 'win'}".lower()
+    is_android = bool(
+        os.environ.get("UFASPROXY_TERMUX_PROOT")
+        or os.environ.get("ANDROID_ROOT")
+        or os.environ.get("TERMUX_VERSION")
+        or "/com.termux/" in os.environ.get("PREFIX", "")
+        or os.path.isdir("/data/data/com.termux/files/usr")
+    )
     if os.path.isfile("/etc/os-release"):
         kv: dict[str, str] = {}
         for ln in open("/etc/os-release", encoding="utf-8", errors="ignore"):
@@ -88,7 +98,10 @@ def _read_os_info() -> str:
                 k, v = ln.strip().split("=", 1)
                 kv[k] = v.strip('"').strip("'")
         if kv.get("ID"):
-            return f"{kv['ID']}-{kv.get('VERSION_ID', '')}".strip("-")
+            base = f"{kv['ID']}-{kv.get('VERSION_ID', '')}".strip("-")
+            return f"termux-proot-{base}" if is_android else base
+    if is_android:
+        return "termux-android"
     return sys.platform
 
 
@@ -111,7 +124,26 @@ def _read_git_version(work_dir: str) -> dict:
 
 
 def _read_mem_mb() -> tuple[int, float]:
-    if os.path.isfile("/proc/meminfo"):
+    if os.name == "nt":
+        try:
+            import ctypes
+            class _MEMSTAT(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            ms = _MEMSTAT()
+            ms.dwLength = ctypes.sizeof(ms)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)) and ms.ullTotalPhys > 0:
+                tot_mb = max(256, int(ms.ullTotalPhys // 1048576))
+                pct = round((1.0 - ms.ullAvailPhys / ms.ullTotalPhys) * 100.0, 1)
+                return tot_mb, max(0.0, min(100.0, pct))
+        except Exception:
+            pass
+    elif os.path.isfile("/proc/meminfo"):
         info: dict[str, int] = {}
         for ln in open("/proc/meminfo", encoding="utf-8", errors="ignore"):
             parts = ln.split(":")
@@ -179,6 +211,7 @@ class MuseAgent:
 
     def _resolve_checker_python(self) -> str:
         cands = (
+            os.path.join(self.work_dir, ".venv_win", "Scripts", "python.exe"),
             os.path.join(self.work_dir, ".venv", "bin", "python"),
             os.path.join(self.work_dir, ".venv", "Scripts", "python.exe"),
             os.path.join(self.work_dir, ".venv_old", "bin", "python"),
@@ -688,14 +721,19 @@ class MuseAgent:
                 sent_pg_sigterm = True
         if pid and not sent_pg_sigterm and _is_checker_pid_alive(pid, cmd_marker):
             with contextlib.suppress(Exception):
-                os.kill(pid, signal.SIGTERM)
+                sig_soft = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM) if os.name == "nt" else signal.SIGTERM
+                os.kill(pid, sig_soft)
         if pid and _is_checker_pid_alive(pid, cmd_marker):
             deadline = time.monotonic() + 3.5
             while time.monotonic() < deadline and _is_checker_pid_alive(pid, cmd_marker):
                 time.sleep(0.2)
             if _is_checker_pid_alive(pid, cmd_marker):
-                with contextlib.suppress(Exception):
-                    os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                if os.name == "nt":
+                    with contextlib.suppress(Exception):
+                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                else:
+                    with contextlib.suppress(Exception):
+                        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         if os.name != "nt" and pid and pgid == pid and hasattr(os, "killpg") and pgid != os.getpgrp():
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
@@ -914,6 +952,7 @@ class MuseAgent:
                     stderr=subprocess.STDOUT,
                     env=proc_env,
                     start_new_session=(os.name != "nt"),
+                    creationflags=(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0),
                 )
             finally:
                 log_fp.close()
@@ -1446,6 +1485,9 @@ class MuseAgent:
                                     self._reload_pending = False
                                     with contextlib.suppress(Exception):
                                         await ws.close()
+                                    if os.name == "nt":
+                                        subprocess.Popen([sys.executable, os.path.abspath(sys.argv[0]), *sys.argv[1:]], cwd=self.work_dir)
+                                        raise SystemExit(0)
                                     os.execv(sys.executable, [sys.executable, *sys.argv])
 
                     t_send = asyncio.create_task(_sender())
@@ -1614,12 +1656,44 @@ class MuseAgent:
             pass
 
 
+def load_agent_env_defaults(work_dir: str, environ: dict[str, str] | None = None) -> dict[str, str]:
+    """Populate missing agent env keys from .agent_state/agent.env, .env, or /etc/ufasproxy-agent/env."""
+    env = os.environ if environ is None else environ
+    keys = ("VPS_ID", "INDUK_URL", "AGENT_TOKEN", "INDUK_POINTER_URL", "UFASPROXY_URL", "UFASPROXY_TOKEN", "WORK_DIR", "ENV_FILE")
+    cands = [os.path.join(work_dir, ".agent_state", "agent.env"), os.path.join(work_dir, ".env")]
+    if os.name != "nt":
+        cands.append("/etc/ufasproxy-agent/env")
+    for fp in cands:
+        if not os.path.isfile(fp):
+            continue
+        loaded_any = False
+        with contextlib.suppress(OSError):
+            for raw in open(fp, encoding="utf-8-sig", errors="ignore"):
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                k, _, v = line.partition("=")
+                k, v = k.strip(), v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                    v = v[1:-1]
+                if k in keys and v and not env.get(k):
+                    env[k] = v
+                    loaded_any = True
+        if loaded_any and not env.get("ENV_FILE") and fp.endswith(("agent.env", "/env")):
+            env["ENV_FILE"] = fp
+    return env
+
+
 def main() -> None:
+    work_dir = os.environ.get("WORK_DIR") or os.path.dirname(os.path.abspath(__file__))
+    load_agent_env_defaults(work_dir)
     ag = MuseAgent(
         vps_id=os.environ["VPS_ID"],
         induk_url=os.environ["INDUK_URL"],
         token=os.environ["AGENT_TOKEN"],
-        work_dir=os.environ.get("WORK_DIR", os.path.dirname(os.path.abspath(__file__))),
+        work_dir=os.environ.get("WORK_DIR", work_dir),
         env_file=os.environ.get("ENV_FILE", ""),
         pointer_url=os.environ.get("INDUK_POINTER_URL", ""),
         ufasproxy_url=os.environ.get("UFASPROXY_URL", ""),

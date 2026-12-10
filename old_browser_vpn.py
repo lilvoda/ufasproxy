@@ -158,7 +158,7 @@ def _detect_platform() -> dict:
     termux_env = bool(os.environ.get('TERMUX_VERSION')) or ('/com.termux/' in os.environ.get('PREFIX', ''))
     termux_fs = os.path.exists('/data/data/com.termux/files/usr')
     has_os_rel = os.path.exists('/etc/os-release')
-    is_android = ('ANDROID_ROOT' in os.environ) or termux_env or termux_fs
+    is_android = (not is_win) and (bool(os.environ.get('UFASPROXY_TERMUX_PROOT')) or ('ANDROID_ROOT' in os.environ) or termux_env or termux_fs)
     is_termux_native = (not is_win) and (termux_env or termux_fs) and (not has_os_rel)
     is_proot = (not is_win) and is_android and has_os_rel
     shm_ok = is_win or (os.path.isdir('/dev/shm') and os.access('/dev/shm', os.W_OK))
@@ -184,11 +184,23 @@ def _find_system_chromium() -> str | None:
         shutil.which('chromium') or '',
         shutil.which('chromium-browser') or '',
         shutil.which('google-chrome') or '',
-        os.path.join(prefix_bin, 'chromium'),
-        os.path.join(prefix_bin, 'chromium-browser'),
-        '/usr/bin/chromium',
-        '/usr/bin/chromium-browser',
     ]
+    if _PLAT['is_win']:
+        for root_env in ('LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)'):
+            base_p = os.environ.get(root_env, '')
+            if base_p:
+                cands.extend([
+                    os.path.join(base_p, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+                    os.path.join(base_p, 'Chromium', 'Application', 'chrome.exe'),
+                    os.path.join(base_p, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+                ])
+    else:
+        cands.extend([
+            os.path.join(prefix_bin, 'chromium'),
+            os.path.join(prefix_bin, 'chromium-browser'),
+            '/usr/bin/chromium',
+            '/usr/bin/chromium-browser',
+        ])
     for cand in cands:
         if cand and os.path.isfile(cand):
             if _PLAT['is_win'] or os.access(cand, os.X_OK):

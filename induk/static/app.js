@@ -1002,9 +1002,19 @@ function setReplaceMode(vid) {
 window.startReplaceVps = (vid) => setReplaceMode(vid);
 if ($("replace-cancel-btn")) $("replace-cancel-btn").onclick = () => { $("prov-id").value = ""; $("prov-name").value = ""; setReplaceMode(""); };
 
+function showProvBootstrapOs(osKind) {
+  const txt = osKind === "win" ? (state.provBootWin || "") : (state.provBootUnix || "");
+  $("prov-log").textContent = txt;
+  if ($("prov-os-unix")) $("prov-os-unix").classList.toggle("primary", osKind !== "win");
+  if ($("prov-os-win")) $("prov-os-win").classList.toggle("primary", osKind === "win");
+}
+if ($("prov-os-unix")) $("prov-os-unix").onclick = () => showProvBootstrapOs("unix");
+if ($("prov-os-win")) $("prov-os-win").onclick = () => showProvBootstrapOs("win");
 $("prov-mode").onchange = (e) => {
   $("ssh-fields").classList.toggle("hidden", e.target.value !== "ssh");
   if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
+  if ($("prov-os-unix")) $("prov-os-unix").classList.add("hidden");
+  if ($("prov-os-win")) $("prov-os-win").classList.add("hidden");
 };
 if ($("prov-copy-btn")) $("prov-copy-btn").onclick = async () => {
   const txt = ($("prov-log").textContent || "").trim();
@@ -1027,6 +1037,8 @@ $("prov-btn").onclick = async () => {
   const btn = $("prov-btn");
   btn.disabled = true;
   if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
+  if ($("prov-os-unix")) $("prov-os-unix").classList.add("hidden");
+  if ($("prov-os-win")) $("prov-os-win").classList.add("hidden");
   stopProvPoll();
   state.provTarget = mode === "ssh" ? vid : "";
   $("prov-log").textContent = mode === "ssh" ? `${repVid ? "Replacing" : "Auto-setup client"} ${vid} running...\n` : "";
@@ -1056,7 +1068,11 @@ $("prov-btn").onclick = async () => {
       body: JSON.stringify(payload),
     });
     if (res.bootstrap_script) {
-      $("prov-log").textContent = res.bootstrap_script;
+      state.provBootUnix = res.bootstrap_script;
+      state.provBootWin = res.bootstrap_windows || "";
+      if ($("prov-os-unix")) $("prov-os-unix").classList.remove("hidden");
+      if ($("prov-os-win")) $("prov-os-win").classList.toggle("hidden", !state.provBootWin);
+      showProvBootstrapOs("unix");
       if ($("prov-copy-btn")) $("prov-copy-btn").classList.remove("hidden");
       btn.disabled = false;
     } else {

@@ -965,3 +965,25 @@ def test_parallel_cdp_drag_waf_streak_and_graceful_signal(monkeypatch):
         obv._STATIC_CACHE.pop(app_u, None)
 
     _asyncio.run(_run_route())
+
+
+def test_cross_os_platform_and_windows_chromium_detection(tmp_path, monkeypatch):
+    import old_browser_vpn as obv
+
+    monkeypatch.setattr(obv.os, "name", "posix")
+    monkeypatch.setenv("UFASPROXY_TERMUX_PROOT", "1")
+    monkeypatch.setattr(obv.os.path, "exists", lambda p: p == "/etc/os-release")
+    plat = obv._detect_platform()
+    assert plat["is_android"] is True and plat["is_proot"] is True and plat["tag"] == "Termux-Proot"
+
+    fake_chrome = tmp_path / "Google" / "Chrome" / "Application" / "chrome.exe"
+    fake_chrome.parent.mkdir(parents=True)
+    fake_chrome.write_text("", encoding="utf-8")
+    monkeypatch.setitem(obv._PLAT, "is_win", True)
+    monkeypatch.delenv("CLOAKBROWSER_BINARY_PATH", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("PROGRAMFILES", "")
+    monkeypatch.setenv("PROGRAMFILES(X86)", "")
+    monkeypatch.setattr(obv.shutil, "which", lambda _n: None)
+    assert obv._find_system_chromium() == str(fake_chrome)
+

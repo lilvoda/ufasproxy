@@ -537,4 +537,35 @@ def test_tail_new_hits_truncation_and_cmd_seen_atomic(tmp_path):
     assert not (tmp_path / ".agent_state" / "seen_cmds.json.tmp").exists()
 
 
+def test_cross_os_env_defaults_os_info_and_venv_resolution(tmp_path, monkeypatch):
+    import agent as ag_mod
+
+    st = tmp_path / ".agent_state"
+    st.mkdir()
+    ef = st / "agent.env"
+    ef.write_text('\ufeffVPS_ID="win-1"\nexport INDUK_URL=https://induk.test\nAGENT_TOKEN=tok-1\n', encoding="utf-8")
+    env = {"VPS_ID": "override-id"}
+    ag_mod.load_agent_env_defaults(str(tmp_path), env)
+    assert env["VPS_ID"] == "override-id"
+    assert env["INDUK_URL"] == "https://induk.test"
+    assert env["AGENT_TOKEN"] == "tok-1"
+    assert env["ENV_FILE"] == str(ef)
+
+    vpy = tmp_path / ".venv_win" / "Scripts" / "python.exe"
+    vpy.parent.mkdir(parents=True)
+    vpy.write_text("", encoding="utf-8")
+    ag = MuseAgent("win-1", "https://induk.test", "tok-1", work_dir=str(tmp_path))
+    assert ag._resolve_checker_python() == str(vpy)
+
+    tot_mb, pct = ag_mod._read_mem_mb()
+    assert tot_mb >= 256 and 0.0 <= pct <= 100.0
+    if ag_mod.os.name == "nt":
+        assert ag_mod._read_os_info().startswith("windows-")
+    monkeypatch.setattr(ag_mod.os, "name", "posix")
+    monkeypatch.setenv("UFASPROXY_TERMUX_PROOT", "1")
+    monkeypatch.setattr(ag_mod.os.path, "isfile", lambda _p: False)
+    assert ag_mod._read_os_info() == "termux-android"
+
+
+
 

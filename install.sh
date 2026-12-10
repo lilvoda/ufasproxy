@@ -129,6 +129,15 @@ if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
   fi
 fi
 
+IS_ANDROID=0
+IS_TERMUX_NATIVE=0
+if [[ -n "${UFASPROXY_TERMUX_PROOT:-}" || -n "${TERMUX_VERSION:-}" || -n "${ANDROID_ROOT:-}" || -d /data/data/com.termux/files/usr ]]; then
+  IS_ANDROID=1
+  if [[ ! -f /etc/os-release ]]; then
+    IS_TERMUX_NATIVE=1
+  fi
+fi
+
 PKG_MGR=""
 for _pm in apt-get pacman dnf yum apk zypper; do
   if command -v "$_pm" >/dev/null 2>&1; then
@@ -680,6 +689,12 @@ EOF
 }
 
 install_client() {
+  if [[ "$IS_TERMUX_NATIVE" -eq 1 ]]; then
+    echo "[!] Native Termux (Bionic) lacks glibc for Playwright/CloakBrowser." >&2
+    echo "    Run inside proot-distro Ubuntu (or use Induk Bootstrap command):" >&2
+    echo "      pkg update -y && pkg install -y proot-distro && proot-distro install ubuntu && proot-distro login ubuntu" >&2
+    exit 1
+  fi
   echo "[*] Installing ufasproxy CLIENT checker prerequisites..."
 
   echo "[1/4] Checking Python 3.10+, venv, and pip..."
@@ -720,8 +735,11 @@ install_client() {
       echo "[!] Unrecognized package manager; skipping Chromium OS library install (install manually if launch fails)." >&2
     fi
   fi
-  CLOAKBROWSER_CACHE_DIR="$SCRIPT_DIR/.cloak_old_cache" \
-    "$vpy" -c "from cloakbrowser.download import ensure_binary; p=ensure_binary(license_key=None); print('[*] CloakBrowser binary:', p)" || true
+  if ! CLOAKBROWSER_CACHE_DIR="$SCRIPT_DIR/.cloak_old_cache" \
+    "$vpy" -c "from cloakbrowser.download import ensure_binary; p=ensure_binary(license_key=None); print('[*] CloakBrowser binary:', p)"; then
+    echo "[!] CloakBrowser binary unavailable; installing Playwright Chromium fallback..."
+    "$vpy" -m playwright install chromium || true
+  fi
 
   echo "[4/4] Running old_browser_vpn.py --selftest..."
   "$vpy" "$SCRIPT_DIR/old_browser_vpn.py" --selftest
@@ -832,6 +850,10 @@ EOF
 }
 
 install_login_notify() {
+  if [[ "$IS_ANDROID" -eq 1 ]]; then
+    echo "[*] Android/Termux detected; skipping PAM SSH login alert."
+    return 0
+  fi
   local src_script="$SCRIPT_DIR/scripts/login-notify.sh"
   if [[ ! -f "$src_script" ]]; then
     echo "[!] login-notify.sh not found at $src_script; skipping login alert setup."

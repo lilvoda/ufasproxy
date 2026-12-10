@@ -2,6 +2,8 @@ __pycache__/
 *.py[cod]
 .venv/
 .venv_old/
+.venv_win/
+start-agent.cmd
 vpns*/
 *.ovpn
 auth.txt

@@ -116,7 +116,7 @@ def _render_bootstrap_body(
         env_lines.append(f"UFASPROXY_LOGIN_TG_TOKEN={shlex.quote(tg_token.strip())}")
         env_lines.append(f"UFASPROXY_LOGIN_TG_CHAT={shlex.quote(tg_chat_id.strip())}")
     env_block = "\n".join(env_lines)
-    return f"""#!/usr/bin/env sh
+    linux_body = f"""#!/usr/bin/env sh
 set -eu
 SUDO=""
 if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
@@ -160,8 +160,86 @@ set -a
 . "$ENV_TMP"
 set +a
 rm -f "$ENV_TMP"
-bash install.sh --client --no-git-push
+bash install.sh --client --no-git-push"""
+    return f"""#!/usr/bin/env sh
+set -eu
+IS_TERMUX_NATIVE=0
+if [ ! -f /etc/os-release ] && {{ [ -n "${{TERMUX_VERSION:-}}" ] || [ -d /data/data/com.termux/files/usr ]; }}; then
+  IS_TERMUX_NATIVE=1
+fi
+if [ "$IS_TERMUX_NATIVE" -eq 1 ]; then
+  BOOT_TMP="${{PREFIX:-/data/data/com.termux/files/usr}}/tmp"
+else
+  BOOT_TMP="${{TMPDIR:-/tmp}}"
+fi
+INNER="$(mktemp "$BOOT_TMP/ufp_boot.XXXXXX")"
+chmod 600 "$INNER"
+trap 'rm -f "$INNER"' EXIT
+cat > "$INNER" <<'UFP_BOOT_INNER'
+{linux_body}
+UFP_BOOT_INNER
+if [ "$IS_TERMUX_NATIVE" -eq 1 ]; then
+  pkg update -y
+  pkg install -y proot-distro
+  PD_ROOT="${{PREFIX:-/data/data/com.termux/files/usr}}/var/lib/proot-distro/installed-rootfs/ubuntu"
+  [ -d "$PD_ROOT" ] || proot-distro install ubuntu
+  proot-distro login ubuntu --shared-tmp -- env UFASPROXY_TERMUX_PROOT=1 sh -eu "/tmp/$(basename "$INNER")"
+  rm -f "$INNER"
+  cat > "$HOME/start-ufasproxy-agent.sh" <<'UFP_START'
+#!/usr/bin/env sh
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
+exec proot-distro login ubuntu -- env UFASPROXY_TERMUX_PROOT=1 /opt/ufasproxy/.venv/bin/python /opt/ufasproxy/agent.py
+UFP_START
+  chmod 700 "$HOME/start-ufasproxy-agent.sh"
+  echo "[OK] Termux ready! Start agent: ~/start-ufasproxy-agent.sh"
+  exit 0
+fi
+sh -eu "$INNER"
 """
+
+
+def _ps_quote(val: str) -> str:
+    return "'" + (val or "").replace("'", "''") + "'"
+
+
+def _render_bootstrap_windows_body(
+    induk_url: str,
+    vps_id: str,
+    token: str,
+    repo_url: str = "https://github.com/lilvoda/ufasproxy.git",
+    pointer_url: str = "",
+    ufasproxy_url: str = "",
+    ufasproxy_token: str = "",
+) -> str:
+    for lbl, v in (
+        ("induk_url", induk_url),
+        ("vps_id", vps_id),
+        ("token", token),
+        ("repo_url", repo_url),
+        ("pointer_url", pointer_url),
+        ("ufasproxy_url", ufasproxy_url),
+        ("ufasproxy_token", ufasproxy_token),
+    ):
+        if any(c in (v or "") for c in ("\n", "\r", "\x00")):
+            raise ValueError(f"Invalid control characters in {lbl}")
+    env_set = [
+        f"$env:VPS_ID={_ps_quote(vps_id)}",
+        f"$env:INDUK_URL={_ps_quote(induk_url)}",
+        f"$env:AGENT_TOKEN={_ps_quote(token)}",
+    ]
+    if pointer_url.strip():
+        env_set.append(f"$env:INDUK_POINTER_URL={_ps_quote(pointer_url.strip())}")
+    if ufasproxy_url.strip():
+        env_set.append(f"$env:UFASPROXY_URL={_ps_quote(ufasproxy_url.strip())}")
+    if ufasproxy_token.strip():
+        env_set.append(f"$env:UFASPROXY_TOKEN={_ps_quote(ufasproxy_token.strip())}")
+    return (
+        "if(-not(Get-Command git -EA SilentlyContinue)){Write-Error 'git missing: winget install Git.Git';exit 1}\n"
+        "$wd=if((Test-Path '.\\agent.py')-and(Test-Path '.\\.git')){(Get-Location).Path}else{Join-Path $env:USERPROFILE 'ufasproxy'}\n"
+        f"if(-not(Test-Path(Join-Path $wd '.git'))){{if(Test-Path $wd){{Remove-Item -Recurse -Force $wd}};& git clone {_ps_quote(repo_url)} $wd;if($LASTEXITCODE -ne 0){{exit $LASTEXITCODE}}}}else{{& git -c \"safe.directory=$wd\" -C $wd pull --ff-only}}\n"
+        + ";".join(env_set) + "\n"
+        "& (Join-Path $wd 'install.ps1') -StartAgent\n"
+    )
 
 
 def render_bootstrap_script(
@@ -175,13 +253,30 @@ def render_bootstrap_script(
     tg_token: str = "",
     tg_chat_id: str = "",
 ) -> str:
-    """Render a shell-agnostic (sh/dash/bash/zsh/fish/csh/tcsh) single-line bootstrap command."""
+    """Render a shell-agnostic (Linux / Android Termux) single-line bootstrap command."""
     body = _render_bootstrap_body(
         induk_url, vps_id, token, repo_url, pointer_url, ufasproxy_url, ufasproxy_token,
         tg_token=tg_token, tg_chat_id=tg_chat_id,
     )
     b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
     return f"printf %s {b64} | base64 -d | sh"
+
+
+def render_bootstrap_windows(
+    induk_url: str,
+    vps_id: str,
+    token: str,
+    repo_url: str = "https://github.com/lilvoda/ufasproxy.git",
+    pointer_url: str = "",
+    ufasproxy_url: str = "",
+    ufasproxy_token: str = "",
+) -> str:
+    """Render a single-line Windows CMD & PowerShell bootstrap command (-EncodedCommand)."""
+    body = _render_bootstrap_windows_body(
+        induk_url, vps_id, token, repo_url, pointer_url, ufasproxy_url, ufasproxy_token,
+    )
+    b64 = base64.b64encode(body.encode("utf-16-le")).decode("ascii")
+    return f"powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {b64}"
 
 
 async def provision_via_ssh(

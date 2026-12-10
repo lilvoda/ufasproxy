@@ -57,7 +57,7 @@ from induk.combo_split import (
     split_combos,
 )
 from induk.db import IndukDB, _norm_key
-from induk.provisioner import UnsupportedOSError, provision_via_ssh, render_bootstrap_script
+from induk.provisioner import UnsupportedOSError, provision_via_ssh, render_bootstrap_script, render_bootstrap_windows
 from induk.vpn_pool import build_vpn_tarball, interleave_and_shard, scan_vpn_folders
 
 LOG = logging.getLogger("ufasproxy.induk")
@@ -3842,10 +3842,19 @@ def create_app(
                     induk_url, vid, raw_token, body.repo_url, eff_ptr_url, eff_gw_url, eff_gw_tok,
                     tg_token=resolved_tg_tok, tg_chat_id=resolved_tg_chat,
                 )
+                win_script = render_bootstrap_windows(
+                    induk_url, vid, raw_token, body.repo_url, eff_ptr_url, eff_gw_url, eff_gw_tok,
+                )
             except ValueError as ve:
                 raise HTTPException(status_code=400, detail=str(ve))
             await db.register_node(vid, eff_name, 4, raw_token)
-            return {"ok": True, "vps_id": vid, "agent_token": raw_token, "bootstrap_script": script}
+            return {
+                "ok": True,
+                "vps_id": vid,
+                "agent_token": raw_token,
+                "bootstrap_script": script,
+                "bootstrap_windows": win_script,
+            }
 
         if len(prov_jobs) >= 64:
             for k in list(prov_jobs.keys())[:32]:
