@@ -199,6 +199,7 @@ function clearAuth(label = "Login required") {
   state.bankItems = [];
   state.logStream = [];
   state.logSeen.clear();
+  _lastLogRenderKey = "";
   if ($("live-logs")) delete $("live-logs").dataset.pinned;
   $("ws-dot").classList.remove("on");
   $("ws-label").textContent = label;
@@ -541,8 +542,9 @@ function renderSeeker(scope) {
     { k: "o Elapsed", kCls: "sk-cyan", vHtml: `<span>${esc(elSec > 0 ? _fmtEtaFull(elSec) : "0m 00s")}</span>` },
     { k: "o Proxy", kCls: "sk-muted", vHtml: `<span class="sk-cyan">${esc(pxTxt)}</span>` },
   ]);
-  scheduleMasonry();
 }
+
+let _lastLogRenderKey = "";
 
 function renderLiveLogs(scope = _liveScope()) {
   const hint = $("live-log-hint");
@@ -557,6 +559,10 @@ function renderLiveLogs(scope = _liveScope()) {
   if (hint) hint.textContent = scope.mode === "checked" ? scope.label : "";
   if (!logBox) return;
   const entries = state.logStream.filter((entry) => allow.has(entry.vid)).slice(-150);
+  const tail = entries.length ? entries[entries.length - 1] : null;
+  const rKey = `${[...allow].join(",")}|${entries.length}|${tail ? `${tail.vid}:${tail.text}` : ""}`;
+  if (rKey === _lastLogRenderKey) return;
+  _lastLogRenderKey = rKey;
   const wasUnset = !logBox.dataset.pinned;
   const atBottom = wasUnset || (logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight) < 32;
   logBox.innerHTML = entries.length
@@ -566,10 +572,7 @@ function renderLiveLogs(scope = _liveScope()) {
       }).join("")
     : '<div class="sk-feed-empty">Waiting for live feed...</div>';
   logBox.dataset.pinned = entries.length ? "1" : "";
-  if (atBottom) {
-    logBox.scrollTop = logBox.scrollHeight;
-    requestAnimationFrame(() => { if ($("live-logs") === logBox) logBox.scrollTop = logBox.scrollHeight; });
-  }
+  if (atBottom) logBox.scrollTop = logBox.scrollHeight;
 }
 
 function renderAll() {
