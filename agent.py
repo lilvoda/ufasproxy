@@ -1148,12 +1148,20 @@ class MuseAgent:
                         capture_output=True, text=True, env=git_env, timeout=10.0,
                     ).stdout.strip()
                     out = (rc.stdout or rc.stderr).strip()[:200]
+                    loaded_commit = str((self.agent_version or {}).get("commit") or "").strip()
+                    stale_loaded = bool(
+                        head_after
+                        and loaded_commit
+                        and loaded_commit != "unknown"
+                        and len(loaded_commit) >= 6
+                        and not head_after.startswith(loaded_commit)
+                    )
                     changed = bool(head_before and head_after and head_after != head_before) or (
                         not head_before and "already up" not in out.lower() and "up-to-date" not in out.lower()
-                    )
+                    ) or stale_loaded
                     if changed:
                         self._reload_pending = True
-                        return True, f"{out} (reloading)"
+                        return True, f"{out or 'Already up to date.'} (reloading)"
                     return True, out or "Already up to date."
                 err_out = "\n".join(p for p in ((rc.stderr or "").strip(), (rc.stdout or "").strip()) if p).strip()[:200]
                 return False, err_out or f"git pull failed (rc={rc.returncode})"

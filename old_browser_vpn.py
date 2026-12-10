@@ -7816,9 +7816,10 @@ async def async_main():
                     _sl['state']['zero_evt'].set()
         except (KeyboardInterrupt, asyncio.CancelledError, SystemExit) as _ex:
             interrupted = True
-            aborted_on_errors = True
             if isinstance(_ex, SystemExit):
                 exit_err = _ex
+                if _ex.code not in (0, None):
+                    aborted_on_errors = True
             if _TUI_ACTIVE:
                 _TUI_ACTIVE = False
                 sys.stdout.write("\033[?1049l\033[?25h\n")
@@ -7900,7 +7901,7 @@ async def async_main():
             stats['lookup_pending'] = 0
         if _CACHE_DIRTY:
             _save_static_cache()
-        stats['status'] = 'ABORTED' if (aborted_on_errors or (not interrupted and not work_finished)) else 'DONE'
+        stats['status'] = 'ABORTED' if aborted_on_errors else ('STOPPED' if interrupted else ('DONE' if work_finished else 'ABORTED'))
         _flush_status_json()
         if _TUI_ACTIVE:
             render_dashboard(force=True)
@@ -8001,7 +8002,7 @@ async def async_main():
     ]
     if _bn:
         _done_rows.append(f" {c(GOLD)}BOTTLENECK   {W} : {_bn}")
-    _print_box("CHECK COMPLETE", _done_rows, bc=(GOLD if aborted_on_errors else GREEN))
+    _print_box("CHECK COMPLETE", _done_rows, bc=(GOLD if (aborted_on_errors or interrupted) else GREEN))
     if aborted_on_errors:
         if _VPNPOOL_CFG.get('api_lease_dead'):
             p_out(f"{c(RED)}[!] Stopped automatically: ufasproxy lease expired/disconnected (real IP protected, {combo_q.qsize():,} accounts remaining unchecked).{W}")
@@ -8009,6 +8010,8 @@ async def async_main():
             p_out(f"{c(RED)}[!] Stopped automatically: all OpenVPN configs failed rotation (real IP protected, {combo_q.qsize():,} accounts remaining unchecked).{W}")
         else:
             p_out(f"{c(GOLD)}[!] Stopped early: workers stopped or refresh failed ({combo_q.qsize():,} accounts remaining unchecked).{W}")
+    elif interrupted:
+        p_out(f"{c(GOLD)}[!] Stopped by user ({combo_q.qsize():,} accounts remaining unchecked).{W}")
 
 def main():
     global _ACTIVE_MAIN_LOOP, _ACTIVE_MAIN_TASK

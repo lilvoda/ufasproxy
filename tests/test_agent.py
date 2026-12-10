@@ -452,6 +452,12 @@ def test_agent_stop_race_manual_no_auto_resume_and_update_code_noop(tmp_path):
     ok2, msg2 = ag_u.execute_command({"type": "UPDATE_CODE", "payload": {}})
     assert ok2 is True and ag_u._reload_pending is True and "reloading" in msg2.lower()
 
+    # Running agent holding stale commit in RAM must reload even if git pull is Already up to date
+    ag_u._reload_pending = False
+    ag_u.agent_version = {"commit": "deadbee", "ts": 0, "subject": "stale"}
+    ok3, msg3 = ag_u.execute_command({"type": "UPDATE_CODE", "payload": {}})
+    assert ok3 is True and ag_u._reload_pending is True and "reloading" in msg3.lower()
+
 
 def test_agent_http_retry_and_stale_resume_reset(tmp_path, monkeypatch):
     import http.server as _hs
