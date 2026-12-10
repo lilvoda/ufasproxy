@@ -176,16 +176,18 @@ class IndukDB:
             "CREATE INDEX IF NOT EXISTS idx_bank_status ON bank_items(status, collector_bucket)"
         )
         uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if uv < 3:
-            for nrk, fc in conn.execute("SELECT norm_key, full_card FROM bank_items WHERE full_card != ''").fetchall():
+        if uv < 4:
+            for nrk, fc, st in conn.execute("SELECT norm_key, full_card, status FROM bank_items WHERE full_card != ''").fetchall():
                 rec = parse_full_card(str(fc))
                 if rec:
+                    is_2fa = (st == "2fa") or bool(rec["fa_active"])
                     conn.execute(
-                        "UPDATE bank_items SET fa_active = ?, unbind_clean = ?, status = CASE WHEN ? = 1 THEN '2fa' ELSE status END WHERE norm_key = ?",
-                        (int(rec["fa_active"]), int(rec["unbind_clean"]), int(rec["fa_active"]), str(nrk)),
+                        "UPDATE bank_items SET fa_active = ?, unbind_clean = ?, status = ? WHERE norm_key = ?",
+                        (1 if is_2fa else 0, 0 if is_2fa else int(rec["unbind_clean"]), "2fa" if is_2fa else str(st), str(nrk)),
                     )
             conn.execute("UPDATE bank_items SET status = '2fa', unbind_clean = 0 WHERE status = 'valid' AND fa_active = 1")
-            conn.execute("PRAGMA user_version = 3")
+            conn.execute("UPDATE bank_items SET fa_active = 1, unbind_clean = 0 WHERE status = '2fa'")
+            conn.execute("PRAGMA user_version = 4")
 
     async def init(self) -> None:
         self._closed = False
