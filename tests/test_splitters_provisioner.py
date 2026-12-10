@@ -119,3 +119,8 @@ def test_multidistro_os_validation_and_auto_benchmark():
     for bad_dir in ("../outside", "/etc", "."):
         with pytest.raises(ValueError):
             scan_vpn_folders(str(__import__("pathlib").Path(".")), [bad_dir])
+
+    sh_txt = (__import__("pathlib").Path(__file__).resolve().parent.parent / "install.sh").read_text(encoding="utf-8")
+    assert 'WorkingDirectory="' not in sh_txt and 'EnvironmentFile="' not in sh_txt
+    assert "WorkingDirectory=$SCRIPT_DIR" in sh_txt
+    assert "EnvironmentFile=$ag_env" in sh_txt and "EnvironmentFile=$env_file" in sh_txt
