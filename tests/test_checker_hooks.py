@@ -846,3 +846,109 @@ def test_proxy_dns_resolver_rules_and_direct_probe_guard(monkeypatch):
     assert "EXCLUDE gw.example.com" in rules
     assert "EXCLUDE 157.245.196.6" in rules and "EXCLUDE 1.2.3.4" in rules and "EXCLUDE 10.20.30.40" in rules
     assert "mtacc.mobilelegends.com" not in rules
+
+
+def test_parallel_cdp_drag_waf_streak_and_graceful_signal(monkeypatch):
+    import asyncio as _asyncio
+
+    moves = []
+
+    class _FakeMouse:
+        async def move(self, x, y):
+            moves.append(("move", x, y))
+
+        async def down(self):
+            moves.append(("down",))
+
+        async def up(self):
+            moves.append(("up",))
+
+    class _FakePage:
+        def __init__(self):
+            self.mouse = _FakeMouse()
+
+    async def _run_mouse():
+        page = _FakePage()
+        monkeypatch.setitem(obv._PLAT, "is_android", False)
+        monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+        monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", False)
+        ok1 = await obv._human_drag(page, None, 50.0, 20.0, 200.0, fast=True)
+        assert ok1 is True and moves[0][0] == "move" and moves[1] == ("down",) and moves[-1] == ("up",)
+        assert abs(moves[2][1] - 250.0) < 0.01
+
+    _asyncio.run(_run_mouse())
+
+    # Shared/multi-tab drag lock protects CloakBrowser mouse state across concurrent tabs
+    assert obv._needs_browser_drag_lock(True, 1) == (True, True)
+    assert obv._needs_browser_drag_lock(False, 2) == (True, True)
+    assert obv._needs_browser_drag_lock(False, 1) == (True, False)
+
+    # _should_rotate_waf_ctx rotates on VPN switch, unsolved WAF w/ pool, or >=2 hits/retries
+    assert obv._should_rotate_waf_ctx(False, False, 1, 1, 4) is False
+    assert obv._should_rotate_waf_ctx(False, True, 1, 1, 4) is True
+    assert obv._should_rotate_waf_ctx(False, False, 2, 1, 1) is True
+    assert obv._should_rotate_waf_ctx(True, False, 1, 1, 1) is True
+
+    # Preserve swapless OOM budget guard in _calc_browser_count
+    assert obv._calc_browser_count(12, 5200.0, no_swap=True) == 4
+
+    # Graceful loop cancellation avoids raw SystemExit inside select()
+    async def _run_sig():
+        loop = _asyncio.get_running_loop()
+        dummy = _asyncio.create_task(_asyncio.sleep(10.0))
+        monkeypatch.setattr(obv, "_ACTIVE_MAIN_LOOP", loop)
+        monkeypatch.setattr(obv, "_ACTIVE_MAIN_TASK", dummy)
+        monkeypatch.setattr(obv, "_SIG_COUNT", 0)
+        obv._signal_exit_handler(15, None)
+        await _asyncio.gather(dummy, return_exceptions=True)
+        assert dummy.cancelled()
+
+    _asyncio.run(_run_sig())
+
+    # Static filter caches immutable awsc.js on repeat hits while bypassing dynamic WAF/API endpoints
+    class _FakeResp:
+        status = 200
+        headers = {"content-type": "application/javascript"}
+        async def body(self):
+            return b"window.AWSC=1;"
+
+    class _FakeReq:
+        def __init__(self, url):
+            self.url = url
+            self.resource_type = "script"
+            self.method = "GET"
+
+    class _FakeRoute:
+        def __init__(self, url):
+            self.request = _FakeReq(url)
+            self.fetches = 0
+            self.fulfills = 0
+            self.continues = 0
+        async def fetch(self, **kw):
+            self.fetches += 1
+            return _FakeResp()
+        async def fulfill(self, **kw):
+            self.fulfills += 1
+        async def continue_(self):
+            self.continues += 1
+
+    async def _run_route():
+        app_u = "https://mtacc.mobilelegends.com/static/js/app.18c8814f3aeee9cb1476.js"
+        dyn_u = "https://cf.aliyun.com/nocaptcha/initialize.js"
+        awsc_u = "https://g.alicdn.com/AWSC/AWSC/awsc.js"
+        obv._STATIC_CACHE.pop(app_u, None)
+        r1 = _FakeRoute(app_u)
+        r2 = _FakeRoute(app_u)
+        rdyn = _FakeRoute(dyn_u)
+        rawsc = _FakeRoute(awsc_u)
+        await obv._route_filter(r1)
+        await obv._route_filter(r2)
+        await obv._route_filter(rdyn)
+        await obv._route_filter(rawsc)
+        assert r1.fetches == 1 and r1.fulfills == 1
+        assert r2.fetches == 0 and r2.fulfills == 1
+        assert rdyn.fetches == 0 and rdyn.continues == 1
+        assert rawsc.fetches == 0 and rawsc.continues == 1
+        obv._STATIC_CACHE.pop(app_u, None)
+
+    _asyncio.run(_run_route())

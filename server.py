@@ -1732,7 +1732,10 @@ class GatewayServer:
                 chosen_i, chosen_c = min(
                     pool,
                     key=lambda ic: (
-                        self._cooldowns.get(ic[1], 0.0),
+                        1 if self._fail_streaks.get(ic[1], 0) > 0 else 0,
+                        int(max(0.0, self._cooldowns.get(ic[1], 0.0) - now) // 60),
+                        _ovpn_region_tier(ic[1]),
+                        _rtt_bucket(ic[1]),
                         active_by_auth.get(_auth_key(ic[1]), 0) if balance_auth else 0,
                     ),
                 )

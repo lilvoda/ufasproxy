@@ -1239,7 +1239,7 @@ def _check_account_ban(
         acct_dev = f"mt-{cur_atype}_{guid}"
         conn = GameConnection(device_id=acct_dev, device_manager=device_manager)
         conn._deadline = deadline
-        conn._recv_max_to = 2.5
+        conn._recv_max_to = 1.5
         ban_info: Dict = {}
         try:
             conn.connect()
@@ -1544,7 +1544,7 @@ def get_full_upas_info(
         }
 
     used_devs: List[str] = []
-    max_role_tries = 3 if (rd is not None or ri is not None) else 8
+    max_role_tries = 3 if (rd is not None or ri is not None) else 4
     for _ in range(max_role_tries):
         if ban_seen or (rd is not None and ri is not None) or time.monotonic() >= deadline:
             break
