@@ -87,8 +87,30 @@ def _calc_browser_count(workers: int, avail_mb: float = 0.0, no_swap: bool = Fal
         want = min(want, max(1, ram_cap))
     return max(1, min(6, want, w))
 
+def _resolve_cloak_cache_dir(env_dir: str, script_dir: str, home_dir: str = '') -> str:
+    """Use CLOAKBROWSER_OLD_CACHE_DIR when set, else reuse existing ~/.cloakbrowser cache before .cloak_old_cache."""
+    explicit = (env_dir or '').strip()
+    if explicit:
+        return explicit
+    local_cache = os.path.join(script_dir, '.cloak_old_cache')
+    user_cache = os.path.join(home_dir or os.path.expanduser('~'), '.cloakbrowser')
+    try:
+        has_local = os.path.isdir(local_cache) and any(not n.startswith('.') for n in os.listdir(local_cache))
+    except OSError:
+        has_local = False
+    if not has_local:
+        try:
+            if os.path.isdir(user_cache) and any(not n.startswith('.') for n in os.listdir(user_cache)):
+                return user_cache
+        except OSError:
+            pass
+    return local_cache
+
+
 CLOAKBROWSER_LICENSE_KEY_DEFAULT = ""
-os.environ["CLOAKBROWSER_CACHE_DIR"] = os.environ.get("CLOAKBROWSER_OLD_CACHE_DIR") or os.path.join(_script_dir, ".cloak_old_cache")
+os.environ["CLOAKBROWSER_CACHE_DIR"] = _resolve_cloak_cache_dir(
+    os.environ.get("CLOAKBROWSER_OLD_CACHE_DIR", ""), _script_dir, os.path.expanduser("~")
+)
 _CONFIGURED_LICENSE_KEY = ""
 _ACTIVE_LICENSE_KEY = ""
 _LICENSE_SESSION_ACTIVE = False
@@ -6769,21 +6791,40 @@ async def async_main():
         if workers_str in ('', 'auto', 'a'):
             auto_workers = True
             workers = hw_info['hw_max']
-            _tt_def = "y" if args.two_tab is True else ("n" if args.two_tab is False else "auto")
-            _tt_ans = ask("2-tab extra worker? (y/n/auto)", _tt_def).strip().lower()
-            if _tt_ans in ('y', 'yes'):
-                TWO_TAB = True
-                auto_two_tab = False
-            elif _tt_ans in ('n', 'no'):
+            _tt_def = str(args.tabs) if getattr(args, 'tabs', 0) in (1, 2, 3) else ("2" if args.two_tab is True else ("1" if args.two_tab is False else "auto"))
+            _tt_ans = ask("Tabs per context (1=0 lock / 2 / 3 / auto)", _tt_def).strip().lower()
+            if _tt_ans in ('1', 'n', 'no'):
+                args.tabs = 1
                 TWO_TAB = False
                 auto_two_tab = False
+            elif _tt_ans in ('2', '3', 'y', 'yes'):
+                args.tabs = 3 if _tt_ans == '3' else 2
+                TWO_TAB = True
+                auto_two_tab = False
             else:
+                args.tabs = 0
                 auto_two_tab = True
         else:
             auto_workers = False
             workers = max(1, min(30, int(workers_str) if workers_str.isdigit() else rec_w))
-            TWO_TAB = ask_yn("2-tab extra worker? (2 tabs/context, faster)", default='y' if args.two_tab else 'n')
-        HEADLESS = True if args.headless is None else args.headless
+            _t_def = str(args.tabs) if getattr(args, 'tabs', 0) in (1, 2, 3) else ("2" if args.two_tab else "1")
+            _t_ans = ask("Tabs per context (1=0 lock / 2 / 3)", _t_def).strip().lower()
+            if _t_ans in ('2', '3', 'y', 'yes'):
+                args.tabs = 3 if _t_ans == '3' else 2
+            else:
+                args.tabs = 1
+            TWO_TAB = (args.tabs >= 2)
+        if (not _PLAT['is_termux_native']) and (auto_workers or workers > 1):
+            _br_def = str(args.browsers) if getattr(args, 'browsers', 0) > 0 else ("auto" if auto_workers else (str(min(workers, 8)) if getattr(args, 'tabs', 0) == 1 else "auto"))
+            _br_ans = ask("Browser processes (1-8 / auto)", _br_def).strip().lower()
+            if _br_ans.isdigit():
+                args.browsers = max(1, min(8, int(_br_ans)))
+            elif _br_ans in ('', 'auto', 'a'):
+                args.browsers = 0
+        if args.headless is None:
+            HEADLESS = ask_yn("Headless mode? (hide browser window)", default='y')
+        else:
+            HEADLESS = args.headless
         DEBUG = bool(args.debug)
         PROXY_ENABLED = False
         if args.proxy_file:
@@ -6874,6 +6915,14 @@ async def async_main():
                             multi_vpn_sh = _pool_sh
                             PROXY_ENABLED = True
                             PROXY_FILE = os.path.join(BASE, 'vpn_proxies.txt')
+        if PROXY_ENABLED and not _induk_lookup_cfg()[0]:
+            if ask_yn("Enable Induk lookup for VALID hits? (needs INDUK_URL + AGENT_TOKEN)", default='n'):
+                _iu = ask("Induk URL (e.g. https://veil-store.web.id)", _gw_env.get('INDUK_URL', '')).strip().rstrip('/')
+                if _iu:
+                    _itok = ask("Agent token", _gw_env.get('AGENT_TOKEN', '')).strip()
+                    os.environ['INDUK_URL'] = _iu
+                    if _itok:
+                        os.environ['AGENT_TOKEN'] = _itok
 
     NUM_CONTEXTS = workers
 

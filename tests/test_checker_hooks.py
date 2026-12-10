@@ -425,6 +425,8 @@ def test_inspect_ban_normalization_ios_fallback_and_lookup_ban_fallback(monkeypa
     # old_browser_vpn._lookup_valid_info_async falls back to _check_account_ban if get_full_upas_info returns None
     import asyncio as _asyncio
     prev_exec = obv._lookup_exec
+    monkeypatch.delenv("INDUK_URL", raising=False)
+    monkeypatch.setattr(obv, "_load_gw_env", lambda base_dir="": {})
     monkeypatch.setattr(obv, "_lookup_exec", None)
     monkeypatch.setattr(obv, "INFO_OK", True)
     monkeypatch.setattr(obv, "get_full_upas_info", lambda *a, **kw: None)
@@ -505,6 +507,8 @@ def test_dual_pipeline_valid_lookup_worker_filters_bans_and_drains(tmp_path, mon
 
     out_dir = tmp_path / "out_dp"
     out_dir.mkdir()
+    monkeypatch.delenv("INDUK_URL", raising=False)
+    monkeypatch.setattr(obv, "_load_gw_env", lambda base_dir="": {})
     monkeypatch.setattr(obv, "OUTPUT_DIR", str(out_dir))
     monkeypatch.setattr(obv, "INFO_OK", True)
     saved_stats = dict(obv.stats)
@@ -891,6 +895,15 @@ def test_parallel_cdp_drag_waf_streak_and_graceful_signal(monkeypatch):
 
     # Preserve swapless OOM budget guard in _calc_browser_count
     assert obv._calc_browser_count(12, 5200.0, no_swap=True) == 4
+
+    # CloakBrowser cache helper reuses populated ~/.cloakbrowser when .cloak_old_cache is empty
+    import os as _os, tempfile as _tf
+    with _tf.TemporaryDirectory() as _td_cb:
+        _sc = _os.path.join(_td_cb, "repo")
+        _hm = _os.path.join(_td_cb, "home")
+        _os.makedirs(_os.path.join(_hm, ".cloakbrowser", "chromium-1"), exist_ok=True)
+        assert obv._resolve_cloak_cache_dir("", _sc, _hm) == _os.path.join(_hm, ".cloakbrowser")
+        assert obv._resolve_cloak_cache_dir("/custom/cb", _sc, _hm) == "/custom/cb"
 
     # Graceful loop cancellation avoids raw SystemExit inside select()
     async def _run_sig():
