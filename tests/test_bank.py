@@ -403,11 +403,13 @@ def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch)
                 staged_rel = cmd["command"]["payload"]["path"]
                 assert staged_rel.endswith("_vps-1.txt") and len(staged_rel) <= 85
 
-        # Static HTML/JS UI contracts from Pass 3 audit
+        # Static HTML/JS UI contracts from Pass 3 & Login/Modular Layout audit
         root = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (root / "index.html").read_text(encoding="utf-8")
         js_txt = (root / "app.js").read_text(encoding="utf-8")
-        assert "app.js?v=31" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
+        assert "app.js?v=32" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
+        assert "login-screen" in html_txt and "dash-grid" in html_txt and "win-bar" in html_txt and "onclick=" not in html_txt
+        assert "Gabungan" not in html_txt and "Gabungan" not in js_txt and "Kosongkan" not in html_txt and "Semua" not in html_txt
         assert "Full Restore Database" in html_txt and "download-zip-btn" not in html_txt
         assert "Valid Only" not in html_txt and "bank-unbind" not in html_txt and "bk-unbind" not in html_txt and "Unbind Only" not in html_txt
         assert js_txt.count("function _fmtBytes(") == 1
@@ -415,6 +417,7 @@ def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch)
         assert '<span class="badge ERROR">2FA</span>' in js_txt and '<span class="badge UP_TO_DATE">Valid</span>' in js_txt
         assert '>Unbind<' not in js_txt and '>Bind<' not in js_txt
         assert "fmSrvSelected" in js_txt and 'kind === "bank_card"' in js_txt and "wsPingTimer" in js_txt and "state.provTarget" in js_txt
+        assert "ufas_layout_v1" in js_txt and 'sessionStorage.setItem("muse_ui_token"' not in js_txt and "/api/v1/auth/me" in js_txt
 
 
 def test_twofa_bank_and_recheck_transition(tmp_path, monkeypatch):

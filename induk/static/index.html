@@ -4,10 +4,40 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ufasproxy Induk Controller</title>
-  <link rel="stylesheet" href="/static/styles.css?v=14" />
+  <link rel="stylesheet" href="/static/styles.css?v=15" />
 </head>
 <body>
-  <header class="topbar">
+  <main class="login-screen" id="login-screen">
+    <section class="login-card" aria-label="Controller Login">
+      <div class="login-brand">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1.5" />
+          <rect x="14" y="3" width="7" height="7" rx="1.5" />
+          <rect x="8.5" y="14" width="7" height="7" rx="1.5" />
+          <path d="M10 6.5h4M6.5 10l3.5 4M17.5 10l-3.5 4" stroke-linecap="round" />
+        </svg>
+        <div>
+          <h1>ufasproxy Induk</h1>
+          <p class="muted">Sign in to access controller</p>
+        </div>
+      </div>
+
+      <form class="login-form" id="auth-form" autocomplete="on">
+        <div class="field">
+          <label for="auth-user">Username</label>
+          <input type="text" id="auth-user" placeholder="Username" autocomplete="username" maxlength="128" required />
+        </div>
+        <div class="field">
+          <label for="auth-pass">Password</label>
+          <input type="password" id="auth-pass" placeholder="Password" autocomplete="current-password" maxlength="256" required />
+        </div>
+        <button type="submit" id="connect-btn" class="primary">Sign In</button>
+        <div id="auth-msg" class="err muted" aria-live="polite"></div>
+      </form>
+    </section>
+  </main>
+
+  <header class="topbar" id="topbar">
     <div class="brand">
       <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
         <rect x="3" y="3" width="7" height="7" rx="1.5" />
@@ -23,53 +53,66 @@
     </div>
 
     <nav class="top-nav" aria-label="Dashboard sections">
+      <a class="nav-link" href="#card-kpi">Overview</a>
+      <a class="nav-link" href="#sec-live">Live</a>
       <a class="nav-link" href="#sec-vps">VPS</a>
       <a class="nav-link" href="#sec-run">Run</a>
-      <a class="nav-link" href="#sec-live">Live Log</a>
       <a class="nav-link" href="#file-mgr-card">Bank &amp; Files</a>
-      <a class="nav-link" href="#sec-outputs">Backup/Restore</a>
+      <a class="nav-link" href="#sec-outputs">Backup</a>
       <a class="nav-link" href="#sec-setup">Setup</a>
       <a class="nav-link" href="#update-card">Updates</a>
     </nav>
 
-    <form class="auth-bar" id="auth-form">
-      <label class="sr-only" for="auth-user">Username</label>
-      <input type="text" id="auth-user" placeholder="Username" autocomplete="username" />
-      <label class="sr-only" for="auth-pass">Password</label>
-      <input type="password" id="auth-pass" placeholder="Password" autocomplete="current-password" />
-      <button type="submit" id="connect-btn" class="primary">Login</button>
-      <button type="button" id="logout-btn" class="hidden">Logout</button>
-    </form>
+    <div class="auth-bar">
+      <button type="button" id="reset-layout-btn" class="btn-sm" title="Reset card order and sizes">Reset Layout</button>
+      <button type="button" id="logout-btn" class="btn-sm hidden">Logout</button>
+    </div>
   </header>
 
-  <main class="container">
-    <section class="kpis" id="kpi-strip" title="Combined summary across all registered VPS nodes">
-      <div class="kpi"><span class="k-lbl">PROCESSED (ALL VPS)</span><strong id="k-proc">0 / 0</strong></div>
-      <div class="kpi"><span class="k-lbl">VALID</span><strong class="ok" id="k-valid">0</strong></div>
-      <div class="kpi"><span class="k-lbl">2FA / OTP</span><strong class="warn" id="k-otp">0</strong></div>
-      <div class="kpi"><span class="k-lbl">SPEED</span><strong id="k-rate">0.0/s</strong></div>
-      <div class="kpi"><span class="k-lbl">WAF</span><strong id="k-waf">0/0</strong></div>
-      <div class="kpi"><span class="k-lbl">ACTIVE VPS</span><strong id="k-vps">0 / 0</strong></div>
-      <div class="kpi"><span class="k-lbl">WORKERS</span><strong id="k-wrk">0 / 0</strong></div>
-    </section>
+  <main class="container" id="dash-main">
+    <div class="dash-grid" id="dash-grid">
+      <section class="card dash-card" id="card-kpi" data-card-id="kpi" data-default-span="2">
+        <div class="win-bar" draggable="true">
+          <div class="win-title">
+            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
+            <h2>Overview</h2>
+          </div>
+          <div class="win-actions">
+            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">2W</button>
+            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
+            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
+          </div>
+        </div>
+        <div class="kpis" id="kpi-strip">
+          <div class="kpi"><span class="k-lbl">PROCESSED</span><strong id="k-proc">0 / 0</strong></div>
+          <div class="kpi"><span class="k-lbl">VALID</span><strong class="ok" id="k-valid">0</strong></div>
+          <div class="kpi"><span class="k-lbl">2FA / OTP</span><strong class="warn" id="k-otp">0</strong></div>
+          <div class="kpi"><span class="k-lbl">SPEED</span><strong id="k-rate">0.0/s</strong></div>
+          <div class="kpi"><span class="k-lbl">WAF</span><strong id="k-waf">0/0</strong></div>
+          <div class="kpi"><span class="k-lbl">ACTIVE VPS</span><strong id="k-vps">0 / 0</strong></div>
+          <div class="kpi"><span class="k-lbl">WORKERS</span><strong id="k-wrk">0 / 0</strong></div>
+        </div>
+      </section>
 
-    <section class="card card-compact">
-      <div class="card-head">
-        <h2>Accounts by Collector Tier (Running Jobs)</h2>
-        <span class="muted" id="tier-total-note">Running Full Info: 0</span>
-      </div>
-      <div class="kpis tier-kpis" id="tier-kpis"></div>
-    </section>
-
-    <div class="workbench">
-      <section class="seeker-shell" id="sec-live" aria-label="Seeker Combined Live Dashboard">
+      <section class="dash-card seeker-shell" id="sec-live" data-card-id="live" data-default-span="1" aria-label="Seeker Live Monitor">
+        <div class="win-bar" draggable="true">
+          <div class="win-title">
+            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
+            <h2>Live Monitor</h2>
+          </div>
+          <div class="win-actions">
+            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">1W</button>
+            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
+            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
+          </div>
+        </div>
         <div class="sk-head">
           <div class="sk-title">
             <span class="sk-dia" aria-hidden="true">&#9670;</span>
             <strong>Seeker v1</strong>
             <span class="sk-muted">-</span>
             <span class="sk-cyan">@lil_voda</span>
-            <span class="sk-scope" id="sk-scope">(Gabungan)</span>
+            <span class="sk-scope" id="sk-scope"></span>
           </div>
           <div class="sk-head-r">
             <span id="sk-status-pill" class="sk-status"><span aria-hidden="true">&#9679;</span> 0/0w 0.0/s</span>
@@ -91,7 +134,7 @@
           <div class="sk-kpi">
             <strong id="sk-k-otp" class="warn">0</strong>
             <span>2FA / OTP</span>
-            <small id="sk-k-otp-pct" class="sk-muted">0.0% of chk</small>
+            <small id="sk-k-otp-pct" class="sk-muted">0.0%</small>
           </div>
           <div class="sk-kpi">
             <strong id="sk-k-rate">0.0/s</strong>
@@ -101,7 +144,7 @@
           <div class="sk-kpi">
             <strong id="sk-k-wrk">0/0</strong>
             <span>WORKERS</span>
-            <small id="sk-k-mode" class="sk-muted">0/0 VPS · Proxy</small>
+            <small id="sk-k-mode" class="sk-muted">0/0 VPS</small>
           </div>
         </div>
 
@@ -136,14 +179,22 @@
         </div>
       </section>
 
-      <section class="card" id="sec-vps">
-        <div class="card-head">
-          <h2>VPS Progress List</h2>
-          <div class="bulk-bar">
-            <button type="button" onclick="bulkCmd('STOP')">Stop Checked</button>
-            <button type="button" onclick="bulkCmd('RESTART')">Restart Checked</button>
-            <button type="button" onclick="bulkCmd('UPDATE_CODE')">Git Pull</button>
+      <section class="card dash-card" id="sec-vps" data-card-id="vps" data-default-span="1">
+        <div class="win-bar" draggable="true">
+          <div class="win-title">
+            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
+            <h2>VPS Progress List</h2>
           </div>
+          <div class="win-actions">
+            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">1W</button>
+            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
+            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
+          </div>
+        </div>
+        <div class="bulk-bar">
+          <button type="button" data-bulk-cmd="STOP">Stop Checked</button>
+          <button type="button" data-bulk-cmd="RESTART">Restart Checked</button>
+          <button type="button" data-bulk-cmd="UPDATE_CODE">Git Pull</button>
         </div>
         <div class="table-wrap" role="region" aria-label="VPS Progress List" tabindex="0">
           <table>
@@ -157,7 +208,7 @@
                 <th>Valid / 2FA</th>
                 <th>WAF</th>
                 <th>Workers</th>
-                <th>VPN / Gateway</th>
+                <th>Gateway</th>
                 <th>Actions</th>
               </tr>
             </thead>
@@ -166,37 +217,44 @@
         </div>
       </section>
 
-      <section class="card" id="sec-run">
-        <div class="card-head">
-          <h2>Send Input &amp; Run</h2>
-          <span class="muted">1 File -&gt; 1 VPS | Multi File -&gt; Multi VPS</span>
+      <section class="card dash-card" id="sec-run" data-card-id="run" data-default-span="1">
+        <div class="win-bar" draggable="true">
+          <div class="win-title">
+            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
+            <h2>Send Input &amp; Run</h2>
+          </div>
+          <div class="win-actions">
+            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">1W</button>
+            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
+            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
+          </div>
         </div>
         <div class="row row-inline">
           <button type="button" id="check-input-btn">Check input/</button>
           <label class="sr-only" for="input-num">List number</label>
-          <input type="number" id="input-num" min="1" placeholder="List no. (e.g. 1)" />
+          <input type="number" id="input-num" min="1" placeholder="List #" />
         </div>
         <div class="row">
-          <label for="combo-file">Upload .txt (multi-batch supported):
+          <label for="combo-file">Combo .txt:
             <input type="file" id="combo-file" accept=".txt" multiple />
           </label>
           <span class="muted" id="combo-fname"></span>
           <button type="button" id="dl-combo-btn" class="hidden">Download .txt</button>
         </div>
         <label class="sr-only" for="combo-text">Combo list text</label>
-        <textarea id="combo-text" rows="5" placeholder="Preview uploaded file / input/ list or paste user:pass combos per line..."></textarea>
+        <textarea id="combo-text" rows="5" placeholder="Paste user:pass combos per line..."></textarea>
         <div class="row">
           <label for="run-workers">Workers:
             <select id="run-workers">
-              <option value="auto">auto</option>
+              <option value="auto">Auto</option>
             </select>
           </label>
           <label for="run-two-tab">Tabs:
             <select id="run-two-tab">
               <option value="auto">Auto</option>
               <option value="1">1 Tab</option>
-              <option value="2">2 Tab</option>
-              <option value="3">3 Tab</option>
+              <option value="2">2 Tabs</option>
+              <option value="3">3 Tabs</option>
             </select>
           </label>
           <label for="run-browsers">Browsers:
@@ -213,12 +271,36 @@
         </div>
         <button type="button" class="primary" id="dispatch-btn">Send Input &amp; Run</button>
       </section>
-    </div>
 
-    <section class="card" id="file-mgr-card">
-      <div class="card-head">
-        <h2>Web File Manager &amp; Bank Data</h2>
-        <div class="row">
+      <section class="card dash-card card-compact" id="sec-tiers" data-card-id="tiers" data-default-span="1">
+        <div class="win-bar" draggable="true">
+          <div class="win-title">
+            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
+            <h2>Collector Tiers</h2>
+            <span class="muted" id="tier-total-note">0 cards</span>
+          </div>
+          <div class="win-actions">
+            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">1W</button>
+            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
+            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
+          </div>
+        </div>
+        <div class="kpis tier-kpis" id="tier-kpis"></div>
+      </section>
+
+      <section class="card dash-card" id="file-mgr-card" data-card-id="files" data-default-span="2">
+        <div class="win-bar" draggable="true">
+          <div class="win-title">
+            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
+            <h2>Bank &amp; File Manager</h2>
+          </div>
+          <div class="win-actions">
+            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">2W</button>
+            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
+            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
+          </div>
+        </div>
+        <div class="card-head">
           <div class="tabs" role="tablist" aria-label="File Manager Views">
             <button type="button" class="tab active" data-fm-tab="bank">Bank &amp; Rank</button>
             <button type="button" class="tab" data-fm-tab="server">Server Library</button>
@@ -227,220 +309,243 @@
           </div>
           <button type="button" id="fm-refresh-btn">Refresh</button>
         </div>
-      </div>
 
-      <div id="fm-panel-bank">
-        <div class="row" style="justify-content:space-between">
-          <div class="row">
-            <button type="button" class="primary" id="bank-sync-tg-btn">Cek File (Gabung /output VPS -&gt; Bank &amp; Backup Telegram)</button>
-            <label class="chk"><input type="checkbox" id="bank-sync-send-tg" checked /> Kirim Backup ZIP ke Telegram</label>
-          </div>
-          <div class="row">
-            <div class="tabs" role="tablist" aria-label="Bank Storage Mode">
-              <button type="button" class="tab active" data-bank-mode="valid">Bank Valid (<span id="bk-tab-valid">0</span>)</button>
-              <button type="button" class="tab" data-bank-mode="2fa">2FA Bank (<span id="bk-tab-2fa">0</span>)</button>
-            </div>
-            <label class="sr-only" for="bank-rank-basis">Rank filter basis</label>
-            <select id="bank-rank-basis">
-              <option value="now">Filter Rank: Now (Saat Ini)</option>
-              <option value="max">Filter Rank: Max (Tertinggi)</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="kpis tier-kpis" id="bank-kpis">
-          <div class="kpi"><span class="k-lbl">STOK BANK VALID</span><strong class="ok" id="bk-total">0</strong></div>
-          <div class="kpi"><span class="k-lbl">2FA BANK</span><strong class="err" id="bk-twofa">0</strong></div>
-          <div class="kpi"><span class="k-lbl">WITH FULL INFO</span><strong id="bk-full">0</strong></div>
-          <div class="kpi"><span class="k-lbl">SUDAH DIAMBIL</span><strong class="muted" id="bk-taken">0</strong></div>
-        </div>
-
-        <div class="bank-box">
-          <div class="card-head">
-            <strong>1. Collector Tiers (Centang &amp; Jumlah)</strong>
-            <div class="bulk-bar">
-              <button type="button" class="btn-sm" id="bk-col-amateur-world">Amateur -&gt; World</button>
-              <button type="button" class="btn-sm" id="bk-col-all">Semua</button>
-              <button type="button" class="btn-sm" id="bk-col-none">Reset</button>
-            </div>
-          </div>
-          <div id="bank-col-filters" class="chip-list"></div>
-
-          <hr />
-
-          <div class="card-head">
-            <strong>2. Rank MLBB (Centang &amp; Jumlah)</strong>
-            <div class="bulk-bar">
-              <button type="button" class="btn-sm" id="bk-rank-mythic">Mythic+</button>
-              <button type="button" class="btn-sm" id="bk-rank-all">Semua</button>
-              <button type="button" class="btn-sm" id="bk-rank-none">Reset</button>
-            </div>
-          </div>
-          <div id="bank-rank-filters" class="chip-list"></div>
-
-          <hr />
-
-          <div class="row">
-            <label class="sr-only" for="bank-search">Cari akun di Bank</label>
-            <input type="text" id="bank-search" placeholder="Cari account / nick / Role ID / folder..." style="min-width:220px" />
-            <label class="sr-only" for="bank-min-skins">Minimal jumlah skin</label>
-            <input type="number" id="bank-min-skins" min="0" max="5000" placeholder="Min Skin" style="width:110px" />
-            <label class="chk"><input type="checkbox" id="bank-full-only" /> Wajib Ada Full Info</label>
-            <button type="button" id="bank-filter-btn">Terapkan Filter</button>
-          </div>
-        </div>
-
-        <div class="grid-2">
-          <div class="bank-box">
-            <strong>Ambil Custom dari Bank (Otomatis Hapus Stok Server)</strong>
+        <div id="fm-panel-bank">
+          <div class="row" style="justify-content:space-between">
             <div class="row">
-              <label class="sr-only" for="bank-take-qty">Jumlah akun diambil</label>
-              <input type="number" id="bank-take-qty" min="0" max="50000" value="0" placeholder="Qty (0 = ambil semua)" style="width:140px" />
-              <button type="button" id="bank-take-preview-btn">Cek Jumlah</button>
-              <button type="button" class="primary" id="bank-take-dl-btn">Ambil ZIP &amp; Hapus Bank</button>
-              <button type="button" id="bank-take-tg-btn">Kirim TG &amp; Hapus Bank</button>
+              <button type="button" class="primary" id="bank-sync-tg-btn">Sync Outputs -&gt; Bank</button>
+              <label class="chk"><input type="checkbox" id="bank-sync-send-tg" checked /> Telegram ZIP</label>
             </div>
-            <div class="muted" id="bank-take-note">Mengunduh upas.txt + full_info.txt terfilter lalu menghapusnya dari Bank &amp; arsip server.</div>
+            <div class="row">
+              <div class="tabs" role="tablist" aria-label="Bank Storage Mode">
+                <button type="button" class="tab active" data-bank-mode="valid">Valid Bank (<span id="bk-tab-valid">0</span>)</button>
+                <button type="button" class="tab" data-bank-mode="2fa">2FA Bank (<span id="bk-tab-2fa">0</span>)</button>
+              </div>
+              <label class="sr-only" for="bank-rank-basis">Rank filter basis</label>
+              <select id="bank-rank-basis">
+                <option value="now">Rank: Current</option>
+                <option value="max">Rank: Peak</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="kpis tier-kpis" id="bank-kpis">
+            <div class="kpi"><span class="k-lbl">VALID BANK</span><strong class="ok" id="bk-total">0</strong></div>
+            <div class="kpi"><span class="k-lbl">2FA BANK</span><strong class="err" id="bk-twofa">0</strong></div>
+            <div class="kpi"><span class="k-lbl">FULL INFO</span><strong id="bk-full">0</strong></div>
+            <div class="kpi"><span class="k-lbl">WITHDRAWN</span><strong class="muted" id="bk-taken">0</strong></div>
           </div>
 
           <div class="bank-box">
-            <strong>Recheck Hits (Auto-Nama -&gt; Run di VPS Kecentang)</strong>
-            <div class="row">
-              <label class="sr-only" for="bank-rc-preset">Preset Recheck</label>
-              <select id="bank-rc-preset">
-                <option value="amateur_to_world">Amateur -&gt; World Collector</option>
-                <option value="all">Semua Valid (All Tiers + Basic)</option>
-                <option value="custom">Sesuai Filter Centang Kiri</option>
-              </select>
-              <label class="sr-only" for="bank-rc-source">Sumber data recheck</label>
-              <select id="bank-rc-source">
-                <option value="bank">Dari Stok Bank Aktif</option>
-                <option value="outputs">Dari Semua Output VPS</option>
-              </select>
-              <button type="button" class="primary" id="bank-rc-run-btn">Recheck ke VPS Kecentang</button>
+            <div class="card-head">
+              <strong>Collector Tiers</strong>
+              <div class="bulk-bar">
+                <button type="button" class="btn-sm" id="bk-col-amateur-world">Amateur -&gt; World</button>
+                <button type="button" class="btn-sm" id="bk-col-all">All</button>
+                <button type="button" class="btn-sm" id="bk-col-none">Reset</button>
+              </div>
             </div>
-            <div class="muted" id="bank-rc-note">File &amp; folder output dibuat unik otomatis (rc_*) lalu hasil otomatis kembali masuk Bank Valid / 2FA Bank.</div>
+            <div id="bank-col-filters" class="chip-list"></div>
+
+            <hr />
+
+            <div class="card-head">
+              <strong>MLBB Rank</strong>
+              <div class="bulk-bar">
+                <button type="button" class="btn-sm" id="bk-rank-mythic">Mythic+</button>
+                <button type="button" class="btn-sm" id="bk-rank-all">All</button>
+                <button type="button" class="btn-sm" id="bk-rank-none">Reset</button>
+              </div>
+            </div>
+            <div id="bank-rank-filters" class="chip-list"></div>
+
+            <hr />
+
+            <div class="row">
+              <label class="sr-only" for="bank-search">Search accounts</label>
+              <input type="text" id="bank-search" placeholder="Search account / nick / ID / folder..." style="min-width:200px" />
+              <label class="sr-only" for="bank-min-skins">Minimum skins</label>
+              <input type="number" id="bank-min-skins" min="0" max="5000" placeholder="Min Skins" style="width:110px" />
+              <label class="chk"><input type="checkbox" id="bank-full-only" /> Full Info Only</label>
+              <button type="button" id="bank-filter-btn">Apply</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="bank-box">
+              <strong>Withdraw from Bank</strong>
+              <div class="row">
+                <label class="sr-only" for="bank-take-qty">Withdraw limit</label>
+                <input type="number" id="bank-take-qty" min="0" max="50000" value="0" placeholder="Qty (0 = all)" style="width:130px" />
+                <button type="button" id="bank-take-preview-btn">Preview</button>
+                <button type="button" class="primary" id="bank-take-dl-btn">Download ZIP</button>
+                <button type="button" id="bank-take-tg-btn">Send Telegram</button>
+              </div>
+              <div class="muted" id="bank-take-note"></div>
+            </div>
+
+            <div class="bank-box">
+              <strong>Recheck Hits</strong>
+              <div class="row">
+                <label class="sr-only" for="bank-rc-preset">Recheck preset</label>
+                <select id="bank-rc-preset">
+                  <option value="amateur_to_world">Amateur -&gt; World Collector</option>
+                  <option value="all">All Valid</option>
+                  <option value="custom">Selected Filters</option>
+                </select>
+                <label class="sr-only" for="bank-rc-source">Recheck source</label>
+                <select id="bank-rc-source">
+                  <option value="bank">Active Bank</option>
+                  <option value="outputs">VPS Outputs</option>
+                </select>
+                <button type="button" class="primary" id="bank-rc-run-btn">Run Recheck</button>
+              </div>
+              <div class="muted" id="bank-rc-note"></div>
+            </div>
+          </div>
+
+          <div class="table-wrap" role="region" aria-label="Bank Accounts Table" tabindex="0">
+            <table>
+              <thead>
+                <tr><th>Account</th><th>Collector</th><th>Rank</th><th>Skin</th><th>Status</th><th>Card</th></tr>
+              </thead>
+              <tbody id="bank-tbody"></tbody>
+            </table>
+          </div>
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <div class="bulk-bar hidden" id="bank-pager">
+              <button type="button" class="btn-sm" id="bank-prev-btn">&lt; Prev</button>
+              <span class="muted" id="bank-page-info">Page 1 / 1</span>
+              <button type="button" class="btn-sm" id="bank-next-btn">Next &gt;</button>
+            </div>
+            <button type="button" class="btn-sm danger" id="bank-clear-btn">Clear Bank...</button>
           </div>
         </div>
 
-        <div class="table-wrap" role="region" aria-label="Bank Accounts Table" tabindex="0">
-          <table>
-            <thead>
-              <tr><th>Account</th><th>Collector</th><th>Rank</th><th>Skin</th><th>Status</th><th>Card</th></tr>
-            </thead>
-            <tbody id="bank-tbody"></tbody>
-          </table>
-        </div>
-        <div class="row" style="justify-content:space-between;align-items:center">
-          <div class="bulk-bar hidden" id="bank-pager">
-            <button type="button" class="btn-sm" id="bank-prev-btn">&lt; Prev</button>
-            <span class="muted" id="bank-page-info">Hal 1 / 1</span>
-            <button type="button" class="btn-sm" id="bank-next-btn">Next &gt;</button>
+        <div id="fm-panel-server" class="hidden">
+          <div class="row">
+            <label class="sr-only" for="fm-srv-upload">Upload .txt to Server Library</label>
+            <input type="file" id="fm-srv-upload" accept=".txt" />
+            <button type="button" class="primary" id="fm-srv-upload-btn">Upload</button>
+            <button type="button" id="fm-srv-new-btn">New .txt</button>
+            <button type="button" id="fm-srv-merge-btn">Merge Checked</button>
+            <button type="button" id="fm-srv-sub-btn">Subtract (1st - Others)</button>
           </div>
-          <button type="button" class="btn-sm danger" id="bank-clear-btn">Kosongkan Stok Bank...</button>
+          <div class="table-wrap" role="region" aria-label="Server Library Files" tabindex="0">
+            <table>
+              <thead>
+                <tr><th><input type="checkbox" id="fm-srv-all" aria-label="Select all server files" /></th><th>File</th><th>Size</th><th>Lines</th><th>Modified</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="fm-srv-tbody"></tbody>
+            </table>
+          </div>
         </div>
-      </div>
 
-      <div id="fm-panel-server" class="hidden">
+        <div id="fm-panel-vps" class="hidden">
+          <div class="row">
+            <label class="sr-only" for="fm-vps-select">Filter VPS node</label>
+            <select id="fm-vps-select"><option value="">All VPS</option></select>
+            <label class="sr-only" for="fm-vps-upload">Upload .txt to VPS input</label>
+            <input type="file" id="fm-vps-upload" accept=".txt" />
+            <label class="chk"><input type="checkbox" id="fm-vps-also-srv" /> Copy to Server</label>
+            <button type="button" class="primary" id="fm-vps-upload-btn">Upload to VPS input/</button>
+          </div>
+          <div class="table-wrap" role="region" aria-label="VPS Input Files" tabindex="0">
+            <table>
+              <thead>
+                <tr><th>VPS</th><th>File</th><th>Size</th><th>Modified</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="fm-vps-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="fm-panel-outputs" class="hidden">
+          <div class="table-wrap" role="region" aria-label="Output Files" tabindex="0">
+            <table>
+              <thead>
+                <tr><th>Folder</th><th>Valid / Full</th><th>2FA / Inv / Err</th><th>Files &amp; Actions</th><th>Folder Actions</th></tr>
+              </thead>
+              <tbody id="fm-out-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="fm-viewer" class="fm-viewer hidden">
+          <div class="card-head">
+            <strong id="fm-view-title">File Viewer</strong>
+            <div class="bulk-bar">
+              <label class="sr-only" for="fm-view-fname">Filename</label>
+              <input type="text" id="fm-view-fname" class="hidden" placeholder="filename.txt" />
+              <button type="button" id="fm-view-dl">Download</button>
+              <button type="button" class="primary hidden" id="fm-view-save">Save</button>
+              <button type="button" id="fm-view-close">Close</button>
+            </div>
+          </div>
+          <div id="fm-view-meta" class="muted"></div>
+          <label class="sr-only" for="fm-view-text">File editor contents</label>
+          <textarea id="fm-view-text" rows="10" placeholder="File contents..."></textarea>
+        </div>
+
+        <div id="fm-msg" class="muted" aria-live="polite"></div>
+      </section>
+
+      <section class="card dash-card" id="sec-outputs" data-card-id="outputs" data-default-span="1">
+        <div class="win-bar" draggable="true">
+          <div class="win-title">
+            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
+            <h2>Backup &amp; Restore</h2>
+          </div>
+          <div class="win-actions">
+            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">1W</button>
+            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
+            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
+          </div>
+        </div>
         <div class="row">
-          <label class="sr-only" for="fm-srv-upload">Upload .txt to Server Library</label>
-          <input type="file" id="fm-srv-upload" accept=".txt" />
-          <button type="button" class="primary" id="fm-srv-upload-btn">Upload to Server</button>
-          <button type="button" id="fm-srv-new-btn">New .txt</button>
-          <button type="button" id="fm-srv-merge-btn">Merge Checked</button>
-          <button type="button" id="fm-srv-sub-btn">Subtract (1st - Others)</button>
+          <button type="button" class="primary" id="backup-btn">Download Backup (.tar.gz)</button>
         </div>
-        <div class="table-wrap" role="region" aria-label="Server Library Files" tabindex="0">
-          <table>
-            <thead>
-              <tr><th><input type="checkbox" id="fm-srv-all" aria-label="Select all server files" /></th><th>File</th><th>Size</th><th>Lines</th><th>Modified</th><th>Actions</th></tr>
-            </thead>
-            <tbody id="fm-srv-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div id="fm-panel-vps" class="hidden">
-        <div class="row">
-          <label class="sr-only" for="fm-vps-select">Filter VPS node</label>
-          <select id="fm-vps-select"><option value="">All VPS</option></select>
-          <label class="sr-only" for="fm-vps-upload">Upload .txt to VPS input</label>
-          <input type="file" id="fm-vps-upload" accept=".txt" />
-          <label class="chk"><input type="checkbox" id="fm-vps-also-srv" /> Also save copy to Server</label>
-          <button type="button" class="primary" id="fm-vps-upload-btn">Upload to VPS input/</button>
-        </div>
-        <div class="table-wrap" role="region" aria-label="VPS Input Files" tabindex="0">
-          <table>
-            <thead>
-              <tr><th>VPS</th><th>File</th><th>Size</th><th>Modified</th><th>Actions</th></tr>
-            </thead>
-            <tbody id="fm-vps-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div id="fm-panel-outputs" class="hidden">
-        <div class="table-wrap" role="region" aria-label="Output Files" tabindex="0">
-          <table>
-            <thead>
-              <tr><th>Folder</th><th>Valid / Full</th><th>2FA / Inv / Err</th><th>Files &amp; Actions</th><th>Folder Actions</th></tr>
-            </thead>
-            <tbody id="fm-out-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div id="fm-viewer" class="fm-viewer hidden">
-        <div class="card-head">
-          <strong id="fm-view-title">File Viewer</strong>
-          <div class="bulk-bar">
-            <label class="sr-only" for="fm-view-fname">Filename</label>
-            <input type="text" id="fm-view-fname" class="hidden" placeholder="filename.txt" />
-            <button type="button" id="fm-view-dl">Download</button>
-            <button type="button" class="primary hidden" id="fm-view-save">Save</button>
-            <button type="button" id="fm-view-close">Close</button>
-          </div>
-        </div>
-        <div id="fm-view-meta" class="muted"></div>
-        <label class="sr-only" for="fm-view-text">File editor contents</label>
-        <textarea id="fm-view-text" rows="10" placeholder="File contents..."></textarea>
-      </div>
-
-      <div id="fm-msg" class="muted" aria-live="polite"></div>
-    </section>
-
-    <section class="grid-2">
-      <div class="card" id="sec-outputs">
-        <div class="card-head">
-          <h2>Full Backup &amp; Restore Database</h2>
-          <button type="button" class="primary" id="backup-btn">Backup Semua (.tar.gz)</button>
-        </div>
-        <div class="muted">Backup penuh &amp; restore semua data (<code>induk.db</code>: VPS, Jobs, Bank Valid, 2FA Bank, Server Library, &amp; Outputs). Mendukung <code>induk-backup.tar.gz</code>, <code>state_backup.tar.gz</code>, <code>server_backup.tar.gz</code>, atau <code>.db</code>.</div>
         <div class="row">
           <label class="sr-only" for="restore-file">Backup archive or database file</label>
           <input type="file" id="restore-file" accept=".tar.gz,.tgz,.tar,.zip,.db,.sqlite" />
-          <button type="button" class="danger" id="restore-btn">Full Restore Database Semua</button>
+          <button type="button" class="danger" id="restore-btn">Full Restore Database</button>
         </div>
         <div id="sys-msg" class="muted" aria-live="polite"></div>
-      </div>
+      </section>
 
-      <div class="card" id="gw-card">
-        <div class="card-head">
-          <h2>VPN Gateway Slot Monitor</h2>
-          <div class="bulk-bar">
-            <span class="muted" id="gw-meta">Loading gateway status...</span>
-            <button id="gw-rel-all-btn" class="hidden danger" type="button">Release All Leases</button>
+      <section class="card dash-card" id="gw-card" data-card-id="gw" data-default-span="1">
+        <div class="win-bar" draggable="true">
+          <div class="win-title">
+            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
+            <h2>VPN Gateway</h2>
           </div>
+          <div class="win-actions">
+            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">1W</button>
+            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
+            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
+          </div>
+        </div>
+        <div class="card-head">
+          <span class="muted" id="gw-meta">Loading...</span>
+          <button id="gw-rel-all-btn" class="hidden danger" type="button">Release All</button>
         </div>
         <div class="kpis tier-kpis" id="gw-providers"></div>
         <div id="gw-leases" class="muted"></div>
-      </div>
-    </section>
+      </section>
 
-    <section class="grid-2">
-      <div class="card" id="sec-setup">
-        <div class="card-head">
-          <h2>Setup Client VPS (Auto-Setup Ready)</h2>
+      <section class="card dash-card" id="sec-setup" data-card-id="setup" data-default-span="1">
+        <div class="win-bar" draggable="true">
+          <div class="win-title">
+            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
+            <h2>Setup VPS</h2>
+          </div>
+          <div class="win-actions">
+            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">1W</button>
+            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
+            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
+          </div>
+        </div>
+        <div class="row">
           <label class="sr-only" for="prov-mode">Provision mode</label>
           <select id="prov-mode">
             <option value="ssh">Auto-SSH Install</option>
@@ -448,20 +553,20 @@
           </select>
         </div>
         <div id="replace-bar" class="row hidden" style="align-items:center;justify-content:space-between;padding:8px 10px;border:1px solid var(--warn);border-radius:6px;background:rgba(251,191,36,0.08)">
-          <span id="replace-label" class="warn">Replace VPS: restores saved state, output/, &amp; last job to new VPS</span>
-          <label class="chk" style="margin:0"><input type="checkbox" id="prov-auto-resume" checked /> Auto-resume job</label>
+          <span id="replace-label" class="warn">Replace VPS: restores saved state &amp; outputs</span>
+          <label class="chk" style="margin:0"><input type="checkbox" id="prov-auto-resume" checked /> Auto-resume</label>
           <button type="button" id="replace-cancel-btn">Cancel</button>
         </div>
         <div class="row">
           <label class="sr-only" for="prov-id">VPS ID</label>
           <input type="text" id="prov-id" placeholder="VPS ID (e.g. vps-4)" />
           <label class="sr-only" for="prov-name">Display Label</label>
-          <input type="text" id="prov-name" placeholder="Display Label" />
+          <input type="text" id="prov-name" placeholder="Label" />
         </div>
         <div id="ssh-fields">
           <div class="row">
             <label class="sr-only" for="prov-host">VPS IP or Host</label>
-            <input type="text" id="prov-host" placeholder="VPS IP / Host" />
+            <input type="text" id="prov-host" placeholder="IP / Host" />
             <label class="sr-only" for="prov-port">SSH Port</label>
             <input type="number" id="prov-port" value="22" placeholder="Port" />
             <label class="sr-only" for="prov-user">SSH User</label>
@@ -469,28 +574,36 @@
           </div>
           <div class="row">
             <label class="sr-only" for="prov-pass">SSH Password</label>
-            <input type="password" id="prov-pass" placeholder="SSH Password (optional if using key)" />
+            <input type="password" id="prov-pass" placeholder="SSH Password" />
           </div>
           <label class="sr-only" for="prov-key">SSH Private Key</label>
-          <textarea id="prov-key" rows="2" placeholder="SSH Private Key (optional)"></textarea>
+          <textarea id="prov-key" rows="2" placeholder="SSH Private Key"></textarea>
         </div>
         <div class="row">
-          <button type="button" class="primary" id="prov-btn">Setup Client VPS</button>
+          <button type="button" class="primary" id="prov-btn">Setup VPS</button>
           <button type="button" id="prov-os-unix" class="hidden">Linux / Android</button>
-          <button type="button" id="prov-os-win" class="hidden">Windows (CMD/PS)</button>
-          <button type="button" id="prov-copy-btn" class="hidden">Copy Command</button>
+          <button type="button" id="prov-os-win" class="hidden">Windows</button>
+          <button type="button" id="prov-copy-btn" class="hidden">Copy</button>
         </div>
         <pre id="prov-log" class="log-box"></pre>
-      </div>
+      </section>
 
-      <section class="card" id="update-card">
-        <div class="card-head">
-          <h2>VPS Agent Version &amp; Updates</h2>
-          <div class="bulk-bar">
-            <span class="muted" id="latest-ver-note">Latest: -</span>
-            <button type="button" id="update-outdated-btn">Update Outdated</button>
-            <button type="button" class="primary" id="update-all-btn">Update All VPS</button>
+      <section class="card dash-card" id="update-card" data-card-id="updates" data-default-span="1">
+        <div class="win-bar" draggable="true">
+          <div class="win-title">
+            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
+            <h2>Agent Updates</h2>
+            <span class="muted" id="latest-ver-note">-</span>
           </div>
+          <div class="win-actions">
+            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">1W</button>
+            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
+            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
+          </div>
+        </div>
+        <div class="bulk-bar">
+          <button type="button" id="update-outdated-btn">Update Outdated</button>
+          <button type="button" class="primary" id="update-all-btn">Update All</button>
         </div>
         <div class="table-wrap" role="region" aria-label="Agent Updates Table" tabindex="0">
           <table>
@@ -498,8 +611,8 @@
               <tr>
                 <th>VPS</th>
                 <th>Status</th>
-                <th>Agent Version</th>
-                <th>Update Status</th>
+                <th>Version</th>
+                <th>Update</th>
                 <th>Actions</th>
               </tr>
             </thead>
@@ -508,14 +621,14 @@
         </div>
         <div id="upd-msg" class="muted" aria-live="polite"></div>
       </section>
-    </section>
+    </div>
   </main>
 
-  <footer class="footer">
-    <span>ufasproxy Induk Multi-VPS Controller</span>
-    <span>Multi-VPS Queue · 2-Way Live Sync</span>
+  <footer class="footer" id="dash-footer">
+    <span>ufasproxy Induk</span>
+    <span>2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=31"></script>
+  <script src="/static/app.js?v=32"></script>
 </body>
 </html>

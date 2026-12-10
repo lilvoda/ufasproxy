@@ -446,3 +446,63 @@ def test_ui_secret_revocation_tombstones_and_hits_guards(tmp_path):
             zf.writestr("batch_1/hit_valid.txt", "dead1:p1|t|1|Nick|2026-12-01 00:00:00\n")
         assert c2.post("/api/v1/agent/outputs-archive", content=zb_stale.getvalue(), headers={"Authorization": f"Bearer {t1}"}).status_code == 200
         assert c2.get("/api/v1/bank/summary", headers={"X-API-Key": "k"}).json()["total"] == 0
+
+
+def test_hardened_web_login_cookie_csrf_and_csp(tmp_path):
+    app = create_app(db_path=str(tmp_path / "websec.db"), data_dir=str(tmp_path / "data"))
+    with TestClient(app) as client:
+        idx = client.get("/")
+        assert idx.status_code == 200
+        assert idx.headers.get("x-frame-options") == "DENY"
+        assert idx.headers.get("referrer-policy") == "no-referrer"
+        assert "script-src 'self'" in (idx.headers.get("content-security-policy") or "")
+        assert "no-store" in (idx.headers.get("cache-control") or "")
+        assert "login-screen" in idx.text and "dash-grid" in idx.text
+
+        # Unauthenticated session check fails closed
+        assert client.get("/api/v1/auth/me").status_code == 401
+
+        # Cross-origin login rejected
+        assert (
+            client.post(
+                "/api/v1/auth/login",
+                json={"username": "lilvoda", "password": "adminvoda@"},
+                headers={"Origin": "https://evil.example"},
+            ).status_code
+            == 403
+        )
+
+        # Valid login issues HttpOnly + SameSite=Strict cookie and CSRF token
+        lr = client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "adminvoda@"})
+        assert lr.status_code == 200
+        set_cookie = lr.headers.get("set-cookie") or ""
+        assert "ufas_session=" in set_cookie and "httponly" in set_cookie.lower() and "samesite=strict" in set_cookie.lower()
+        csrf = lr.json()["csrf_token"]
+        assert csrf
+
+        # GET works via HttpOnly cookie alone; unsafe POST requires matching X-CSRF-Token
+        me = client.get("/api/v1/auth/me")
+        assert me.status_code == 200 and me.json()["csrf_token"] == csrf
+        assert client.get("/api/v1/vps").status_code == 200
+        assert client.post("/api/v1/ui/ws-ticket").status_code == 403
+        assert client.post("/api/v1/ui/ws-ticket", headers={"X-CSRF-Token": "wrong"}).status_code == 403
+        assert (
+            client.post(
+                "/api/v1/ui/ws-ticket",
+                headers={"X-CSRF-Token": csrf, "Origin": "https://evil.example"},
+            ).status_code
+            == 403
+        )
+        wt = client.post("/api/v1/ui/ws-ticket", headers={"X-CSRF-Token": csrf})
+        assert wt.status_code == 200 and wt.json()["ticket"]
+
+        # WebSocket connects via single-use ticket or same-origin HttpOnly cookie
+        with client.websocket_connect(f"/ws/ui?ticket={wt.json()['ticket']}") as ws:
+            snap = ws.receive_json()
+            assert snap["type"] == "snapshot"
+
+        # Logout revokes session & clears cookie
+        lo = client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": csrf})
+        assert lo.status_code == 200
+        assert client.get("/api/v1/auth/me").status_code == 401
+        assert client.get("/api/v1/vps").status_code == 401

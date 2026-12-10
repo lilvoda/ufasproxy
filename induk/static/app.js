@@ -1,6 +1,7 @@
 const state = {
-  uiToken: sessionStorage.getItem("muse_ui_token") || "",
-  username: sessionStorage.getItem("muse_ui_user") || "",
+  authed: false,
+  csrfToken: "",
+  username: "",
   nodes: [],
   latestVersion: null,
   updBatch: new Map(),
@@ -65,21 +66,92 @@ const num = (v, d = 0) => {
 })();
 
 function headers(extra = {}) {
-  return { "X-UI-Token": state.uiToken, ...extra };
+  return state.csrfToken ? { "X-CSRF-Token": state.csrfToken, ...extra } : { ...extra };
+}
+
+const LAYOUT_KEY = "ufas_layout_v1";
+const DEFAULT_CARD_ORDER = ["kpi", "live", "vps", "run", "tiers", "files", "outputs", "gw", "setup", "updates"];
+const DEFAULT_CARD_SPANS = { kpi: 2, files: 2 };
+let dragCardId = "";
+
+function _isMobileView() {
+  return typeof window !== "undefined" && window.matchMedia("(max-width: 1080px)").matches;
+}
+
+function _loadLayoutPref() {
+  const valid = new Set(DEFAULT_CARD_ORDER);
+  let parsed = {};
+  try { parsed = JSON.parse(localStorage.getItem(LAYOUT_KEY) || "{}") || {}; } catch (_) {}
+  const sanitizeOrder = (arr) => {
+    const out = [];
+    const seen = new Set();
+    if (Array.isArray(arr)) {
+      for (const id of arr) {
+        if (valid.has(id) && !seen.has(id)) { out.push(id); seen.add(id); }
+      }
+    }
+    for (const id of DEFAULT_CARD_ORDER) {
+      if (!seen.has(id)) { out.push(id); seen.add(id); }
+    }
+    return out;
+  };
+  const spans = {};
+  const rawSpans = (parsed && typeof parsed.desktopSpans === "object" && parsed.desktopSpans) || {};
+  for (const id of DEFAULT_CARD_ORDER) {
+    const v = Number(rawSpans[id]);
+    spans[id] = (v === 1 || v === 2) ? v : (DEFAULT_CARD_SPANS[id] || 1);
+  }
+  return {
+    desktopOrder: sanitizeOrder(parsed.desktopOrder),
+    mobileOrder: sanitizeOrder(parsed.mobileOrder),
+    desktopSpans: spans,
+  };
+}
+
+function _saveLayoutPref(pref) {
+  if (!state.authed) return;
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(pref)); } catch (_) {}
+}
+
+function applyCardLayout() {
+  if (!state.authed) return;
+  const grid = $("dash-grid");
+  if (!grid) return;
+  const pref = _loadLayoutPref();
+  const mob = _isMobileView();
+  const order = mob ? pref.mobileOrder : pref.desktopOrder;
+  const cards = new Map();
+  grid.querySelectorAll(".dash-card[data-card-id]").forEach((el) => cards.set(el.dataset.cardId, el));
+  for (const id of order) {
+    const card = cards.get(id);
+    if (!card) continue;
+    const span = mob ? 1 : (pref.desktopSpans[id] || 1);
+    card.dataset.span = String(span);
+    const sBtn = card.querySelector('[data-card-act="span"]');
+    if (sBtn) sBtn.textContent = span === 2 ? "2W" : "1W";
+    grid.appendChild(card);
+  }
 }
 
 function setAuthUi(loggedIn) {
-  $("auth-user").classList.toggle("hidden", loggedIn);
-  $("auth-pass").classList.toggle("hidden", loggedIn);
-  $("connect-btn").classList.toggle("hidden", loggedIn);
-  $("logout-btn").classList.toggle("hidden", !loggedIn);
+  state.authed = Boolean(loggedIn);
+  document.body.classList.toggle("authed", state.authed);
+  $("logout-btn").classList.toggle("hidden", !state.authed);
   $("logout-btn").textContent = state.username ? `Logout (${state.username})` : "Logout";
+  if (state.authed) {
+    if ($("auth-msg")) $("auth-msg").textContent = "";
+    applyCardLayout();
+  }
 }
 
 function clearAuth(label = "Login required") {
-  state.uiToken = "";
-  sessionStorage.removeItem("muse_ui_token");
-  sessionStorage.removeItem("muse_ui_user");
+  state.authed = false;
+  state.csrfToken = "";
+  state.username = "";
+  try {
+    sessionStorage.removeItem("muse_ui_token");
+    sessionStorage.removeItem("muse_ui_user");
+  } catch (_) {}
   if (state.wsReconnectTimer) { clearTimeout(state.wsReconnectTimer); state.wsReconnectTimer = null; }
   if (state.wsPingTimer) { clearInterval(state.wsPingTimer); state.wsPingTimer = null; }
   if (state.vpsRefreshTimer) { clearTimeout(state.vpsRefreshTimer); state.vpsRefreshTimer = null; }
@@ -97,7 +169,7 @@ function clearAuth(label = "Login required") {
 }
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, { ...opts, headers: headers(opts.headers || {}) });
+  const res = await fetch(path, { credentials: "same-origin", ...opts, headers: headers(opts.headers || {}) });
   if (res.status === 401) clearAuth("Session expired");
   if (!res.ok) {
     const txt = await res.text();
@@ -124,7 +196,7 @@ function _fmtTs(ts) {
 }
 
 async function _downloadBlob(path, opts = {}, fallbackName = "download.txt") {
-  const res = await fetch(path, { ...opts, headers: headers(opts.headers || {}) });
+  const res = await fetch(path, { credentials: "same-origin", ...opts, headers: headers(opts.headers || {}) });
   if (res.status === 401) clearAuth("Session expired");
   if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
   let dlName = fallbackName;
@@ -206,7 +278,7 @@ function _liveScope() {
     const allow = new Set(ids);
     return {
       mode: "checked",
-      label: `Filter: ${ids.length} VPS (${ids.join(", ")})`,
+      label: `${ids.length} VPS selected`,
       nodes: nodes.filter((n) => allow.has(n.vps_id)),
     };
   }
@@ -214,7 +286,7 @@ function _liveScope() {
   const scoped = online.length ? online : nodes;
   return {
     mode: "all",
-    label: `Gabungan (${online.length}/${nodes.length} VPS online)`,
+    label: `${online.length}/${nodes.length} online`,
     nodes: scoped,
   };
 }
@@ -317,7 +389,7 @@ function renderSeeker(scope) {
       else hasAllRunningJobs = false;
     }
     if (Number.isFinite(minStart)) elSec = Math.max(0, Math.floor(nowMs / 1000 - minStart));
-    if (!hasAllRunningJobs && nowMs - state.lastJobProbeAt > 10000 && state.uiToken) {
+    if (!hasAllRunningJobs && nowMs - state.lastJobProbeAt > 10000 && state.authed) {
       state.lastJobProbeAt = nowMs;
       loadJobs();
     }
@@ -530,7 +602,7 @@ function scheduleVpsRefresh(delayMs = 2500) {
   if (state.vpsRefreshTimer) clearTimeout(state.vpsRefreshTimer);
   state.vpsRefreshTimer = setTimeout(() => {
     state.vpsRefreshTimer = null;
-    if (state.uiToken) loadVps();
+    if (state.authed) loadVps();
   }, delayMs);
 }
 
@@ -615,15 +687,15 @@ function renderTierCounts() {
   const tiers = d.tiers || [];
   const rjobs = d.running_jobs || [];
   $("tier-total-note").textContent = rjobs.length
-    ? `Running Full Info: ${num(d.total_cards).toLocaleString()} (${rjobs.length} jobs)`
-    : `Running Full Info: ${num(d.total_cards).toLocaleString()} (no running jobs)`;
+    ? `${num(d.total_cards).toLocaleString()} cards · ${rjobs.length} jobs`
+    : `${num(d.total_cards).toLocaleString()} cards`;
   $("tier-kpis").innerHTML = tiers.map((t) =>
     `<div class="kpi"><span class="k-lbl">${esc(t.label)}</span><strong>${num(t.count).toLocaleString()}</strong></div>`
   ).join("");
 }
 
 async function loadCollectors() {
-  if (!state.uiToken) return;
+  if (!state.authed) return;
   try {
     const res = await api("/api/v1/results/collectors", {
       method: "POST",
@@ -715,7 +787,7 @@ $("gw-rel-all-btn").onclick = async () => {
 };
 
 async function loadGateway() {
-  if (!state.uiToken) return;
+  if (!state.authed) return;
   try {
     state.gwData = await api("/api/v1/vpn/gateway");
     renderGateway();
@@ -783,7 +855,7 @@ function scheduleFmRefresh(delayMs = 350) {
   if (state.fmRefreshTimer) clearTimeout(state.fmRefreshTimer);
   state.fmRefreshTimer = setTimeout(() => {
     state.fmRefreshTimer = null;
-    if (state.uiToken) loadFileManager(true);
+    if (state.authed) loadFileManager(true);
   }, delayMs);
 }
 
@@ -800,10 +872,10 @@ async function connectWs() {
     const tokRes = await api("/api/v1/ui/ws-ticket", { method: "POST" });
     ticket = tokRes.ticket || "";
   } catch (_) {
-    if (state.uiToken && !state.wsReconnectTimer) {
+    if (state.authed && !state.wsReconnectTimer) {
       state.wsReconnectTimer = setTimeout(() => {
         state.wsReconnectTimer = null;
-        if (state.uiToken) connectWs();
+        if (state.authed) connectWs();
       }, 3000);
     }
     return;
@@ -823,11 +895,11 @@ async function connectWs() {
     if (state.ws !== ws) return;
     if (state.wsPingTimer) { clearInterval(state.wsPingTimer); state.wsPingTimer = null; }
     $("ws-dot").classList.remove("on");
-    $("ws-label").textContent = state.uiToken ? "Reconnecting..." : "Disconnected";
-    if (state.uiToken && !state.wsReconnectTimer) {
+    $("ws-label").textContent = state.authed ? "Reconnecting..." : "Disconnected";
+    if (state.authed && !state.wsReconnectTimer) {
       state.wsReconnectTimer = setTimeout(() => {
         state.wsReconnectTimer = null;
-        if (state.ws === ws && state.uiToken) connectWs();
+        if (state.ws === ws && state.authed) connectWs();
       }, 3000);
     }
   };
@@ -877,34 +949,134 @@ async function connectWs() {
   };
 }
 
-$("auth-user").value = state.username;
 $("auth-form").onsubmit = async (e) => {
   e.preventDefault();
+  const btn = $("connect-btn");
+  btn.disabled = true;
+  if ($("auth-msg")) $("auth-msg").textContent = "";
   try {
     const username = $("auth-user").value.trim();
     const password = $("auth-pass").value;
+    $("auth-pass").value = "";
     const res = await fetch("/api/v1/auth/login", {
       method: "POST",
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ username, password }),
     });
-    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+    if (!res.ok) {
+      let msg = `${res.status}`;
+      try {
+        const errBody = await res.json();
+        if (errBody && errBody.detail) msg = errBody.detail;
+      } catch (_) {}
+      throw new Error(msg);
+    }
     const data = await res.json();
-    state.uiToken = data.token;
+    state.csrfToken = data.csrf_token || "";
     state.username = data.username || username;
-    sessionStorage.setItem("muse_ui_token", state.uiToken);
-    sessionStorage.setItem("muse_ui_user", state.username);
-    $("auth-pass").value = "";
     $("sys-msg").textContent = "";
     setAuthUi(true);
     await loadVps();
     await connectWs();
-  } catch (err) { $("sys-msg").textContent = `Login failed: ${err.message}`; }
+  } catch (err) {
+    if ($("auth-msg")) $("auth-msg").textContent = `Login failed: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
 };
 $("logout-btn").onclick = async () => {
-  await fetch("/api/v1/auth/logout", { method: "POST", headers: headers() }).catch(() => {});
+  await fetch("/api/v1/auth/logout", { method: "POST", credentials: "same-origin", headers: headers() }).catch(() => {});
   clearAuth("Disconnected");
 };
+document.querySelectorAll("[data-bulk-cmd]").forEach((btn) => {
+  btn.onclick = () => bulkCmd(btn.dataset.bulkCmd);
+});
+if ($("reset-layout-btn")) {
+  $("reset-layout-btn").onclick = () => {
+    try { localStorage.removeItem(LAYOUT_KEY); } catch (_) {}
+    applyCardLayout();
+  };
+}
+if ($("dash-grid")) {
+  const grid = $("dash-grid");
+  grid.addEventListener("click", (ev) => {
+    if (!state.authed) return;
+    const btn = ev.target.closest("[data-card-act]");
+    if (!btn) return;
+    const card = btn.closest(".dash-card[data-card-id]");
+    if (!card) return;
+    const id = card.dataset.cardId;
+    const act = btn.dataset.cardAct;
+    const pref = _loadLayoutPref();
+    const mob = _isMobileView();
+    const order = mob ? pref.mobileOrder : pref.desktopOrder;
+    const idx = order.indexOf(id);
+    if (act === "span" && !mob) {
+      pref.desktopSpans[id] = pref.desktopSpans[id] === 2 ? 1 : 2;
+      _saveLayoutPref(pref);
+      applyCardLayout();
+    } else if (act === "up" && idx > 0) {
+      [order[idx - 1], order[idx]] = [order[idx], order[idx - 1]];
+      _saveLayoutPref(pref);
+      applyCardLayout();
+    } else if (act === "down" && idx >= 0 && idx < order.length - 1) {
+      [order[idx], order[idx + 1]] = [order[idx + 1], order[idx]];
+      _saveLayoutPref(pref);
+      applyCardLayout();
+    }
+  });
+  grid.addEventListener("dragstart", (ev) => {
+    const bar = ev.target.closest(".win-bar");
+    const card = bar && bar.closest(".dash-card[data-card-id]");
+    if (!state.authed || !card) { ev.preventDefault(); return; }
+    dragCardId = card.dataset.cardId;
+    card.classList.add("dragging");
+    if (ev.dataTransfer) {
+      ev.dataTransfer.effectAllowed = "move";
+      ev.dataTransfer.setData("text/plain", dragCardId);
+      if (ev.dataTransfer.setDragImage) ev.dataTransfer.setDragImage(card, 24, 18);
+    }
+  });
+  grid.addEventListener("dragover", (ev) => {
+    if (!state.authed || !dragCardId) return;
+    const target = ev.target.closest(".dash-card[data-card-id]");
+    if (!target || target.dataset.cardId === dragCardId) return;
+    ev.preventDefault();
+    grid.querySelectorAll(".dash-card.drop-target").forEach((el) => {
+      if (el !== target) el.classList.remove("drop-target");
+    });
+    target.classList.add("drop-target");
+  });
+  grid.addEventListener("dragleave", (ev) => {
+    const target = ev.target.closest(".dash-card[data-card-id]");
+    if (target && !target.contains(ev.relatedTarget)) target.classList.remove("drop-target");
+  });
+  grid.addEventListener("drop", (ev) => {
+    const target = ev.target.closest(".dash-card[data-card-id]");
+    grid.querySelectorAll(".dash-card.drop-target").forEach((el) => el.classList.remove("drop-target"));
+    if (!state.authed || !dragCardId || !target || target.dataset.cardId === dragCardId) return;
+    ev.preventDefault();
+    const pref = _loadLayoutPref();
+    const mob = _isMobileView();
+    const order = mob ? pref.mobileOrder : pref.desktopOrder;
+    const fromIdx = order.indexOf(dragCardId);
+    const toIdx = order.indexOf(target.dataset.cardId);
+    if (fromIdx < 0 || toIdx < 0) return;
+    order.splice(fromIdx, 1);
+    order.splice(toIdx, 0, dragCardId);
+    _saveLayoutPref(pref);
+    applyCardLayout();
+  });
+  grid.addEventListener("dragend", () => {
+    dragCardId = "";
+    grid.querySelectorAll(".dash-card.dragging, .dash-card.drop-target").forEach((el) => {
+      el.classList.remove("dragging", "drop-target");
+    });
+  });
+  const mql = window.matchMedia("(max-width: 1080px)");
+  if (mql.addEventListener) mql.addEventListener("change", () => { if (state.authed) applyCardLayout(); });
+}
 
 $("chk-all").onchange = (e) => {
   state.nodes.forEach((n) => (e.target.checked ? state.selected.add(n.vps_id) : state.selected.delete(n.vps_id)));
@@ -1366,19 +1538,19 @@ $("backup-btn").onclick = async () => {
   btn.disabled = true;
   try {
     await _downloadBlob("/api/v1/system/backup", {}, "induk-backup.tar.gz");
-    $("sys-msg").textContent = "Backup penuh (.tar.gz) berhasil diunduh ✓";
+    $("sys-msg").textContent = "Full backup (.tar.gz) downloaded ✓";
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
 
 $("restore-btn").onclick = async () => {
   const f = $("restore-file").files[0];
-  if (!f) return alert("Pilih file backup (.tar.gz atau .db) terlebih dahulu.");
-  if (!confirm(`FULL RESTORE DATABASE SEMUA dari "${f.name}"?\n\nSeluruh data saat ini (VPS, Jobs, Bank Valid, 2FA Bank, Server Library, & Outputs) akan ditimpa dengan isi backup.`)) return;
+  if (!f) return alert("Select a backup file (.tar.gz or .db) first.");
+  if (!confirm(`FULL RESTORE DATABASE from "${f.name}"?\n\nAll current data (VPS, Jobs, Valid Bank, 2FA Bank, Server Library, & Outputs) will be overwritten.`)) return;
   const btn = $("restore-btn");
   btn.disabled = true;
   try {
-    $("sys-msg").textContent = `Merestore penuh dari ${f.name}...`;
+    $("sys-msg").textContent = `Restoring from ${f.name}...`;
     const fd = new FormData();
     fd.append("bundle", f);
     const res = await api("/api/v1/system/restore", { method: "POST", body: fd });
@@ -1603,17 +1775,17 @@ function renderBankItems() {
   const pages = Math.max(1, Math.ceil(total / 10));
   if ($("bank-pager")) {
     $("bank-pager").classList.toggle("hidden", total <= 0);
-    if ($("bank-page-info")) $("bank-page-info").textContent = `Hal ${page + 1} / ${pages} (${total})`;
+    if ($("bank-page-info")) $("bank-page-info").textContent = `Page ${page + 1} / ${pages} (${total})`;
     if ($("bank-prev-btn")) $("bank-prev-btn").disabled = page <= 0;
     if ($("bank-next-btn")) $("bank-next-btn").disabled = page + 1 >= pages;
   }
   const active = _hasBankFilter(_readBankFilters());
   if (!active) {
-    tb.innerHTML = '<tr><td colspan="6" class="muted">Centang Collector Tier / Rank di atas untuk menampilkan list.</td></tr>';
+    tb.innerHTML = '<tr><td colspan="6" class="muted">Select Collector Tier or Rank filters above to view accounts.</td></tr>';
     return;
   }
   if (!rows.length) {
-    tb.innerHTML = '<tr><td colspan="6" class="muted">Tidak ada data yang cocok dengan filter yang dicentang.</td></tr>';
+    tb.innerHTML = '<tr><td colspan="6" class="muted">No accounts match selected filters.</td></tr>';
     return;
   }
   const basis = ($("bank-rank-basis") && $("bank-rank-basis").value) || "now";
@@ -1638,7 +1810,7 @@ function renderBankItems() {
 }
 
 async function loadBankItems(page = 0) {
-  if (!$("bank-tbody") || !state.uiToken) return;
+  if (!$("bank-tbody") || !state.authed) return;
   const f = _readBankFilters();
   if (!_hasBankFilter(f)) {
     ++state.bankLoadSeq;
@@ -1647,8 +1819,8 @@ async function loadBankItems(page = 0) {
     state.bankItems = [];
     renderBankItems();
     const bankTot = state.bankStatus === "2fa" ? ((state.bankSummary && state.bankSummary.twofa_count) || 0) : ((state.bankSummary && state.bankSummary.total) || 0);
-    const bankLbl = state.bankStatus === "2fa" ? "2FA Bank" : "Bank Valid";
-    if ($("bank-take-note")) $("bank-take-note").textContent = `[${bankLbl}: ${bankTot} akun]. Centang Collector/Rank untuk preview (atau langsung Ambil = semua ${bankLbl}).`;
+    const bankLbl = state.bankStatus === "2fa" ? "2FA Bank" : "Valid Bank";
+    if ($("bank-take-note")) $("bank-take-note").textContent = `${bankLbl}: ${bankTot} accounts`;
     return;
   }
   const seq = ++state.bankLoadSeq;
@@ -1672,11 +1844,11 @@ async function loadBankItems(page = 0) {
   state.bankOffset = safePage;
   state.bankItems = res.items || [];
   renderBankItems();
-  if ($("bank-take-note")) $("bank-take-note").textContent = `Cocok filter: ${state.bankTotal} akun (hal ${safePage + 1}/${Math.max(1, Math.ceil(state.bankTotal / 10))}).`;
+  if ($("bank-take-note")) $("bank-take-note").textContent = `Matched: ${state.bankTotal} (${safePage + 1}/${Math.max(1, Math.ceil(state.bankTotal / 10))})`;
 }
 
 async function loadFileManager(silent = false) {
-  if (!$("file-mgr-card") || !state.uiToken) return;
+  if (!$("file-mgr-card") || !state.authed) return;
   const seq = ++state.fmLoadSeq;
   const tab = state.fmTab;
   try {
@@ -1765,7 +1937,7 @@ if ($("fm-vps-upload-btn")) $("fm-vps-upload-btn").onclick = async () => {
     const res = await api("/api/v1/files/vps/input/upload", { method: "POST", body: fd });
     $("fm-vps-upload").value = "";
     $("fm-msg").textContent = `Queued upload ${res.filename} to ${res.queued.length} VPS...`;
-    setTimeout(() => { if (state.uiToken) loadFileManager(true); }, 1500);
+    setTimeout(() => { if (state.authed) loadFileManager(true); }, 1500);
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
@@ -1820,7 +1992,7 @@ if ($("fm-view-save")) $("fm-view-save").onclick = async () => {
         body: JSON.stringify({ filename: v.filename, content, overwrite: true }),
       });
       $("fm-msg").textContent = `Queued save ${v.filename} -> ${v.vpsId} input/...`;
-      setTimeout(() => { if (state.uiToken) loadFileManager(true); }, 1500);
+      setTimeout(() => { if (state.authed) loadFileManager(true); }, 1500);
     }
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
@@ -1964,14 +2136,14 @@ if ($("file-mgr-card")) $("file-mgr-card").addEventListener("click", async (ev) 
       });
     } else if (act === "srv-inspect") {
       const res = await api(`/api/v1/files/inspect?filename=${encodeURIComponent(fn)}`, { method: "POST" });
-      const msg = `${fn}: total=${res.total_non_empty}, valid=${res.unique_valid_format}, dup=${res.duplicates}, rusak=${res.malformed} | Riwayat lama: VALID=${res.overlap_valid}, 2FA=${res.overlap_otp}, INV=${res.overlap_invalid} | BELUM DICEK=${res.unchecked_count}`;
+      const msg = `${fn}: total=${res.total_non_empty}, valid=${res.unique_valid_format}, dup=${res.duplicates}, bad=${res.malformed} | History: VALID=${res.overlap_valid}, 2FA=${res.overlap_otp}, INV=${res.overlap_invalid} | UNCHECKED=${res.unchecked_count}`;
       $("fm-msg").textContent = msg;
       const hasFiltered = (res.overlap_valid + res.overlap_otp + res.overlap_invalid + res.duplicates + res.malformed) > 0;
       if (hasFiltered && res.unchecked_count > 0 && res.unchecked_count < res.unique_valid_format) {
-        if (confirm(`${msg}\n\nSimpan versi BELUM DICEK SAJA (${res.unchecked_count} akun) ke Server Library?`)) {
+        if (confirm(`${msg}\n\nSave UNCHECKED ONLY (${res.unchecked_count} accounts) to Server Library?`)) {
           const base = fn.replace(/\.txt$/i, "").slice(0, 95);
           const sres = await api(`/api/v1/files/inspect?filename=${encodeURIComponent(fn)}&save_unchecked_as=${encodeURIComponent(`${base}_unchecked.txt`)}`, { method: "POST" });
-          $("fm-msg").textContent = `Disimpan: ${sres.saved_unchecked} (${sres.unchecked_count} akun baru)`;
+          $("fm-msg").textContent = `Saved: ${sres.saved_unchecked} (${sres.unchecked_count} new accounts)`;
           await loadFileManager(true);
         }
       } else {
@@ -1979,15 +2151,15 @@ if ($("file-mgr-card")) $("file-mgr-card").addEventListener("click", async (ev) 
       }
     } else if (act === "srv-split") {
       const checked = checkedIds();
-      if (!checked.length) return alert("Centang minimal 1 VPS di tabel atas untuk Split -> VPS.");
+      if (!checked.length) return alert("Check at least 1 VPS in VPS Progress List for Split -> VPS.");
       const targets = checked.filter((id) => {
         const n = state.nodes.find((x) => x.vps_id === id);
         return n && n.effective_state !== "OFFLINE";
       });
-      if (!targets.length) return alert("Semua VPS yang dicentang sedang OFFLINE.");
+      if (!targets.length) return alert("All checked VPS nodes are OFFLINE.");
       const offline = checked.filter((id) => !targets.includes(id));
-      const warn = offline.length ? `\n(Diabaikan OFFLINE: ${offline.join(", ")})` : "";
-      if (!confirm(`Pecah file ${fn} dan kirim otomatis ke ${targets.length} VPS input/ (${targets.join(", ")})?${warn}`)) return;
+      const warn = offline.length ? `\n(Skipped OFFLINE: ${offline.join(", ")})` : "";
+      if (!confirm(`Split ${fn} and push to ${targets.length} VPS input/ (${targets.join(", ")})?${warn}`)) return;
       const res = await api("/api/v1/files/server/split-push", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2004,14 +2176,14 @@ if ($("bank-sync-tg-btn")) $("bank-sync-tg-btn").onclick = async () => {
   const btn = $("bank-sync-tg-btn");
   btn.disabled = true;
   try {
-    $("fm-msg").textContent = "Menarik semua /output VPS -> gabung Server Bank...";
+    $("fm-msg").textContent = "Pulling VPS outputs -> syncing Server Bank...";
     const res = await api("/api/v1/bank/sync-backup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ vps_ids: checkedIds(), send_telegram: Boolean($("bank-sync-send-tg") && $("bank-sync-send-tg").checked) }),
     });
-    const tgTxt = res.tg_sent ? "Telegram Backup terkirim ✓" : (res.tg_error ? `Telegram skipped/err: ${res.tg_error}` : "Telegram off");
-    $("fm-msg").textContent = `Cek File OK ✓ Synced ${res.queued_vps.length} VPS | +${res.ingest.inserted} baru, ${res.ingest.updated} updated | Valid: ${res.summary.total} · 2FA: ${res.summary.twofa_count || 0} | ${tgTxt}`;
+    const tgTxt = res.tg_sent ? "Telegram sent ✓" : (res.tg_error ? `Telegram skipped/err: ${res.tg_error}` : "Telegram off");
+    $("fm-msg").textContent = `Sync OK ✓ ${res.queued_vps.length} VPS | +${res.ingest.inserted} new, ${res.ingest.updated} updated | Valid: ${res.summary.total} · 2FA: ${res.summary.twofa_count || 0} | ${tgTxt}`;
     await Promise.all([loadFileManager(true), loadCollectors()]);
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
@@ -2093,7 +2265,7 @@ if ($("bk-rank-none")) $("bk-rank-none").onclick = () => {
 
 async function _execBankWithdraw(format) {
   const rawQty = ($("bank-take-qty") && $("bank-take-qty").value) || "0";
-  if (Number(rawQty) < 0) return alert("Qty tidak boleh negatif.");
+  if (Number(rawQty) < 0) return alert("Qty cannot be negative.");
   const btns = ["bank-take-preview-btn", "bank-take-dl-btn", "bank-take-tg-btn"].map((id) => $(id)).filter(Boolean);
   btns.forEach((b) => { b.disabled = true; });
   try {
@@ -2104,20 +2276,20 @@ async function _execBankWithdraw(format) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...f, limit, format: "zip", dry_run: true }),
     });
-    if (!pre.count) return alert("Tidak ada akun di Bank yang cocok dengan filter.");
+    if (!pre.count) return alert("No accounts in Bank match current filters.");
     if (format === "preview") {
-      $("bank-take-note").textContent = `Akan terambil: ${pre.count} dari ${pre.total_matching} akun (${pre.with_full_info} punya Full Info). Contoh: ${pre.sample.slice(0, 5).map((x) => x.upas).join(", ")}`;
+      $("bank-take-note").textContent = `Ready: ${pre.count}/${pre.total_matching} (${pre.with_full_info} Full Info) · Sample: ${pre.sample.slice(0, 5).map((x) => x.upas).join(", ")}`;
       return;
     }
-    const destLbl = format === "telegram" ? "Kirim ke Telegram" : "Download ZIP (upas + full_info)";
-    if (!confirm(`${destLbl}: ${pre.count} akun (${pre.with_full_info} Full Info)?\n\nPERINGATAN: Akun yang sudah diambil akan DIHAPUS dari Bank & arsip server agar tidak dobel.`)) return;
+    const destLbl = format === "telegram" ? "Send Telegram" : "Download ZIP (upas + full_info)";
+    if (!confirm(`${destLbl}: ${pre.count} accounts (${pre.with_full_info} Full Info)?\n\nWARNING: Withdrawn accounts are permanently removed from Bank & server archives.`)) return;
     if (format === "telegram") {
       const res = await api("/api/v1/bank/withdraw", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...f, limit, format: "telegram", dry_run: false }),
       });
-      $("fm-msg").textContent = `Bank Take -> Telegram ✓ (${res.taken} upas, ${res.full_info} full info, dihapus dari Bank)`;
+      $("fm-msg").textContent = `Bank Take -> Telegram ✓ (${res.taken} upas, ${res.full_info} full info removed)`;
     } else {
       const dlRes = await _downloadBlob(
         "/api/v1/bank/withdraw",
@@ -2126,7 +2298,7 @@ async function _execBankWithdraw(format) {
       );
       const taken = dlRes.headers.get("x-bank-withdrawn-count") || String(pre.count);
       const fullCnt = dlRes.headers.get("x-bank-full-count") || String(pre.with_full_info);
-      $("fm-msg").textContent = `Bank Take -> ZIP ✓ (${taken} upas, ${fullCnt} full info diambil & dihapus dari Bank)`;
+      $("fm-msg").textContent = `Bank Take -> ZIP ✓ (${taken} upas, ${fullCnt} full info removed)`;
     }
     await Promise.all([loadFileManager(true), loadCollectors(), loadJobs()]);
   } finally {
@@ -2140,8 +2312,8 @@ if ($("bank-take-tg-btn")) $("bank-take-tg-btn").onclick = () => _execBankWithdr
 
 if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
   const targets = checkedIds();
-  if (!targets.length) return alert("Centang minimal 1 VPS di tabel utama atas untuk Recheck Hits.");
-  if ($("bank-min-skins") && Number($("bank-min-skins").value || "0") < 0) return alert("Min Skin tidak boleh negatif.");
+  if (!targets.length) return alert("Check at least 1 VPS in VPS Progress List to run Recheck.");
+  if ($("bank-min-skins") && Number($("bank-min-skins").value || "0") < 0) return alert("Min Skins cannot be negative.");
   const btn = $("bank-rc-run-btn");
   btn.disabled = true;
   try {
@@ -2171,14 +2343,14 @@ if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...payload, dry_run: true }),
     });
-    if (!pre.count) return alert("Tidak ada akun yang cocok dengan preset/filter recheck ini.");
-    if (!confirm(`Recheck ${pre.count} akun [${f.bank_status === "2fa" ? "2FA Bank" : "Bank Valid"}, ${preset}, sumber=${source}] di ${targets.length} VPS (${targets.join(", ")})?\n\nFile: ${pre.filename}\nOutput Folder: ${pre.output_name}`)) return;
+    if (!pre.count) return alert("No accounts match selected recheck preset/filters.");
+    if (!confirm(`Recheck ${pre.count} accounts [${f.bank_status === "2fa" ? "2FA Bank" : "Valid Bank"}, ${preset}, source=${source}] on ${targets.length} VPS (${targets.join(", ")})?\n\nFile: ${pre.filename}\nOutput Folder: ${pre.output_name}`)) return;
     const res = await api("/api/v1/bank/recheck", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...payload, dry_run: false }),
     });
-    $("fm-msg").textContent = `Recheck job ${res.job.job_id} dimulai pada ${res.job.queued.length} VPS (${res.count} akun -> folder ${res.output_name})`;
+    $("fm-msg").textContent = `Recheck job ${res.job.job_id} started on ${res.job.queued.length} VPS (${res.count} accounts -> ${res.output_name})`;
     await Promise.all([loadJobs(), loadCollectors(), loadFileManager(true)]);
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
@@ -2186,12 +2358,12 @@ if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
 
 if ($("bank-clear-btn")) $("bank-clear-btn").onclick = async () => {
   const bs = state.bankStatus || "valid";
-  const lbl = bs === "2fa" ? "2FA Bank" : "Bank Valid";
-  if (!confirm(`Kosongkan seluruh stok ${lbl} saat ini? (Withdrawn ledger tetap dipertahankan agar akun lama VPS tidak masuk ulang.)`)) return;
-  const clrAll = confirm("Sekalian reset ledger 'Sudah Diambil' (OK = reset semua biar Sync berikutnya masuk ulang dari awal, Cancel = hanya kosongkan stok Bank aktif)?");
+  const lbl = bs === "2fa" ? "2FA Bank" : "Valid Bank";
+  if (!confirm(`Clear active stock in ${lbl}? (Withdrawn ledger stays intact so old VPS accounts are not re-ingested.)`)) return;
+  const clrAll = confirm("Also clear Withdrawn ledger? (OK = reset ledger too, Cancel = clear active Bank stock only)");
   try {
     const res = await api(`/api/v1/bank?include_withdrawn=${clrAll ? "true" : "false"}&bank_status=${encodeURIComponent(bs)}`, { method: "DELETE" });
-    $("fm-msg").textContent = `${lbl} dibersihkan: ${res.bank_items} item (${res.bank_withdrawn} ledger dihapus)`;
+    $("fm-msg").textContent = `${lbl} cleared: ${res.bank_items} items (${res.bank_withdrawn} ledger entries)`;
     await loadFileManager(true);
   } catch (e) { alert(e.message); }
 };
@@ -2220,13 +2392,13 @@ async function _execSrvMerge(mode) {
     const domSet = new Set([...document.querySelectorAll(".fm-srv-chk:checked")].map((c) => c.dataset.fn).filter(Boolean));
     const checked = (state.fmSrvSelected || []).filter((fn) => domSet.has(fn));
     domSet.forEach((fn) => { if (!checked.includes(fn)) checked.push(fn); });
-    if (checked.length < 2) return alert("Centang minimal 2 file di Server Library.");
+    if (checked.length < 2) return alert("Check at least 2 files in Server Library.");
     let defName = "merged_combo.txt";
     if (mode === "subtract") {
       const stem = `diff_${checked[0]}`.replace(/\.txt$/i, "").slice(0, 96);
       defName = `${stem}.txt`;
     }
-    const outName = prompt(`Nama file hasil ${mode.toUpperCase()} (${checked.join(", ")}):`, defName);
+    const outName = prompt(`Output filename for ${mode.toUpperCase()} (${checked.join(", ")}):`, defName);
     if (!outName || !outName.trim()) return;
     const res = await api("/api/v1/files/server/merge", {
       method: "POST",
@@ -2242,10 +2414,26 @@ async function _execSrvMerge(mode) {
 if ($("fm-srv-merge-btn")) $("fm-srv-merge-btn").onclick = () => _execSrvMerge("merge").catch((e) => alert(e.message));
 if ($("fm-srv-sub-btn")) $("fm-srv-sub-btn").onclick = () => _execSrvMerge("subtract").catch((e) => alert(e.message));
 
-setAuthUi(Boolean(state.uiToken));
-if (state.uiToken) { loadVps().then(connectWs).catch(() => {}); }
+(async () => {
+  try {
+    sessionStorage.removeItem("muse_ui_token");
+    sessionStorage.removeItem("muse_ui_user");
+  } catch (_) {}
+  setAuthUi(false);
+  try {
+    const res = await fetch("/api/v1/auth/me", { credentials: "same-origin" });
+    if (res.ok) {
+      const me = await res.json();
+      state.csrfToken = me.csrf_token || "";
+      state.username = me.username || "";
+      setAuthUi(true);
+      await loadVps();
+      await connectWs();
+    }
+  } catch (_) {}
+})();
 setInterval(() => {
-  if (!state.uiToken || document.hidden || state.pollInFlight) return;
+  if (!state.authed || document.hidden || state.pollInFlight) return;
   state.pollInFlight = true;
   Promise.allSettled([loadCollectors(), loadGateway()]).finally(() => { state.pollInFlight = false; });
 }, 5000);

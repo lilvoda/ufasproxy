@@ -21,12 +21,13 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from urllib.parse import urlparse
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
@@ -84,7 +85,11 @@ class _RateLimiter:
     def check(self, ip: str) -> None:
         now = time.monotonic()
         if ip in self._fails and len(self._prune(ip, now)) >= self.max_fails:
-            raise HTTPException(status_code=429, detail="Too many failed auth attempts")
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed auth attempts",
+                headers={"Retry-After": str(max(1, int(self.window_s)))},
+            )
 
     def record_fail(self, ip: str) -> None:
         now = time.monotonic()
@@ -494,8 +499,39 @@ class MigrateIndukBody(BaseModel):
 
 
 class LoginBody(BaseModel):
-    username: str = ""
-    password: str = ""
+    username: str = Field(default="", max_length=128)
+    password: str = Field(default="", max_length=256)
+
+
+_UI_SESSION_COOKIE = "ufas_session"
+_UI_SESSION_TTL = 43200.0
+_UI_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; "
+    "base-uri 'self'; form-action 'self'"
+)
+
+
+def _is_https_request(hdrs, scheme: str) -> bool:
+    xfp = (hdrs.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if xfp:
+        return xfp == "https"
+    return (scheme or "").lower() == "https"
+
+
+def _same_origin_ok(hdrs) -> bool:
+    sfs = (hdrs.get("sec-fetch-site") or "").strip().lower()
+    if sfs == "cross-site":
+        return False
+    origin = (hdrs.get("origin") or "").strip()
+    if not origin:
+        return True
+    try:
+        o_host = urlparse(origin).netloc.lower()
+    except Exception:
+        return False
+    req_host = (hdrs.get("x-forwarded-host") or hdrs.get("host") or "").split(",")[0].strip().lower()
+    return bool(o_host and req_host and o_host == req_host)
 
 
 def _trusted_forwarded_ip(hdrs, direct_host: str) -> str:
@@ -664,7 +700,7 @@ def create_app(
     hub = Hub()
     limiter = _RateLimiter()
     agent_limiter = _RateLimiter()
-    ws_tickets: dict[str, float] = {}
+    ws_tickets: dict[str, tuple[float, str]] = {}
     revoked_ui_tokens: dict[str, float] = {}
     token_hash_cache: dict[str, str] = {}
     live_nodes: dict[str, dict] = {}
@@ -806,6 +842,13 @@ def create_app(
     async def _security_headers(request: Request, call_next):
         resp = await call_next(request)
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        resp.headers.setdefault("Content-Security-Policy", _UI_CSP)
+        if request.url.path.startswith("/api/") or request.url.path == "/":
+            resp.headers.setdefault("Cache-Control", "no-store, max-age=0")
+            resp.headers.setdefault("Pragma", "no-cache")
         return resp
     app.state.db = db
     app.state.hub = hub
@@ -815,7 +858,9 @@ def create_app(
     app.state.username = resolved_user
 
     def _verify_credentials(user: str, pw: str) -> bool:
-        if not (resolved_user and resolved_pass):
+        if not (resolved_user and resolved_pass and user and pw):
+            return False
+        if any(ord(c) < 32 for c in user) or any(ord(c) < 32 for c in pw):
             return False
         u_ok = hmac.compare_digest(user.encode("utf-8"), resolved_user.encode("utf-8"))
         p_ok = hmac.compare_digest(pw.encode("utf-8"), resolved_pass.encode("utf-8"))
@@ -836,11 +881,16 @@ def create_app(
         u, p = decoded.split(":", 1)
         return _verify_credentials(u, p)
 
-    def _issue_ui_token(ttl_s: float = 86400.0) -> str:
+    def _issue_ui_token(ttl_s: float = _UI_SESSION_TTL) -> str:
         exp = int(time.time() + min(86400.0, max(60.0, float(ttl_s))))
-        payload = f"{exp}.{secrets.token_hex(8)}"
+        payload = f"{exp}.{secrets.token_hex(12)}"
         sig = hmac.new(_ui_sign_key, payload.encode("ascii"), hashlib.sha256).hexdigest()
         return f"{payload}.{sig}"
+
+    def _csrf_for_token(tok: str | None) -> str:
+        if not tok:
+            return ""
+        return hmac.new(_ui_sign_key, f"csrf:{tok}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
 
     def _verify_ui_token(tok: str | None) -> bool:
         if not tok:
@@ -863,17 +913,28 @@ def create_app(
         request: Request,
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
         x_ui_token: str | None = Header(default=None, alias="X-UI-Token"),
+        x_csrf_token: str | None = Header(default=None, alias="X-CSRF-Token"),
         authorization: str | None = Header(default=None, alias="Authorization"),
     ) -> None:
         ip = _client_ip(request)
         limiter.check(ip)
-        tok = x_ui_token or _bearer_token(authorization)
-        tok_ok = _verify_ui_token(tok)
+        header_tok = x_ui_token or _bearer_token(authorization)
+        header_tok_ok = _verify_ui_token(header_tok)
         key_ok = bool(resolved_key and x_api_key and hmac.compare_digest(x_api_key, resolved_key))
         basic_ok = _basic_auth_ok(authorization)
-        if not (tok_ok or key_ok or basic_ok):
+        cookie_tok = request.cookies.get(_UI_SESSION_COOKIE)
+        explicit_auth = bool(x_api_key or x_ui_token or authorization)
+        cookie_ok = _verify_ui_token(cookie_tok) if not explicit_auth else False
+        if not (header_tok_ok or key_ok or basic_ok or cookie_ok):
             limiter.record_fail(ip)
             raise HTTPException(status_code=401, detail="Invalid credentials")
+        if cookie_ok:
+            if not _same_origin_ok(request.headers):
+                raise HTTPException(status_code=403, detail="Cross-origin request denied")
+            if request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
+                exp_csrf = _csrf_for_token(cookie_tok)
+                if not (x_csrf_token and exp_csrf and hmac.compare_digest(x_csrf_token, exp_csrf)):
+                    raise HTTPException(status_code=403, detail="CSRF token mismatch")
         limiter.reset(ip)
 
     async def _verify_agent_token_cached(raw_tok: str) -> str | None:
@@ -942,44 +1003,82 @@ def create_app(
 
     @app.post("/api/v1/auth/login")
     async def ui_login(body: LoginBody, request: Request):
+        if not _same_origin_ok(request.headers):
+            raise HTTPException(status_code=403, detail="Cross-origin login denied")
         ip = _client_ip(request)
         limiter.check(ip)
         if not _verify_credentials(body.username.strip(), body.password):
             limiter.record_fail(ip)
+            await asyncio.sleep(0.12)
             raise HTTPException(status_code=401, detail="Invalid username or password")
         limiter.reset(ip)
-        tok = _issue_ui_token(86400.0)
-        return {"ok": True, "token": tok, "username": resolved_user}
+        tok = _issue_ui_token(_UI_SESSION_TTL)
+        csrf = _csrf_for_token(tok)
+        resp = JSONResponse(
+            {
+                "ok": True,
+                "token": tok,
+                "csrf_token": csrf,
+                "username": resolved_user,
+                "expires_in": int(_UI_SESSION_TTL),
+            }
+        )
+        resp.set_cookie(
+            key=_UI_SESSION_COOKIE,
+            value=tok,
+            max_age=int(_UI_SESSION_TTL),
+            httponly=True,
+            samesite="strict",
+            secure=_is_https_request(request.headers, request.url.scheme),
+            path="/",
+        )
+        return resp
 
-    @app.post("/api/v1/auth/logout", dependencies=[Depends(require_ui_auth)])
-    async def ui_logout(
+    @app.get("/api/v1/auth/me", dependencies=[Depends(require_ui_auth)])
+    async def ui_me(
+        request: Request,
         x_ui_token: str | None = Header(default=None, alias="X-UI-Token"),
         authorization: str | None = Header(default=None, alias="Authorization"),
     ):
-        tok = x_ui_token or _bearer_token(authorization)
-        if tok:
-            now = time.time()
-            th = hashlib.sha256(tok.encode("utf-8")).hexdigest()
-            exp_ts = now + 86400.0
-            parts = tok.split(".")
-            if len(parts) == 3 and parts[0].isdigit():
-                exp_ts = min(exp_ts, float(parts[0]))
-            for k in [k for k, exp in revoked_ui_tokens.items() if exp <= now]:
-                revoked_ui_tokens.pop(k, None)
-            if len(revoked_ui_tokens) >= 512:
-                revoked_ui_tokens.pop(next(iter(revoked_ui_tokens)), None)
-            revoked_ui_tokens[th] = exp_ts
-            await db.revoke_ui_token(th, exp_ts, is_hash=True)
-        return {"ok": True}
+        tok = x_ui_token or _bearer_token(authorization) or request.cookies.get(_UI_SESSION_COOKIE) or ""
+        csrf = _csrf_for_token(tok) if _verify_ui_token(tok) else ""
+        return {"ok": True, "username": resolved_user, "csrf_token": csrf}
+
+    @app.post("/api/v1/auth/logout", dependencies=[Depends(require_ui_auth)])
+    async def ui_logout(
+        request: Request,
+        x_ui_token: str | None = Header(default=None, alias="X-UI-Token"),
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ):
+        for tok in {x_ui_token, _bearer_token(authorization), request.cookies.get(_UI_SESSION_COOKIE)}:
+            if tok and _verify_ui_token(tok):
+                now = time.time()
+                th = hashlib.sha256(tok.encode("utf-8")).hexdigest()
+                exp_ts = now + 86400.0
+                parts = tok.split(".")
+                if len(parts) == 3 and parts[0].isdigit():
+                    exp_ts = min(exp_ts, float(parts[0]))
+                for k in [k for k, exp in revoked_ui_tokens.items() if exp <= now]:
+                    revoked_ui_tokens.pop(k, None)
+                if len(revoked_ui_tokens) >= 512:
+                    revoked_ui_tokens.pop(next(iter(revoked_ui_tokens)), None)
+                revoked_ui_tokens[th] = exp_ts
+                await db.revoke_ui_token(th, exp_ts, is_hash=True)
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(key=_UI_SESSION_COOKIE, path="/")
+        return resp
 
     @app.post("/api/v1/ui/ws-ticket", dependencies=[Depends(require_ui_auth)])
-    async def issue_ws_ticket():
+    async def issue_ws_ticket(request: Request):
+        ip = _client_ip(request)
         now = time.monotonic()
-        expired = [k for k, exp in ws_tickets.items() if exp <= now]
+        expired = [k for k, rec in ws_tickets.items() if rec[0] <= now]
         for k in expired:
             ws_tickets.pop(k, None)
+        while len(ws_tickets) >= 256:
+            ws_tickets.pop(next(iter(ws_tickets)), None)
         ticket = secrets.token_urlsafe(24)
-        ws_tickets[ticket] = now + 30.0
+        ws_tickets[ticket] = (now + 15.0, ip)
         return {"ticket": ticket}
 
     _latest_ver_cache: dict = {"ts": 0.0, "val": None}
@@ -4530,9 +4629,13 @@ def create_app(
             return
         ticket = ws.query_params.get("ticket", "")
         key = ws.headers.get("x-api-key") or ""
-        ticket_ok = bool(ticket and ws_tickets.pop(ticket, 0.0) > time.monotonic())
+        t_rec = ws_tickets.pop(ticket, None) if ticket else None
+        ticket_ok = bool(t_rec and t_rec[0] > time.monotonic() and t_rec[1] == ip)
+        cookie_ok = bool(
+            _same_origin_ok(ws.headers) and _verify_ui_token(ws.cookies.get(_UI_SESSION_COOKIE))
+        )
         key_ok = bool(resolved_key and key and hmac.compare_digest(key, resolved_key))
-        if not (ticket_ok or key_ok):
+        if not (ticket_ok or cookie_ok or key_ok):
             limiter.record_fail(ip)
             await ws.close(code=4401)
             return
