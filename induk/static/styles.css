@@ -739,17 +739,17 @@ button.danger:hover:not(:disabled) { background: rgba(248, 113, 113, 0.14); bord
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 9px;
   padding: 6px 8px;
-  min-height: 110px;
-  max-height: 155px;
-  overflow: auto;
+  flex: 1 1 150px;
+  min-height: 135px;
+  max-height: 260px;
+  overflow-y: auto;
+  overflow-x: hidden;
   font-size: 10.5px;
-  line-height: 1.4;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
+  line-height: 1.45;
+  display: block;
   overflow-wrap: anywhere;
 }
-.sk-feed-ln { white-space: pre-wrap; word-break: break-word; }
+.sk-feed-ln { white-space: pre-wrap; word-break: break-word; margin-bottom: 1px; }
 .sk-feed-empty { color: var(--muted); }
 
 .fm-viewer {

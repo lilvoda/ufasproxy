@@ -633,7 +633,7 @@ stats = {
 
 _TUI_ACTIVE = False
 _LAST_RENDER = 0.0
-_LIVE_LOGS = deque(maxlen=14)
+_LIVE_LOGS = deque(maxlen=60)
 _TOP_HITS = []
 _ANSI_RE = re.compile(r'\033\[[0-9;]*m')
 

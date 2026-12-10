@@ -197,6 +197,9 @@ function clearAuth(label = "Login required") {
   state.jobs = [];
   state.bankSummary = null;
   state.bankItems = [];
+  state.logStream = [];
+  state.logSeen.clear();
+  if ($("live-logs")) delete $("live-logs").dataset.pinned;
   $("ws-dot").classList.remove("on");
   $("ws-label").textContent = label;
   setAuthUi(false);
@@ -280,16 +283,31 @@ function _diffTail(prev, cur) {
 
 function syncLogStream() {
   const seedQueue = [];
+  const hasRunning = (state.nodes || []).some((n) => {
+    const e = String(n.effective_state || "").toUpperCase();
+    return e === "RUNNING" || e === "ROTATING" || e === "STARTING";
+  });
+  const checkedSet = new Set(checkedIds());
   for (const n of state.nodes) {
+    const eff = String(n.effective_state || "").toUpperCase();
+    const isRun = eff === "RUNNING" || eff === "ROTATING" || eff === "STARTING";
+    if (eff === "OFFLINE" || (hasRunning && !isRun && !checkedSet.has(n.vps_id))) {
+      state.logSeen.delete(n.vps_id);
+      continue;
+    }
     const clean = ((n.telemetry && n.telemetry.log_tail) || [])
       .map((raw) => String(raw || "").replace(_ANSI_RE, "").trim())
       .filter((s) => s && !_HIDE_LOG_RE.test(s));
+    if (!clean.length) continue;
     const prev = state.logSeen.get(n.vps_id);
     if (!prev) {
       seedQueue.push({ vid: n.vps_id, lines: clean });
     } else {
       for (const ln of _diffTail(prev, clean)) {
-        state.logStream.push({ vid: n.vps_id, text: ln });
+        const last = state.logStream[state.logStream.length - 1];
+        if (!last || last.vid !== n.vps_id || last.text !== ln) {
+          state.logStream.push({ vid: n.vps_id, text: ln });
+        }
       }
     }
     state.logSeen.set(n.vps_id, clean);
@@ -529,18 +547,29 @@ function renderSeeker(scope) {
 function renderLiveLogs(scope = _liveScope()) {
   const hint = $("live-log-hint");
   const logBox = $("live-logs");
-  const allow = new Set((scope.nodes || []).map((n) => n.vps_id));
+  const nodes = scope.nodes || [];
+  const running = nodes.filter((n) => {
+    const e = String(n.effective_state || "").toUpperCase();
+    return e === "RUNNING" || e === "ROTATING" || e === "STARTING";
+  });
+  const srcNodes = (scope.mode === "all" && running.length) ? running : nodes;
+  const allow = new Set(srcNodes.map((n) => n.vps_id));
   if (hint) hint.textContent = scope.mode === "checked" ? scope.label : "";
   if (!logBox) return;
   const entries = state.logStream.filter((entry) => allow.has(entry.vid)).slice(-150);
-  const atBottom = (logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight) < 24;
+  const wasUnset = !logBox.dataset.pinned;
+  const atBottom = wasUnset || (logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight) < 32;
   logBox.innerHTML = entries.length
     ? entries.map((entry) => {
         const cls = _feedLineClass(entry.text);
         return `<div class="sk-feed-ln"><span class="sk-muted">[${esc(entry.vid)}]</span> <span class="${esc(cls)}">${esc(entry.text)}</span></div>`;
       }).join("")
     : '<div class="sk-feed-empty">Waiting for live feed...</div>';
-  if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+  logBox.dataset.pinned = entries.length ? "1" : "";
+  if (atBottom) {
+    logBox.scrollTop = logBox.scrollHeight;
+    requestAnimationFrame(() => { if ($("live-logs") === logBox) logBox.scrollTop = logBox.scrollHeight; });
+  }
 }
 
 function renderAll() {
