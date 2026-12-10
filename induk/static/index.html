@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ufasproxy Induk Controller</title>
-  <link rel="stylesheet" href="/static/styles.css?v=12" />
+  <link rel="stylesheet" href="/static/styles.css?v=13" />
 </head>
 <body>
   <header class="topbar">
@@ -24,7 +24,8 @@
 
     <nav class="top-nav" aria-label="Dashboard sections">
       <a class="nav-link" href="#sec-vps">VPS</a>
-      <a class="nav-link" href="#sec-run">Log &amp; Run</a>
+      <a class="nav-link" href="#sec-run">Run</a>
+      <a class="nav-link" href="#sec-live">Live Log</a>
       <a class="nav-link" href="#file-mgr-card">Bank &amp; Files</a>
       <a class="nav-link" href="#sec-outputs">Backup/Restore</a>
       <a class="nav-link" href="#sec-setup">Setup</a>
@@ -94,14 +95,6 @@
       <div class="stack-col" id="sec-run">
         <section class="card">
           <div class="card-head">
-            <h2>Live Log (Checked VPS)</h2>
-            <span class="muted" id="live-log-hint"></span>
-          </div>
-          <pre id="live-logs" class="log-box" aria-live="polite"></pre>
-        </section>
-
-        <section class="card">
-          <div class="card-head">
             <h2>Send Input &amp; Run</h2>
             <span class="muted">1 File -&gt; 1 VPS | Multi File -&gt; Multi VPS</span>
           </div>
@@ -148,6 +141,80 @@
           <button type="button" class="primary" id="dispatch-btn">Send Input &amp; Run</button>
         </section>
       </div>
+
+      <section class="seeker-shell" id="sec-live" aria-label="Seeker Combined Live Dashboard">
+        <div class="sk-head">
+          <div class="sk-title">
+            <span class="sk-dia" aria-hidden="true">&#9670;</span>
+            <strong>Seeker v1</strong>
+            <span class="sk-muted">-</span>
+            <span class="sk-cyan">@lil_voda</span>
+            <span class="sk-scope" id="sk-scope">(Gabungan)</span>
+          </div>
+          <div class="sk-head-r">
+            <span id="sk-status-pill" class="sk-status"><span aria-hidden="true">&#9679;</span> 0/0w 0.0/s</span>
+            <span id="sk-uptime" class="sk-muted">00:00:00</span>
+          </div>
+        </div>
+
+        <div class="sk-kpis">
+          <div class="sk-kpi">
+            <strong id="sk-k-proc">0</strong>
+            <span>PROCESSED</span>
+            <small id="sk-k-proc-sub" class="sk-muted">of 0</small>
+          </div>
+          <div class="sk-kpi">
+            <strong id="sk-k-valid" class="ok">0</strong>
+            <span>VALID</span>
+            <small id="sk-k-valid-pct" class="warn">0.0%</small>
+          </div>
+          <div class="sk-kpi">
+            <strong id="sk-k-otp" class="warn">0</strong>
+            <span>2FA / OTP</span>
+            <small id="sk-k-otp-pct" class="sk-muted">0.0% of chk</small>
+          </div>
+          <div class="sk-kpi">
+            <strong id="sk-k-rate">0.0/s</strong>
+            <span>RATE</span>
+            <small id="sk-k-eta" class="sk-cyan">ETA --</small>
+          </div>
+          <div class="sk-kpi">
+            <strong id="sk-k-wrk">0/0</strong>
+            <span>WORKERS</span>
+            <small id="sk-k-mode" class="sk-muted">0/0 VPS · Proxy</small>
+          </div>
+        </div>
+
+        <div class="sk-prog-row">
+          <span class="sk-muted">PROGRESS</span>
+          <strong id="sk-prog-pct">0.0%</strong>
+          <div class="sk-pbar" aria-hidden="true"><span id="sk-prog-fill"></span></div>
+          <span id="sk-prog-cnt">0/0</span>
+          <span class="sk-muted">ETA <span id="sk-prog-eta" class="sk-cyan">--</span></span>
+        </div>
+
+        <div class="sk-body">
+          <div class="sk-col">
+            <div class="sk-sec-title">| ACCOUNT RESULTS</div>
+            <div class="sk-kv-list" id="sk-acc-results"></div>
+            <div class="sk-div"></div>
+            <div class="sk-sec-title">| TIERS &amp; PEAKS</div>
+            <div class="sk-kv-list" id="sk-tiers-peaks"></div>
+            <div class="sk-sec-title" style="margin-top:6px">| TOP HITS</div>
+            <div class="sk-top-hits" id="sk-top-hits">No valid hits yet</div>
+          </div>
+          <div class="sk-col">
+            <div class="sk-sec-title">| SYSTEM</div>
+            <div class="sk-kv-list" id="sk-sys-stats"></div>
+            <div class="sk-div"></div>
+            <div class="sk-sec-head">
+              <span class="sk-sec-title">| LIVE FEED</span>
+              <span class="sk-muted" id="live-log-hint"></span>
+            </div>
+            <div id="live-logs" class="sk-feed" aria-live="polite"></div>
+          </div>
+        </div>
+      </section>
     </div>
 
     <section class="card" id="file-mgr-card">
@@ -453,6 +520,6 @@
     <span>Multi-VPS Queue · 2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=29"></script>
+  <script src="/static/app.js?v=30"></script>
 </body>
 </html>

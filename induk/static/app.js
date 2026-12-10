@@ -15,6 +15,8 @@ const state = {
   batchPerVps: null,
   logStream: [],
   logSeen: new Map(),
+  bwSample: { key: "", t: 0, bytes: 0, kbps: 0, rateT: 0 },
+  lastJobProbeAt: 0,
   tierData: { tiers: [], total_cards: 0 },
   gwData: null,
   ws: null,
@@ -197,23 +199,233 @@ function syncLogStream() {
   if (state.logStream.length > 300) state.logStream = state.logStream.slice(-300);
 }
 
-function renderLiveLogs() {
+function _liveScope() {
+  const nodes = state.nodes || [];
   const ids = checkedIds();
+  if (ids.length) {
+    const allow = new Set(ids);
+    return {
+      mode: "checked",
+      label: `Filter: ${ids.length} VPS (${ids.join(", ")})`,
+      nodes: nodes.filter((n) => allow.has(n.vps_id)),
+    };
+  }
+  const online = nodes.filter((n) => String(n.effective_state || "").toUpperCase() !== "OFFLINE");
+  const scoped = online.length ? online : nodes;
+  return {
+    mode: "all",
+    label: `Gabungan (${online.length}/${nodes.length} VPS online)`,
+    nodes: scoped,
+  };
+}
+
+function _fmtClock(sec) {
+  const s = Math.max(0, Math.floor(num(sec)));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+function _fmtEtaFull(sec) {
+  const s = Math.max(0, Math.round(num(sec)));
+  if (s <= 0) return "--";
+  if (s >= 3600) return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+  return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+}
+
+function _feedLineClass(text) {
+  if (/^\d+\s+✓\b|\[VALID\]/i.test(text)) return "ok";
+  if (/^\d+\s+\*\b|\[OTP\]|2fa/i.test(text)) return "warn";
+  if (/^\d+\s+x\b|Error_PasswdError|\[INVALID\]/i.test(text)) return "err";
+  if (/^\d+\s+!\b|waf_challenge|\[ERR\]/i.test(text)) return "sk-purple";
+  return "";
+}
+
+function _renderKvRows(rows) {
+  return rows.map((r) => `<div class="sk-kv"><span class="sk-k ${esc(r.kCls || "")}">${esc(r.k)}</span><span class="sk-v">${r.vHtml}</span></div>`).join("");
+}
+
+function renderSeeker(scope) {
+  const shell = $("sec-live");
+  if (!shell) return;
+  const list = scope.nodes || [];
+  let ck = 0; let tot = 0; let valid = 0; let otp = 0; let inv = 0; let err = 0;
+  let waf = 0; let wafSolved = 0; let wrkLive = 0; let wrkTot = 0; let bytes = 0;
+  let rM = 0; let rL = 0; let rE = 0; let rO = 0; let peakSkins = 0; let peakLvl = 0;
+  let rate = 0.0; let maxEta = 0; let proxyLive = 0; let runCnt = 0; let rotCnt = 0; let errCnt = 0;
+  const modes = new Set();
+  const activeJobIds = new Set();
+  const hitPool = [];
+  const seenHit = new Set();
+
+  for (const n of list) {
+    const eff = String(n.effective_state || "").toUpperCase();
+    const tel = n.telemetry || {};
+    const p = tel.progress || {};
+    const vpn = tel.vpn || {};
+    const isRun = eff === "RUNNING" || eff === "ROTATING" || eff === "STARTING";
+    if (isRun) runCnt += 1;
+    if (eff === "ROTATING") rotCnt += 1;
+    if (eff === "ERROR") errCnt += 1;
+    ck += num(p.checked);
+    tot += num(p.total);
+    valid += num(p.valid);
+    otp += num(p.otp);
+    inv += num(p.invalid);
+    err += num(p.error);
+    waf += num(p.waf);
+    wafSolved += num(p.waf_solved);
+    wrkLive += num(p.workers_live);
+    wrkTot += num(p.workers_total);
+    bytes += num(p.bytes_used);
+    rM += num(p.rank_mythic);
+    rL += num(p.rank_legend);
+    rE += num(p.rank_epic);
+    rO += num(p.rank_other);
+    peakSkins = Math.max(peakSkins, num(p.peak_skins));
+    peakLvl = Math.max(peakLvl, num(p.peak_lvl));
+    if (isRun) {
+      rate += num(p.rate_per_sec);
+      if (num(p.eta_sec) > 0) maxEta = Math.max(maxEta, num(p.eta_sec));
+      if (n.job_id) activeJobIds.add(n.job_id);
+    }
+    if (vpn.mode) modes.add(String(vpn.mode));
+    if (vpn.mode === "ufasproxy" && eff !== "OFFLINE") proxyLive += num(vpn.proxy_live);
+    for (const rawH of (tel.top_hits || [])) {
+      const h = String(rawH || "").trim();
+      if (!h) continue;
+      const tagged = `[${n.vps_id}] ${h}`;
+      if (!seenHit.has(tagged)) {
+        seenHit.add(tagged);
+        const lm = /Lv(\d+)/i.exec(h);
+        const sm = /(\d+)Sk/i.exec(h);
+        hitPool.push({ text: tagged, sk: sm ? Number(sm[1]) : 0, lv: lm ? Number(lm[1]) : 0 });
+      }
+    }
+  }
+
+  const nowMs = Date.now();
+  let elSec = 0;
+  const jobs = state.jobs || [];
+  let hasAllRunningJobs = true;
+  if (activeJobIds.size) {
+    let minStart = Infinity;
+    for (const jid of activeJobIds) {
+      const jm = jobs.find((j) => j.job_id === jid);
+      if (jm && num(jm.created_at) > 0) minStart = Math.min(minStart, num(jm.created_at));
+      else hasAllRunningJobs = false;
+    }
+    if (Number.isFinite(minStart)) elSec = Math.max(0, Math.floor(nowMs / 1000 - minStart));
+    if (!hasAllRunningJobs && nowMs - state.lastJobProbeAt > 10000 && state.uiToken) {
+      state.lastJobProbeAt = nowMs;
+      loadJobs();
+    }
+  }
+
+  const bw = state.bwSample;
+  if (bw.key !== scope.label || bytes < bw.bytes) {
+    state.bwSample = { key: scope.label, t: nowMs, bytes, kbps: 0, rateT: nowMs };
+  } else {
+    const dt = (nowMs - bw.t) / 1000.0;
+    if (bytes > bw.bytes && dt >= 0.8) {
+      bw.kbps = (bytes - bw.bytes) / dt / 1024.0;
+      bw.bytes = bytes;
+      bw.t = nowMs;
+      bw.rateT = nowMs;
+    } else if ((nowMs - bw.rateT) > 10000) {
+      bw.kbps = 0;
+    }
+  }
+
+  const pct = tot > 0 ? Math.min(100, (ck / tot) * 100) : 0.0;
+  const vPct = ck > 0 ? (valid / ck) * 100 : 0.0;
+  const oPct = ck > 0 ? (otp / ck) * 100 : 0.0;
+  const iPct = ck > 0 ? (inv / ck) * 100 : 0.0;
+  const ePct = ck > 0 ? (err / ck) * 100 : 0.0;
+  const etaS = maxEta > 0 ? maxEta : (rate > 0.05 && tot > ck ? Math.round((tot - ck) / rate) : 0);
+  const etaStr = (tot > 0 && ck >= tot) ? "0m 00s" : _fmtEtaFull(etaS);
+  const cpm = Math.round(rate * 60);
+
+  $("sk-scope").textContent = `(${scope.label})`;
+  $("sk-uptime").textContent = _fmtClock(elSec);
+  const sp = $("sk-status-pill");
+  sp.className = "sk-status" + (errCnt && !runCnt ? " err" : (rotCnt ? " warn" : (!runCnt ? " idle" : "")));
+  sp.innerHTML = `<span aria-hidden="true">&#9679;</span> ${wrkLive}/${wrkTot}w ${rate.toFixed(1)}/s`;
+
+  $("sk-k-proc").textContent = ck.toLocaleString();
+  $("sk-k-proc-sub").textContent = `of ${tot.toLocaleString()}`;
+  $("sk-k-valid").textContent = valid.toLocaleString();
+  $("sk-k-valid-pct").textContent = `${vPct.toFixed(1)}%`;
+  $("sk-k-otp").textContent = otp.toLocaleString();
+  $("sk-k-otp-pct").textContent = `${oPct.toFixed(1)}% of chk`;
+  $("sk-k-rate").textContent = `${rate.toFixed(1)}/s`;
+  $("sk-k-eta").textContent = `ETA ${etaStr}`;
+  $("sk-k-wrk").textContent = `${wrkLive}/${wrkTot}`;
+  const modeTag = modes.size ? [...modes].join("/") : "Proxy";
+  $("sk-k-mode").textContent = `${runCnt}/${list.length} VPS · ${modeTag}`;
+
+  $("sk-prog-pct").textContent = `${pct.toFixed(1)}%`;
+  $("sk-prog-fill").style.width = `${pct.toFixed(1)}%`;
+  $("sk-prog-cnt").textContent = `${ck.toLocaleString()}/${tot.toLocaleString()}`;
+  $("sk-prog-eta").textContent = etaStr;
+
+  $("sk-acc-results").innerHTML = _renderKvRows([
+    { k: "> Valid", kCls: "ok", vHtml: `<span class="ok">${valid.toLocaleString()}</span> <span class="sk-muted">(${vPct.toFixed(1)}%)</span>` },
+    { k: "> Invalid", kCls: "err", vHtml: `<span class="err">${inv.toLocaleString()}</span> <span class="sk-muted">(${iPct.toFixed(1)}%)</span>` },
+    { k: "* 2FA / OTP", kCls: "warn", vHtml: `<span class="warn">${otp.toLocaleString()}</span> <span class="sk-muted">(${oPct.toFixed(1)}%)</span>` },
+    { k: "o Error", kCls: "sk-muted", vHtml: `<span class="sk-muted">${err.toLocaleString()} (${ePct.toFixed(1)}%)</span>` },
+    { k: "* WAF Hits", kCls: "sk-purple", vHtml: `<span class="sk-purple">${waf.toLocaleString()}</span> <span class="sk-muted">(${wafSolved.toLocaleString()} ok)</span>` },
+    { k: "o Nodes", kCls: "sk-cyan", vHtml: `<span>${runCnt}/${list.length}</span> <span class="warn">${esc(_fmtBytes(bytes))}</span>` },
+  ]);
+
+  const rSum = rM + rL + rE + rO;
+  const _tierHtml = (cnt, color) => {
+    const tp = rSum > 0 ? (cnt / rSum) * 100 : 0.0;
+    const bwPct = cnt > 0 ? Math.max(6, Math.min(100, tp)) : 0;
+    return `<span>${cnt.toLocaleString()}</span> <span class="sk-muted">(${tp.toFixed(1)}%)</span> <span class="sk-tbar"><span style="width:${bwPct.toFixed(0)}%;background:${color}"></span></span>`;
+  };
+  $("sk-tiers-peaks").innerHTML = _renderKvRows([
+    { k: "Mythic+", kCls: "ok", vHtml: _tierHtml(rM, "var(--ok)") },
+    { k: "Legend", kCls: "warn", vHtml: _tierHtml(rL, "var(--warn)") },
+    { k: "Epic", kCls: "sk-purple", vHtml: _tierHtml(rE, "#c084fc") },
+    { k: "Other", kCls: "err", vHtml: _tierHtml(rO, "var(--err)") },
+    { k: "* Peak Skins", kCls: "warn", vHtml: `<span class="warn">${peakSkins.toLocaleString()}</span>` },
+    { k: "* Peak Level", kCls: "ok", vHtml: `<span class="ok">Lv ${peakLvl}</span>` },
+    { k: "o WAF Solved", kCls: "sk-muted", vHtml: `<span>${wafSolved.toLocaleString()}/${waf.toLocaleString()}</span>` },
+  ]);
+
+  hitPool.sort((a, b) => (b.sk - a.sk) || (b.lv - a.lv));
+  const topBox = $("sk-top-hits");
+  topBox.innerHTML = hitPool.length
+    ? hitPool.slice(0, 5).map((h) => `<div class="sk-hit-line">${esc(h.text)}</div>`).join("")
+    : '<span class="sk-muted">No valid hits yet</span>';
+
+  const pxTxt = proxyLive > 0 ? `ufasproxy (${proxyLive} live)` : (modeTag || "-");
+  $("sk-sys-stats").innerHTML = _renderKvRows([
+    { k: "o Workers", kCls: "sk-cyan", vHtml: `<span class="sk-cyan">${wrkLive}/${wrkTot}</span> <span class="sk-muted">(${runCnt} run)</span>` },
+    { k: "* Bandwidth", kCls: "sk-cyan", vHtml: `<span class="warn">${esc(_fmtBytes(bytes))}</span> <span class="sk-muted">(${state.bwSample.kbps.toFixed(1)} KB/s)</span>` },
+    { k: "> Speed", kCls: "ok", vHtml: `<span class="ok">${rate.toFixed(1)}/s</span>` },
+    { k: "* CPM", kCls: "warn", vHtml: `<span class="warn">${cpm.toLocaleString()}</span>` },
+    { k: "o Elapsed", kCls: "sk-cyan", vHtml: `<span>${esc(elSec ? _fmtEtaFull(elSec) : (runCnt ? "running" : "0m 00s"))}</span>` },
+    { k: "o Proxy", kCls: "sk-muted", vHtml: `<span class="sk-cyan">${esc(pxTxt)}</span>` },
+  ]);
+}
+
+function renderLiveLogs(scope = _liveScope()) {
   const hint = $("live-log-hint");
   const logBox = $("live-logs");
-  if (!ids.length) {
-    hint.textContent = "Check a VPS to view logs";
-    logBox.textContent = "";
-    return;
-  }
-  const allow = new Set(ids);
-  hint.textContent = `${ids.length} VPS checked (${ids.join(", ")})`;
-  const lines = state.logStream
-    .filter((entry) => allow.has(entry.vid))
-    .slice(-150)
-    .map((entry) => `[${entry.vid}] ${entry.text}`);
+  const allow = new Set((scope.nodes || []).map((n) => n.vps_id));
+  if (hint) hint.textContent = scope.label;
+  if (!logBox) return;
+  const entries = state.logStream.filter((entry) => allow.has(entry.vid)).slice(-150);
   const atBottom = (logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight) < 24;
-  logBox.textContent = lines.join("\n");
+  logBox.innerHTML = entries.length
+    ? entries.map((entry) => {
+        const cls = _feedLineClass(entry.text);
+        return `<div class="sk-feed-ln"><span class="sk-muted">[${esc(entry.vid)}]</span> <span class="${esc(cls)}">${esc(entry.text)}</span></div>`;
+      }).join("")
+    : '<div class="sk-feed-empty">Waiting for live feed...</div>';
   if (atBottom) logBox.scrollTop = logBox.scrollHeight;
 }
 
@@ -263,7 +475,9 @@ function renderAll() {
     el.onchange = () => {
       if (el.checked) state.selected.add(el.dataset.id);
       else state.selected.delete(el.dataset.id);
-      renderLiveLogs();
+      const scope = _liveScope();
+      renderSeeker(scope);
+      renderLiveLogs(scope);
       updateOutNote();
       loadCollectors();
     };
@@ -275,7 +489,9 @@ function renderAll() {
     el.onclick = () => window.delVps(el.dataset.id);
   });
   syncLogStream();
-  renderLiveLogs();
+  const scope = _liveScope();
+  renderSeeker(scope);
+  renderLiveLogs(scope);
   updateOutNote();
   renderUpdateBoard();
   const chkAll = $("chk-all");
