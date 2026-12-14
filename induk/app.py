@@ -390,6 +390,12 @@ class JobDispatchBody(BaseModel):
     vpn_folders: list[str] = Field(default_factory=list)
 
 
+class VipBootstrapBody(BaseModel):
+    vps_id: str = Field(min_length=1, max_length=64, pattern=_VPS_ID_RE)
+    name: str = ""
+    default_workers: int = Field(default=4, ge=1, le=30)
+
+
 class ProvisionBody(BaseModel):
     vps_id: str = Field(min_length=1, max_length=64, pattern=_VPS_ID_RE)
     name: str = ""
@@ -5117,6 +5123,74 @@ def create_app(
         return await _launch_ssh_provision(
             vid, body, request, replace_state=True, auto_resume=bool(body.auto_resume)
         )
+
+    @app.post("/api/v1/vip/vps/bootstrap")
+    async def vip_vps_bootstrap(body: VipBootstrapBody, request: Request, user: dict = Depends(require_ui_auth)):
+        vid = _validate_safe_id(body.vps_id, "vps_id")
+        eff_owner = _tenant_of(user)
+        existing_owner = await db.get_node_owner(vid)
+        if existing_owner is not None and existing_owner != eff_owner:
+            raise HTTPException(status_code=409, detail=f"VPS ID {vid!r} is already owned by another user")
+        if existing_owner is None and not _is_owner(user):
+            cur_vps = await db.count_nodes(eff_owner)
+            max_vps = int(user.get("max_vps") or 0)
+            if cur_vps >= max_vps:
+                raise HTTPException(status_code=403, detail=f"VPS quota exceeded ({cur_vps}/{max_vps})")
+
+        old_ws = hub.agent_sockets.pop(vid, None)
+        if old_ws is not None:
+            with contextlib.suppress(Exception):
+                await old_ws.close(code=4001)
+        _invalidate_token_cache(vid)
+        live_nodes.pop(vid, None)
+
+        raw_token = secrets.token_urlsafe(32)
+        induk_url = (resolved_public_url or str(request.base_url)).rstrip("/")
+        broker_url = f"{induk_url}/api/v1/agent/vpn"
+        client_repo = (os.environ.get("UFASPROXY_CLIENT_REPO_URL") or "https://github.com/lilvoda/ufasproxy-client.git").strip()
+        try:
+            script_unix = render_bootstrap_script(
+                induk_url,
+                vid,
+                raw_token,
+                repo_url=client_repo,
+                pointer_url=default_pointer_url,
+                ufasproxy_url=broker_url,
+                ufasproxy_token=raw_token,
+                tg_token="",
+                tg_chat_id="",
+            )
+            script_win = render_bootstrap_windows(
+                induk_url,
+                vid,
+                raw_token,
+                repo_url=client_repo,
+                pointer_url=default_pointer_url,
+                ufasproxy_url=broker_url,
+                ufasproxy_token=raw_token,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve)) from ve
+
+        eff_name = body.name.strip() or vid
+        try:
+            await db.register_node(
+                vid,
+                eff_name,
+                body.default_workers,
+                raw_token,
+                owner_user=eff_owner,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=409, detail=str(ve)) from ve
+        await _broadcast_snapshot()
+        return {
+            "ok": True,
+            "vps_id": vid,
+            "bootstrap_unix": script_unix,
+            "bootstrap_win": script_win,
+            "mode": "vip_self_service",
+        }
 
     @app.get("/api/v1/system/backup", dependencies=[Depends(require_owner_auth)])
     async def download_backup():

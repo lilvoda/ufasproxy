@@ -189,6 +189,14 @@ function setAuthUi(loggedIn) {
   });
   $("logout-btn").classList.toggle("hidden", !state.authed);
   $("logout-btn").textContent = state.username ? `Logout (${state.username})` : "Logout";
+  if ($("prov-mode")) {
+    if (!isOwner) {
+      $("prov-mode").value = "bootstrap";
+      state.provMode = "bootstrap";
+    } else if ($("ssh-fields")) {
+      $("ssh-fields").classList.toggle("hidden", $("prov-mode").value !== "ssh");
+    }
+  }
   if (state.authed) {
     if ($("auth-msg")) $("auth-msg").textContent = "";
     applyCardLayout();
@@ -1669,10 +1677,11 @@ if ($("prov-copy-btn")) $("prov-copy-btn").onclick = async () => {
   setTimeout(() => { if ($("prov-copy-btn")) $("prov-copy-btn").textContent = "Copy Command"; }, 1800);
 };
 $("prov-btn").onclick = async () => {
-  const repVid = state.replaceTarget || "";
+  const isOwner = state.role === "owner";
+  const repVid = isOwner ? (state.replaceTarget || "") : "";
   const vid = repVid || $("prov-id").value.trim();
-  const mode = repVid ? "ssh" : $("prov-mode").value;
-  const host = $("prov-host").value.trim();
+  const mode = !isOwner ? "bootstrap" : (repVid ? "ssh" : $("prov-mode").value);
+  const host = $("prov-host") ? $("prov-host").value.trim() : "";
   if (!vid) { $("prov-log").textContent = "ERROR: VPS ID is required (e.g. vps-4)."; return; }
   if (mode === "ssh" && !host) { $("prov-log").textContent = "ERROR: VPS IP / Host is required."; return; }
   const btn = $("prov-btn");
@@ -1684,8 +1693,13 @@ $("prov-btn").onclick = async () => {
   state.provTarget = mode === "ssh" ? vid : "";
   $("prov-log").textContent = mode === "ssh" ? `${repVid ? "Replacing" : "Auto-setup client"} ${vid} running...\n` : "";
   try {
-    const url = repVid ? `/api/v1/vps/${encodeURIComponent(repVid)}/replace` : "/api/v1/vps/provision";
-    const payload = repVid ? {
+    const url = !isOwner
+      ? "/api/v1/vip/vps/bootstrap"
+      : (repVid ? `/api/v1/vps/${encodeURIComponent(repVid)}/replace` : "/api/v1/vps/provision");
+    const payload = !isOwner ? {
+      vps_id: vid,
+      name: $("prov-name").value.trim(),
+    } : (repVid ? {
       name: $("prov-name").value.trim(),
       host,
       port: Number($("prov-port").value || 22),
@@ -1702,15 +1716,17 @@ $("prov-btn").onclick = async () => {
       username: $("prov-user").value.trim() || "root",
       password: $("prov-pass").value,
       private_key: $("prov-key").value,
-    };
+    });
     const res = await api(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (res.bootstrap_script) {
-      state.provBootUnix = res.bootstrap_script;
-      state.provBootWin = res.bootstrap_windows || "";
+    const bUnix = res.bootstrap_unix || res.bootstrap_script || "";
+    const bWin = res.bootstrap_win || res.bootstrap_windows || "";
+    if (bUnix) {
+      state.provBootUnix = bUnix;
+      state.provBootWin = bWin;
       if ($("prov-os-unix")) $("prov-os-unix").classList.remove("hidden");
       if ($("prov-os-win")) $("prov-os-win").classList.toggle("hidden", !state.provBootWin);
       showProvBootstrapOs("unix");

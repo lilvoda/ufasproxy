@@ -1,0 +1,104 @@
+import base64
+from pathlib import Path
+import re
+
+from fastapi.testclient import TestClient
+
+from induk.app import create_app
+from scripts import build_client_dist as bcd
+
+
+def _decode_unix_b64(cmd: str) -> str:
+    m = re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d \| sh", cmd)
+    assert m, f"Unexpected unix bootstrap format: {cmd[:120]}"
+    return base64.b64decode(m.group(1)).decode("utf-8")
+
+
+def _decode_win_b64(cmd: str) -> str:
+    m = re.search(r"-EncodedCommand ([A-Za-z0-9+/=]+)", cmd)
+    assert m, f"Unexpected win bootstrap format: {cmd[:120]}"
+    return base64.b64decode(m.group(1)).decode("utf-16-le")
+
+
+def test_vip_bootstrap_zero_owner_secrets_and_quota(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("UFASPROXY_URL", "http://188.166.183.155:8080")
+    monkeypatch.setenv("UFASPROXY_TOKEN", "OWNER_GW_SECRET_TOKEN_XYZ")
+    monkeypatch.setenv("UFASPROXY_CLIENT_REPO_URL", "https://github.com/lilvoda/ufasproxy-client.git")
+
+    app = create_app(
+        db_path=str(data_dir / "induk.db"),
+        data_dir=str(data_dir),
+        password="OwnerPass123!",
+        tg_token="9988776655:AAEsecretTelegramBotTokenPattern999",
+        tg_chat_id="8339459756",
+    )
+
+    with TestClient(app) as client:
+        ohdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "vip_self", "password": "VipSelfPass1!", "tier": "vip20"},
+            headers=ohdr,
+        ).status_code == 201
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "vip_other", "password": "VipOtherPass1!", "tier": "vip20"},
+            headers=ohdr,
+        ).status_code == 201
+
+        vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_self", "password": "VipSelfPass1!"}).json()["token"]}
+        ohdr2 = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_other", "password": "VipOtherPass1!"}).json()["token"]}
+
+        # Other user owns occupied-1
+        assert client.post("/api/v1/vps", json={"vps_id": "occupied-1"}, headers=ohdr2).status_code == 201
+        assert client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "occupied-1"}, headers=vhdr).status_code == 409
+
+        # Register 5 VPS via self-service bootstrap, 6th hits max_vps=5 -> 403
+        boot_resp = None
+        for idx in range(1, 6):
+            r = client.post(
+                "/api/v1/vip/vps/bootstrap",
+                json={"vps_id": f"vs-{idx}", "name": f"My VPS {idx}"},
+                headers=vhdr,
+            )
+            assert r.status_code == 200, r.text
+            if idx == 1:
+                boot_resp = r.json()
+        assert client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "vs-6"}, headers=vhdr).status_code == 403
+
+        assert boot_resp is not None and boot_resp["mode"] == "vip_self_service"
+        unix_body = _decode_unix_b64(boot_resp["bootstrap_unix"])
+        win_body = _decode_win_b64(boot_resp["bootstrap_win"])
+
+        for body in (unix_body, win_body):
+            assert "/api/v1/agent/vpn" in body
+            assert "https://github.com/lilvoda/ufasproxy-client.git" in body
+            assert "188.166.183.155" not in body
+            assert "OWNER_GW_SECRET_TOKEN_XYZ" not in body
+            assert "9988776655:AAEsecretTelegramBotTokenPattern999" not in body
+            assert "8339459756" not in body
+
+        m_tok = re.search(r"AGENT_TOKEN=([^\s'\";\r\n]+)", unix_body)
+        m_u_tok = re.search(r"UFASPROXY_TOKEN=([^\s'\";\r\n]+)", unix_body)
+        assert m_tok and m_u_tok and m_tok.group(1) == m_u_tok.group(1)
+
+
+def test_build_client_dist_stage_and_audit(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    out_dir = tmp_path / "dist_client"
+
+    assert bcd.main(["--repo", str(repo_root), "--out", str(out_dir), "--audit"]) == 0
+    assert (out_dir / "agent.py").is_file()
+    assert (out_dir / "old_browser_vpn.py").is_file()
+    assert not (out_dir / "server.py").exists()
+    assert not (out_dir / "induk").exists()
+    assert not (out_dir / "token.env").exists()
+    assert bcd.audit_client_dist(out_dir) == []
+
+    # Inject forbidden server file & secret -> audit catches them and exits non-zero
+    (out_dir / "server.py").write_text("# secret gateway\n", encoding="utf-8")
+    (out_dir / "leak.ovpn").write_text("client\n", encoding="utf-8")
+    (out_dir / "cfg.env").write_text("UFASPROXY_TOKEN=superSecretToken123\n", encoding="utf-8")
+    findings = bcd.audit_client_dist(out_dir)
+    assert len(findings) >= 3, findings

@@ -60,7 +60,7 @@
       <a class="nav-link" href="#file-mgr-card">Bank &amp; Files</a>
       <a class="nav-link" href="#gen-card">Gen</a>
       <a class="nav-link" href="#sec-outputs" data-owner-only="1">Backup</a>
-      <a class="nav-link" href="#sec-setup" data-owner-only="1">Setup</a>
+      <a class="nav-link" href="#sec-setup">Setup</a>
       <a class="nav-link" href="#users-card" data-owner-only="1">Users</a>
       <a class="nav-link" href="#update-card" data-owner-only="1">Updates</a>
     </nav>
@@ -579,7 +579,7 @@
         <div id="gw-leases" class="muted"></div>
       </section>
 
-      <section class="card dash-card" id="sec-setup" data-card-id="setup" data-default-span="1" data-owner-only="1">
+      <section class="card dash-card" id="sec-setup" data-card-id="setup" data-default-span="1">
         <div class="win-bar" draggable="true">
           <div class="win-title">
             <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
@@ -594,7 +594,7 @@
         <div class="row">
           <label class="sr-only" for="prov-mode">Provision mode</label>
           <select id="prov-mode">
-            <option value="ssh">Auto-SSH Install</option>
+            <option value="ssh" data-owner-only="1">Auto-SSH Install</option>
             <option value="bootstrap">One-Line Bootstrap</option>
           </select>
         </div>
@@ -609,7 +609,7 @@
           <label class="sr-only" for="prov-name">Display Label</label>
           <input type="text" id="prov-name" placeholder="Label" />
         </div>
-        <div id="ssh-fields">
+        <div id="ssh-fields" data-owner-only="1">
           <div class="row">
             <label class="sr-only" for="prov-host">VPS IP or Host</label>
             <input type="text" id="prov-host" placeholder="IP / Host" />
@@ -721,6 +721,6 @@
     <span>2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=39"></script>
+  <script src="/static/app.js?v=40"></script>
 </body>
 </html>
