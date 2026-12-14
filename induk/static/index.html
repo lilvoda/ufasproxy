@@ -583,6 +583,45 @@
           <button type="button" id="gw-switch-btn">Switch Gateway</button>
         </div>
         <div id="gw-msg" class="muted" aria-live="polite"></div>
+        <details id="gw-prov-box">
+          <summary>Setup VPS VPN (Auto-SSH + Restore Backup)</summary>
+          <div class="grid">
+            <div class="field">
+              <label for="gw-prov-host">New VPS IP / Host</label>
+              <input id="gw-prov-host" placeholder="192.0.2.10" />
+            </div>
+            <div class="field">
+              <label for="gw-prov-port">SSH Port</label>
+              <input id="gw-prov-port" type="number" value="22" min="1" max="65535" />
+            </div>
+            <div class="field">
+              <label for="gw-prov-user">SSH User</label>
+              <input id="gw-prov-user" value="root" />
+            </div>
+            <div class="field">
+              <label for="gw-prov-slots">Max VPN Slots</label>
+              <input id="gw-prov-slots" type="number" value="80" min="1" max="120" />
+            </div>
+            <div class="field">
+              <label for="gw-prov-pass">SSH Password</label>
+              <input id="gw-prov-pass" type="password" placeholder="Optional if SSH key used" />
+            </div>
+            <div class="field">
+              <label class="inline-chk" for="gw-prov-autoswitch">
+                <input id="gw-prov-autoswitch" type="checkbox" checked />
+                <span>Auto-Switch Induk Gateway after /status ready</span>
+              </label>
+            </div>
+          </div>
+          <div class="field">
+            <label for="gw-prov-key">SSH Private Key (optional)</label>
+            <textarea id="gw-prov-key" rows="2" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+          </div>
+          <div class="row">
+            <button type="button" id="gw-prov-btn" class="primary">Provision &amp; Switch Gateway</button>
+          </div>
+          <pre id="gw-prov-log" class="logbox"></pre>
+        </details>
         <div class="kpis tier-kpis" id="gw-providers"></div>
         <div id="gw-leases" class="muted"></div>
       </section>
@@ -731,6 +770,6 @@
     <span>2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=42"></script>
+  <script src="/static/app.js?v=43"></script>
 </body>
 </html>

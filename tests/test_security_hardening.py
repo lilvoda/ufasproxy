@@ -219,3 +219,94 @@ def test_switch_gateway_owner_only_and_agent_use_token(tmp_path: Path):
     saved = env_f.read_text(encoding="utf-8")
     assert "UFASPROXY_URL=https://veil-store.web.id/api/v1/agent/vpn" in saved
     assert "UFASPROXY_TOKEN=ag-tok-123" in saved
+
+
+def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
+    import time as _t
+    from induk.provisioner import _render_gateway_setup_script, _validate_gw_inputs
+
+    data_dir = tmp_path / "data"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True}
+        return 404, {"ok": False}
+
+    async def fake_prov_gw(**kwargs):
+        on_log = kwargs.get("on_log")
+        if on_log is not None:
+            await on_log("[vpn-gateway] Restoring backup...")
+            await on_log("[vpn-gateway] Gateway /status ready on :8080")
+        return {
+            "gateway_url": f"http://{kwargs['host']}:{kwargs['api_port']}",
+            "gateway_token": "tok-restored-999",
+            "os_info": "ubuntu-22.04",
+        }
+
+    app.state.gw_http_call = fake_gw
+    app.state.provision_gw_fn = fake_prov_gw
+
+    with TestClient(app) as client:
+        ohdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "vip_gw", "password": "VipGwPass123!", "tier": "vip20"},
+            headers=ohdr,
+        ).status_code == 201
+        vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_gw", "password": "VipGwPass123!"}).json()["token"]}
+
+        # VIP must get 403
+        assert client.post(
+            "/api/v1/vpn/gateway/provision",
+            json={"host": "203.0.113.55", "password": "Secret"},
+            headers=vhdr,
+        ).status_code == 403
+
+        # Missing backup archive must fail cleanly with 400
+        r_miss = client.post(
+            "/api/v1/vpn/gateway/provision",
+            json={"host": "203.0.113.55", "password": "Secret"},
+            headers=ohdr,
+        )
+        assert r_miss.status_code == 400 and "backup" in r_miss.json()["detail"].lower()
+
+        # Create dummy backup archive and trigger Owner auto-provision + auto-switch
+        bak_dir = data_dir / "gw_backup"
+        bak_dir.mkdir(parents=True, exist_ok=True)
+        bak_file = bak_dir / "ufasvpn_gateway_backup_latest.tar.gz"
+        bak_file.write_bytes(b"dummy-tar")
+
+        r_ok = client.post(
+            "/api/v1/vpn/gateway/provision",
+            json={"host": "203.0.113.55", "password": "Secret", "max_slots": 60, "auto_switch": True},
+            headers=ohdr,
+        )
+        assert r_ok.status_code == 200 and r_ok.json()["vps_id"] == "vpn-gateway"
+
+        st_data = {}
+        for _ in range(30):
+            r_log = client.get("/api/v1/vps/provision/vpn-gateway/logs", headers=ohdr)
+            assert r_log.status_code == 200
+            st_data = r_log.json()
+            if st_data.get("status") in ("done", "error"):
+                break
+            _t.sleep(0.02)
+        assert st_data["status"] == "done"
+        assert any("Auto-switched Induk gateway" in ln for ln in st_data["lines"])
+
+        gw_env = (data_dir / "gateway.env").read_text(encoding="utf-8")
+        assert "INDUK_GATEWAY_URL=http://203.0.113.55:8080" in gw_env
+        assert "INDUK_GATEWAY_TOKEN=tok-restored-999" in gw_env
+
+        # Sanity-check setup script & HTML IDs
+        h, ip_c, ap, sl = _validate_gw_inputs("203.0.113.55", str(bak_file), "43.128.98.125", 8080, 60)
+        assert (h, ip_c, ap, sl) == ("203.0.113.55", "43.128.98.125", 8080, 60)
+        sc = _render_gateway_setup_script(h, 22, ip_c, ap, sl, "", "https://github.com/lilvoda/ufasproxy.git")
+        assert "ufw allow from \"$INDUK_IP\" to any port \"$API_PORT\" proto tcp" in sc
+        assert "/root/ufasproxy/token.env" in sc
+
+        static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
+        html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=43"):
+            assert eid in html_txt

@@ -62,7 +62,13 @@ from induk.combo_split import (
 )
 from induk.db import IndukDB, _norm_key
 from induk.gen_service import GenQueueLimitError, GenQueueManager, count_seen_db
-from induk.provisioner import UnsupportedOSError, provision_via_ssh, render_bootstrap_script, render_bootstrap_windows
+from induk.provisioner import (
+    UnsupportedOSError,
+    provision_gateway_via_ssh,
+    provision_via_ssh,
+    render_bootstrap_script,
+    render_bootstrap_windows,
+)
 from induk.vpn_pool import build_vpn_tarball, interleave_and_shard, scan_vpn_folders
 
 LOG = logging.getLogger("ufasproxy.induk")
@@ -311,6 +317,18 @@ class SwitchGatewayBody(BaseModel):
     gateway_url: str
     gateway_token: str = ""
     verify: bool = True
+
+
+class ProvisionGatewayBody(BaseModel):
+    host: str
+    port: int = Field(default=22, ge=1, le=65535)
+    username: str = "root"
+    password: str = ""
+    private_key: str = ""
+    api_port: int = Field(default=8080, ge=1025, le=65535)
+    max_slots: int = Field(default=80, ge=1, le=120)
+    gateway_token: str = ""
+    auto_switch: bool = True
 
 
 class BankSyncBackupBody(BaseModel):
@@ -2996,6 +3014,28 @@ def create_app(
         except Exception as exc:
             return {"ok": False, "configured": True, "gateway_url": gw_url, "error": str(exc)[:120]}
 
+    async def _probe_gw_status(gw_url: str, gw_tok: str) -> None:
+        custom_fn = getattr(app.state, "gw_http_call", None)
+        if custom_fn is not None:
+            st, gw_st = await custom_fn("GET", f"{gw_url}/status", {"token": gw_tok}, timeout_s=6.0)
+            if st != 200 or not gw_st.get("ok"):
+                raise HTTPException(status_code=502, detail=f"Gateway probe failed ({st})")
+            return
+
+        def _probe() -> tuple[int, dict]:
+            req = urllib.request.Request(f"{gw_url}/status", headers={"Authorization": f"Bearer {gw_tok}"})
+            with urllib.request.urlopen(req, timeout=6.0) as r:
+                return int(getattr(r, "status", 200)), json.loads(r.read().decode("utf-8", "replace"))
+
+        try:
+            st, gw_st = await asyncio.to_thread(_probe)
+            if st != 200 or not gw_st.get("ok"):
+                raise HTTPException(status_code=502, detail=f"Gateway probe returned status {st}")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"New gateway unreachable: {str(exc)[:120]}") from exc
+
     @app.post("/api/v1/vpn/gateway/switch", dependencies=[Depends(require_owner_auth)])
     async def switch_vpn_gateway(body: SwitchGatewayBody):
         clean_url = (body.gateway_url or "").strip().rstrip("/")
@@ -3010,29 +3050,89 @@ def create_app(
         if not eff_tok:
             raise HTTPException(status_code=400, detail="gateway_token required")
         if body.verify:
-            custom_fn = getattr(app.state, "gw_http_call", None)
-            if custom_fn is not None:
-                st, gw_st = await custom_fn("GET", f"{clean_url}/status", {"token": eff_tok}, timeout_s=6.0)
-                if st != 200 or not gw_st.get("ok"):
-                    raise HTTPException(status_code=502, detail=f"Gateway probe failed ({st})")
-            else:
-                def _probe() -> tuple[int, dict]:
-                    req = urllib.request.Request(f"{clean_url}/status", headers={"Authorization": f"Bearer {eff_tok}"})
-                    with urllib.request.urlopen(req, timeout=6.0) as r:
-                        return int(getattr(r, "status", 200)), json.loads(r.read().decode("utf-8", "replace"))
-
-                try:
-                    st, gw_st = await asyncio.to_thread(_probe)
-                    if st != 200 or not gw_st.get("ok"):
-                        raise HTTPException(status_code=502, detail=f"Gateway probe returned status {st}")
-                except HTTPException:
-                    raise
-                except Exception as exc:
-                    raise HTTPException(status_code=502, detail=f"New gateway unreachable: {str(exc)[:120]}") from exc
+            await _probe_gw_status(clean_url, eff_tok)
         _persist_gw_cfg(clean_url, eff_tok)
         async with broker_lock:
             active_broker_leases.clear()
         return {"ok": True, "gateway_url": clean_url}
+
+    @app.post("/api/v1/vpn/gateway/provision", dependencies=[Depends(require_owner_auth)])
+    async def provision_vpn_gateway(body: ProvisionGatewayBody):
+        clean_host = (body.host or "").strip()
+        if not clean_host or any(ch.isspace() or ord(ch) < 32 for ch in clean_host):
+            raise HTTPException(status_code=400, detail="Valid gateway host/IP required")
+        if not (body.password or "").strip() and not (body.private_key or "").strip():
+            raise HTTPException(status_code=400, detail="SSH password or private_key required")
+        if (prov_jobs.get("vpn-gateway") or {}).get("status") == "running":
+            raise HTTPException(status_code=409, detail="Gateway provisioning already running")
+        backup_tar = os.path.join(base_data, "gw_backup", "ufasvpn_gateway_backup_latest.tar.gz")
+        if not os.path.isfile(backup_tar):
+            raise HTTPException(status_code=400, detail="Gateway backup archive missing on Induk")
+
+        induk_ip = (os.environ.get("INDUK_SELF_IP") or "").strip()
+        if not induk_ip:
+            def _fetch_ip() -> str:
+                with urllib.request.urlopen(urllib.request.Request("https://api.ipify.org"), timeout=3.0) as r:
+                    return r.read().decode("utf-8", "ignore").strip()
+
+            with contextlib.suppress(Exception):
+                induk_ip = await asyncio.to_thread(_fetch_ip)
+
+        if len(prov_jobs) >= 64:
+            for k in list(prov_jobs.keys())[:32]:
+                if prov_jobs[k]["status"] != "running":
+                    prov_jobs.pop(k, None)
+        pstate = {"status": "running", "lines": []}
+        prov_jobs["vpn-gateway"] = pstate
+
+        async def _emit(line: str) -> None:
+            pstate["lines"].append(line)
+            if len(pstate["lines"]) > 250:
+                del pstate["lines"][:-250]
+            await hub.broadcast_ui(
+                {"type": "provision_log", "vps_id": "vpn-gateway", "line": line},
+                owner_user=resolved_user,
+                include_owner=True,
+            )
+
+        async def _run_gw_prov() -> None:
+            try:
+                prov_fn = getattr(app.state, "provision_gw_fn", None) or provision_gateway_via_ssh
+                res = await prov_fn(
+                    host=clean_host,
+                    port=body.port,
+                    username=(body.username or "root").strip() or "root",
+                    password=body.password or None,
+                    private_key=body.private_key or None,
+                    backup_tar_path=backup_tar,
+                    induk_ip=induk_ip,
+                    api_port=body.api_port,
+                    max_slots=body.max_slots,
+                    gw_token=body.gateway_token.strip(),
+                    on_log=_emit,
+                    known_hosts_path=os.path.join(base_data, "known_hosts"),
+                )
+                if body.auto_switch:
+                    new_url = str(res["gateway_url"]).rstrip("/")
+                    new_tok = str(res["gateway_token"]).strip()
+                    await _probe_gw_status(new_url, new_tok)
+                    _persist_gw_cfg(new_url, new_tok)
+                    async with broker_lock:
+                        active_broker_leases.clear()
+                    await _emit(f"[vpn-gateway] Auto-switched Induk gateway -> {new_url} ✓")
+                pstate["status"] = "done"
+            except asyncio.CancelledError:
+                pstate["status"] = "error"
+                raise
+            except Exception as exc:
+                LOG.warning("Gateway provision failed for %s: %s", clean_host, exc)
+                await _emit(f"[vpn-gateway] ERROR: {exc}")
+                pstate["status"] = "error"
+
+        task = asyncio.create_task(_run_gw_prov())
+        ssh_tasks.add(task)
+        task.add_done_callback(ssh_tasks.discard)
+        return {"ok": True, "vps_id": "vpn-gateway", "status": "PROVISIONING"}
 
     @app.post("/api/v1/vpn/gateway/release", dependencies=[Depends(require_owner_auth)])
     async def release_vpn_gateway_lease(body: GatewayReleaseBody):

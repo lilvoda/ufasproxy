@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
+import os
+import re
 import shlex
 from typing import Awaitable, Callable
 
@@ -295,31 +298,17 @@ def render_bootstrap_windows(
     return f"powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {b64}"
 
 
-async def provision_via_ssh(
+async def _prepare_ssh_conn_kw(
     host: str,
     port: int,
     username: str,
     password: str | None,
     private_key: str | None,
-    vps_id: str,
-    token: str,
-    induk_url: str,
-    repo_url: str = "https://github.com/lilvoda/ufasproxy.git",
-    pointer_url: str = "",
-    ufasproxy_url: str = "",
-    ufasproxy_token: str = "",
-    tg_token: str = "",
-    tg_chat_id: str = "",
-    on_log: Callable[[str], Awaitable[None]] | None = None,
-    on_ready: Callable[[str, dict], Awaitable[None]] | None = None,
-    known_hosts_path: str = "",
-) -> dict:
+    known_hosts_path: str,
+    log_fn: Callable[[str], Awaitable[None]],
+    log_prefix: str,
+) -> tuple[dict, str, str, int]:
     import asyncssh
-    import os
-
-    async def _log(msg: str) -> None:
-        if on_log is not None:
-            await on_log(msg)
 
     host = (host or "").strip()
     username = (username or "root").strip() or "root"
@@ -347,7 +336,7 @@ async def provision_via_ssh(
                         os.chmod(known_hosts_path, 0o600)
                     except OSError:
                         pass
-                await _log(f"[{vps_id}] Pinned SSH host key (TOFU) -> {known_hosts_path}")
+                await log_fn(f"[{log_prefix}] Pinned SSH host key (TOFU) -> {known_hosts_path}")
         if os.path.isfile(known_hosts_path):
             kh_arg = known_hosts_path
 
@@ -364,16 +353,51 @@ async def provision_via_ssh(
     elif password:
         conn_kw["password"] = password
         conn_kw["client_keys"] = []
+    return conn_kw, host, username, ssh_port
 
+
+async def _verify_ssh_host(conn, username: str, log_fn: Callable[[str], Awaitable[None]], log_prefix: str) -> tuple[str, str]:
+    if username != "root":
+        su_res = await conn.run('[ "$(id -u)" -eq 0 ] || sudo -n true', check=False)
+        if su_res.exit_status != 0:
+            raise RuntimeError(f"User '{username}' requires passwordless sudo (or use root)")
+    os_res = await conn.run("cat /etc/os-release", check=False)
+    os_tag, pkg_mgr = validate_supported_os_release(os_res.stdout or "")
+    await log_fn(f"[{log_prefix}] OS verified: {os_tag} ({pkg_mgr})")
+    return os_tag, pkg_mgr
+
+
+async def provision_via_ssh(
+    host: str,
+    port: int,
+    username: str,
+    password: str | None,
+    private_key: str | None,
+    vps_id: str,
+    token: str,
+    induk_url: str,
+    repo_url: str = "https://github.com/lilvoda/ufasproxy.git",
+    pointer_url: str = "",
+    ufasproxy_url: str = "",
+    ufasproxy_token: str = "",
+    tg_token: str = "",
+    tg_chat_id: str = "",
+    on_log: Callable[[str], Awaitable[None]] | None = None,
+    on_ready: Callable[[str, dict], Awaitable[None]] | None = None,
+    known_hosts_path: str = "",
+) -> dict:
+    import asyncssh
+
+    async def _log(msg: str) -> None:
+        if on_log is not None:
+            await on_log(msg)
+
+    conn_kw, host, username, _ = await _prepare_ssh_conn_kw(
+        host, port, username, password, private_key, known_hosts_path, _log, vps_id,
+    )
     await _log(f"[{vps_id}] Connecting SSH {username}@{host}:{port}...")
     async with asyncssh.connect(**conn_kw) as conn:
-        if username != "root":
-            su_res = await conn.run("[ \"$(id -u)\" -eq 0 ] || sudo -n true", check=False)
-            if su_res.exit_status != 0:
-                raise RuntimeError(f"User '{username}' requires passwordless sudo (or use root)")
-        os_res = await conn.run("cat /etc/os-release", check=False)
-        os_tag, pkg_mgr = validate_supported_os_release(os_res.stdout or "")
-        await _log(f"[{vps_id}] OS verified: {os_tag} ({pkg_mgr})")
+        os_tag, _ = await _verify_ssh_host(conn, username, _log, vps_id)
         if on_ready is not None:
             await on_ready(os_tag, {})
 
@@ -390,3 +414,221 @@ async def provision_via_ssh(
             raise RuntimeError(f"Provision failed (exit {res.exit_status})")
         await _log(f"[{vps_id}] Provision complete ✓")
         return {"os_info": os_tag}
+
+
+_SAFE_HOST_PAT = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
+
+
+def _validate_gw_inputs(host: str, backup_tar_path: str, induk_ip: str, api_port: int, max_slots: int) -> tuple[str, str, int, int]:
+    clean_host = (host or "").strip()
+    if not clean_host or not _SAFE_HOST_PAT.fullmatch(clean_host) or clean_host.startswith("-"):
+        raise ValueError("Invalid gateway host")
+    if not backup_tar_path or not os.path.isfile(backup_tar_path):
+        raise FileNotFoundError("Gateway backup archive not found")
+    port_i = int(api_port)
+    if not (1025 <= port_i <= 65535):
+        raise ValueError("api_port must be 1025..65535")
+    slots_i = int(max_slots)
+    if not (1 <= slots_i <= 120):
+        raise ValueError("max_slots must be 1..120")
+    clean_induk = (induk_ip or "").strip()
+    if clean_induk:
+        clean_induk = str(ipaddress.ip_address(clean_induk))
+    return clean_host, clean_induk, port_i, slots_i
+
+
+def _render_gateway_setup_script(
+    host: str,
+    ssh_port: int,
+    induk_ip: str,
+    api_port: int,
+    max_slots: int,
+    gw_token: str,
+    repo_url: str,
+) -> str:
+    q = shlex.quote
+    return "\n".join([
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        f"GW_HOST={q(host)}",
+        f"SSH_PORT={int(ssh_port)}",
+        f"INDUK_IP={q(induk_ip)}",
+        f"API_PORT={int(api_port)}",
+        f"MAX_SLOTS={int(max_slots)}",
+        f"GW_TOK_OVR={q(gw_token)}",
+        f"REPO_URL={q(repo_url)}",
+        'TAR_PATH="/tmp/ufasvpn_gw_restore.tar.gz"',
+        'trap \'rm -f "$TAR_PATH"\' EXIT',
+        'echo "[gw] Installing gateway packages (openvpn, microsocks, ufw, fail2ban)..."',
+        "if command -v apt-get >/dev/null 2>&1; then",
+        "  export DEBIAN_FRONTEND=noninteractive",
+        "  apt-get -o Dpkg::Lock::Timeout=120 update -qq",
+        "  apt-get -o Dpkg::Lock::Timeout=120 install -y --no-install-recommends git python3 curl ca-certificates openssl openvpn microsocks ufw fail2ban iproute2",
+        "elif command -v dnf >/dev/null 2>&1; then",
+        "  dnf install -y git python3 curl ca-certificates openssl openvpn ufw fail2ban iproute",
+        "elif command -v pacman >/dev/null 2>&1; then",
+        "  pacman -Sy --noconfirm --needed git python curl ca-certificates openssl openvpn ufw fail2ban iproute2",
+        "else",
+        '  echo "[!] Unsupported package manager for gateway" >&2; exit 1',
+        "fi",
+        'echo "[gw] Syncing /root/ufasproxy repo..."',
+        'if [ ! -d /root/ufasproxy/.git ]; then',
+        '  rm -rf /root/ufasproxy',
+        '  git clone --depth 1 "$REPO_URL" /root/ufasproxy',
+        "else",
+        '  git -C /root/ufasproxy fetch --depth 1 origin main && git -C /root/ufasproxy reset --hard FETCH_HEAD',
+        "fi",
+        'echo "[gw] Restoring /root/ufasvpn, token.env, and service from backup..."',
+        'tar -xzpf "$TAR_PATH" -C / --no-same-owner',
+        'mkdir -p /root/ufasvpn /root/ufasproxy',
+        'if [ -n "$GW_TOK_OVR" ]; then',
+        '  printf "UFASPROXY_TOKEN=%s\\n" "$GW_TOK_OVR" > /root/ufasproxy/token.env',
+        'elif [ ! -s /root/ufasproxy/token.env ] || ! grep -q "^UFASPROXY_TOKEN=." /root/ufasproxy/token.env; then',
+        '  GEN_TOK=$(openssl rand -base64 24 | tr "+/" "-_" | tr -d "=")',
+        '  printf "UFASPROXY_TOKEN=%s\\n" "$GEN_TOK" > /root/ufasproxy/token.env',
+        "fi",
+        "chmod 600 /root/ufasproxy/token.env",
+        "python3 - <<PYSVC",
+        "import glob, os, re, shlex",
+        "svc = '/etc/systemd/system/ufasproxy.service'",
+        "host = os.environ.get('GW_HOST', '')",
+        "api_port = int(os.environ.get('API_PORT', '8080'))",
+        "max_slots = int(os.environ.get('MAX_SLOTS', '80'))",
+        "raw = open(svc, encoding='utf-8').read() if os.path.isfile(svc) else ''",
+        "def _discover_ovpn_dirs():",
+        "    dirs = [d for d in sorted(glob.glob('/root/ufasvpn/*')) if os.path.isdir(d) and glob.glob(os.path.join(d, '*.ovpn'))]",
+        "    return dirs or ['/root/ufasvpn']",
+        "if 'ExecStart=' in raw and 'server.py' in raw:",
+        "    lines = []",
+        "    for ln in raw.splitlines():",
+        "        if ln.startswith('ExecStart='):",
+        "            for flg, val in (('--public-ip', host), ('--port', str(api_port)), ('--max-slots', str(max_slots))):",
+        "                if re.search(rf'{re.escape(flg)}\\s+\\S+', ln):",
+        "                    ln = re.sub(rf'({re.escape(flg)}\\s+)\\S+', lambda m: m.group(1) + shlex.quote(val), ln, count=1)",
+        "                else:",
+        "                    ln = f'{ln} {flg} {shlex.quote(val)}'",
+        "        lines.append(ln)",
+        "    out = '\\n'.join(lines) + '\\n'",
+        "else:",
+        "    ovpns = ' '.join(f'--ovpn-dir {shlex.quote(d)}' for d in _discover_ovpn_dirs())",
+        "    out = (",
+        "        '[Unit]\\nDescription=ufasproxy VPN Gateway\\nAfter=network-online.target\\nWants=network-online.target\\n\\n'",
+        "        '[Service]\\nType=simple\\nWorkingDirectory=/root/ufasproxy\\n'",
+        "        'EnvironmentFile=/root/ufasproxy/token.env\\n'",
+        "        f'ExecStart=/usr/bin/python3 /root/ufasproxy/server.py {ovpns} --max-slots {max_slots} --port {api_port} --public-ip {shlex.quote(host)}\\n'",
+        "        'Restart=always\\nRestartSec=3\\n\\n[Install]\\nWantedBy=multi-user.target\\n'",
+        "    )",
+        "open(svc, 'w', encoding='utf-8').write(out)",
+        "PYSVC",
+        'echo "[gw] Applying SSH, fail2ban, sysctl, and UFW hardening..."',
+        'if [ -f /root/ufasproxy/scripts/login-notify.sh ]; then',
+        '  install -m 755 /root/ufasproxy/scripts/login-notify.sh /usr/local/bin/ufas-login-notify',
+        '  printf \'%s\\n\' \'[ -n "${SSH_CONNECTION:-}" ] && /usr/local/bin/ufas-login-notify >/dev/null 2>&1 || true\' > /etc/profile.d/ufas-login-notify.sh',
+        '  chmod 644 /etc/profile.d/ufas-login-notify.sh',
+        "fi",
+        "mkdir -p /etc/ssh/sshd_config.d /etc/fail2ban/jail.d /etc/sysctl.d",
+        'printf "MaxAuthTries 3\\nLoginGraceTime 20\\n" > /etc/ssh/sshd_config.d/99-ufas-hardening.conf',
+        "systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true",
+        'printf "[sshd]\\nenabled = true\\nmaxretry = 5\\nbantime = 3600\\nfindtime = 600\\n" > /etc/fail2ban/jail.d/sshd-ufas.conf',
+        "systemctl enable --now fail2ban >/dev/null 2>&1 || true",
+        "systemctl restart fail2ban >/dev/null 2>&1 || true",
+        'printf "net.ipv4.tcp_syncookies = 1\\nnet.ipv4.conf.all.rp_filter = 1\\nnet.ipv4.tcp_max_syn_backlog = 2048\\n" > /etc/sysctl.d/99-ufas-ddos.conf',
+        "sysctl --system >/dev/null 2>&1 || true",
+        "SOCKS_END=$((20000 + MAX_SLOTS))",
+        "ufw --force reset >/dev/null",
+        "ufw default deny incoming >/dev/null",
+        "ufw default allow outgoing >/dev/null",
+        'ufw limit "${SSH_PORT}/tcp" >/dev/null',
+        'ufw allow "20001:${SOCKS_END}/tcp" >/dev/null',
+        'if [ -n "$INDUK_IP" ]; then',
+        '  ufw allow from "$INDUK_IP" to any port "$API_PORT" proto tcp >/dev/null',
+        "else",
+        '  ufw allow "${API_PORT}/tcp" >/dev/null',
+        "fi",
+        "ufw --force enable >/dev/null",
+        'echo "[gw] Starting ufasproxy.service and waiting for /status..."',
+        "systemctl daemon-reload",
+        "systemctl enable ufasproxy >/dev/null",
+        "systemctl restart ufasproxy",
+        'LOCAL_TOK=$(grep -m1 "^UFASPROXY_TOKEN=" /root/ufasproxy/token.env | cut -d= -f2-)',
+        "READY=0",
+        "for _ in $(seq 1 30); do",
+        '  if curl -fsS --max-time 2 -H "Authorization: Bearer $LOCAL_TOK" "http://127.0.0.1:${API_PORT}/status" >/dev/null 2>&1; then',
+        "    READY=1; break",
+        "  fi",
+        "  sleep 1",
+        "done",
+        '[ "$READY" -eq 1 ] || { journalctl -u ufasproxy -n 25 --no-pager >&2 || true; echo "[!] ufasproxy failed /status health check" >&2; exit 1; }',
+        'echo "[gw] Gateway /status ready on :${API_PORT} ✓"',
+    ])
+
+
+async def provision_gateway_via_ssh(
+    host: str,
+    port: int = 22,
+    username: str = "root",
+    password: str | None = None,
+    private_key: str | None = None,
+    *,
+    backup_tar_path: str,
+    induk_ip: str = "",
+    api_port: int = 8080,
+    max_slots: int = 80,
+    gw_token: str = "",
+    repo_url: str = "https://github.com/lilvoda/ufasproxy.git",
+    on_log: Callable[[str], Awaitable[None]] | None = None,
+    known_hosts_path: str = "",
+) -> dict:
+    import asyncssh
+
+    async def _log(msg: str) -> None:
+        if on_log is not None:
+            await on_log(msg)
+
+    clean_host, clean_induk, port_i, slots_i = _validate_gw_inputs(
+        host, backup_tar_path, induk_ip, api_port, max_slots,
+    )
+    conn_kw, clean_host, username, ssh_port = await _prepare_ssh_conn_kw(
+        clean_host, port, username, password, private_key, known_hosts_path, _log, "vpn-gateway",
+    )
+    await _log(f"[vpn-gateway] Connecting SSH {username}@{clean_host}:{ssh_port}...")
+    async with asyncssh.connect(**conn_kw) as conn:
+        os_tag, _ = await _verify_ssh_host(conn, username, _log, "vpn-gateway")
+        await _log("[vpn-gateway] Uploading gateway backup tarball...")
+        async with conn.start_sftp_client() as sftp:
+            await sftp.put(backup_tar_path, "/tmp/ufasvpn_gw_restore.tar.gz")
+            await sftp.chmod("/tmp/ufasvpn_gw_restore.tar.gz", 0o600)
+
+        script = _render_gateway_setup_script(
+            clean_host, ssh_port, clean_induk, port_i, slots_i, gw_token, repo_url,
+        )
+        run_cmd = (
+            f"sudo -n GW_HOST={shlex.quote(clean_host)} API_PORT={port_i} MAX_SLOTS={slots_i} bash -s"
+            if username != "root"
+            else f"GW_HOST={shlex.quote(clean_host)} API_PORT={port_i} MAX_SLOTS={slots_i} bash -s"
+        )
+        proc = await conn.create_process(run_cmd, input=script, stderr=asyncssh.STDOUT)
+        async for line in proc.stdout:
+            await _log(f"[vpn-gateway] {line.rstrip()}")
+        res = await proc.wait()
+        if res.exit_status != 0:
+            raise RuntimeError(f"Gateway provision failed (exit {res.exit_status})")
+
+        tok_cmd = (
+            "sudo -n grep -m1 '^UFASPROXY_TOKEN=' /root/ufasproxy/token.env"
+            if username != "root"
+            else "grep -m1 '^UFASPROXY_TOKEN=' /root/ufasproxy/token.env"
+        )
+        tok_res = await conn.run(tok_cmd, check=False)
+        resolved_tok = ""
+        for ln in (tok_res.stdout or "").splitlines():
+            if ln.startswith("UFASPROXY_TOKEN="):
+                resolved_tok = ln.split("=", 1)[1].strip()
+                break
+        if not resolved_tok:
+            raise RuntimeError("Gateway provisioned but UFASPROXY_TOKEN missing in /root/ufasproxy/token.env")
+        return {
+            "gateway_url": f"http://{clean_host}:{port_i}",
+            "gateway_token": resolved_tok,
+            "os_info": os_tag,
+        }

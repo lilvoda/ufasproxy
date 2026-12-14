@@ -1065,6 +1065,85 @@ if ($("gw-switch-btn")) {
   };
 }
 
+let gwProvPollTimer = null;
+let gwProvPollInitTimer = null;
+function stopGwProvPoll() {
+  if (gwProvPollTimer) { clearInterval(gwProvPollTimer); gwProvPollTimer = null; }
+  if (gwProvPollInitTimer) { clearTimeout(gwProvPollInitTimer); gwProvPollInitTimer = null; }
+}
+function startGwProvPoll() {
+  stopGwProvPoll();
+  const poll = async () => {
+    try {
+      const st = await api("/api/v1/vps/provision/vpn-gateway/logs");
+      const box = $("gw-prov-log");
+      if (box && st.lines && st.lines.length) {
+        box.textContent = st.lines.join("\n") + "\n";
+        box.scrollTop = box.scrollHeight;
+      }
+      if (st.status === "done" || st.status === "ok" || st.status === "error" || st.status === "idle") {
+        stopGwProvPoll();
+        if ($("gw-prov-btn")) $("gw-prov-btn").disabled = false;
+        if (st.status === "done" || st.status === "ok") {
+          if ($("gw-msg")) $("gw-msg").textContent = "Gateway provisioned & active ✓";
+          await loadGateway();
+        } else if (st.status === "error" && $("gw-msg")) {
+          $("gw-msg").textContent = "Gateway setup failed (check log below).";
+        }
+      }
+    } catch (_) {}
+  };
+  gwProvPollTimer = setInterval(poll, 1500);
+  gwProvPollInitTimer = setTimeout(() => { gwProvPollInitTimer = null; poll(); }, 350);
+}
+
+if ($("gw-prov-btn")) {
+  $("gw-prov-btn").onclick = async () => {
+    const host = ($("gw-prov-host") && $("gw-prov-host").value || "").trim();
+    const port = num($("gw-prov-port") && $("gw-prov-port").value, 22) || 22;
+    const username = ($("gw-prov-user") && $("gw-prov-user").value || "root").trim() || "root";
+    const maxSlots = num($("gw-prov-slots") && $("gw-prov-slots").value, 80) || 80;
+    const password = ($("gw-prov-pass") && $("gw-prov-pass").value) || "";
+    const privateKey = ($("gw-prov-key") && $("gw-prov-key").value) || "";
+    const autoSwitch = Boolean($("gw-prov-autoswitch") && $("gw-prov-autoswitch").checked);
+    if (!host) {
+      if ($("gw-msg")) $("gw-msg").textContent = "Enter new Gateway VPS IP/Host first.";
+      return;
+    }
+    if (!password.trim() && !privateKey.trim()) {
+      if ($("gw-msg")) $("gw-msg").textContent = "Enter SSH Password or Private Key.";
+      return;
+    }
+    const btn = $("gw-prov-btn");
+    btn.disabled = true;
+    stopGwProvPoll();
+    if ($("gw-prov-log")) $("gw-prov-log").textContent = `Starting Gateway VPS setup on ${host}...\n`;
+    if ($("gw-msg")) $("gw-msg").textContent = `Provisioning ${host}...`;
+    try {
+      await api("/api/v1/vpn/gateway/provision", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          host,
+          port,
+          username,
+          password,
+          private_key: privateKey,
+          max_slots: maxSlots,
+          auto_switch: autoSwitch,
+        }),
+      });
+      if ($("gw-prov-pass")) $("gw-prov-pass").value = "";
+      if ($("gw-prov-key")) $("gw-prov-key").value = "";
+      startGwProvPoll();
+    } catch (e) {
+      if ($("gw-prov-log")) $("gw-prov-log").textContent += `ERROR: ${e.message}\n`;
+      if ($("gw-msg")) $("gw-msg").textContent = `Setup failed: ${e.message}`;
+      btn.disabled = false;
+    }
+  };
+}
+
 function renderUsers() {
   const tb = $("users-tbody");
   if (!tb) return;
@@ -1251,6 +1330,14 @@ async function connectWs() {
       if (state.fmTab === "outputs" || state.fmTab === "bank") scheduleFmRefresh(350);
     }
     else if (msg.type === "provision_log") {
+      if (msg.vps_id === "vpn-gateway") {
+        const gbox = $("gw-prov-log");
+        if (gbox) {
+          gbox.textContent += msg.line + "\n";
+          gbox.scrollTop = gbox.scrollHeight;
+        }
+        return;
+      }
       if (msg.vps_id && state.provTarget && msg.vps_id !== state.provTarget) return;
       $("prov-log").textContent += msg.line + "\n";
       $("prov-log").scrollTop = $("prov-log").scrollHeight;
@@ -1704,6 +1791,7 @@ let provPollInitTimer = null;
 function stopProvPoll() {
   if (provPollTimer) { clearInterval(provPollTimer); provPollTimer = null; }
   if (provPollInitTimer) { clearTimeout(provPollInitTimer); provPollInitTimer = null; }
+  if (typeof stopGwProvPoll === "function") stopGwProvPoll();
 }
 function startProvPoll(vid) {
   stopProvPoll();
