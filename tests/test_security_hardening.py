@@ -41,6 +41,18 @@ def test_induk_openapi_disabled_hsts_body_limit_ratelimit_and_no_pointer_leak(tm
         )
         assert r_big.status_code == 413
 
+        # /api/v1/jobs/dispatch allows up to 150MB (45MB header allowed past middleware -> 401; 160MB -> 413)
+        assert client.post(
+            "/api/v1/jobs/dispatch",
+            headers={"Content-Length": "45000000", "Content-Type": "application/json"},
+            content=b"{}",
+        ).status_code == 401
+        assert client.post(
+            "/api/v1/jobs/dispatch",
+            headers={"Content-Length": "160000000", "Content-Type": "application/json"},
+            content=b"{}",
+        ).status_code == 413
+
         ohdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
         assert client.post(
             "/api/v1/users",

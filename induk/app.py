@@ -1046,7 +1046,7 @@ def create_app(
             if p_path == "/api/v1/system/restore":
                 max_b = 260 * 1024 * 1024
             elif p_path.startswith(("/api/v1/files/", "/api/v1/jobs/", "/api/v1/agent/", "/api/v1/bank/")):
-                max_b = 35 * 1024 * 1024
+                max_b = 150 * 1024 * 1024
             else:
                 max_b = 1024 * 1024
             if cl > max_b:
@@ -3357,7 +3357,7 @@ def create_app(
                     os.unlink(tmp)
 
     @staticmethod
-    async def _read_upload_limited(upload: UploadFile, max_bytes: int = 50 * 1024 * 1024) -> bytes:
+    async def _read_upload_limited(upload: UploadFile, max_bytes: int = 100 * 1024 * 1024) -> bytes:
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -3664,8 +3664,8 @@ def create_app(
         if not body.overwrite and os.path.exists(fp):
             raise HTTPException(status_code=409, detail="File already exists")
         raw = (body.content or "").encode("utf-8")
-        if len(raw) > 50 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="Content exceeds 50MB limit")
+        if len(raw) > 100 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Content exceeds 100MB limit")
         await asyncio.to_thread(_write_bytes_atomic, fp, raw)
         lines = sum(1 for ln in body.content.splitlines() if ln.strip())
         return {"ok": True, "filename": fname, "size": len(raw), "lines": lines}
@@ -3929,8 +3929,8 @@ def create_app(
         await _assert_vps_access(user, [vid])
         fname = _safe_txt_filename(body.filename, allow_add_ext=True)
         raw = (body.content or "").encode("utf-8")
-        if len(raw) > 50 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="Content exceeds 50MB limit")
+        if len(raw) > 100 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Content exceeds 100MB limit")
         await asyncio.to_thread(_cleanup_old_staged, 86400.0, eff_owner)
         staged_name = _make_staged_name(fname)
         _, sfp = _safe_files_subdir_path("staged_uploads", staged_name, owner_user=eff_owner)
