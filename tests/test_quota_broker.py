@@ -212,3 +212,77 @@ def test_gateway_tenant_scoped_replace_and_allow_partial(tmp_path: Path):
             await gw.stop()
 
     asyncio.run(_run())
+
+
+def test_broker_lease_persists_and_reconciles_across_induk_restart(tmp_path: Path):
+    data_dir = tmp_path / "data"
+    gw_leases: dict[str, dict] = {}
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if path == "/status":
+            return 200, {
+                "ok": True,
+                "leases": [
+                    {
+                        "lease_id": k,
+                        "client": v["client"],
+                        "tenant": v["tenant"],
+                        "count": v["count"],
+                        "expires_at": v["expires_at"],
+                    }
+                    for k, v in gw_leases.items()
+                ],
+            }
+        if path == "/lease":
+            lid = "gw-persist-1"
+            cnt = int((payload or {}).get("count") or 1)
+            exp = time.time() + 420.0
+            gw_leases[lid] = {
+                "client": (payload or {}).get("client"),
+                "tenant": (payload or {}).get("tenant"),
+                "count": cnt,
+                "expires_at": exp,
+            }
+            return 200, {"lease_id": lid, "proxies": [f"http://u:p@127.0.0.1:{32000 + i}" for i in range(cnt)], "expires_at": exp}
+        if path in ("/heartbeat", "/rotate"):
+            lid = str((payload or {}).get("lease_id") or "")
+            if lid not in gw_leases:
+                return 404, {"ok": False, "error": "lease not found"}
+            gw_leases[lid]["expires_at"] = time.time() + 420.0
+            return 200, {"ok": True, "expires_at": gw_leases[lid]["expires_at"]}
+        return 404, {"ok": False}
+
+    # 1) Lease on first Induk instance -> persisted in broker_leases.json
+    app1 = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+    app1.state.gw_http_call = fake_gw
+    with TestClient(app1) as c1:
+        ohdr = {"X-UI-Token": c1.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        t_v4 = c1.post("/api/v1/vps", json={"vps_id": "vps-4"}, headers=ohdr).json()["agent_token"]
+        t_kntr = c1.post("/api/v1/vps", json={"vps_id": "kntr"}, headers=ohdr).json()["agent_token"]
+        r_l = c1.post("/api/v1/agent/vpn/lease", json={"count": 5}, headers={"Authorization": f"Bearer {t_v4}"})
+        assert r_l.status_code == 200
+        lid = r_l.json()["lease_id"]
+    assert (data_dir / "broker_leases.json").is_file()
+
+    # 2) Simulated Induk restart loads persisted broker_leases.json immediately
+    app2 = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+    app2.state.gw_http_call = fake_gw
+    with TestClient(app2) as c2:
+        h_v4 = {"Authorization": f"Bearer {t_v4}"}
+        h_kntr = {"Authorization": f"Bearer {t_kntr}"}
+        assert c2.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": lid}, headers=h_v4).status_code == 200
+        assert c2.post("/api/v1/agent/vpn/rotate", json={"lease_id": lid, "proxy": "x"}, headers=h_v4).status_code == 200
+        assert c2.post("/api/v1/agent/vpn/rotate", json={"lease_id": lid, "proxy": "x"}, headers=h_kntr).status_code == 403
+
+    # 3) Missing broker_leases.json falls back cleanly to Gateway /status reconcile (and missing lease returns 404, not 403)
+    (data_dir / "broker_leases.json").unlink()
+    app3 = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+    app3.state.gw_http_call = fake_gw
+    with TestClient(app3) as c3:
+        h_v4 = {"Authorization": f"Bearer {t_v4}"}
+        h_kntr = {"Authorization": f"Bearer {t_kntr}"}
+        assert c3.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": lid}, headers=h_v4).status_code == 200
+        assert c3.post("/api/v1/agent/vpn/rotate", json={"lease_id": lid, "proxy": "x"}, headers=h_v4).status_code == 200
+        assert c3.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": lid}, headers=h_kntr).status_code == 403
+        r_gone = c3.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": "nonexistent-lease"}, headers=h_v4)
+        assert r_gone.status_code == 404 and "lease" in r_gone.json()["error"].lower()
