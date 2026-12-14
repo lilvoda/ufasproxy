@@ -787,6 +787,9 @@ def create_app(
     in_flight_withdraw: dict[str, set[str]] = {}
     pending_file_rpcs: dict[str, tuple[str, asyncio.Future]] = {}
     pending_cmd_acks: dict[str, tuple[str, asyncio.Event]] = {}
+    active_broker_leases: dict[str, dict] = {}
+    pending_broker_slots: dict[str, int] = {}
+    broker_lock = asyncio.Lock()
     _lookup_state: dict[str, object] = {"exec": None, "dm": None, "dm_mtime": -1.0, "closing": False}
     _lookup_init_lock = __import__("threading").Lock()
 
@@ -1328,6 +1331,8 @@ def create_app(
             raise HTTPException(status_code=404, detail="User not found")
         if body.password is not None or str(updated.get("status")) == "suspended":
             await hub.close_user_ui_sockets(updated["username"], code=4001)
+        if str(updated.get("status")) != "active" or (float(updated.get("expires_at") or 0.0) > 0 and float(updated.get("expires_at") or 0.0) <= time.time()):
+            await _release_broker_leases(owner_user=updated["username"])
         return {"ok": True, "user": updated}
 
     @app.delete("/api/v1/users/{username}", dependencies=[Depends(require_owner_auth)])
@@ -1339,6 +1344,7 @@ def create_app(
         if not ok:
             raise HTTPException(status_code=404, detail="User not found")
         await hub.close_user_ui_sockets(username.strip(), code=4001)
+        await _release_broker_leases(owner_user=username.strip())
         return {"ok": True, "deleted": username.strip()}
 
     _latest_ver_cache: dict = {"ts": 0.0, "val": None}
@@ -1522,6 +1528,11 @@ def create_app(
         existing_owner = await db.get_node_owner(vid)
         if existing_owner is not None and existing_owner != eff_owner:
             raise HTTPException(status_code=409, detail=f"VPS ID {vid!r} is already owned by another user")
+        if existing_owner is None and not _is_owner(user):
+            cur_vps = await db.count_nodes(eff_owner)
+            max_vps = int(user.get("max_vps") or 0)
+            if cur_vps >= max_vps:
+                raise HTTPException(status_code=403, detail=f"VPS quota exceeded ({cur_vps}/{max_vps})")
         old_ws = hub.agent_sockets.pop(vid, None)
         if old_ws is not None:
             with contextlib.suppress(Exception):
@@ -1569,6 +1580,7 @@ def create_app(
         if old_ws is not None:
             with contextlib.suppress(Exception):
                 await old_ws.close(code=4001)
+        await _release_broker_leases(vps_id=vid)
         if not await db.delete_node(vid):
             raise HTTPException(status_code=404, detail="VPS not found")
         with contextlib.suppress(OSError):
@@ -1595,6 +1607,14 @@ def create_app(
             if w_p is not None and str(w_p).strip().lower() not in ("", "auto"):
                 if not str(w_p).isdigit() or not (1 <= int(w_p) <= 30):
                     raise HTTPException(status_code=400, detail="workers must be 1..30 or auto")
+                if not _is_owner(user):
+                    max_vpn_slots = int(user.get("max_vpn_slots") or 0)
+                    req_w = int(w_p) * max(1, len(body.vps_ids))
+                    if req_w > max_vpn_slots:
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"Requested workers ({req_w}) exceed VPN slot quota ({max_vpn_slots})",
+                        )
             lc_p = str(payload.get("local_combo_path") or "").strip().replace("\\", "/")
             if lc_p and (lc_p.startswith(("/", "~")) or ".." in lc_p.split("/") or not lc_p.startswith("input/")):
                 raise HTTPException(status_code=400, detail="Invalid local_combo_path")
@@ -2685,6 +2705,67 @@ def create_app(
                 u = f"http://127.0.0.1:{pr.port}"
         return u.rstrip("/"), t
 
+    async def _gw_http_call(
+        method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0
+    ) -> tuple[int, dict]:
+        custom_fn = getattr(app.state, "gw_http_call", None)
+        if custom_fn is not None:
+            return await custom_fn(method, path, payload, timeout_s=timeout_s)
+        gw_url, gw_tok = _resolve_gw_cfg()
+        if not gw_url or not gw_tok:
+            return 503, {"ok": False, "error": "VPN gateway not configured"}
+
+        def _do() -> tuple[int, dict]:
+            import json as _json
+            import urllib.error as _ue
+            import urllib.request as _ur
+
+            target = f"{gw_url}{path if path.startswith('/') else '/' + path}"
+            headers = {"Accept": "application/json", "Authorization": f"Bearer {gw_tok}"}
+            body_b = None
+            if payload is not None:
+                body_b = _json.dumps(payload).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            req = _ur.Request(target, data=body_b, headers=headers, method=method.upper())
+            try:
+                with _ur.urlopen(req, timeout=timeout_s) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    code = int(getattr(resp, "status", 200))
+            except _ue.HTTPError as he:
+                code = int(he.code)
+                try:
+                    raw = he.read().decode("utf-8", errors="replace")
+                except Exception:
+                    raw = ""
+                with contextlib.suppress(Exception):
+                    he.close()
+            except Exception as exc:
+                return 502, {"ok": False, "error": f"Gateway unreachable: {exc}"}
+            try:
+                parsed = _json.loads(raw) if raw.strip() else {}
+            except Exception:
+                parsed = {"ok": 200 <= code < 300, "error": raw[:200]}
+            if not isinstance(parsed, dict):
+                parsed = {"ok": 200 <= code < 300, "data": parsed}
+            return code, parsed
+
+        return await asyncio.to_thread(_do)
+
+    async def _release_broker_leases(*, owner_user: str | None = None, vps_id: str | None = None) -> int:
+        async with broker_lock:
+            to_rel = [
+                lid
+                for lid, rec in active_broker_leases.items()
+                if (owner_user is None or rec.get("owner") == owner_user)
+                and (vps_id is None or rec.get("vps_id") == vps_id)
+            ]
+            for lid in to_rel:
+                active_broker_leases.pop(lid, None)
+        for lid in to_rel:
+            with contextlib.suppress(Exception):
+                await _gw_http_call("POST", "/api/release", {"lease_id": lid}, timeout_s=10.0)
+        return len(to_rel)
+
     @app.get("/api/v1/vpn/gateway", dependencies=[Depends(require_owner_auth)])
     async def get_vpn_gateway_status():
         gw_url, gw_tok = _resolve_gw_cfg()
@@ -2970,6 +3051,14 @@ def create_app(
             if not w_raw.isdigit() or not (1 <= int(w_raw) <= 30):
                 raise HTTPException(status_code=400, detail="workers must be 'auto' or 1..30")
             w_val = str(int(w_raw))
+            if user is not None and not _is_owner(user):
+                max_vpn_slots = int(user.get("max_vpn_slots") or 0)
+                req_w = int(w_val) * max(1, len(dedup_ids))
+                if req_w > max_vpn_slots:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Requested workers ({req_w}) exceed VPN slot quota ({max_vpn_slots})",
+                    )
         stem_src = body.output_name_override or body.filename or (os.path.basename(local_path) if local_path else "")
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(stem_src)[0]).strip("._-")[:40]
         pfx = stem[:24] if (stem and stem[0].isalnum() and not stem.startswith("manual_")) else "job"
@@ -3204,6 +3293,159 @@ def create_app(
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="File not found")
         return FileResponse(fp, media_type="text/plain; charset=utf-8", filename=fname)
+
+    async def _broker_owner_and_user(vps_id: str) -> tuple[str, dict | None]:
+        eff_owner = await db.get_node_owner(vps_id) or resolved_user
+        u_rec = await db.get_user(eff_owner)
+        is_own = bool(u_rec and str(u_rec.get("role") or "") == "owner")
+        if eff_owner != resolved_user and not is_own:
+            exp_at = float((u_rec or {}).get("expires_at") or 0.0)
+            if u_rec is None or str(u_rec.get("status") or "") != "active" or (exp_at > 0 and exp_at <= time.time()):
+                await _release_broker_leases(owner_user=eff_owner)
+                raise HTTPException(status_code=403, detail="Account suspended or expired")
+        return eff_owner, u_rec
+
+    def _prune_expired_broker_leases_locked(now_wall: float) -> None:
+        for xlid in [k for k, v in active_broker_leases.items() if float(v.get("expires_at") or 0.0) <= now_wall]:
+            active_broker_leases.pop(xlid, None)
+
+    @app.post("/api/v1/agent/vpn/lease")
+    async def agent_vpn_lease(request: Request, vps_id: str = Depends(require_agent_auth)):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON object required")
+        count = body.get("count")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1 or count > 128:
+            raise HTTPException(status_code=400, detail="count must be an integer 1..128")
+        eff_owner, u_rec = await _broker_owner_and_user(vps_id)
+        is_own = bool(u_rec and str(u_rec.get("role") or "") == "owner") or (eff_owner == resolved_user)
+        replace_flag = bool(body.get("replace_client"))
+        reserved_pending = False
+        try:
+            async with broker_lock:
+                _prune_expired_broker_leases_locked(time.time())
+                used_other = sum(
+                    int(v.get("count") or 0)
+                    for v in active_broker_leases.values()
+                    if v.get("owner") == eff_owner and not (replace_flag and v.get("vps_id") == vps_id)
+                )
+                pend = int(pending_broker_slots.get(eff_owner) or 0)
+                if not is_own:
+                    max_slots = int((u_rec or {}).get("max_vpn_slots") or 0)
+                    if used_other + pend + count > max_slots:
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"VPN slot quota exceeded ({used_other + pend} used + {count} requested > {max_slots})",
+                        )
+                pending_broker_slots[eff_owner] = pend + count
+                reserved_pending = True
+
+            fwd = dict(body)
+            fwd["client"] = f"{eff_owner}:{vps_id}"
+            fwd["tenant"] = eff_owner
+            status, gw_resp = await _gw_http_call("POST", "/api/lease", fwd, timeout_s=135.0)
+            if 200 <= status < 300 and gw_resp.get("lease_id"):
+                new_lid = str(gw_resp["lease_id"])
+                u_now = await db.get_user(eff_owner)
+                if eff_owner != resolved_user and not is_own:
+                    exp_now = float((u_now or {}).get("expires_at") or 0.0)
+                    if u_now is None or str(u_now.get("status") or "") != "active" or (exp_now > 0 and exp_now <= time.time()):
+                        with contextlib.suppress(Exception):
+                            await _gw_http_call("POST", "/api/release", {"lease_id": new_lid}, timeout_s=10.0)
+                        raise HTTPException(status_code=403, detail="Account suspended or expired")
+                async with broker_lock:
+                    if replace_flag:
+                        for old_lid in [
+                            k for k, v in active_broker_leases.items()
+                            if v.get("owner") == eff_owner and v.get("vps_id") == vps_id
+                        ]:
+                            active_broker_leases.pop(old_lid, None)
+                    actual_cnt = len(gw_resp.get("proxies") or []) or count
+                    exp_at = float(gw_resp.get("expires_at") or (time.time() + float(body.get("ttl_s") or 600)))
+                    active_broker_leases[new_lid] = {
+                        "owner": eff_owner,
+                        "vps_id": vps_id,
+                        "count": actual_cnt,
+                        "expires_at": exp_at,
+                    }
+            return JSONResponse(status_code=status, content=gw_resp)
+        finally:
+            if reserved_pending:
+                async with broker_lock:
+                    cur_p = int(pending_broker_slots.get(eff_owner) or 0)
+                    if cur_p <= count:
+                        pending_broker_slots.pop(eff_owner, None)
+                    else:
+                        pending_broker_slots[eff_owner] = cur_p - count
+
+    @app.post("/api/v1/agent/vpn/heartbeat")
+    async def agent_vpn_heartbeat(request: Request, vps_id: str = Depends(require_agent_auth)):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+        if not isinstance(body, dict) or not str(body.get("lease_id") or "").strip():
+            raise HTTPException(status_code=400, detail="lease_id required")
+        lid = str(body["lease_id"]).strip()
+        eff_owner, _ = await _broker_owner_and_user(vps_id)
+        async with broker_lock:
+            _prune_expired_broker_leases_locked(time.time())
+            rec = active_broker_leases.get(lid)
+            if rec is None or rec.get("owner") != eff_owner or rec.get("vps_id") != vps_id:
+                raise HTTPException(status_code=403, detail="Lease ownership mismatch or expired")
+        status, gw_resp = await _gw_http_call("POST", "/api/heartbeat", body, timeout_s=30.0)
+        async with broker_lock:
+            rec2 = active_broker_leases.get(lid)
+            if status == 404:
+                active_broker_leases.pop(lid, None)
+            elif rec2 is not None and 200 <= status < 300 and gw_resp.get("expires_at"):
+                rec2["expires_at"] = float(gw_resp["expires_at"])
+        return JSONResponse(status_code=status, content=gw_resp)
+
+    @app.post("/api/v1/agent/vpn/rotate")
+    async def agent_vpn_rotate(request: Request, vps_id: str = Depends(require_agent_auth)):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+        if not isinstance(body, dict) or not str(body.get("lease_id") or "").strip():
+            raise HTTPException(status_code=400, detail="lease_id required")
+        lid = str(body["lease_id"]).strip()
+        eff_owner, _ = await _broker_owner_and_user(vps_id)
+        async with broker_lock:
+            _prune_expired_broker_leases_locked(time.time())
+            rec = active_broker_leases.get(lid)
+            if rec is None or rec.get("owner") != eff_owner or rec.get("vps_id") != vps_id:
+                raise HTTPException(status_code=403, detail="Lease ownership mismatch or expired")
+        status, gw_resp = await _gw_http_call("POST", "/api/rotate", body, timeout_s=90.0)
+        async with broker_lock:
+            rec2 = active_broker_leases.get(lid)
+            if status == 404:
+                active_broker_leases.pop(lid, None)
+            elif rec2 is not None and 200 <= status < 300 and gw_resp.get("expires_at"):
+                rec2["expires_at"] = float(gw_resp["expires_at"])
+        return JSONResponse(status_code=status, content=gw_resp)
+
+    @app.post("/api/v1/agent/vpn/release")
+    async def agent_vpn_release(request: Request, vps_id: str = Depends(require_agent_auth)):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+        if not isinstance(body, dict) or not str(body.get("lease_id") or "").strip():
+            raise HTTPException(status_code=400, detail="lease_id required")
+        lid = str(body["lease_id"]).strip()
+        eff_owner = await db.get_node_owner(vps_id) or resolved_user
+        async with broker_lock:
+            rec = active_broker_leases.get(lid)
+            if rec is None or rec.get("owner") != eff_owner or rec.get("vps_id") != vps_id:
+                raise HTTPException(status_code=403, detail="Lease ownership mismatch")
+            active_broker_leases.pop(lid, None)
+        status, gw_resp = await _gw_http_call("POST", "/api/release", body, timeout_s=30.0)
+        return JSONResponse(status_code=status, content=gw_resp)
 
     @app.post("/api/v1/files/server/rename")
     async def rename_server_file(body: FileRenameBody, user: dict = Depends(require_ui_auth)):
@@ -4536,6 +4778,159 @@ def create_app(
             raise HTTPException(status_code=404, detail="Library file not found")
         return FileResponse(fp, media_type="text/plain; charset=utf-8", filename=fname)
 
+    async def _broker_owner_and_user(vps_id: str) -> tuple[str, dict | None]:
+        eff_owner = await db.get_node_owner(vps_id) or resolved_user
+        u_rec = await db.get_user(eff_owner)
+        is_own = bool(u_rec and str(u_rec.get("role") or "") == "owner")
+        if eff_owner != resolved_user and not is_own:
+            exp_at = float((u_rec or {}).get("expires_at") or 0.0)
+            if u_rec is None or str(u_rec.get("status") or "") != "active" or (exp_at > 0 and exp_at <= time.time()):
+                await _release_broker_leases(owner_user=eff_owner)
+                raise HTTPException(status_code=403, detail="Account suspended or expired")
+        return eff_owner, u_rec
+
+    def _prune_expired_broker_leases_locked(now_wall: float) -> None:
+        for xlid in [k for k, v in active_broker_leases.items() if float(v.get("expires_at") or 0.0) <= now_wall]:
+            active_broker_leases.pop(xlid, None)
+
+    @app.post("/api/v1/agent/vpn/lease")
+    async def agent_vpn_lease(request: Request, vps_id: str = Depends(require_agent_auth)):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON object required")
+        count = body.get("count")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1 or count > 128:
+            raise HTTPException(status_code=400, detail="count must be an integer 1..128")
+        eff_owner, u_rec = await _broker_owner_and_user(vps_id)
+        is_own = bool(u_rec and str(u_rec.get("role") or "") == "owner") or (eff_owner == resolved_user)
+        replace_flag = bool(body.get("replace_client"))
+        reserved_pending = False
+        try:
+            async with broker_lock:
+                _prune_expired_broker_leases_locked(time.time())
+                used_other = sum(
+                    int(v.get("count") or 0)
+                    for v in active_broker_leases.values()
+                    if v.get("owner") == eff_owner and not (replace_flag and v.get("vps_id") == vps_id)
+                )
+                pend = int(pending_broker_slots.get(eff_owner) or 0)
+                if not is_own:
+                    max_slots = int((u_rec or {}).get("max_vpn_slots") or 0)
+                    if used_other + pend + count > max_slots:
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"VPN slot quota exceeded ({used_other + pend} used + {count} requested > {max_slots})",
+                        )
+                pending_broker_slots[eff_owner] = pend + count
+                reserved_pending = True
+
+            fwd = dict(body)
+            fwd["client"] = f"{eff_owner}:{vps_id}"
+            fwd["tenant"] = eff_owner
+            status, gw_resp = await _gw_http_call("POST", "/api/lease", fwd, timeout_s=135.0)
+            if 200 <= status < 300 and gw_resp.get("lease_id"):
+                new_lid = str(gw_resp["lease_id"])
+                u_now = await db.get_user(eff_owner)
+                if eff_owner != resolved_user and not is_own:
+                    exp_now = float((u_now or {}).get("expires_at") or 0.0)
+                    if u_now is None or str(u_now.get("status") or "") != "active" or (exp_now > 0 and exp_now <= time.time()):
+                        with contextlib.suppress(Exception):
+                            await _gw_http_call("POST", "/api/release", {"lease_id": new_lid}, timeout_s=10.0)
+                        raise HTTPException(status_code=403, detail="Account suspended or expired")
+                async with broker_lock:
+                    if replace_flag:
+                        for old_lid in [
+                            k for k, v in active_broker_leases.items()
+                            if v.get("owner") == eff_owner and v.get("vps_id") == vps_id
+                        ]:
+                            active_broker_leases.pop(old_lid, None)
+                    actual_cnt = len(gw_resp.get("proxies") or []) or count
+                    exp_at = float(gw_resp.get("expires_at") or (time.time() + float(body.get("ttl_s") or 600)))
+                    active_broker_leases[new_lid] = {
+                        "owner": eff_owner,
+                        "vps_id": vps_id,
+                        "count": actual_cnt,
+                        "expires_at": exp_at,
+                    }
+            return JSONResponse(status_code=status, content=gw_resp)
+        finally:
+            if reserved_pending:
+                async with broker_lock:
+                    cur_p = int(pending_broker_slots.get(eff_owner) or 0)
+                    if cur_p <= count:
+                        pending_broker_slots.pop(eff_owner, None)
+                    else:
+                        pending_broker_slots[eff_owner] = cur_p - count
+
+    @app.post("/api/v1/agent/vpn/heartbeat")
+    async def agent_vpn_heartbeat(request: Request, vps_id: str = Depends(require_agent_auth)):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+        if not isinstance(body, dict) or not str(body.get("lease_id") or "").strip():
+            raise HTTPException(status_code=400, detail="lease_id required")
+        lid = str(body["lease_id"]).strip()
+        eff_owner, _ = await _broker_owner_and_user(vps_id)
+        async with broker_lock:
+            _prune_expired_broker_leases_locked(time.time())
+            rec = active_broker_leases.get(lid)
+            if rec is None or rec.get("owner") != eff_owner or rec.get("vps_id") != vps_id:
+                raise HTTPException(status_code=403, detail="Lease ownership mismatch or expired")
+        status, gw_resp = await _gw_http_call("POST", "/api/heartbeat", body, timeout_s=30.0)
+        async with broker_lock:
+            rec2 = active_broker_leases.get(lid)
+            if status == 404:
+                active_broker_leases.pop(lid, None)
+            elif rec2 is not None and 200 <= status < 300 and gw_resp.get("expires_at"):
+                rec2["expires_at"] = float(gw_resp["expires_at"])
+        return JSONResponse(status_code=status, content=gw_resp)
+
+    @app.post("/api/v1/agent/vpn/rotate")
+    async def agent_vpn_rotate(request: Request, vps_id: str = Depends(require_agent_auth)):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+        if not isinstance(body, dict) or not str(body.get("lease_id") or "").strip():
+            raise HTTPException(status_code=400, detail="lease_id required")
+        lid = str(body["lease_id"]).strip()
+        eff_owner, _ = await _broker_owner_and_user(vps_id)
+        async with broker_lock:
+            _prune_expired_broker_leases_locked(time.time())
+            rec = active_broker_leases.get(lid)
+            if rec is None or rec.get("owner") != eff_owner or rec.get("vps_id") != vps_id:
+                raise HTTPException(status_code=403, detail="Lease ownership mismatch or expired")
+        status, gw_resp = await _gw_http_call("POST", "/api/rotate", body, timeout_s=90.0)
+        async with broker_lock:
+            rec2 = active_broker_leases.get(lid)
+            if status == 404:
+                active_broker_leases.pop(lid, None)
+            elif rec2 is not None and 200 <= status < 300 and gw_resp.get("expires_at"):
+                rec2["expires_at"] = float(gw_resp["expires_at"])
+        return JSONResponse(status_code=status, content=gw_resp)
+
+    @app.post("/api/v1/agent/vpn/release")
+    async def agent_vpn_release(request: Request, vps_id: str = Depends(require_agent_auth)):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+        if not isinstance(body, dict) or not str(body.get("lease_id") or "").strip():
+            raise HTTPException(status_code=400, detail="lease_id required")
+        lid = str(body["lease_id"]).strip()
+        eff_owner = await db.get_node_owner(vps_id) or resolved_user
+        async with broker_lock:
+            rec = active_broker_leases.get(lid)
+            if rec is None or rec.get("owner") != eff_owner or rec.get("vps_id") != vps_id:
+                raise HTTPException(status_code=403, detail="Lease ownership mismatch")
+            active_broker_leases.pop(lid, None)
+        status, gw_resp = await _gw_http_call("POST", "/api/release", body, timeout_s=30.0)
+        return JSONResponse(status_code=status, content=gw_resp)
+
     @app.get("/api/v1/agent/staged/{filename}")
     async def agent_download_staged_file(filename: str, vps_id: str = Depends(require_agent_auth)):
         agent_owner = await db.get_node_owner(vps_id) or resolved_user
@@ -4543,6 +4938,159 @@ def create_app(
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="Staged file not found")
         return FileResponse(fp, media_type="text/plain; charset=utf-8", filename=fname)
+
+    async def _broker_owner_and_user(vps_id: str) -> tuple[str, dict | None]:
+        eff_owner = await db.get_node_owner(vps_id) or resolved_user
+        u_rec = await db.get_user(eff_owner)
+        is_own = bool(u_rec and str(u_rec.get("role") or "") == "owner")
+        if eff_owner != resolved_user and not is_own:
+            exp_at = float((u_rec or {}).get("expires_at") or 0.0)
+            if u_rec is None or str(u_rec.get("status") or "") != "active" or (exp_at > 0 and exp_at <= time.time()):
+                await _release_broker_leases(owner_user=eff_owner)
+                raise HTTPException(status_code=403, detail="Account suspended or expired")
+        return eff_owner, u_rec
+
+    def _prune_expired_broker_leases_locked(now_wall: float) -> None:
+        for xlid in [k for k, v in active_broker_leases.items() if float(v.get("expires_at") or 0.0) <= now_wall]:
+            active_broker_leases.pop(xlid, None)
+
+    @app.post("/api/v1/agent/vpn/lease")
+    async def agent_vpn_lease(request: Request, vps_id: str = Depends(require_agent_auth)):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON object required")
+        count = body.get("count")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1 or count > 128:
+            raise HTTPException(status_code=400, detail="count must be an integer 1..128")
+        eff_owner, u_rec = await _broker_owner_and_user(vps_id)
+        is_own = bool(u_rec and str(u_rec.get("role") or "") == "owner") or (eff_owner == resolved_user)
+        replace_flag = bool(body.get("replace_client"))
+        reserved_pending = False
+        try:
+            async with broker_lock:
+                _prune_expired_broker_leases_locked(time.time())
+                used_other = sum(
+                    int(v.get("count") or 0)
+                    for v in active_broker_leases.values()
+                    if v.get("owner") == eff_owner and not (replace_flag and v.get("vps_id") == vps_id)
+                )
+                pend = int(pending_broker_slots.get(eff_owner) or 0)
+                if not is_own:
+                    max_slots = int((u_rec or {}).get("max_vpn_slots") or 0)
+                    if used_other + pend + count > max_slots:
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"VPN slot quota exceeded ({used_other + pend} used + {count} requested > {max_slots})",
+                        )
+                pending_broker_slots[eff_owner] = pend + count
+                reserved_pending = True
+
+            fwd = dict(body)
+            fwd["client"] = f"{eff_owner}:{vps_id}"
+            fwd["tenant"] = eff_owner
+            status, gw_resp = await _gw_http_call("POST", "/api/lease", fwd, timeout_s=135.0)
+            if 200 <= status < 300 and gw_resp.get("lease_id"):
+                new_lid = str(gw_resp["lease_id"])
+                u_now = await db.get_user(eff_owner)
+                if eff_owner != resolved_user and not is_own:
+                    exp_now = float((u_now or {}).get("expires_at") or 0.0)
+                    if u_now is None or str(u_now.get("status") or "") != "active" or (exp_now > 0 and exp_now <= time.time()):
+                        with contextlib.suppress(Exception):
+                            await _gw_http_call("POST", "/api/release", {"lease_id": new_lid}, timeout_s=10.0)
+                        raise HTTPException(status_code=403, detail="Account suspended or expired")
+                async with broker_lock:
+                    if replace_flag:
+                        for old_lid in [
+                            k for k, v in active_broker_leases.items()
+                            if v.get("owner") == eff_owner and v.get("vps_id") == vps_id
+                        ]:
+                            active_broker_leases.pop(old_lid, None)
+                    actual_cnt = len(gw_resp.get("proxies") or []) or count
+                    exp_at = float(gw_resp.get("expires_at") or (time.time() + float(body.get("ttl_s") or 600)))
+                    active_broker_leases[new_lid] = {
+                        "owner": eff_owner,
+                        "vps_id": vps_id,
+                        "count": actual_cnt,
+                        "expires_at": exp_at,
+                    }
+            return JSONResponse(status_code=status, content=gw_resp)
+        finally:
+            if reserved_pending:
+                async with broker_lock:
+                    cur_p = int(pending_broker_slots.get(eff_owner) or 0)
+                    if cur_p <= count:
+                        pending_broker_slots.pop(eff_owner, None)
+                    else:
+                        pending_broker_slots[eff_owner] = cur_p - count
+
+    @app.post("/api/v1/agent/vpn/heartbeat")
+    async def agent_vpn_heartbeat(request: Request, vps_id: str = Depends(require_agent_auth)):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+        if not isinstance(body, dict) or not str(body.get("lease_id") or "").strip():
+            raise HTTPException(status_code=400, detail="lease_id required")
+        lid = str(body["lease_id"]).strip()
+        eff_owner, _ = await _broker_owner_and_user(vps_id)
+        async with broker_lock:
+            _prune_expired_broker_leases_locked(time.time())
+            rec = active_broker_leases.get(lid)
+            if rec is None or rec.get("owner") != eff_owner or rec.get("vps_id") != vps_id:
+                raise HTTPException(status_code=403, detail="Lease ownership mismatch or expired")
+        status, gw_resp = await _gw_http_call("POST", "/api/heartbeat", body, timeout_s=30.0)
+        async with broker_lock:
+            rec2 = active_broker_leases.get(lid)
+            if status == 404:
+                active_broker_leases.pop(lid, None)
+            elif rec2 is not None and 200 <= status < 300 and gw_resp.get("expires_at"):
+                rec2["expires_at"] = float(gw_resp["expires_at"])
+        return JSONResponse(status_code=status, content=gw_resp)
+
+    @app.post("/api/v1/agent/vpn/rotate")
+    async def agent_vpn_rotate(request: Request, vps_id: str = Depends(require_agent_auth)):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+        if not isinstance(body, dict) or not str(body.get("lease_id") or "").strip():
+            raise HTTPException(status_code=400, detail="lease_id required")
+        lid = str(body["lease_id"]).strip()
+        eff_owner, _ = await _broker_owner_and_user(vps_id)
+        async with broker_lock:
+            _prune_expired_broker_leases_locked(time.time())
+            rec = active_broker_leases.get(lid)
+            if rec is None or rec.get("owner") != eff_owner or rec.get("vps_id") != vps_id:
+                raise HTTPException(status_code=403, detail="Lease ownership mismatch or expired")
+        status, gw_resp = await _gw_http_call("POST", "/api/rotate", body, timeout_s=90.0)
+        async with broker_lock:
+            rec2 = active_broker_leases.get(lid)
+            if status == 404:
+                active_broker_leases.pop(lid, None)
+            elif rec2 is not None and 200 <= status < 300 and gw_resp.get("expires_at"):
+                rec2["expires_at"] = float(gw_resp["expires_at"])
+        return JSONResponse(status_code=status, content=gw_resp)
+
+    @app.post("/api/v1/agent/vpn/release")
+    async def agent_vpn_release(request: Request, vps_id: str = Depends(require_agent_auth)):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+        if not isinstance(body, dict) or not str(body.get("lease_id") or "").strip():
+            raise HTTPException(status_code=400, detail="lease_id required")
+        lid = str(body["lease_id"]).strip()
+        eff_owner = await db.get_node_owner(vps_id) or resolved_user
+        async with broker_lock:
+            rec = active_broker_leases.get(lid)
+            if rec is None or rec.get("owner") != eff_owner or rec.get("vps_id") != vps_id:
+                raise HTTPException(status_code=403, detail="Lease ownership mismatch")
+            active_broker_leases.pop(lid, None)
+        status, gw_resp = await _gw_http_call("POST", "/api/release", body, timeout_s=30.0)
+        return JSONResponse(status_code=status, content=gw_resp)
 
     @app.post("/api/v1/agent/file-rpc/{req_id}")
     async def agent_upload_file_rpc(req_id: str, request: Request, vps_id: str = Depends(require_agent_auth)):

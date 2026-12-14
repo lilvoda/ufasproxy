@@ -1568,6 +1568,7 @@ class _Lease:
     deadline_mono: float
     slots: dict[int, _SlotEntry]
     released: bool = False
+    tenant: str = ""
 
 
 class GatewayServer:
@@ -1675,6 +1676,7 @@ class GatewayServer:
         self._leases: dict[str, _Lease] = {}
         self._pending_leases: dict[str, list[_SlotEntry]] = {}
         self._pending_clients: dict[str, str] = {}
+        self._pending_tenants: dict[str, str] = {}
         self._pending_aborts: dict[str, asyncio.Event] = {}
         self._pending_dones: dict[str, asyncio.Event] = {}
         self._slot_owners: dict[int, str] = {}
@@ -1743,6 +1745,7 @@ class GatewayServer:
             self._leases.clear()
             self._pending_leases.clear()
             self._pending_clients.clear()
+            self._pending_tenants.clear()
             self._pending_aborts.clear()
             self._pending_dones.clear()
             self._slot_owners.clear()
@@ -2153,6 +2156,7 @@ class GatewayServer:
                 {
                     "lease_id": ls.lease_id,
                     "client": ls.client,
+                    "tenant": ls.tenant,
                     "count": len(ls.slots),
                     "active_proxies": sum(1 for e in ls.slots.values() if e.alive),
                     "slots": sorted(ls.slots.keys()),
@@ -2209,6 +2213,7 @@ class GatewayServer:
                     self._reserved_cfgs.pop(s, None)
                 if lease_id is not None:
                     self._pending_clients.pop(lease_id, None)
+                    self._pending_tenants.pop(lease_id, None)
                     self._pending_aborts.pop(lease_id, None)
 
     async def _api_lease(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -2225,11 +2230,13 @@ class GatewayServer:
         if not math.isfinite(ttl_s) or ttl_s <= 0 or ttl_s > MAX_TTL_S:
             return 400, {"ok": False, "error": f"ttl_s must be in (0, {MAX_TTL_S:g}]"}
         client = str(body.get("client", ""))[:64]
+        tenant = str(body.get("tenant", ""))[:64]
+        allow_partial = bool(body.get("allow_partial", False))
         if body.get("replace_client") and client:
             async with self._lock:
                 pending_wait = []
                 for plid, pcli in list(self._pending_clients.items()):
-                    if pcli == client:
+                    if pcli == client and self._pending_tenants.get(plid, "") == tenant:
                         ev = self._pending_aborts.get(plid)
                         if ev is not None:
                             ev.set()
@@ -2247,7 +2254,7 @@ class GatewayServer:
                 stale_lids = [
                     lid
                     for lid, ls in self._leases.items()
-                    if not ls.released and ls.client == client
+                    if not ls.released and ls.client == client and ls.tenant == tenant
                 ]
             for stale_lid in stale_lids:
                 with contextlib.suppress(Exception):
@@ -2291,6 +2298,8 @@ class GatewayServer:
             self._pending_leases[lease_id] = entries
             if client:
                 self._pending_clients[lease_id] = client
+            if tenant:
+                self._pending_tenants[lease_id] = tenant
             self._pending_aborts[lease_id] = abort_event
             self._pending_dones[lease_id] = done_event
 
@@ -2307,7 +2316,8 @@ class GatewayServer:
                         async with self._lock:
                             cfg = self._pick_next_config(attempted, allow_cooldown_fallback=True)
                             if cfg is None:
-                                abort_event.set()
+                                if not allow_partial:
+                                    abort_event.set()
                                 return False
                             attempted.add(cfg)
                             self._reserved_cfgs[entry.slot] = cfg
@@ -2347,7 +2357,8 @@ class GatewayServer:
                                         abort_now = False
                             except Exception as exc:
                                 LOG.warning("slot %d bridge bind failed on %d: %s", entry.slot, entry.port, exc)
-                                abort_event.set()
+                                if not allow_partial:
+                                    abort_event.set()
                                 abort_now = True
                             except BaseException:
                                 with contextlib.suppress(Exception):
@@ -2372,7 +2383,8 @@ class GatewayServer:
                             if self._reserved_cfgs.get(entry.slot) == cfg:
                                 self._reserved_cfgs.pop(entry.slot, None)
                             self._mark_failed(cfg)
-                    abort_event.set()
+                    if not allow_partial:
+                        abort_event.set()
                     return False
 
         tasks = [asyncio.create_task(_start_one(e)) for e in entries]
@@ -2393,9 +2405,25 @@ class GatewayServer:
                 await self._rollback_reserved(entries, lease_id=lease_id)
                 raise
 
-            if self._stopping or abort_event.is_set() or not all(r is True for r in results):
+            if self._stopping or abort_event.is_set():
                 await self._rollback_reserved(entries, lease_id=lease_id)
                 return 503, {"ok": False, "error": "failed to start all requested OpenVPN slots"}
+
+            commit_entries = entries
+            if not all(r is True for r in results):
+                if not allow_partial:
+                    await self._rollback_reserved(entries, lease_id=lease_id)
+                    return 503, {"ok": False, "error": "failed to start all requested OpenVPN slots"}
+                ok_entries = [e for e, r in zip(entries, results) if r is True and e.alive and e.cfg]
+                bad_entries = [e for e in entries if e not in ok_entries]
+                if not ok_entries:
+                    await self._rollback_reserved(entries, lease_id=lease_id)
+                    return 503, {"ok": False, "error": "failed to start all requested OpenVPN slots"}
+                async with self._lock:
+                    self._pending_leases[lease_id] = ok_entries
+                if bad_entries:
+                    await self._rollback_reserved(bad_entries, lease_id=None)
+                commit_entries = ok_entries
 
             now_wall = time.time()
             now_mono = time.monotonic()
@@ -2405,29 +2433,32 @@ class GatewayServer:
                 ttl_s=ttl_s,
                 expires_at=now_wall + ttl_s,
                 deadline_mono=now_mono + ttl_s,
-                slots={e.slot: e for e in entries},
+                slots={e.slot: e for e in commit_entries},
+                tenant=tenant,
             )
             committed = False
             async with self._lock:
                 self._pending_leases.pop(lease_id, None)
                 self._pending_clients.pop(lease_id, None)
+                self._pending_tenants.pop(lease_id, None)
                 self._pending_aborts.pop(lease_id, None)
                 if not self._stopping and not abort_event.is_set() and all(
-                    e.alive and e.cfg and self._reserved_cfgs.get(e.slot) == e.cfg for e in entries
+                    e.alive and e.cfg and self._reserved_cfgs.get(e.slot) == e.cfg for e in commit_entries
                 ):
                     self._leases[lease_id] = lease
                     committed = True
             if not committed:
-                await self._rollback_reserved(entries, lease_id=lease_id)
+                await self._rollback_reserved(commit_entries, lease_id=lease_id)
                 return 503, {"ok": False, "error": "lease slot exited before commit"}
             self._notify_tg_dirty()
             return 200, {
                 "lease_id": lease_id,
-                "proxies": [e.proxy_url for e in entries],
+                "proxies": [e.proxy_url for e in commit_entries],
                 "expires_at": lease.expires_at,
             }
         finally:
             self._pending_clients.pop(lease_id, None)
+            self._pending_tenants.pop(lease_id, None)
             self._pending_aborts.pop(lease_id, None)
             self._pending_dones.pop(lease_id, None)
             done_event.set()

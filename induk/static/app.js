@@ -225,6 +225,7 @@ function clearAuth(label = "Login required") {
   state.latestVersion = null;
   state.updBatch.clear();
   state.lastUpdRenderKey = "";
+  state.lastVpsRenderKey = "";
   state.provTarget = "";
   state.provBootUnix = "";
   state.provBootWin = "";
@@ -639,24 +640,51 @@ function renderAll() {
   $("k-wrk").textContent = `${num(s.workers_live)} / ${num(s.workers_total)}`;
 
   const tb = $("vps-tbody");
-  tb.innerHTML = state.nodes.map((n) => {
+  const vpsKey = state.nodes.map((n) => {
     const p = (n.telemetry && n.telemetry.progress) || {};
     const vpn = (n.telemetry && n.telemetry.vpn) || {};
     const host = (n.telemetry && n.telemetry.host) || {};
     const bench = n.benchmark || {};
-    const pChecked = num(p.checked);
-    const pTotal = num(p.total);
-    const pct = pTotal > 0 ? Math.min(100, (pChecked / pTotal) * 100) : 0;
-    const chk = state.selected.has(n.vps_id) ? "checked" : "";
-    const defW = num(n.default_workers, 4);
-    const benchTxt = bench.cpu_cores ? `${num(bench.cpu_cores)}c/${Math.round(num(bench.ram_mb) / 1024)}G` : `w${defW}`;
-    let vpnTxt = "-";
-    if (vpn.mode === "ufasproxy") {
-      vpnTxt = `ufasproxy (${num(vpn.proxy_live)} live)`;
-    } else if (vpn.ovpn) {
-      vpnTxt = `${esc(vpn.provider)}/${esc(vpn.ovpn)} (${esc(vpn.exit_ip || "-")})`;
-    }
-    return `<tr>
+    return [
+      n.vps_id, n.name || "", n.os_info || "", n.effective_state || "", n.default_workers || 4,
+      bench.cpu_cores || 0, bench.ram_mb || 0, host.cpu_pct || 0, host.ram_pct || 0,
+      p.checked || 0, p.total || 0, p.rate_per_sec || 0, p.eta_sec || 0,
+      p.valid || 0, p.otp || 0, p.waf_solved || 0, p.waf || 0,
+      p.workers_live || 0, p.workers_total || 0,
+      vpn.mode || "", vpn.proxy_live || 0, vpn.provider || "", vpn.ovpn || "", vpn.exit_ip || "",
+      state.selected.has(n.vps_id) ? 1 : 0,
+    ].join("\x1f");
+  }).join("\x1e");
+
+  const syncChkAll = () => {
+    const chkAll = $("chk-all");
+    if (!chkAll) return;
+    const total = state.nodes.length;
+    const sel = state.nodes.filter((n) => state.selected.has(n.vps_id)).length;
+    chkAll.checked = total > 0 && sel === total;
+    chkAll.indeterminate = sel > 0 && sel < total;
+  };
+
+  if (vpsKey !== state.lastVpsRenderKey) {
+    state.lastVpsRenderKey = vpsKey;
+    tb.innerHTML = state.nodes.map((n) => {
+      const p = (n.telemetry && n.telemetry.progress) || {};
+      const vpn = (n.telemetry && n.telemetry.vpn) || {};
+      const host = (n.telemetry && n.telemetry.host) || {};
+      const bench = n.benchmark || {};
+      const pChecked = num(p.checked);
+      const pTotal = num(p.total);
+      const pct = pTotal > 0 ? Math.min(100, (pChecked / pTotal) * 100) : 0;
+      const chk = state.selected.has(n.vps_id) ? "checked" : "";
+      const defW = num(n.default_workers, 4);
+      const benchTxt = bench.cpu_cores ? `${num(bench.cpu_cores)}c/${Math.round(num(bench.ram_mb) / 1024)}G` : `w${defW}`;
+      let vpnTxt = "-";
+      if (vpn.mode === "ufasproxy") {
+        vpnTxt = `ufasproxy (${num(vpn.proxy_live)} live)`;
+      } else if (vpn.ovpn) {
+        vpnTxt = `${esc(vpn.provider)}/${esc(vpn.ovpn)} (${esc(vpn.exit_ip || "-")})`;
+      }
+      return `<tr>
       <td><input type="checkbox" class="row-chk" data-id="${esc(n.vps_id)}" ${chk} /></td>
       <td><strong>${esc(n.vps_id)}</strong>${n.name && n.name !== n.vps_id ? ` <span class="muted">(${esc(n.name)})</span>` : ""}<div class="muted">${esc(n.os_info || "linux")} · ${esc(benchTxt)}</div></td>
       <td><span class="badge ${esc(n.effective_state)}">${esc(n.effective_state)}</span><div class="muted">CPU ${num(host.cpu_pct)}% · RAM ${num(host.ram_pct)}%</div></td>
@@ -668,35 +696,28 @@ function renderAll() {
       <td>${vpnTxt}</td>
       <td><button class="rep-vps-btn" data-id="${esc(n.vps_id)}" title="Replace with a new VPS while restoring saved state, output/, &amp; last job">Replace</button> <button class="del-vps-btn" data-id="${esc(n.vps_id)}">Delete</button></td>
     </tr>`;
-  }).join("");
+    }).join("");
 
-  const syncChkAll = () => {
-    const chkAll = $("chk-all");
-    if (!chkAll) return;
-    const total = state.nodes.length;
-    const sel = state.nodes.filter((n) => state.selected.has(n.vps_id)).length;
-    chkAll.checked = total > 0 && sel === total;
-    chkAll.indeterminate = sel > 0 && sel < total;
-  };
-  document.querySelectorAll(".row-chk").forEach((el) => {
-    el.onchange = () => {
-      if (el.checked) state.selected.add(el.dataset.id);
-      else state.selected.delete(el.dataset.id);
-      syncLogStream();
-      const scope = _liveScope();
-      renderSeeker(scope);
-      renderLiveLogs(scope);
-      syncChkAll();
-      updateOutNote();
-      loadCollectors();
-    };
-  });
-  document.querySelectorAll(".rep-vps-btn").forEach((el) => {
-    el.onclick = () => window.startReplaceVps(el.dataset.id);
-  });
-  document.querySelectorAll(".del-vps-btn").forEach((el) => {
-    el.onclick = () => window.delVps(el.dataset.id);
-  });
+    document.querySelectorAll(".row-chk").forEach((el) => {
+      el.onchange = () => {
+        if (el.checked) state.selected.add(el.dataset.id);
+        else state.selected.delete(el.dataset.id);
+        syncLogStream();
+        const scope = _liveScope();
+        renderSeeker(scope);
+        renderLiveLogs(scope);
+        syncChkAll();
+        updateOutNote();
+        loadCollectors();
+      };
+    });
+    document.querySelectorAll(".rep-vps-btn").forEach((el) => {
+      el.onclick = () => window.startReplaceVps(el.dataset.id);
+    });
+    document.querySelectorAll(".del-vps-btn").forEach((el) => {
+      el.onclick = () => window.delVps(el.dataset.id);
+    });
+  }
   syncLogStream();
   const scope = _liveScope();
   renderSeeker(scope);
