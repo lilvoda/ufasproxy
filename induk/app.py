@@ -5503,16 +5503,21 @@ def create_app(
 
         raw_token = secrets.token_urlsafe(32)
         gw_pub_url, gw_pub_tok = _resolve_gw_cfg(loopback=False)
-        eff_gw_url = (body.ufasproxy_url or gw_pub_url).strip()
-        eff_gw_tok = (body.ufasproxy_token or gw_pub_tok).strip()
         induk_url = (body.induk_url or resolved_public_url or str(request.base_url)).rstrip("/")
-        if not body.induk_url and not resolved_public_url and eff_gw_url:
+        rw_gw_url = (body.ufasproxy_url or gw_pub_url).strip()
+        if not body.induk_url and not resolved_public_url and rw_gw_url:
             import urllib.parse as _up
             ipr = _up.urlsplit(induk_url)
-            gpr = _up.urlsplit(eff_gw_url)
+            gpr = _up.urlsplit(rw_gw_url)
             if ipr.hostname in ("127.0.0.1", "localhost", "::1") and gpr.hostname and gpr.hostname not in ("127.0.0.1", "localhost", "::1"):
                 port_s = f":{ipr.port}" if ipr.port else ""
                 induk_url = f"{ipr.scheme}://{gpr.hostname}{port_s}"
+        if (body.ufasproxy_url or "").strip():
+            eff_gw_url = body.ufasproxy_url.strip()
+            eff_gw_tok = (body.ufasproxy_token or gw_pub_tok).strip()
+        else:
+            eff_gw_url = f"{induk_url}/api/v1/agent/vpn"
+            eff_gw_tok = raw_token
         eff_name = body.name.strip() or ((prev_snap or {}).get("name") or "") or vid
         eff_ptr_url = (body.pointer_url or default_pointer_url).strip()
         if mode == "bootstrap":

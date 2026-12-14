@@ -475,7 +475,8 @@ def test_vpn_gateway_proxy_reads_token_env_and_requires_auth(tmp_path, monkeypat
         import base64 as _b64
         boot_raw = _b64.b64decode(boot.json()["bootstrap_script"].split()[2]).decode("utf-8")
         assert "INDUK_URL='https://veil-store.web.id'" in boot_raw or "INDUK_URL=https://veil-store.web.id" in boot_raw
-        assert "UFASPROXY_URL='http://146.190.100.160:8080'" in boot_raw or "UFASPROXY_URL=http://146.190.100.160:8080" in boot_raw
+        assert "UFASPROXY_URL='https://veil-store.web.id/api/v1/agent/vpn'" in boot_raw or "UFASPROXY_URL=https://veil-store.web.id/api/v1/agent/vpn" in boot_raw
+        assert f"UFASPROXY_TOKEN={boot.json()['agent_token']}" in boot_raw and "remote-gw-tok" not in boot_raw
 
 
 def test_provision_autofills_gateway_preserves_existing_on_failure_and_logs(tmp_path, monkeypatch):
@@ -507,9 +508,18 @@ def test_provision_autofills_gateway_preserves_existing_on_failure_and_logs(tmp_
         script = boot.json()["bootstrap_script"]
         assert "\n" not in script and script.startswith("printf %s ") and script.endswith(" | base64 -d | sh")
         decoded = base64.b64decode(script.split()[2]).decode("utf-8")
-        assert "UFASPROXY_URL=http://168.144.36.170:8080" in decoded
-        assert "UFASPROXY_TOKEN=live-gw-tok" in decoded
+        assert "UFASPROXY_URL=http://testserver/api/v1/agent/vpn" in decoded
+        assert f"UFASPROXY_TOKEN={boot.json()['agent_token']}" in decoded
+        assert "live-gw-tok" not in decoded
         assert "DPkg::Lock::Timeout=120" in decoded
+        boot_ov = client.post(
+            "/api/v1/vps/provision",
+            json={"vps_id": "vps-boot-ov", "mode": "bootstrap", "ufasproxy_url": "http://168.144.36.170:8080"},
+            headers=hdr,
+        )
+        assert boot_ov.status_code == 200
+        dec_ov = base64.b64decode(boot_ov.json()["bootstrap_script"].split()[2]).decode("utf-8")
+        assert "UFASPROXY_URL=http://168.144.36.170:8080" in dec_ov and "UFASPROXY_TOKEN=live-gw-tok" in dec_ov
 
         r_ssh = client.post(
             "/api/v1/vps/provision",
