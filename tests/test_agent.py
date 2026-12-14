@@ -551,6 +551,8 @@ def test_cross_os_env_defaults_os_info_and_venv_resolution(tmp_path, monkeypatch
     ef = st / "agent.env"
     ef.write_text('\ufeffVPS_ID="win-1"\nexport INDUK_URL=https://induk.test\nAGENT_TOKEN=tok-1\n', encoding="utf-8")
     (tmp_path / "token.env").write_text("UFASPROXY_URL=http://1.2.3.4:8080\nUFASPROXY_TOKEN=gw-tok\n", encoding="utf-8")
+    orig_isfile = ag_mod.os.path.isfile
+    monkeypatch.setattr(ag_mod.os.path, "isfile", lambda p: False if str(p) == "/etc/ufasproxy-agent/env" else orig_isfile(p))
     env = {"VPS_ID": "override-id"}
     ag_mod.load_agent_env_defaults(str(tmp_path), env)
     assert env["VPS_ID"] == "override-id"
