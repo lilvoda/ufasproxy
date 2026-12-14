@@ -1535,10 +1535,74 @@ class MuseAgent:
                             self.active_job["offsets"] = saved_offsets
                             self.save_active_job(self.active_job)
 
+    def _ensure_login_notify_installed(self) -> None:
+        """Install/refresh PAM & profile.d SSH/console login alert on Linux root hosts."""
+        if os.name == "nt" or os.path.isdir("/data/data/com.termux"):
+            return
+        try:
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                return
+            src = os.path.join(self.work_dir, "scripts", "login-notify.sh")
+            if not os.path.isfile(src):
+                return
+            with open(src, "rb") as fh:
+                raw = fh.read()
+            dst = "/usr/local/bin/login-notify.sh"
+            cur = b""
+            if os.path.isfile(dst):
+                with contextlib.suppress(OSError):
+                    with open(dst, "rb") as dfh:
+                        cur = dfh.read()
+            if cur != raw:
+                tmp = f"{dst}.tmp.{os.getpid()}"
+                with open(tmp, "wb") as tfh:
+                    tfh.write(raw)
+                os.chmod(tmp, 0o755)
+                os.replace(tmp, dst)
+            else:
+                os.chmod(dst, 0o755)
+
+            pam_line = "session optional pam_exec.so seteuid /usr/local/bin/login-notify.sh"
+            pam_files = [p for p in ("/etc/pam.d/sshd", "/etc/pam.d/login") if os.path.isfile(p)]
+            need_pam = []
+            for pam_f in pam_files:
+                with open(pam_f, "r", encoding="utf-8", errors="ignore") as pfh:
+                    ptxt = pfh.read()
+                if "/usr/local/bin/login-notify.sh" not in ptxt:
+                    need_pam.append((pam_f, ptxt))
+            if need_pam:
+                import glob as _glob
+                pam_cands = [
+                    p
+                    for bd in ("/lib", "/lib64", "/usr/lib", "/usr/lib64")
+                    for p in (
+                        os.path.join(bd, "security", "pam_exec.so"),
+                        os.path.join(bd, "x86_64-linux-gnu", "security", "pam_exec.so"),
+                        os.path.join(bd, "aarch64-linux-gnu", "security", "pam_exec.so"),
+                    )
+                ]
+                has_pam_exec = any(os.path.isfile(p) for p in pam_cands) or any(
+                    _glob.glob(f"{bd}/*/security/pam_exec.so") for bd in ("/lib", "/usr/lib")
+                )
+                if has_pam_exec:
+                    for pam_f, ptxt in need_pam:
+                        with open(pam_f, "a", encoding="utf-8") as pfh:
+                            pfh.write(("\n" if ptxt and not ptxt.endswith("\n") else "") + pam_line + "\n")
+
+            if os.path.isdir("/etc/profile.d"):
+                prof = "/etc/profile.d/login-notify.sh"
+                if not os.path.isfile(prof):
+                    with open(prof, "w", encoding="utf-8") as pfh:
+                        pfh.write('[ -n "${PS1:-}" ] && /usr/local/bin/login-notify.sh || true\n')
+                    os.chmod(prof, 0o755)
+        except Exception:
+            pass
+
     async def run_forever(self) -> None:
         import websockets
 
         self._ensure_agent_killmode_process()
+        self._ensure_login_notify_installed()
         if self.benchmark is None:
             self.run_benchmark()
         self.load_or_reattach_job()

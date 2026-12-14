@@ -8,6 +8,7 @@ import binascii
 import contextlib
 import hashlib
 import hmac
+import html
 import io
 import json
 import logging
@@ -70,10 +71,13 @@ LOG = logging.getLogger("ufasproxy.induk")
 class _RateLimiter:
     """Bounded in-memory sliding-window auth failure limiter (max 10 failures / 60s per IP)."""
 
-    def __init__(self, max_fails: int = 10, window_s: float = 60.0, max_ips: int = 2048) -> None:
+    def __init__(
+        self, max_fails: int = 10, window_s: float = 60.0, max_ips: int = 2048, *, detail: str = "Too many failed auth attempts"
+    ) -> None:
         self.max_fails = max_fails
         self.window_s = window_s
         self.max_ips = max_ips
+        self.detail = detail
         self._fails: dict[str, deque[float]] = defaultdict(deque)
 
     def _prune(self, ip: str, now: float) -> deque[float]:
@@ -88,7 +92,7 @@ class _RateLimiter:
         if ip in self._fails and len(self._prune(ip, now)) >= self.max_fails:
             raise HTTPException(
                 status_code=429,
-                detail="Too many failed auth attempts",
+                detail=self.detail,
                 headers={"Retry-After": str(max(1, int(self.window_s)))},
             )
 
@@ -210,6 +214,16 @@ class LookupValidBody(BaseModel):
     guid: int = Field(ge=1, le=9223372036854775807)
     session: str = Field(min_length=1, max_length=512)
     upas: str = Field(default="", max_length=256)
+
+
+class AgentLoginAlertBody(BaseModel):
+    user: str = Field(default="", max_length=64)
+    tty: str = Field(default="", max_length=64)
+    rhost: str = Field(default="", max_length=128)
+    server_ip: str = Field(default="", max_length=128)
+    server_name: str = Field(default="", max_length=128)
+    geo: str = Field(default="", max_length=256)
+    login_time: str = Field(default="", max_length=64)
 
 
 class CheckedResultsBody(BaseModel):
@@ -765,6 +779,7 @@ def create_app(
     limiter = _RateLimiter()
     user_limiter = _RateLimiter()
     agent_limiter = _RateLimiter()
+    login_alert_limiter = _RateLimiter(max_fails=10, window_s=60.0, detail="Too many login alerts")
     ws_tickets: dict[str, tuple[float, str, str, str]] = {}
     revoked_ui_tokens: dict[str, float] = {}
     token_hash_cache: dict[str, str] = {}
@@ -4852,6 +4867,72 @@ def create_app(
             active_broker_leases.pop(lid, None)
         status, gw_resp = await _gw_http_call("POST", "/release", body, timeout_s=30.0)
         return JSONResponse(status_code=status, content=gw_resp)
+
+    async def _send_tg_html(text: str) -> bool:
+        custom_tg = getattr(app.state, "tg_send_html", None)
+        if custom_tg is not None:
+            return bool(await custom_tg(text))
+        if not resolved_tg_tok or not resolved_tg_chat:
+            return False
+
+        def _post() -> bool:
+            payload = json.dumps({
+                "chat_id": resolved_tg_chat,
+                "text": text,
+                "parse_mode": "HTML",
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{resolved_tg_tok}/sendMessage",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=6.0) as resp:
+                    return 200 <= int(getattr(resp, "status", 200)) < 300
+            except Exception:
+                return False
+
+        return await asyncio.to_thread(_post)
+
+    @app.post("/api/v1/agent/login-alert")
+    async def agent_login_alert(body: AgentLoginAlertBody, vps_id: str = Depends(require_agent_auth)):
+        login_alert_limiter.check(vps_id)
+        login_alert_limiter.record_fail(vps_id)
+        owner_user = await db.get_node_owner(vps_id) or resolved_user
+        u_name = (body.user or "unknown").strip() or "unknown"
+        tty = (body.tty or "pts").strip() or "pts"
+        rhost = (body.rhost or "").strip()
+        srv_ip = (body.server_ip or "unknown").strip() or "unknown"
+        srv_name = (body.server_name or vps_id).strip() or vps_id
+        geo = (body.geo or "").strip()
+        login_t = (body.login_time or time.strftime("%d/%m/%Y %H:%M:%S UTC", time.gmtime())).strip()
+
+        if rhost and rhost not in ("localhost", "127.0.0.1", "::1"):
+            title = "🚨 <b>SECURITY ALERT: SSH LOGIN</b>"
+            src_lines = [f"🌐 <b>Remote IP</b>: <code>{html.escape(rhost)}</code>"]
+            if geo:
+                src_lines.append(f"🏢 <b>Lokasi / ISP</b>: <code>{html.escape(geo)}</code>")
+            src_lines.append(f"📟 <b>Terminal</b>: <code>{html.escape(tty)}</code>")
+        else:
+            title = "⚠️ <b>SECURITY ALERT: CONSOLE / VNC LOGIN</b>"
+            src_lines = [
+                "🖥️ <b>Akses</b>: <code>Web Console / VNC / TTY</code>",
+                f"📟 <b>Terminal</b>: <code>{html.escape(tty)}</code>",
+            ]
+
+        text = "\n".join([
+            title,
+            "━━━━━━━━━━━━━━━━━━",
+            f"🏷️ <b>Tenant</b>: <code>{html.escape(owner_user)}</code> | <b>VPS</b>: <code>{html.escape(vps_id)}</code>",
+            f"📍 <b>Server</b>: <code>{html.escape(srv_ip)}</code> (<code>{html.escape(srv_name)}</code>)",
+            f"👤 <b>User</b>: <code>{html.escape(u_name)}</code>",
+            *src_lines,
+            f"⏰ <b>Waktu</b>: <code>{html.escape(login_t)}</code>",
+            "━━━━━━━━━━━━━━━━━━",
+        ])
+        sent = await _send_tg_html(text)
+        return {"ok": True, "sent": sent}
 
     @app.post("/api/v1/agent/file-rpc/{req_id}")
     async def agent_upload_file_rpc(req_id: str, request: Request, vps_id: str = Depends(require_agent_auth)):

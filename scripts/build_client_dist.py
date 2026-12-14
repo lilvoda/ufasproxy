@@ -18,6 +18,7 @@ CLIENT_RUNTIME_FILES = (
     "install.sh",
     "install.ps1",
     "requirements.txt",
+    "scripts/login-notify.sh",
 )
 COMPILE_TARGETS = ("old_browser_vpn.py", "agent.py", "info.py")
 FORBIDDEN_NAMES = {
@@ -53,6 +54,7 @@ def stage_client_dist(repo_root: str | Path, out_dir: str | Path) -> list[Path]:
         src = src_root / rel
         if src.is_file():
             dst = dst_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
             copied.append(dst)
     return copied

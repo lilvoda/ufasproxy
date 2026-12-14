@@ -67,9 +67,27 @@ fi
         done
     fi
 
-    [ -z "$BOT_TOKEN" ] || [ -z "$OWNER_IDS" ] && exit 0
-    # Strict token format guard before passing to curl config stdin
-    printf '%s' "$BOT_TOKEN" | grep -qE '^[0-9]+:[A-Za-z0-9_-]+$' || exit 0
+    # 3. Fallback: Induk agent relay (zero TG secrets needed on worker/VIP VPS)
+    INDUK_RELAY_URL=""
+    INDUK_AGENT_TOK=""
+    if [ -z "$BOT_TOKEN" ] || [ -z "$OWNER_IDS" ]; then
+        for ag_f in /etc/ufasproxy-agent/env "${HOME:-/root}/.ufasproxy-agent/env" /opt/ufasproxy/.agent_env; do
+            [ -f "$ag_f" ] && [ -r "$ag_f" ] || continue
+            [ -z "$INDUK_RELAY_URL" ] && INDUK_RELAY_URL=$(_read_env_key "$ag_f" "INDUK_URL")
+            [ -z "$INDUK_AGENT_TOK" ] && INDUK_AGENT_TOK=$(_read_env_key "$ag_f" "AGENT_TOKEN")
+            [ -n "$INDUK_RELAY_URL" ] && [ -n "$INDUK_AGENT_TOK" ] && break
+        done
+    fi
+
+    if [ -n "$BOT_TOKEN" ] && [ -n "$OWNER_IDS" ]; then
+        # Strict token format guard before passing to curl config stdin
+        printf '%s' "$BOT_TOKEN" | grep -qE '^[0-9]+:[A-Za-z0-9_-]+$' || exit 0
+    elif [ -n "$INDUK_RELAY_URL" ] && [ -n "$INDUK_AGENT_TOK" ]; then
+        printf '%s' "$INDUK_RELAY_URL" | grep -qE '^https?://[^[:space:]]+$' || exit 0
+        printf '%s' "$INDUK_AGENT_TOK" | grep -qE '^[A-Za-z0-9._-]+$' || exit 0
+    else
+        exit 0
+    fi
 
     USER_NAME="${PAM_USER:-$(whoami 2>/dev/null || echo unknown)}"
     TTY_NAME="${PAM_TTY:-$(tty 2>/dev/null || echo 'pts')}"
@@ -153,8 +171,8 @@ fi
     SAFE_TTY=$(_html_esc "$TTY_NAME")
     SAFE_TIME=$(_html_esc "$LOGIN_TIME")
 
+    GEO=""
     if [ -n "$RHOST" ] && [ "$RHOST" != "localhost" ] && [ "$RHOST" != "127.0.0.1" ] && [ "$RHOST" != "::1" ]; then
-        GEO=""
         # Strict IPv4/IPv6 validation before GeoIP lookup
         if printf '%s' "$RHOST" | grep -qE '^([0-9]{1,3}(\.[0-9]{1,3}){3}|[0-9a-fA-F:]+)$'; then
             if command -v curl >/dev/null 2>&1; then
@@ -189,22 +207,59 @@ ${SOURCE}
 ⏰ <b>Waktu</b>: <code>${SAFE_TIME}</code>
 ━━━━━━━━━━━━━━━━━━"
 
-    # Send strictly to Owner(s) private chat without exposing BOT_TOKEN in process argv
-    for OWNER_ID in $OWNER_IDS; do
-        if command -v curl >/dev/null 2>&1; then
-            printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$BOT_TOKEN" | \
-                curl -fsS --max-time 4 -K - -X POST \
-                    -d "chat_id=${OWNER_ID}" \
-                    --data-urlencode "text=${TEXT}" \
-                    -d "parse_mode=HTML" >/dev/null 2>&1 || true
-        elif command -v python3 >/dev/null 2>&1; then
-            TG_TOK_ENV="$BOT_TOKEN" TG_CHAT_ENV="$OWNER_ID" TG_TXT_ENV="$TEXT" python3 - <<'PYEOF' >/dev/null 2>&1 || true
+    if [ -n "$BOT_TOKEN" ] && [ -n "$OWNER_IDS" ]; then
+        # Send strictly to Owner(s) private chat without exposing BOT_TOKEN in process argv
+        for OWNER_ID in $OWNER_IDS; do
+            if command -v curl >/dev/null 2>&1; then
+                printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$BOT_TOKEN" | \
+                    curl -fsS --max-time 4 -K - -X POST \
+                        -d "chat_id=${OWNER_ID}" \
+                        --data-urlencode "text=${TEXT}" \
+                        -d "parse_mode=HTML" >/dev/null 2>&1 || true
+            elif command -v python3 >/dev/null 2>&1; then
+                TG_TOK_ENV="$BOT_TOKEN" TG_CHAT_ENV="$OWNER_ID" TG_TXT_ENV="$TEXT" python3 - <<'PYEOF' >/dev/null 2>&1 || true
 import os, urllib.parse, urllib.request
 tok = os.environ["TG_TOK_ENV"]
 data = urllib.parse.urlencode({"chat_id": os.environ["TG_CHAT_ENV"], "text": os.environ["TG_TXT_ENV"], "parse_mode": "HTML"}).encode()
 req = urllib.request.Request(f"https://api.telegram.org/bot{tok}/sendMessage", data=data, method="POST")
 urllib.request.urlopen(req, timeout=4).read()
 PYEOF
+            fi
+        done
+    else
+        RELAY_EP="${INDUK_RELAY_URL%/}/api/v1/agent/login-alert"
+        _json_esc() {
+            printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/ /g' | tr -d '\r\n'
+        }
+        if command -v python3 >/dev/null 2>&1 && ! command -v curl >/dev/null 2>&1; then
+            RELAY_URL_ENV="$RELAY_EP" RELAY_TOK_ENV="$INDUK_AGENT_TOK" \
+            LN_USER="$USER_NAME" LN_TTY="$TTY_NAME" LN_RHOST="$RHOST" \
+            LN_SIP="$SERVER_IP" LN_SNAME="$SERVER_NAME" LN_GEO="$GEO" LN_TIME="$LOGIN_TIME" \
+            python3 - <<'PYEOF' >/dev/null 2>&1 || true
+import json, os, urllib.request
+body = json.dumps({
+    "user": os.environ.get("LN_USER", ""),
+    "tty": os.environ.get("LN_TTY", ""),
+    "rhost": os.environ.get("LN_RHOST", ""),
+    "server_ip": os.environ.get("LN_SIP", ""),
+    "server_name": os.environ.get("LN_SNAME", ""),
+    "geo": os.environ.get("LN_GEO", ""),
+    "login_time": os.environ.get("LN_TIME", ""),
+}).encode("utf-8")
+req = urllib.request.Request(
+    os.environ["RELAY_URL_ENV"],
+    data=body,
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["RELAY_TOK_ENV"]},
+    method="POST",
+)
+urllib.request.urlopen(req, timeout=5).read()
+PYEOF
+        elif command -v curl >/dev/null 2>&1; then
+            JSON_BODY=$(printf '{"user":"%s","tty":"%s","rhost":"%s","server_ip":"%s","server_name":"%s","geo":"%s","login_time":"%s"}' \
+                "$(_json_esc "$USER_NAME")" "$(_json_esc "$TTY_NAME")" "$(_json_esc "$RHOST")" \
+                "$(_json_esc "$SERVER_IP")" "$(_json_esc "$SERVER_NAME")" "$(_json_esc "$GEO")" "$(_json_esc "$LOGIN_TIME")")
+            printf 'url = "%s"\nheader = "Authorization: Bearer %s"\n' "$RELAY_EP" "$INDUK_AGENT_TOK" | \
+                curl -fsS --max-time 5 -K - -X POST -H "Content-Type: application/json" -d "$JSON_BODY" >/dev/null 2>&1 || true
         fi
-    done
+    fi
 ) >/dev/null 2>&1 &

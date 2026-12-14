@@ -92,6 +92,7 @@ def test_build_client_dist_stage_and_audit(tmp_path: Path):
     assert (out_dir / "agent.py").is_file()
     assert (out_dir / "old_browser_vpn.py").is_file()
     assert (out_dir / "devices.txt").is_file()
+    assert (out_dir / "scripts" / "login-notify.sh").is_file()
     assert not (out_dir / "server.py").exists()
     assert not (out_dir / "induk").exists()
     assert not (out_dir / "token.env").exists()
@@ -103,3 +104,58 @@ def test_build_client_dist_stage_and_audit(tmp_path: Path):
     (out_dir / "cfg.env").write_text("UFASPROXY_TOKEN=superSecretToken123\n", encoding="utf-8")
     findings = bcd.audit_client_dist(out_dir)
     assert len(findings) >= 3, findings
+
+
+def test_agent_login_alert_relay_and_ratelimit(tmp_path):
+    data_dir = tmp_path / "data"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+    sent_msgs: list[str] = []
+
+    async def fake_tg(text: str) -> bool:
+        sent_msgs.append(text)
+        return True
+
+    app.state.tg_send_html = fake_tg
+
+    with TestClient(app) as client:
+        ohdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "vip_log", "password": "VipLogPass123!", "tier": "vip20"},
+            headers=ohdr,
+        ).status_code == 201
+        vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_log", "password": "VipLogPass123!"}).json()["token"]}
+        reg = client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "v-alert-1"}, headers=vhdr)
+        assert reg.status_code == 200
+        unix_body = _decode_unix_b64(reg.json()["bootstrap_unix"])
+        m_tok = re.search(r"AGENT_TOKEN=([^\s'\";\r\n]+)", unix_body)
+        assert m_tok
+        ag_hdr = {"Authorization": f"Bearer {m_tok.group(1)}"}
+
+        # Invalid agent token rejected
+        assert client.post("/api/v1/agent/login-alert", json={"user": "root"}, headers={"Authorization": "Bearer bad"}).status_code == 401
+
+        # Valid login alert relays escaped HTML to Owner TG
+        r1 = client.post(
+            "/api/v1/agent/login-alert",
+            json={
+                "user": "root<test>",
+                "tty": "pts/0",
+                "rhost": "203.0.113.5",
+                "server_ip": "198.51.100.10",
+                "server_name": "vip-node-1",
+                "geo": "Jakarta, ID, ISP",
+                "login_time": "14/12/2026 13:00:00 WIB",
+            },
+            headers=ag_hdr,
+        )
+        assert r1.status_code == 200 and r1.json() == {"ok": True, "sent": True}
+        assert len(sent_msgs) == 1
+        assert "vip_log" in sent_msgs[0] and "v-alert-1" in sent_msgs[0]
+        assert "203.0.113.5" in sent_msgs[0] and "root&lt;test&gt;" in sent_msgs[0]
+
+        # Console alert format + per-VPS 10/min flood protection
+        for _ in range(9):
+            assert client.post("/api/v1/agent/login-alert", json={"user": "root", "tty": "tty1"}, headers=ag_hdr).status_code == 200
+        assert "CONSOLE / VNC LOGIN" in sent_msgs[-1]
+        assert client.post("/api/v1/agent/login-alert", json={"user": "root", "tty": "tty1"}, headers=ag_hdr).status_code == 429
