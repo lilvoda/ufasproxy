@@ -137,3 +137,85 @@ def test_gateway_auth_rate_limit_and_conn_cap(tmp_path: Path):
             await gw.stop()
 
     asyncio.run(_run())
+
+
+def test_switch_gateway_owner_only_and_agent_use_token(tmp_path: Path):
+    from agent import MuseAgent
+
+    data_dir = tmp_path / "data"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True}
+        return 404, {"ok": False}
+
+    app.state.gw_http_call = fake_gw
+
+    with TestClient(app) as client:
+        ohdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "vip_sw", "password": "VipSwPass123!", "tier": "vip20"},
+            headers=ohdr,
+        ).status_code == 201
+        vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_sw", "password": "VipSwPass123!"}).json()["token"]}
+
+        # VIP forbidden from switching Induk gateway
+        assert client.post(
+            "/api/v1/vpn/gateway/switch",
+            json={"gateway_url": "http://10.20.30.40:8080", "gateway_token": "tok-new"},
+            headers=vhdr,
+        ).status_code == 403
+
+        # Invalid URL rejected cleanly
+        assert client.post(
+            "/api/v1/vpn/gateway/switch",
+            json={"gateway_url": "ftp://bad", "gateway_token": "tok-new"},
+            headers=ohdr,
+        ).status_code == 400
+
+        # Owner switches gateway cleanly and persists gateway.env
+        r_sw = client.post(
+            "/api/v1/vpn/gateway/switch",
+            json={"gateway_url": "http://10.20.30.40:8080/", "gateway_token": "tok-new", "verify": True},
+            headers=ohdr,
+        )
+        assert r_sw.status_code == 200 and r_sw.json() == {"ok": True, "gateway_url": "http://10.20.30.40:8080"}
+        gw_env = (data_dir / "gateway.env").read_text(encoding="utf-8")
+        assert "INDUK_GATEWAY_URL=http://10.20.30.40:8080" in gw_env
+        assert "INDUK_GATEWAY_TOKEN=tok-new" in gw_env
+
+        # Subsequent switch keeping blank token preserves tok-new
+        r_sw2 = client.post(
+            "/api/v1/vpn/gateway/switch",
+            json={"gateway_url": "http://10.20.30.50:8080", "gateway_token": "", "verify": True},
+            headers=ohdr,
+        )
+        assert r_sw2.status_code == 200 and r_sw2.json()["gateway_url"] == "http://10.20.30.50:8080"
+        gw_env2 = (data_dir / "gateway.env").read_text(encoding="utf-8")
+        assert "INDUK_GATEWAY_URL=http://10.20.30.50:8080" in gw_env2 and "INDUK_GATEWAY_TOKEN=tok-new" in gw_env2
+
+    # Verify MuseAgent SET_INDUK with use_agent_token=True switches UFASPROXY_TOKEN to self.token
+    env_f = tmp_path / "ag.env"
+    env_f.write_text("VPS_ID=v1\nINDUK_URL=https://veil-store.web.id\nAGENT_TOKEN=ag-tok-123\n", encoding="utf-8")
+    ag = MuseAgent(
+        vps_id="v1",
+        induk_url="https://veil-store.web.id",
+        token="ag-tok-123",
+        work_dir=str(tmp_path),
+        env_file=str(env_f),
+        ufasproxy_url="http://old:8080",
+        ufasproxy_token="old-gw-tok",
+    )
+    ok, msg = ag.execute_command({
+        "cmd_id": "cmd-sw-1",
+        "type": "SET_INDUK",
+        "payload": {"new_ufasproxy_url": "https://veil-store.web.id/api/v1/agent/vpn", "use_agent_token": True},
+    })
+    assert ok, msg
+    assert ag.ufasproxy_url == "https://veil-store.web.id/api/v1/agent/vpn"
+    assert ag.ufasproxy_token == "ag-tok-123"
+    saved = env_f.read_text(encoding="utf-8")
+    assert "UFASPROXY_URL=https://veil-store.web.id/api/v1/agent/vpn" in saved
+    assert "UFASPROXY_TOKEN=ag-tok-123" in saved

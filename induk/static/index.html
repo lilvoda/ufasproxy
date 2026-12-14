@@ -575,6 +575,14 @@
           <span class="muted" id="gw-meta">Loading...</span>
           <button id="gw-rel-all-btn" class="hidden danger" type="button">Release All</button>
         </div>
+        <div class="row">
+          <label class="sr-only" for="gw-url-in">Gateway URL</label>
+          <input type="text" id="gw-url-in" placeholder="http://new-gw-ip:8080" />
+          <label class="sr-only" for="gw-tok-in">Gateway Token</label>
+          <input type="password" id="gw-tok-in" placeholder="Token (blank = keep)" />
+          <button type="button" id="gw-switch-btn">Switch Gateway</button>
+        </div>
+        <div id="gw-msg" class="muted" aria-live="polite"></div>
         <div class="kpis tier-kpis" id="gw-providers"></div>
         <div id="gw-leases" class="muted"></div>
       </section>
@@ -723,6 +731,6 @@
     <span>2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=41"></script>
+  <script src="/static/app.js?v=42"></script>
 </body>
 </html>

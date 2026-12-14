@@ -958,6 +958,9 @@ function _fmtSec(sec) {
 function renderGateway() {
   const d = state.gwData;
   const relAllBtn = $("gw-rel-all-btn");
+  if ($("gw-url-in") && d && d.gateway_url && document.activeElement !== $("gw-url-in")) {
+    $("gw-url-in").value = d.gateway_url;
+  }
   if (!d || !d.ok) {
     $("gw-meta").textContent = d && d.configured === false ? "Gateway not configured" : "Gateway offline / disconnected";
     $("gw-providers").innerHTML = "";
@@ -1033,6 +1036,33 @@ async function loadGateway() {
     state.gwData = await api("/api/v1/vpn/gateway");
     renderGateway();
   } catch (_) {}
+}
+
+if ($("gw-switch-btn")) {
+  $("gw-switch-btn").onclick = async () => {
+    const u = ($("gw-url-in") && $("gw-url-in").value || "").trim();
+    const t = ($("gw-tok-in") && $("gw-tok-in").value || "").trim();
+    if (!u) {
+      if ($("gw-msg")) $("gw-msg").textContent = "Enter new Gateway URL first.";
+      return;
+    }
+    const btn = $("gw-switch-btn");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/v1/vpn/gateway/switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gateway_url: u, gateway_token: t, verify: true }),
+      });
+      if ($("gw-tok-in")) $("gw-tok-in").value = "";
+      if ($("gw-msg")) $("gw-msg").textContent = `Switched to ${res.gateway_url} ✓`;
+      await loadGateway();
+    } catch (e) {
+      if ($("gw-msg")) $("gw-msg").textContent = `Switch failed: ${e.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  };
 }
 
 function renderUsers() {

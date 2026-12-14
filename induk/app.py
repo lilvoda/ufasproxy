@@ -307,6 +307,12 @@ class GatewayReleaseBody(BaseModel):
     all: bool = False
 
 
+class SwitchGatewayBody(BaseModel):
+    gateway_url: str
+    gateway_token: str = ""
+    verify: bool = True
+
+
 class BankSyncBackupBody(BaseModel):
     vps_ids: list[str] = Field(default_factory=list)
     send_telegram: bool = True
@@ -821,6 +827,7 @@ def create_app(
     active_broker_leases: dict[str, dict] = {}
     pending_broker_slots: dict[str, int] = {}
     broker_lock = asyncio.Lock()
+    gw_override: dict[str, str] = {"url": "", "tok": ""}
     _lookup_state: dict[str, object] = {"exec": None, "dm": None, "dm_mtime": -1.0, "closing": False}
     _lookup_init_lock = __import__("threading").Lock()
 
@@ -2832,10 +2839,58 @@ def create_app(
             await hub.broadcast_ui({"type": "job_output_ready", "job_id": jid, "vps_id": vps_id, "tg_sent": False}, owner_user=job_owner, include_owner=True)
         return {"ok": True, "job_id": jid, "tg_auto_sent": False}
 
+    def _load_gw_override_file() -> tuple[str, str]:
+        gf = os.path.join(base_data, "gateway.env")
+        gu, gt = "", ""
+        if os.path.isfile(gf):
+            with contextlib.suppress(OSError):
+                with open(gf, encoding="utf-8", errors="ignore") as gfh:
+                    for ln in gfh:
+                        if "=" not in ln or ln.lstrip().startswith("#"):
+                            continue
+                        k, v = ln.split("=", 1)
+                        k = k.strip()
+                        v = v.strip().strip('"').strip("'")
+                        if k == "INDUK_GATEWAY_URL" and not gu:
+                            gu = v
+                        elif k == "INDUK_GATEWAY_TOKEN" and not gt:
+                            gt = v
+        return gu, gt
+
+    def _persist_gw_cfg(gw_url: str, gw_tok: str) -> None:
+        gw_override["url"] = gw_url
+        gw_override["tok"] = gw_tok
+        os.makedirs(base_data, exist_ok=True)
+        gf = os.path.join(base_data, "gateway.env")
+        tmp_gf = f"{gf}.tmp.{secrets.token_hex(4)}"
+        with open(tmp_gf, "w", encoding="utf-8") as fh:
+            fh.write(f"INDUK_GATEWAY_URL={gw_url}\nINDUK_GATEWAY_TOKEN={gw_tok}\n")
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_gf, 0o600)
+        os.replace(tmp_gf, gf)
+        sys_env = "/etc/ufasproxy-induk/env"
+        if os.name != "nt" and os.path.isfile(sys_env) and os.access(sys_env, os.W_OK):
+            with contextlib.suppress(OSError):
+                with open(sys_env, "r", encoding="utf-8", errors="ignore") as sfh:
+                    lines = [ln for ln in sfh.read().splitlines() if not ln.startswith(("INDUK_GATEWAY_URL=", "INDUK_GATEWAY_TOKEN="))]
+                lines.extend([f"INDUK_GATEWAY_URL={gw_url}", f"INDUK_GATEWAY_TOKEN={gw_tok}"])
+                tmp_s = f"{sys_env}.tmp.{secrets.token_hex(4)}"
+                with open(tmp_s, "w", encoding="utf-8") as wfh:
+                    wfh.write("\n".join(lines) + "\n")
+                os.chmod(tmp_s, 0o600)
+                os.replace(tmp_s, sys_env)
+
     def _resolve_gw_cfg(loopback: bool = True) -> tuple[str, str]:
-        explicit_gw = (os.environ.get("INDUK_GATEWAY_URL") or "").strip()
+        ov_u = (gw_override.get("url") or "").strip()
+        ov_t = (gw_override.get("tok") or "").strip()
+        if not ov_u or not ov_t:
+            fu, ft = _load_gw_override_file()
+            ov_u = ov_u or fu
+            ov_t = ov_t or ft
+        explicit_gw = (ov_u or os.environ.get("INDUK_GATEWAY_URL") or "").strip()
         u = (explicit_gw or os.environ.get("UFASPROXY_URL") or "").strip()
-        t = (os.environ.get("INDUK_GATEWAY_TOKEN") or os.environ.get("UFASPROXY_TOKEN") or "").strip()
+        t = (ov_t or os.environ.get("INDUK_GATEWAY_TOKEN") or os.environ.get("UFASPROXY_TOKEN") or "").strip()
         tok_env = os.path.join(resolved_repo, "token.env")
         if (not u or not t) and os.path.isfile(tok_env):
             with contextlib.suppress(OSError):
@@ -2922,7 +2977,7 @@ def create_app(
     async def get_vpn_gateway_status():
         gw_url, gw_tok = _resolve_gw_cfg()
         if not gw_url or not gw_tok:
-            return {"ok": False, "configured": False}
+            return {"ok": False, "configured": False, "gateway_url": gw_url}
 
         def _fetch() -> dict:
             import json as _json
@@ -2936,9 +2991,48 @@ def create_app(
         try:
             data = await asyncio.to_thread(_fetch)
             data["configured"] = True
+            data["gateway_url"] = gw_url
             return data
         except Exception as exc:
-            return {"ok": False, "configured": True, "error": str(exc)[:120]}
+            return {"ok": False, "configured": True, "gateway_url": gw_url, "error": str(exc)[:120]}
+
+    @app.post("/api/v1/vpn/gateway/switch", dependencies=[Depends(require_owner_auth)])
+    async def switch_vpn_gateway(body: SwitchGatewayBody):
+        clean_url = (body.gateway_url or "").strip().rstrip("/")
+        if (
+            not clean_url.startswith(("http://", "https://"))
+            or any(ch.isspace() or ord(ch) < 32 for ch in clean_url)
+            or not urlparse(clean_url).netloc
+        ):
+            raise HTTPException(status_code=400, detail="Invalid gateway_url (must be http:// or https://)")
+        _, cur_tok = _resolve_gw_cfg()
+        eff_tok = (body.gateway_token or cur_tok or "").strip()
+        if not eff_tok:
+            raise HTTPException(status_code=400, detail="gateway_token required")
+        if body.verify:
+            custom_fn = getattr(app.state, "gw_http_call", None)
+            if custom_fn is not None:
+                st, gw_st = await custom_fn("GET", f"{clean_url}/status", {"token": eff_tok}, timeout_s=6.0)
+                if st != 200 or not gw_st.get("ok"):
+                    raise HTTPException(status_code=502, detail=f"Gateway probe failed ({st})")
+            else:
+                def _probe() -> tuple[int, dict]:
+                    req = urllib.request.Request(f"{clean_url}/status", headers={"Authorization": f"Bearer {eff_tok}"})
+                    with urllib.request.urlopen(req, timeout=6.0) as r:
+                        return int(getattr(r, "status", 200)), json.loads(r.read().decode("utf-8", "replace"))
+
+                try:
+                    st, gw_st = await asyncio.to_thread(_probe)
+                    if st != 200 or not gw_st.get("ok"):
+                        raise HTTPException(status_code=502, detail=f"Gateway probe returned status {st}")
+                except HTTPException:
+                    raise
+                except Exception as exc:
+                    raise HTTPException(status_code=502, detail=f"New gateway unreachable: {str(exc)[:120]}") from exc
+        _persist_gw_cfg(clean_url, eff_tok)
+        async with broker_lock:
+            active_broker_leases.clear()
+        return {"ok": True, "gateway_url": clean_url}
 
     @app.post("/api/v1/vpn/gateway/release", dependencies=[Depends(require_owner_auth)])
     async def release_vpn_gateway_lease(body: GatewayReleaseBody):

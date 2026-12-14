@@ -1324,6 +1324,8 @@ class MuseAgent:
                 new_url = str(payload.get("new_induk_url") or "").strip()
                 new_gw = str(payload.get("new_ufasproxy_url") or "").strip()
                 new_gw_tok = str(payload.get("new_ufasproxy_token") or "").strip()
+                if payload.get("use_agent_token") and not new_gw_tok:
+                    new_gw_tok = self.token
                 if not new_url and not new_gw and not new_gw_tok:
                     return False, "missing new_induk_url or new_ufasproxy_url"
                 if new_url and not self.apply_new_induk(new_url, reconnect_now=False):
