@@ -308,5 +308,68 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=43"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=44"):
             assert eid in html_txt
+
+
+def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
+    # Disabled mode when keys are absent
+    data_off = tmp_path / "off"
+    app_off = create_app(db_path=str(data_off / "induk.db"), data_dir=str(data_off), password="OwnerPass123!")
+    with TestClient(app_off) as c_off:
+        r_cfg = c_off.get("/api/v1/auth/config")
+        assert r_cfg.status_code == 200
+        assert r_cfg.json() == {"turnstile_enabled": False, "turnstile_site_key": ""}
+        csp_off = r_cfg.headers.get("content-security-policy", "")
+        assert "challenges.cloudflare.com" not in csp_off
+        r_ok = c_off.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"})
+        assert r_ok.status_code == 200 and r_ok.json().get("token")
+
+    # Enabled mode enforces Turnstile verification before credential check
+    data_on = tmp_path / "on"
+    app_on = create_app(
+        db_path=str(data_on / "induk.db"),
+        data_dir=str(data_on),
+        password="OwnerPass123!",
+        turnstile_site_key="0xTESTSITE",
+        turnstile_secret_key="0xTESTSECRET",
+    )
+
+    async def fake_verify(token: str, remote_ip: str) -> bool:
+        return token == "cf-pass-tok"
+
+    app_on.state.turnstile_verify_fn = fake_verify
+    with TestClient(app_on) as c_on:
+        r_cfg = c_on.get("/api/v1/auth/config")
+        assert r_cfg.status_code == 200
+        assert r_cfg.json() == {"turnstile_enabled": True, "turnstile_site_key": "0xTESTSITE"}
+        assert "0xTESTSECRET" not in r_cfg.text
+        csp_on = r_cfg.headers.get("content-security-policy", "")
+        assert "https://challenges.cloudflare.com" in csp_on
+        assert "frame-src https://challenges.cloudflare.com" in csp_on
+
+        # Missing token -> 400
+        assert c_on.post(
+            "/api/v1/auth/login",
+            json={"username": "lilvoda", "password": "OwnerPass123!"},
+        ).status_code == 400
+
+        # Invalid captcha token -> 403
+        assert c_on.post(
+            "/api/v1/auth/login",
+            json={"username": "lilvoda", "password": "OwnerPass123!", "turnstile_token": "cf-bad-tok"},
+        ).status_code == 403
+
+        # Valid captcha token + valid creds -> 200
+        r_pass = c_on.post(
+            "/api/v1/auth/login",
+            json={"username": "lilvoda", "password": "OwnerPass123!", "turnstile_token": "cf-pass-tok"},
+        )
+        assert r_pass.status_code == 200 and r_pass.json().get("token")
+
+    static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
+    html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
+    js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
+    for eid in ("turnstile-wrap", "turnstile-box", "app.js?v=44"):
+        assert eid in html_txt
+    assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt

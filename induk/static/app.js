@@ -1,6 +1,11 @@
 const state = {
   authed: false,
   csrfToken: "",
+  turnstileEnabled: false,
+  turnstileSiteKey: "",
+  turnstileToken: "",
+  turnstileWidgetId: null,
+  turnstileConfigLoaded: false,
   username: "",
   role: "",
   tier: "",
@@ -274,6 +279,8 @@ function clearAuth(label = "Login required") {
   $("ws-dot").classList.remove("on");
   $("ws-label").textContent = label;
   setAuthUi(false);
+  if (typeof resetTurnstile === "function") resetTurnstile();
+  if (typeof initTurnstile === "function") initTurnstile();
 }
 
 async function api(path, opts = {}) {
@@ -1361,12 +1368,71 @@ async function connectWs() {
   };
 }
 
+function resetTurnstile() {
+  state.turnstileToken = "";
+  if (window.turnstile && state.turnstileWidgetId !== null) {
+    try { window.turnstile.reset(state.turnstileWidgetId); } catch (_) {}
+  }
+}
+
+function renderTurnstileWidget() {
+  if (!window.turnstile || !$("turnstile-box") || !state.turnstileSiteKey) return;
+  if (state.turnstileWidgetId !== null) {
+    resetTurnstile();
+    return;
+  }
+  state.turnstileWidgetId = window.turnstile.render("#turnstile-box", {
+    sitekey: state.turnstileSiteKey,
+    theme: "dark",
+    callback: (t) => { state.turnstileToken = t || ""; },
+    "expired-callback": () => { state.turnstileToken = ""; },
+    "error-callback": () => { state.turnstileToken = ""; },
+  });
+}
+
+async function initTurnstile() {
+  try {
+    if (!state.turnstileConfigLoaded) {
+      const res = await fetch("/api/v1/auth/config", { credentials: "same-origin" });
+      if (res.ok) {
+        const cfg = await res.json();
+        state.turnstileConfigLoaded = true;
+        state.turnstileEnabled = Boolean(cfg && cfg.turnstile_enabled && cfg.turnstile_site_key);
+        state.turnstileSiteKey = (cfg && cfg.turnstile_site_key) || "";
+      }
+    }
+  } catch (_) {}
+  const wrap = $("turnstile-wrap");
+  if (!state.turnstileEnabled) {
+    if (wrap) wrap.classList.add("hidden");
+    return;
+  }
+  if (wrap) wrap.classList.remove("hidden");
+  if (window.turnstile) {
+    renderTurnstileWidget();
+    return;
+  }
+  if (!document.getElementById("cf-turnstile-js")) {
+    const s = document.createElement("script");
+    s.id = "cf-turnstile-js";
+    s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    s.async = true;
+    s.defer = true;
+    s.onload = () => renderTurnstileWidget();
+    document.head.appendChild(s);
+  }
+}
+
 $("auth-form").onsubmit = async (e) => {
   e.preventDefault();
   const btn = $("connect-btn");
   btn.disabled = true;
   if ($("auth-msg")) $("auth-msg").textContent = "";
   try {
+    if (state.turnstileEnabled && !state.turnstileToken) {
+      if ($("auth-msg")) $("auth-msg").textContent = "Please complete the Cloudflare captcha";
+      return;
+    }
     const username = $("auth-user").value.trim();
     const password = $("auth-pass").value;
     $("auth-pass").value = "";
@@ -1374,7 +1440,7 @@ $("auth-form").onsubmit = async (e) => {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ username, password, turnstile_token: state.turnstileToken }),
     });
     if (!res.ok) {
       let msg = `${res.status}`;
@@ -1385,6 +1451,7 @@ $("auth-form").onsubmit = async (e) => {
       throw new Error(msg);
     }
     const data = await res.json();
+    state.turnstileToken = "";
     state.csrfToken = data.csrf_token || "";
     state.username = data.username || username;
     state.role = data.role || "";
@@ -1396,6 +1463,7 @@ $("auth-form").onsubmit = async (e) => {
     await loadVps();
     await connectWs();
   } catch (err) {
+    resetTurnstile();
     if ($("auth-msg")) $("auth-msg").textContent = `Login failed: ${err.message}`;
   } finally {
     btn.disabled = false;
@@ -3076,8 +3144,12 @@ if ($("users-tbody")) {
       setAuthUi(true);
       await loadVps();
       await connectWs();
+    } else {
+      await initTurnstile();
     }
-  } catch (_) {}
+  } catch (_) {
+    await initTurnstile();
+  }
 })();
 setInterval(() => {
   if (!state.authed || document.hidden || state.pollInFlight) return;

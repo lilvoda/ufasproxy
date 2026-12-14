@@ -22,7 +22,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -576,6 +576,7 @@ class MigrateIndukBody(BaseModel):
 class LoginBody(BaseModel):
     username: str = Field(default="", max_length=128)
     password: str = Field(default="", max_length=256)
+    turnstile_token: str = Field(default="", max_length=4096)
 
 
 class ChangePasswordBody(BaseModel):
@@ -610,6 +611,13 @@ _UI_SESSION_TTL = 43200.0
 _UI_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; "
+    "base-uri 'self'; form-action 'self'"
+)
+_UI_CSP_TURNSTILE = (
+    "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+    "connect-src 'self' ws: wss: https://challenges.cloudflare.com; "
+    "frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; "
     "base-uri 'self'; form-action 'self'"
 )
 
@@ -771,8 +779,15 @@ def create_app(
     password: str | None = None,
     tg_token: str | None = None,
     tg_chat_id: str | None = None,
+    turnstile_site_key: str | None = None,
+    turnstile_secret_key: str | None = None,
 ) -> FastAPI:
     base_data = os.path.abspath(data_dir or os.environ.get("INDUK_DATA_DIR", "induk_data"))
+    ts_site = (turnstile_site_key if turnstile_site_key is not None else os.environ.get("TURNSTILE_SITE_KEY", "")).strip()
+    ts_secret = (turnstile_secret_key if turnstile_secret_key is not None else os.environ.get("TURNSTILE_SECRET_KEY", "")).strip()
+    ts_enabled = bool(ts_site and ts_secret)
+    if bool(ts_site) != bool(ts_secret):
+        LOG.warning("Partial Turnstile configuration detected; both TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY are required. Staying disabled.")
     resolved_db = db_path or os.environ.get("INDUK_DB_PATH") or os.path.join(base_data, "induk.db")
     resolved_repo = os.path.abspath(repo_dir or os.environ.get("INDUK_REPO_DIR", os.getcwd()))
     resolved_user = (username if username is not None else (os.environ.get("INDUK_USER") or "lilvoda")).strip() or "lilvoda"
@@ -1041,7 +1056,7 @@ def create_app(
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
         resp.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
-        resp.headers.setdefault("Content-Security-Policy", _UI_CSP)
+        resp.headers.setdefault("Content-Security-Policy", _UI_CSP_TURNSTILE if ts_enabled else _UI_CSP)
         if _is_https_request(request.headers, request.url.scheme):
             resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         if request.url.path.startswith("/api/") or request.url.path == "/":
@@ -1248,6 +1263,42 @@ def create_app(
         wal = await db.wal_mode()
         return {"ok": True, "db": wal.lower(), "agents_online": len(hub.agent_sockets)}
 
+    async def _verify_turnstile(token: str, remote_ip: str) -> bool:
+        tok = (token or "").strip()
+        if not tok:
+            return False
+        custom_fn = getattr(app.state, "turnstile_verify_fn", None)
+        if custom_fn is not None:
+            return bool(await custom_fn(tok, remote_ip))
+
+        def _do() -> bool:
+            fields = {"secret": ts_secret, "response": tok}
+            if remote_ip:
+                fields["remoteip"] = remote_ip
+            raw_body = urlencode(fields).encode("utf-8")
+            req = urllib.request.Request(
+                "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+                data=raw_body,
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as r:
+                parsed = json.loads(r.read().decode("utf-8", "replace"))
+            return isinstance(parsed, dict) and parsed.get("success") is True
+
+        try:
+            return await asyncio.to_thread(_do)
+        except Exception as exc:
+            LOG.warning("Turnstile verification request failed: %s", exc)
+            return False
+
+    @app.get("/api/v1/auth/config")
+    async def ui_auth_config():
+        return {
+            "turnstile_enabled": ts_enabled,
+            "turnstile_site_key": ts_site if ts_enabled else "",
+        }
+
     @app.post("/api/v1/auth/login")
     async def ui_login(body: LoginBody, request: Request):
         if not _same_origin_ok(request.headers):
@@ -1258,6 +1309,13 @@ def create_app(
         limiter.check(ip)
         if ukey:
             user_limiter.check(ukey)
+        if ts_enabled:
+            ts_tok = (body.turnstile_token or "").strip()
+            if not ts_tok:
+                raise HTTPException(status_code=400, detail="Please complete the Cloudflare captcha")
+            if not await _verify_turnstile(ts_tok, ip):
+                limiter.record_fail(ip)
+                raise HTTPException(status_code=403, detail="Cloudflare captcha verification failed")
         user = await db.authenticate_user(uname, body.password)
         if not user:
             limiter.record_fail(ip)

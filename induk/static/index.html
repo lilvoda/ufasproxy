@@ -31,6 +31,9 @@
           <label for="auth-pass">Password</label>
           <input type="password" id="auth-pass" placeholder="Password" autocomplete="current-password" maxlength="256" required />
         </div>
+        <div id="turnstile-wrap" class="field hidden">
+          <div id="turnstile-box"></div>
+        </div>
         <button type="submit" id="connect-btn" class="primary">Sign In</button>
         <div id="auth-msg" class="err muted" aria-live="polite"></div>
       </form>
@@ -770,6 +773,6 @@
     <span>2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=43"></script>
+  <script src="/static/app.js?v=44"></script>
 </body>
 </html>
