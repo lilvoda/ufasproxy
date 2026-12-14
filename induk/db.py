@@ -1314,6 +1314,24 @@ class IndukDB:
         async with self._lock:
             return await asyncio.to_thread(_op)
 
+    async def delete_withdrawn_keys(self, norm_keys: list[str]) -> int:
+        """Delete specific keys from bank_withdrawn so rechecked accounts can re-enter Bank."""
+        clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
+        if not clean_keys:
+            return 0
+
+        def _op() -> int:
+            conn = self._ensure_conn()
+            deleted = 0
+            with conn:
+                for chunk in _chunks(clean_keys, 400):
+                    ph = ",".join("?" for _ in chunk)
+                    deleted += int(conn.execute(f"DELETE FROM bank_withdrawn WHERE norm_key IN ({ph})", chunk).rowcount or 0)
+            return deleted
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
     async def clear_bank_data(self, clear_withdrawn: bool = False, bank_status: str = "") -> dict:
         bs = str(bank_status or "").strip().lower()
 

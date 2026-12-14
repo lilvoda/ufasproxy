@@ -297,6 +297,8 @@ class BankRecheckBody(BaseModel):
     not_banned_only: bool = False
     search: str = ""
     source: str = "bank"  # "bank" | "outputs"
+    combo_text: str = ""
+    upload_name: str = ""
     vps_ids: list[str] = Field(default_factory=list)
     dry_run: bool = False
     args: list[str] = Field(default_factory=list)
@@ -2009,9 +2011,14 @@ def create_app(
             for k in ("inserted", "updated", "skipped_withdrawn"):
                 tot[k] += r[k]
         for fd in sorted(set(rc_recs_by_fd) | set(rc_inv_by_fd), key=_rc_sort_key):
-            recs = rc_recs_by_fd.get(fd) or []
+            raw_recs = rc_recs_by_fd.get(fd) or []
+            banned_k = {
+                r["norm_key"] for r in raw_recs
+                if int(r.get("not_banned") if r.get("not_banned") is not None else 1) == 0
+            }
+            recs = [r for r in raw_recs if r["norm_key"] not in banned_k]
             live_k = {r["norm_key"] for r in recs}
-            inv_k = sorted((rc_inv_by_fd.get(fd) or set()) - live_k)
+            inv_k = sorted(((rc_inv_by_fd.get(fd) or set()) | banned_k) - live_k)
             if inv_k:
                 tot["pruned_invalid"] += await db.delete_bank_items_by_keys(inv_k)
                 await db.record_bank_tombstones(inv_k, reason="invalidated")
@@ -3658,8 +3665,8 @@ def create_app(
     async def recheck_bank_hits(body: BankRecheckBody):
         bs = _validate_bank_status(body.bank_status)
         preset = (body.preset or "amateur_to_world").strip().lower()
-        if preset not in ("amateur_to_world", "all", "custom"):
-            raise HTTPException(status_code=400, detail="preset must be 'amateur_to_world', 'all', or 'custom'")
+        if preset not in ("amateur_to_world", "all", "custom", "upload"):
+            raise HTTPException(status_code=400, detail="preset must be 'amateur_to_world', 'all', 'custom', or 'upload'")
         src = (body.source or "bank").strip().lower()
         if src not in ("bank", "outputs"):
             raise HTTPException(status_code=400, detail="source must be 'bank' or 'outputs'")
@@ -3680,125 +3687,139 @@ def create_app(
         else:
             targets = []
 
-        cb_in, rg_in, basis = _validate_bank_filters(body.collector_buckets, body.rank_groups, body.rank_basis)
-        if preset == "amateur_to_world":
-            buckets = list(AMATEUR_TO_WORLD_BUCKETS)
-            rg: list[str] = []
-            min_skins = 0
-            req_full = False
-            unbind_only = False
-            not_banned_only = False
-            q_search = ""
-            scope_slug = "amt_wld"
-        elif preset == "all":
-            buckets = []
-            rg = []
-            min_skins = 0
-            req_full = False
-            unbind_only = False
-            not_banned_only = False
-            q_search = ""
-            scope_slug = "all"
+        async def _collect_filtered_combos() -> tuple[list[str], str, str]:
+            cb_in, rg_in, basis = _validate_bank_filters(body.collector_buckets, body.rank_groups, body.rank_basis)
+            if preset == "amateur_to_world":
+                buckets = list(AMATEUR_TO_WORLD_BUCKETS)
+                rg: list[str] = []
+                min_skins = 0
+                req_full = False
+                unbind_only = False
+                not_banned_only = False
+                q_search = ""
+                slug = "amt_wld"
+            elif preset == "all":
+                buckets = []
+                rg = []
+                min_skins = 0
+                req_full = False
+                unbind_only = False
+                not_banned_only = False
+                q_search = ""
+                slug = "all"
+            else:
+                buckets = cb_in
+                rg = rg_in
+                min_skins = body.min_skins
+                req_full = body.require_full_info
+                unbind_only = body.unbind_only
+                not_banned_only = body.not_banned_only
+                q_search = body.search
+                slug = "custom"
+
+            if src == "bank":
+                async with bank_lock:
+                    if not await _is_bank_cleared():
+                        await _sync_all_outputs_into_bank()
+                    rows, _ = await db.query_bank_items(
+                        collector_buckets=buckets or None,
+                        rank_groups=rg or None,
+                        rank_basis=basis,
+                        min_skins=min_skins,
+                        require_full_info=req_full,
+                        unbind_only=unbind_only,
+                        not_banned_only=not_banned_only,
+                        search=q_search,
+                        bank_status=bs,
+                        limit=0,
+                    )
+            else:
+                _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
+                withdrawn_out = await db.list_withdrawn_keys()
+
+                def _scan_outputs() -> list[dict]:
+                    merged_map: dict[str, dict] = {}
+                    ordered_fds = [f for f in folders if not f.startswith(("rc_", "recheck_"))] + sorted(
+                        (f for f in folders if f.startswith(("rc_", "recheck_"))), key=_rc_sort_key
+                    )
+                    for fd in ordered_fds:
+                        is_rc = fd.startswith(("rc_", "recheck_"))
+                        fl = folder_lines.get(fd) or {}
+                        fc = folder_cards.get(fd) or {}
+                        fd_live: set[str] = set()
+                        for ln in fl.get("hit_valid.txt") or ():
+                            r = parse_hit_valid_line(ln, source_folder=fd)
+                            if r:
+                                fd_live.add(r["norm_key"])
+                                merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
+                        for card in fc.get("full_info_upas_valid.txt") or ():
+                            r = parse_full_card(card, source_folder=fd)
+                            if r:
+                                fd_live.add(r["norm_key"])
+                                merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
+                        for rel, cards in fc.items():
+                            if rel.startswith("full_info_by_collector/"):
+                                for card in cards:
+                                    r = parse_full_card(card, fallback_bucket=rel, source_folder=fd)
+                                    if r:
+                                        fd_live.add(r["norm_key"])
+                                        merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
+                        for ln in fl.get("hit_2fa.txt") or ():
+                            r = parse_hit_2fa_line(ln, source_folder=fd)
+                            if r:
+                                fd_live.add(r["norm_key"])
+                                merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
+                        if is_rc:
+                            for ln in fl.get("invalid.txt") or ():
+                                inv_k = extract_done_key_from_line("invalid.txt", ln)
+                                if inv_k and inv_k not in fd_live:
+                                    merged_map.pop(inv_k, None)
+                    b_set = set(buckets) if buckets else None
+                    r_set = set(rg) if rg else None
+                    s_low = q_search.strip().lower()
+                    out_rows = []
+                    for rec in merged_map.values():
+                        if rec.get("norm_key") in withdrawn_out:
+                            continue
+                        if (rec.get("status") or "valid") != bs:
+                            continue
+                        if b_set and rec.get("collector_bucket") not in b_set:
+                            continue
+                        r_val = rec.get("rank_max_group") if basis == "max" else rec.get("rank_now_group")
+                        if r_set and r_val not in r_set:
+                            continue
+                        if min_skins > 0 and int(rec.get("skin_count") or 0) < min_skins:
+                            continue
+                        if req_full and not rec.get("full_card"):
+                            continue
+                        if unbind_only and not rec.get("unbind_clean"):
+                            continue
+                        if not_banned_only and not rec.get("not_banned", 1):
+                            continue
+                        if s_low and not any(s_low in str(rec.get(k) or "").lower() for k in ("upas", "nick", "role_id", "rank_now", "collector_raw", "source_folder")):
+                            continue
+                        out_rows.append(rec)
+                    out_rows.sort(key=lambda x: (x.get("collector_bucket", "99"), -int(x.get("skin_count") or 0)))
+                    return out_rows
+
+                rows = await asyncio.to_thread(_scan_outputs)
+
+            c_list = extract_recheck_combos([str(r.get("upas") or "") for r in rows], fname="upas")
+            tag = f"2fa_{slug}" if bs == "2fa" else slug
+            return c_list, slug, tag
+
+        if preset == "upload":
+            if len(body.combo_text or "") > 10_000_000:
+                raise HTTPException(status_code=413, detail="Uploaded combo text exceeds 10MB limit")
+            combos = extract_recheck_combos((body.combo_text or "").splitlines(), fname=body.upload_name or "upas")
+            raw_up = re.sub(
+                r"[^A-Za-z0-9_]+", "_", os.path.splitext(os.path.basename(body.upload_name or "upload"))[0]
+            ).strip("_")[:12] or "upload"
+            scope_slug = f"up_{raw_up}"
+            rc_tag = scope_slug
         else:
-            buckets = cb_in
-            rg = rg_in
-            min_skins = body.min_skins
-            req_full = body.require_full_info
-            unbind_only = body.unbind_only
-            not_banned_only = body.not_banned_only
-            q_search = body.search
-            scope_slug = "custom"
-
-        if src == "bank":
-            async with bank_lock:
-                if not await _is_bank_cleared():
-                    await _sync_all_outputs_into_bank()
-                rows, _ = await db.query_bank_items(
-                    collector_buckets=buckets or None,
-                    rank_groups=rg or None,
-                    rank_basis=basis,
-                    min_skins=min_skins,
-                    require_full_info=req_full,
-                    unbind_only=unbind_only,
-                    not_banned_only=not_banned_only,
-                    search=q_search,
-                    bank_status=bs,
-                    limit=0,
-                )
-        else:
-            _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
-            withdrawn_out = await db.list_withdrawn_keys()
-
-            def _scan_outputs() -> list[dict]:
-                merged_map: dict[str, dict] = {}
-                ordered_fds = [f for f in folders if not f.startswith(("rc_", "recheck_"))] + sorted(
-                    (f for f in folders if f.startswith(("rc_", "recheck_"))), key=_rc_sort_key
-                )
-                for fd in ordered_fds:
-                    is_rc = fd.startswith(("rc_", "recheck_"))
-                    fl = folder_lines.get(fd) or {}
-                    fc = folder_cards.get(fd) or {}
-                    fd_live: set[str] = set()
-                    for ln in fl.get("hit_valid.txt") or ():
-                        r = parse_hit_valid_line(ln, source_folder=fd)
-                        if r:
-                            fd_live.add(r["norm_key"])
-                            merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
-                    for card in fc.get("full_info_upas_valid.txt") or ():
-                        r = parse_full_card(card, source_folder=fd)
-                        if r:
-                            fd_live.add(r["norm_key"])
-                            merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
-                    for rel, cards in fc.items():
-                        if rel.startswith("full_info_by_collector/"):
-                            for card in cards:
-                                r = parse_full_card(card, fallback_bucket=rel, source_folder=fd)
-                                if r:
-                                    fd_live.add(r["norm_key"])
-                                    merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
-                    for ln in fl.get("hit_2fa.txt") or ():
-                        r = parse_hit_2fa_line(ln, source_folder=fd)
-                        if r:
-                            fd_live.add(r["norm_key"])
-                            merged_map[r["norm_key"]] = merge_bank_records(merged_map.get(r["norm_key"]), r, prefer_newer=is_rc)
-                    if is_rc:
-                        for ln in fl.get("invalid.txt") or ():
-                            inv_k = extract_done_key_from_line("invalid.txt", ln)
-                            if inv_k and inv_k not in fd_live:
-                                merged_map.pop(inv_k, None)
-                b_set = set(buckets) if buckets else None
-                r_set = set(rg) if rg else None
-                s_low = q_search.strip().lower()
-                out_rows = []
-                for rec in merged_map.values():
-                    if rec.get("norm_key") in withdrawn_out:
-                        continue
-                    if (rec.get("status") or "valid") != bs:
-                        continue
-                    if b_set and rec.get("collector_bucket") not in b_set:
-                        continue
-                    r_val = rec.get("rank_max_group") if basis == "max" else rec.get("rank_now_group")
-                    if r_set and r_val not in r_set:
-                        continue
-                    if min_skins > 0 and int(rec.get("skin_count") or 0) < min_skins:
-                        continue
-                    if req_full and not rec.get("full_card"):
-                        continue
-                    if unbind_only and not rec.get("unbind_clean"):
-                        continue
-                    if not_banned_only and not rec.get("not_banned", 1):
-                        continue
-                    if s_low and not any(s_low in str(rec.get(k) or "").lower() for k in ("upas", "nick", "role_id", "rank_now", "collector_raw", "source_folder")):
-                        continue
-                    out_rows.append(rec)
-                out_rows.sort(key=lambda x: (x.get("collector_bucket", "99"), -int(x.get("skin_count") or 0)))
-                return out_rows
-
-            rows = await asyncio.to_thread(_scan_outputs)
-
-        combos = extract_recheck_combos([str(r.get("upas") or "") for r in rows], fname="upas")
+            combos, scope_slug, rc_tag = await _collect_filtered_combos()
         ts_short = time.strftime("%m%d_%H%M%S", time.gmtime())
-        rc_tag = f"2fa_{scope_slug}" if bs == "2fa" else scope_slug
         stem = f"rc_{rc_tag}_{ts_short}"[:36]
         fname = f"{stem}.txt"
 
@@ -3821,6 +3842,16 @@ def create_app(
             fname = f"{stem}.txt"
             _, save_fp = _safe_files_subdir_path("files", fname)
 
+        removed_bank = 0
+        removed_withdrawn = 0
+        if preset == "upload":
+            up_keys = [_norm_key(c) for c in combos]
+            async with bank_lock:
+                removed_bank = await db.delete_bank_items_by_keys(up_keys)
+                removed_withdrawn = await db.delete_withdrawn_keys(up_keys)
+                await db.clear_bank_tombstones(up_keys)
+            await hub.broadcast_ui({"type": "bank_updated"})
+
         job_res = await _dispatch_job_internal(
             JobDispatchBody(
                 vps_ids=targets,
@@ -3841,6 +3872,8 @@ def create_app(
             "count": len(combos),
             "filename": fname,
             "output_name": stem,
+            "removed_bank": removed_bank,
+            "removed_withdrawn": removed_withdrawn,
             "job": job_res,
         }
 

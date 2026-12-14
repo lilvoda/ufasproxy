@@ -392,12 +392,15 @@
                   <option value="amateur_to_world">Amateur -&gt; World Collector</option>
                   <option value="all">All Valid</option>
                   <option value="custom">Selected Filters</option>
+                  <option value="upload">Upload (.txt)</option>
                 </select>
                 <label class="sr-only" for="bank-rc-source">Recheck source</label>
                 <select id="bank-rc-source">
                   <option value="bank">Active Bank</option>
                   <option value="outputs">VPS Outputs</option>
                 </select>
+                <button type="button" id="bank-rc-pick-btn" class="hidden">Upload .txt</button>
+                <input type="file" id="bank-rc-file" accept=".txt" class="hidden" aria-label="Upload combo .txt for recheck">
                 <button type="button" class="primary" id="bank-rc-run-btn">Run Recheck</button>
               </div>
               <div class="muted" id="bank-rc-note"></div>
@@ -629,6 +632,6 @@
     <span>2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=36"></script>
+  <script src="/static/app.js?v=37"></script>
 </body>
 </html>

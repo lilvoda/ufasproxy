@@ -407,7 +407,8 @@ def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch)
         root = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (root / "index.html").read_text(encoding="utf-8")
         js_txt = (root / "app.js").read_text(encoding="utf-8")
-        assert "app.js?v=36" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
+        assert "app.js?v=37" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
+        assert 'value="upload"' in html_txt and "bank-rc-pick-btn" in html_txt and "bank-rc-file" in html_txt and "bankRcUpload" in js_txt
         assert "login-screen" in html_txt and "dash-grid" in html_txt and "win-bar" in html_txt and "onclick=" not in html_txt
         assert "Gabungan" not in html_txt and "Gabungan" not in js_txt and "Kosongkan" not in html_txt and "Semua" not in html_txt
         assert "Full Restore Database" in html_txt and "download-zip-btn" not in html_txt
@@ -692,3 +693,93 @@ def test_recheck_prunes_invalid_chronologically_and_results_recheck_skips_withdr
         rv = client.post("/api/v1/results/recheck-valid", json={"run_now": False}, headers=hdr).json()
         assert rv["preview"] and "taken1:pw1" not in rv["preview"]
         assert "taken1:pw1" not in client.post("/api/v1/files/outputs/recheck", json={"folder": "init", "filename": "hit_valid.txt", "run_now": False}, headers=hdr).json()["preview"]
+
+
+def test_bank_upload_recheck_clears_temporarily_and_restores_valid_2fa_prunes_banned(tmp_path):
+    app = create_app(
+        db_path=str(tmp_path / "rc_upload.db"),
+        api_key="k",
+        data_dir=str(tmp_path / "data"),
+        repo_dir=str(tmp_path),
+    )
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "k"}
+        t1 = client.post("/api/v1/vps", json={"vps_id": "vps-1"}, headers=hdr).json()["agent_token"]
+        ah1 = {"Authorization": f"Bearer {t1}"}
+        assert client.post("/api/v1/agent/register-job", json={"job_id": "manual_init", "filename": "init.txt"}, headers=ah1).status_code == 200
+
+        sep = f"\n\n{'-' * 60}\n\n"
+        c_wd = _sample_card("wd1:pw1", nick="WdOne", collector="Master Collector I (1,200)")
+        c_v2fa = _sample_card("v2fa:pw2", nick="V2faTwo", collector="Amateur Collector I (1,100)")
+        c_ban = _sample_card("ban1:pw3", nick="BanThree", collector="Junior Collector I (1,300)")
+        c_keep = _sample_card("keep1:pw4", nick="KeepFour", collector="Amateur Collector II (1,400)")
+        z_init = io.BytesIO()
+        with zipfile.ZipFile(z_init, "w") as zf:
+            zf.writestr(
+                "hit_valid.txt",
+                "wd1:pw1|tok1|1|Wd|2026-12-06 01:00:00\nv2fa:pw2|tok2|2|V2fa|2026-12-06 01:00:01\nban1:pw3|tok3|3|Ban|2026-12-06 01:00:02\nkeep1:pw4|tok4|4|Keep|2026-12-06 01:00:03\n",
+            )
+            zf.writestr("full_info_upas_valid.txt", c_wd + sep + c_v2fa + sep + c_ban + sep + c_keep + sep)
+        assert client.post("/api/v1/agent/output/manual_init", content=z_init.getvalue(), headers=ah1).status_code == 200
+
+        # Withdraw wd1:pw1 so it sits in bank_withdrawn (0 in bank_items for wd1)
+        wd = client.post("/api/v1/bank/withdraw", json={"search": "wd1", "format": "zip"}, headers=hdr)
+        assert wd.status_code == 200
+        s0 = client.get("/api/v1/bank/summary", headers=hdr).json()
+        assert s0["total"] == 3 and s0["withdrawn_count"] == 1
+
+        up_text = "wd1:pw1\nv2fa:pw2\nban1:pw3\n"
+        # Dry run must NOT touch DB
+        pre = client.post(
+            "/api/v1/bank/recheck",
+            json={"preset": "upload", "combo_text": up_text, "upload_name": "available_upas.txt", "dry_run": True},
+            headers=hdr,
+        )
+        assert pre.status_code == 200 and pre.json()["count"] == 3
+        s_pre = client.get("/api/v1/bank/summary", headers=hdr).json()
+        assert s_pre["total"] == 3 and s_pre["withdrawn_count"] == 1
+
+        # Start upload recheck -> temporarily clears uploaded keys from bank_items & bank_withdrawn, leaving keep1 intact
+        go = client.post(
+            "/api/v1/bank/recheck",
+            json={"preset": "upload", "combo_text": up_text, "upload_name": "available_upas.txt", "vps_ids": ["vps-1"]},
+            headers=hdr,
+        )
+        assert go.status_code == 200
+        gj = go.json()
+        assert gj["count"] == 3 and gj["removed_bank"] == 2 and gj["removed_withdrawn"] == 1
+        assert gj["output_name"].startswith("rc_up_")
+        s_mid = client.get("/api/v1/bank/summary", headers=hdr).json()
+        assert s_mid["total"] == 1 and s_mid["withdrawn_count"] == 0
+        assert [it["upas"] for it in client.get("/api/v1/bank/items", headers=hdr).json()["items"]] == ["keep1:pw4"]
+
+        # Agent reports results: wd1 VALID, v2fa OTP/2FA, ban1 BANNED (invalid.txt + [BANNED] card guard)
+        rc_jid = gj["job"]["job_id"]
+        assert client.post(
+            "/api/v1/agent/hits",
+            json={"job_id": rc_jid, "hit_type": "VALID", "lines": ["wd1:pw1|tok_new|1|Wd|2026-12-14 01:00:00"]},
+            headers=ah1,
+        ).status_code == 200
+        assert client.post(
+            "/api/v1/agent/hits",
+            json={"job_id": rc_jid, "hit_type": "OTP", "lines": ["v2fa:pw2|w***@mail.com|2026-12-14 01:00:01"]},
+            headers=ah1,
+        ).status_code == 200
+
+        c_ban_flag = _sample_card("ban1:pw3", nick="BanThree", collector="Junior Collector I (1,300)", banned=True)
+        z_rc = io.BytesIO()
+        with zipfile.ZipFile(z_rc, "w") as zf:
+            zf.writestr("hit_valid.txt", "wd1:pw1|tok_new|1|Wd|2026-12-14 01:00:00\n")
+            zf.writestr("full_info_upas_valid.txt", c_wd + sep + c_ban_flag + sep)
+            zf.writestr("hit_2fa.txt", "v2fa:pw2|w***@mail.com|2026-12-14 01:00:01\n")
+            zf.writestr("invalid.txt", "ban1:pw3|BANNED:Cheat|2026-12-14 01:00:02\n")
+        assert client.post(f"/api/v1/agent/output/{rc_jid}", content=z_rc.getvalue(), headers=ah1).status_code == 200
+
+        # Final state: valid=2 (keep1 + wd1), 2fa=1 (v2fa), ban1 discarded (0), withdrawn=0
+        s_end = client.get("/api/v1/bank/summary", headers=hdr).json()
+        assert s_end["total"] == 2 and s_end["twofa_count"] == 1 and s_end["withdrawn_count"] == 0
+        valid_upas = {it["upas"] for it in client.get("/api/v1/bank/items?bank_status=valid", headers=hdr).json()["items"]}
+        fa_upas = {it["upas"] for it in client.get("/api/v1/bank/items?bank_status=2fa", headers=hdr).json()["items"]}
+        assert valid_upas == {"keep1:pw4", "wd1:pw1"}
+        assert fa_upas == {"v2fa:pw2"}
+        assert client.get("/api/v1/bank/items?search=ban1", headers=hdr).json()["total"] == 0

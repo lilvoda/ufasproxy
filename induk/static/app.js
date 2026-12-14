@@ -45,6 +45,7 @@ const state = {
   bankFilterTimer: null,
   bankSelCols: new Set(),
   bankSelRanks: new Set(),
+  bankRcUpload: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -2388,7 +2389,39 @@ if ($("bank-take-preview-btn")) $("bank-take-preview-btn").onclick = () => _exec
 if ($("bank-take-dl-btn")) $("bank-take-dl-btn").onclick = () => _execBankWithdraw("zip").catch((e) => alert(e.message));
 if ($("bank-take-tg-btn")) $("bank-take-tg-btn").onclick = () => _execBankWithdraw("telegram").catch((e) => alert(e.message));
 
+function _syncBankRcMode() {
+  const isUp = ($("bank-rc-preset") && $("bank-rc-preset").value) === "upload";
+  if ($("bank-rc-source")) $("bank-rc-source").classList.toggle("hidden", isUp);
+  if ($("bank-rc-pick-btn")) $("bank-rc-pick-btn").classList.toggle("hidden", !isUp);
+  if ($("bank-rc-note")) {
+    if (!isUp) {
+      $("bank-rc-note").textContent = "";
+    } else if (state.bankRcUpload) {
+      $("bank-rc-note").textContent = `${state.bankRcUpload.name} (${state.bankRcUpload.lines.toLocaleString()} lines) — removes matching accounts from DB until recheck returns Valid/2FA`;
+    } else {
+      $("bank-rc-note").textContent = "Choose a .txt file (removes matching accounts from DB; Valid & 2FA re-enter, Banned/Invalid discarded)";
+    }
+  }
+}
+
+if ($("bank-rc-preset")) $("bank-rc-preset").onchange = _syncBankRcMode;
+if ($("bank-rc-pick-btn")) $("bank-rc-pick-btn").onclick = () => { if ($("bank-rc-file")) $("bank-rc-file").click(); };
+if ($("bank-rc-file")) $("bank-rc-file").onchange = async (ev) => {
+  const f = ev.target.files && ev.target.files[0];
+  if (!f) return;
+  const text = await f.text();
+  const lines = text.split(/\r?\n/).filter((ln) => ln.trim()).length;
+  state.bankRcUpload = { name: f.name, text, lines };
+  if ($("bank-rc-pick-btn")) $("bank-rc-pick-btn").textContent = f.name.length > 20 ? `${f.name.slice(0, 17)}...` : f.name;
+  _syncBankRcMode();
+};
+
 if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
+  const preset = ($("bank-rc-preset") && $("bank-rc-preset").value) || "amateur_to_world";
+  if (preset === "upload" && (!state.bankRcUpload || !state.bankRcUpload.text.trim())) {
+    if ($("bank-rc-file")) $("bank-rc-file").click();
+    return;
+  }
   const targets = checkedIds();
   if (!targets.length) return alert("Check at least 1 VPS in VPS Progress List to run Recheck.");
   if ($("bank-min-skins") && Number($("bank-min-skins").value || "0") < 0) return alert("Min Skins cannot be negative.");
@@ -2396,7 +2429,6 @@ if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
   btn.disabled = true;
   try {
     const f = _readBankFilters();
-    const preset = ($("bank-rc-preset") && $("bank-rc-preset").value) || "amateur_to_world";
     const source = ($("bank-rc-source") && $("bank-rc-source").value) || "bank";
     const opts = _readRunOpts();
     const payload = {
@@ -2404,6 +2436,10 @@ if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
       preset,
       source,
       rank_basis: f.rank_basis,
+      ...(preset === "upload" ? {
+        combo_text: state.bankRcUpload.text,
+        upload_name: state.bankRcUpload.name,
+      } : {}),
       ...(preset === "custom" ? {
         collector_buckets: f.collector_buckets,
         rank_groups: f.rank_groups,
@@ -2421,15 +2457,20 @@ if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...payload, dry_run: true }),
     });
-    if (!pre.count) return alert("No accounts match selected recheck preset/filters.");
-    if (!confirm(`Recheck ${pre.count} accounts [${f.bank_status === "2fa" ? "2FA Bank" : "Valid Bank"}, ${preset}, source=${source}] on ${targets.length} VPS (${targets.join(", ")})?\n\nFile: ${pre.filename}\nOutput Folder: ${pre.output_name}`)) return;
+    if (!pre.count) return alert(preset === "upload" ? "No valid user:pass combos found in uploaded file." : "No accounts match selected recheck preset/filters.");
+    const desc = preset === "upload"
+      ? `upload=${state.bankRcUpload.name} (removes from DB & Withdrawn; Valid/2FA re-enter, Banned/Invalid discarded)`
+      : `${f.bank_status === "2fa" ? "2FA Bank" : "Valid Bank"}, ${preset}, source=${source}`;
+    if (!confirm(`Recheck ${pre.count} accounts [${desc}] on ${targets.length} VPS (${targets.join(", ")})?\n\nFile: ${pre.filename}\nOutput Folder: ${pre.output_name}`)) return;
     const res = await api("/api/v1/bank/recheck", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...payload, dry_run: false }),
     });
-    $("fm-msg").textContent = `Recheck job ${res.job.job_id} started on ${res.job.queued.length} VPS (${res.count} accounts -> ${res.output_name})`;
-    await Promise.all([loadJobs(), loadCollectors(), loadFileManager(true)]);
+    $("fm-msg").textContent = preset === "upload"
+      ? `Upload recheck ${res.job.job_id} started on ${res.job.queued.length} VPS (${res.count} accounts, cleared ${res.removed_bank || 0} bank / ${res.removed_withdrawn || 0} withdrawn -> ${res.output_name})`
+      : `Recheck job ${res.job.job_id} started on ${res.job.queued.length} VPS (${res.count} accounts -> ${res.output_name})`;
+    await Promise.all([loadJobs(), loadCollectors(), loadBankItems(0), loadFileManager(true)]);
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
