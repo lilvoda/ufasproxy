@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     last_seen REAL NOT NULL DEFAULT 0,
     last_telemetry_at REAL NOT NULL DEFAULT 0,
     telemetry_json TEXT NOT NULL DEFAULT '{}',
+    owner_user TEXT NOT NULL DEFAULT 'lilvoda',
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS jobs (
@@ -123,6 +124,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     mode TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'CREATED',
     config_json TEXT NOT NULL DEFAULT '{}',
+    owner_user TEXT NOT NULL DEFAULT 'lilvoda',
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS commands (
@@ -144,11 +146,13 @@ CREATE TABLE IF NOT EXISTS hits (
     account_key TEXT NOT NULL,
     raw_line TEXT NOT NULL,
     vps_id TEXT NOT NULL,
+    owner_user TEXT NOT NULL DEFAULT 'lilvoda',
     created_at REAL NOT NULL,
     PRIMARY KEY (job_id, hit_type, account_key)
 );
 CREATE TABLE IF NOT EXISTS bank_items (
-    norm_key TEXT PRIMARY KEY,
+    owner_user TEXT NOT NULL DEFAULT 'lilvoda',
+    norm_key TEXT NOT NULL,
     upas TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'valid',
     collector_bucket TEXT NOT NULL DEFAULT '99_basic_valid.txt',
@@ -167,23 +171,24 @@ CREATE TABLE IF NOT EXISTS bank_items (
     hit_line TEXT NOT NULL DEFAULT '',
     source_folder TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (owner_user, norm_key)
 );
-CREATE INDEX IF NOT EXISTS idx_bank_bucket_rank
-    ON bank_items(collector_bucket, rank_now_group, rank_max_group);
 CREATE TABLE IF NOT EXISTS bank_withdrawn (
-    norm_key TEXT PRIMARY KEY,
+    owner_user TEXT NOT NULL DEFAULT 'lilvoda',
+    norm_key TEXT NOT NULL,
     upas TEXT NOT NULL DEFAULT '',
     batch_tag TEXT NOT NULL DEFAULT '',
-    withdrawn_at REAL NOT NULL
+    withdrawn_at REAL NOT NULL,
+    PRIMARY KEY (owner_user, norm_key)
 );
 CREATE TABLE IF NOT EXISTS bank_tombstones (
-    norm_key TEXT PRIMARY KEY,
+    owner_user TEXT NOT NULL DEFAULT 'lilvoda',
+    norm_key TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT 'cleared',
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    PRIMARY KEY (owner_user, norm_key)
 );
-CREATE INDEX IF NOT EXISTS idx_bank_tombstones_reason
-    ON bank_tombstones(reason, created_at);
 CREATE TABLE IF NOT EXISTS revoked_ui_tokens (
     token_hash TEXT PRIMARY KEY,
     revoked_at REAL NOT NULL,
@@ -265,12 +270,17 @@ class IndukDB:
         ucols = {str(r[1]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
         if ucols and "token_version" not in ucols:
             conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
+        for tbl in ("nodes", "jobs", "hits"):
+            tcols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            if tcols and "owner_user" not in tcols:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN owner_user TEXT NOT NULL DEFAULT 'lilvoda'")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_nodes_owner ON nodes(owner_user)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_owner ON jobs(owner_user, created_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_hits_owner ON hits(owner_user, hit_type, created_at)")
+
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(bank_items)").fetchall()}
         if "status" not in cols:
             conn.execute("ALTER TABLE bank_items ADD COLUMN status TEXT NOT NULL DEFAULT 'valid'")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_bank_status ON bank_items(status, collector_bucket)"
-        )
         uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if uv < 4:
             for nrk, fc, st in conn.execute("SELECT norm_key, full_card, status FROM bank_items WHERE full_card != ''").fetchall():
@@ -284,6 +294,106 @@ class IndukDB:
             conn.execute("UPDATE bank_items SET status = '2fa', unbind_clean = 0 WHERE status = 'valid' AND fa_active = 1")
             conn.execute("UPDATE bank_items SET fa_active = 1, unbind_clean = 0 WHERE status = '2fa'")
             conn.execute("PRAGMA user_version = 4")
+        if uv < 5 or "owner_user" not in cols:
+            conn.execute("DROP INDEX IF EXISTS idx_bank_bucket_rank")
+            conn.execute("DROP INDEX IF EXISTS idx_bank_status")
+            conn.execute("DROP INDEX IF EXISTS idx_bank_tombstones_reason")
+            conn.execute(
+                """
+                CREATE TABLE bank_items_v5 (
+                    owner_user TEXT NOT NULL DEFAULT 'lilvoda',
+                    norm_key TEXT NOT NULL,
+                    upas TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'valid',
+                    collector_bucket TEXT NOT NULL DEFAULT '99_basic_valid.txt',
+                    collector_raw TEXT NOT NULL DEFAULT '',
+                    rank_now TEXT NOT NULL DEFAULT '',
+                    rank_now_group TEXT NOT NULL DEFAULT 'Unknown',
+                    rank_max TEXT NOT NULL DEFAULT '',
+                    rank_max_group TEXT NOT NULL DEFAULT 'Unknown',
+                    skin_count INTEGER NOT NULL DEFAULT 0,
+                    nick TEXT NOT NULL DEFAULT '',
+                    role_id TEXT NOT NULL DEFAULT '',
+                    fa_active INTEGER NOT NULL DEFAULT 0,
+                    unbind_clean INTEGER NOT NULL DEFAULT 0,
+                    not_banned INTEGER NOT NULL DEFAULT 1,
+                    full_card TEXT NOT NULL DEFAULT '',
+                    hit_line TEXT NOT NULL DEFAULT '',
+                    source_folder TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (owner_user, norm_key)
+                )
+                """
+            )
+            owner_expr_bi = "owner_user" if "owner_user" in cols else "'lilvoda'"
+            conn.execute(
+                f"""
+                INSERT INTO bank_items_v5 (
+                    owner_user, norm_key, upas, status, collector_bucket, collector_raw,
+                    rank_now, rank_now_group, rank_max, rank_max_group, skin_count, nick,
+                    role_id, fa_active, unbind_clean, not_banned, full_card, hit_line,
+                    source_folder, created_at, updated_at
+                )
+                SELECT {owner_expr_bi}, norm_key, upas, status, collector_bucket, collector_raw,
+                       rank_now, rank_now_group, rank_max, rank_max_group, skin_count, nick,
+                       role_id, fa_active, unbind_clean, not_banned, full_card, hit_line,
+                       source_folder, created_at, updated_at
+                FROM bank_items
+                """
+            )
+            conn.execute("DROP TABLE bank_items")
+            conn.execute("ALTER TABLE bank_items_v5 RENAME TO bank_items")
+
+            bw_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(bank_withdrawn)").fetchall()}
+            conn.execute(
+                """
+                CREATE TABLE bank_withdrawn_v5 (
+                    owner_user TEXT NOT NULL DEFAULT 'lilvoda',
+                    norm_key TEXT NOT NULL,
+                    upas TEXT NOT NULL DEFAULT '',
+                    batch_tag TEXT NOT NULL DEFAULT '',
+                    withdrawn_at REAL NOT NULL,
+                    PRIMARY KEY (owner_user, norm_key)
+                )
+                """
+            )
+            owner_expr_bw = "owner_user" if "owner_user" in bw_cols else "'lilvoda'"
+            conn.execute(
+                f"INSERT INTO bank_withdrawn_v5(owner_user, norm_key, upas, batch_tag, withdrawn_at) SELECT {owner_expr_bw}, norm_key, upas, batch_tag, withdrawn_at FROM bank_withdrawn"
+            )
+            conn.execute("DROP TABLE bank_withdrawn")
+            conn.execute("ALTER TABLE bank_withdrawn_v5 RENAME TO bank_withdrawn")
+
+            bt_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(bank_tombstones)").fetchall()}
+            conn.execute(
+                """
+                CREATE TABLE bank_tombstones_v5 (
+                    owner_user TEXT NOT NULL DEFAULT 'lilvoda',
+                    norm_key TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT 'cleared',
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (owner_user, norm_key)
+                )
+                """
+            )
+            owner_expr_bt = "owner_user" if "owner_user" in bt_cols else "'lilvoda'"
+            conn.execute(
+                f"INSERT INTO bank_tombstones_v5(owner_user, norm_key, reason, created_at) SELECT {owner_expr_bt}, norm_key, reason, created_at FROM bank_tombstones"
+            )
+            conn.execute("DROP TABLE bank_tombstones")
+            conn.execute("ALTER TABLE bank_tombstones_v5 RENAME TO bank_tombstones")
+            conn.execute("PRAGMA user_version = 5")
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bank_bucket_rank ON bank_items(owner_user, collector_bucket, rank_now_group, rank_max_group)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bank_status ON bank_items(owner_user, status, collector_bucket)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bank_tombstones_reason ON bank_tombstones(owner_user, reason, created_at)"
+        )
 
     async def init(self) -> None:
         self._closed = False
@@ -369,17 +479,22 @@ class IndukDB:
         raw_token: str,
         os_info: str = "",
         benchmark: dict | None = None,
+        owner_user: str = "lilvoda",
     ) -> dict:
         now = time.time()
         thash = _hash_token(raw_token)
         bjson = json.dumps(benchmark or {})
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
 
         def _op() -> dict:
             conn = self._ensure_conn()
+            cur_row = conn.execute("SELECT owner_user FROM nodes WHERE vps_id = ?", (vps_id,)).fetchone()
+            if cur_row is not None and str(cur_row["owner_user"] or "lilvoda") != eff_owner:
+                raise ValueError(f"VPS ID {vps_id!r} is already owned by another user")
             conn.execute(
                 """
-                INSERT INTO nodes(vps_id, name, os_info, token_hash, default_workers, benchmark_json, created_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO nodes(vps_id, name, os_info, token_hash, default_workers, benchmark_json, owner_user, created_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(vps_id) DO UPDATE SET
                     name=excluded.name,
                     os_info=CASE WHEN excluded.os_info != '' THEN excluded.os_info ELSE nodes.os_info END,
@@ -387,10 +502,27 @@ class IndukDB:
                     default_workers=excluded.default_workers,
                     benchmark_json=CASE WHEN excluded.benchmark_json != '{}' THEN excluded.benchmark_json ELSE nodes.benchmark_json END
                 """,
-                (vps_id, name or vps_id, os_info, thash, max(1, int(default_workers)), bjson, now),
+                (vps_id, name or vps_id, os_info, thash, max(1, int(default_workers)), bjson, eff_owner, now),
             )
             conn.commit()
-            return {"vps_id": vps_id, "name": name or vps_id, "default_workers": max(1, int(default_workers))}
+            return {"vps_id": vps_id, "name": name or vps_id, "default_workers": max(1, int(default_workers)), "owner_user": eff_owner}
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def get_node_owner(self, vps_id: str) -> str | None:
+        def _op() -> str | None:
+            row = self._ensure_conn().execute("SELECT owner_user FROM nodes WHERE vps_id = ?", (vps_id,)).fetchone()
+            return str(row["owner_user"] or "lilvoda") if row is not None else None
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def count_nodes(self, owner_user: str) -> int:
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
+
+        def _op() -> int:
+            return int(self._ensure_conn().execute("SELECT COUNT(*) FROM nodes WHERE owner_user = ?", (eff_owner,)).fetchone()[0])
 
         async with self._lock:
             return await asyncio.to_thread(_op)
@@ -431,7 +563,7 @@ class IndukDB:
     async def snapshot_node(self, vps_id: str) -> dict | None:
         def _op() -> dict | None:
             row = self._ensure_conn().execute(
-                "SELECT vps_id, name, os_info, token_hash, default_workers, benchmark_json FROM nodes WHERE vps_id = ?",
+                "SELECT vps_id, name, os_info, token_hash, default_workers, benchmark_json, owner_user FROM nodes WHERE vps_id = ?",
                 (vps_id,),
             ).fetchone()
             return dict(row) if row is not None else None
@@ -444,8 +576,16 @@ class IndukDB:
             conn = self._ensure_conn()
             with conn:
                 conn.execute(
-                    "UPDATE nodes SET name=?, os_info=?, token_hash=?, default_workers=?, benchmark_json=? WHERE vps_id=?",
-                    (snap["name"], snap["os_info"], snap["token_hash"], snap["default_workers"], snap["benchmark_json"], snap["vps_id"]),
+                    "UPDATE nodes SET name=?, os_info=?, token_hash=?, default_workers=?, benchmark_json=?, owner_user=? WHERE vps_id=?",
+                    (
+                        snap["name"],
+                        snap["os_info"],
+                        snap["token_hash"],
+                        snap["default_workers"],
+                        snap["benchmark_json"],
+                        snap.get("owner_user") or "lilvoda",
+                        snap["vps_id"],
+                    ),
                 )
 
         async with self._lock:
@@ -550,12 +690,20 @@ class IndukDB:
             await asyncio.to_thread(_op)
 
     async def list_nodes(
-        self, offline_after_s: float = 45.0, stall_after_s: float = 180.0
+        self, offline_after_s: float = 45.0, stall_after_s: float = 180.0, owner_user: str | None = None
     ) -> tuple[list[dict], dict]:
         now = time.time()
+        eff_owner = owner_user.strip() if isinstance(owner_user, str) and owner_user.strip() else None
 
         def _op() -> tuple[list[dict], dict]:
-            rows = self._ensure_conn().execute("SELECT * FROM nodes ORDER BY created_at, vps_id").fetchall()
+            conn = self._ensure_conn()
+            if eff_owner is not None:
+                rows = conn.execute(
+                    "SELECT * FROM nodes WHERE owner_user = ? ORDER BY created_at, vps_id",
+                    (eff_owner,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM nodes ORDER BY created_at, vps_id").fetchall()
             nodes: list[dict] = []
             summary = {
                 "total_nodes": len(rows),
@@ -598,6 +746,7 @@ class IndukDB:
                     {
                         "vps_id": r["vps_id"],
                         "name": r["name"],
+                        "owner_user": str(r["owner_user"] or "lilvoda"),
                         "os_info": r["os_info"],
                         "default_workers": r["default_workers"],
                         "benchmark": bench,
@@ -726,34 +875,39 @@ class IndukDB:
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def create_job(self, job_id: str, mode: str, config: dict | None = None) -> None:
+    async def create_job(self, job_id: str, mode: str, config: dict | None = None, owner_user: str = "lilvoda") -> None:
         now = time.time()
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
 
         def _op() -> None:
             conn = self._ensure_conn()
             conn.execute(
-                "INSERT OR IGNORE INTO jobs(job_id, mode, status, config_json, created_at) VALUES(?, ?, 'RUNNING', ?, ?)",
-                (job_id, mode, json.dumps(config or {}), now),
+                "INSERT OR IGNORE INTO jobs(job_id, mode, status, config_json, owner_user, created_at) VALUES(?, ?, 'RUNNING', ?, ?, ?)",
+                (job_id, mode, json.dumps(config or {}), eff_owner, now),
             )
             conn.commit()
 
         async with self._lock:
             await asyncio.to_thread(_op)
 
-    async def upsert_manual_job(self, job_id: str, vps_id: str, filename: str = "") -> None:
+    async def upsert_manual_job(self, job_id: str, vps_id: str, filename: str = "", owner_user: str | None = None) -> None:
         now = time.time()
         cfg_json = json.dumps({"vps_ids": [vps_id], "filename": filename, "workers": "manual"})
 
         def _op() -> None:
             conn = self._ensure_conn()
+            eff_owner = (owner_user or "").strip()
+            if not eff_owner:
+                nr = conn.execute("SELECT owner_user FROM nodes WHERE vps_id = ?", (vps_id,)).fetchone()
+                eff_owner = str(nr["owner_user"] or "lilvoda") if nr is not None else "lilvoda"
             conn.execute(
                 """
-                INSERT INTO jobs(job_id, mode, status, config_json, created_at)
-                VALUES(?, 'manual', 'RUNNING', ?, ?)
+                INSERT INTO jobs(job_id, mode, status, config_json, owner_user, created_at)
+                VALUES(?, 'manual', 'RUNNING', ?, ?, ?)
                 ON CONFLICT(job_id) DO UPDATE SET
                     config_json = CASE WHEN jobs.config_json = '{}' THEN excluded.config_json ELSE jobs.config_json END
                 """,
-                (job_id, cfg_json, now),
+                (job_id, cfg_json, eff_owner, now),
             )
             conn.commit()
 
@@ -776,7 +930,7 @@ class IndukDB:
     async def get_job(self, job_id: str) -> dict | None:
         def _op() -> dict | None:
             row = self._ensure_conn().execute(
-                "SELECT job_id, mode, status, config_json, created_at FROM jobs WHERE job_id = ?",
+                "SELECT job_id, mode, status, config_json, owner_user, created_at FROM jobs WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
             if not row:
@@ -788,27 +942,51 @@ class IndukDB:
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def list_jobs(self, limit: int = 30) -> list[dict]:
+    async def list_jobs(self, limit: int = 30, owner_user: str | None = None) -> list[dict]:
+        eff_owner = owner_user.strip() if isinstance(owner_user, str) and owner_user.strip() else None
+
         def _op() -> list[dict]:
             conn = self._ensure_conn()
-            rows = conn.execute(
-                """
-                WITH recent_jobs AS (
-                    SELECT job_id, mode, status, config_json, created_at
-                    FROM jobs
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                )
-                SELECT j.job_id, j.mode, j.status, j.config_json, j.created_at,
-                       COALESCE(SUM(CASE WHEN h.hit_type = 'VALID' THEN 1 ELSE 0 END), 0) AS valid_count,
-                       COALESCE(SUM(CASE WHEN h.hit_type = 'OTP' THEN 1 ELSE 0 END), 0) AS otp_count
-                FROM recent_jobs j
-                LEFT JOIN hits h ON h.job_id = j.job_id
-                GROUP BY j.job_id
-                ORDER BY j.created_at DESC
-                """,
-                (max(1, min(2000, int(limit))),),
-            ).fetchall()
+            lim = max(1, min(2000, int(limit)))
+            if eff_owner is not None:
+                rows = conn.execute(
+                    """
+                    WITH recent_jobs AS (
+                        SELECT job_id, mode, status, config_json, owner_user, created_at
+                        FROM jobs
+                        WHERE owner_user = ?
+                        ORDER BY created_at DESC
+                        LIMIT ?
+                    )
+                    SELECT j.job_id, j.mode, j.status, j.config_json, j.owner_user, j.created_at,
+                           COALESCE(SUM(CASE WHEN h.hit_type = 'VALID' THEN 1 ELSE 0 END), 0) AS valid_count,
+                           COALESCE(SUM(CASE WHEN h.hit_type = 'OTP' THEN 1 ELSE 0 END), 0) AS otp_count
+                    FROM recent_jobs j
+                    LEFT JOIN hits h ON h.job_id = j.job_id
+                    GROUP BY j.job_id
+                    ORDER BY j.created_at DESC
+                    """,
+                    (eff_owner, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    WITH recent_jobs AS (
+                        SELECT job_id, mode, status, config_json, owner_user, created_at
+                        FROM jobs
+                        ORDER BY created_at DESC
+                        LIMIT ?
+                    )
+                    SELECT j.job_id, j.mode, j.status, j.config_json, j.owner_user, j.created_at,
+                           COALESCE(SUM(CASE WHEN h.hit_type = 'VALID' THEN 1 ELSE 0 END), 0) AS valid_count,
+                           COALESCE(SUM(CASE WHEN h.hit_type = 'OTP' THEN 1 ELSE 0 END), 0) AS otp_count
+                    FROM recent_jobs j
+                    LEFT JOIN hits h ON h.job_id = j.job_id
+                    GROUP BY j.job_id
+                    ORDER BY j.created_at DESC
+                    """,
+                    (lim,),
+                ).fetchall()
             out: list[dict] = []
             for r in rows:
                 cfg = json.loads(r["config_json"] or "{}")
@@ -817,6 +995,7 @@ class IndukDB:
                         "job_id": r["job_id"],
                         "mode": r["mode"],
                         "status": r["status"],
+                        "owner_user": str(r["owner_user"] or "lilvoda"),
                         "created_at": r["created_at"],
                         "filename": str(cfg.get("filename") or ""),
                         "per_vps_filenames": dict(cfg.get("per_vps_filenames") or {}),
@@ -832,24 +1011,30 @@ class IndukDB:
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def insert_hits(self, job_id: str, vps_id: str, hit_type: str, lines: list[str]) -> tuple[int, int]:
+    async def insert_hits(
+        self, job_id: str, vps_id: str, hit_type: str, lines: list[str], owner_user: str | None = None
+    ) -> tuple[int, int]:
         now = time.time()
         ht = hit_type.upper()
         cleaned = [ln.strip() for ln in lines if ln and ln.strip()]
 
         def _op() -> tuple[int, int]:
             conn = self._ensure_conn()
+            eff_owner = (owner_user or "").strip()
+            if not eff_owner:
+                nr = conn.execute("SELECT owner_user FROM nodes WHERE vps_id = ?", (vps_id,)).fetchone()
+                eff_owner = str(nr["owner_user"] or "lilvoda") if nr is not None else "lilvoda"
             with conn:
                 conn.execute(
-                    "INSERT OR IGNORE INTO jobs(job_id, mode, status, config_json, created_at) VALUES(?, 'manual', 'RUNNING', '{}', ?)",
-                    (job_id, now),
+                    "INSERT OR IGNORE INTO jobs(job_id, mode, status, config_json, owner_user, created_at) VALUES(?, 'manual', 'RUNNING', '{}', ?, ?)",
+                    (job_id, eff_owner, now),
                 )
                 inserted = 0
                 for ln in cleaned:
                     key = _extract_account_key(ln, hit_type=ht)
                     cur = conn.execute(
-                        "INSERT OR IGNORE INTO hits(job_id, hit_type, account_key, raw_line, vps_id, created_at) VALUES(?, ?, ?, ?, ?, ?)",
-                        (job_id, ht, key, ln, vps_id, now),
+                        "INSERT OR IGNORE INTO hits(job_id, hit_type, account_key, raw_line, vps_id, owner_user, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                        (job_id, ht, key, ln, vps_id, eff_owner, now),
                     )
                     inserted += cur.rowcount
             return inserted, len(cleaned)
@@ -858,34 +1043,32 @@ class IndukDB:
             return await asyncio.to_thread(_op)
 
     async def export_hits(
-        self, job_id: str | None, hit_type: str = "VALID", dedup: str = "per_job"
+        self, job_id: str | None, hit_type: str = "VALID", dedup: str = "per_job", owner_user: str | None = None
     ) -> list[dict]:
         ht = hit_type.upper()
+        eff_owner = owner_user.strip() if isinstance(owner_user, str) and owner_user.strip() else None
 
         def _op() -> list[dict]:
             conn = self._ensure_conn()
+            clauses = ["hit_type = ?"]
+            params: list[object] = [ht]
+            if job_id:
+                clauses.append("job_id = ?")
+                params.append(job_id)
+            if eff_owner is not None:
+                clauses.append("owner_user = ?")
+                params.append(eff_owner)
+            where = " WHERE " + " AND ".join(clauses)
             if dedup == "global":
-                if job_id:
-                    rows = conn.execute(
-                        "SELECT account_key, raw_line, vps_id, job_id, MIN(created_at) AS created_at FROM hits WHERE hit_type = ? AND job_id = ? GROUP BY account_key ORDER BY created_at ASC",
-                        (ht, job_id),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        "SELECT account_key, raw_line, vps_id, job_id, MIN(created_at) AS created_at FROM hits WHERE hit_type = ? GROUP BY account_key ORDER BY created_at ASC",
-                        (ht,),
-                    ).fetchall()
+                rows = conn.execute(
+                    f"SELECT account_key, raw_line, vps_id, job_id, MIN(created_at) AS created_at FROM hits{where} GROUP BY account_key ORDER BY created_at ASC",
+                    params,
+                ).fetchall()
             else:
-                if job_id:
-                    rows = conn.execute(
-                        "SELECT account_key, raw_line, vps_id, job_id, created_at FROM hits WHERE hit_type = ? AND job_id = ? ORDER BY created_at ASC",
-                        (ht, job_id),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        "SELECT account_key, raw_line, vps_id, job_id, created_at FROM hits WHERE hit_type = ? ORDER BY created_at ASC",
-                        (ht,),
-                    ).fetchall()
+                rows = conn.execute(
+                    f"SELECT account_key, raw_line, vps_id, job_id, created_at FROM hits{where} ORDER BY created_at ASC",
+                    params,
+                ).fetchall()
             return [dict(r) for r in rows]
 
         async with self._lock:
@@ -1006,7 +1189,9 @@ class IndukDB:
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def clear_outputs_and_history(self, vps_ids: list[str] | None = None) -> dict:
+    async def clear_outputs_and_history(self, vps_ids: list[str] | None = None, owner_user: str | None = None) -> dict:
+        eff_owner = owner_user.strip() if isinstance(owner_user, str) and owner_user.strip() else None
+
         def _op() -> dict:
             conn = self._ensure_conn()
             with conn:
@@ -1015,9 +1200,23 @@ class IndukDB:
                     del_cmds = 0
                     for vchunk in _chunks(vps_ids, 400):
                         vp = ",".join("?" for _ in vchunk)
-                        del_hits += int(conn.execute(f"DELETE FROM hits WHERE vps_id IN ({vp})", vchunk).rowcount or 0)
-                        del_cmds += int(conn.execute(f"DELETE FROM commands WHERE vps_id IN ({vp})", vchunk).rowcount or 0)
+                        if eff_owner is not None:
+                            del_hits += int(conn.execute(f"DELETE FROM hits WHERE owner_user = ? AND vps_id IN ({vp})", [eff_owner, *vchunk]).rowcount or 0)
+                            del_cmds += int(conn.execute(f"DELETE FROM commands WHERE vps_id IN ({vp}) AND vps_id IN (SELECT vps_id FROM nodes WHERE owner_user = ?)", [*vchunk, eff_owner]).rowcount or 0)
+                        else:
+                            del_hits += int(conn.execute(f"DELETE FROM hits WHERE vps_id IN ({vp})", vchunk).rowcount or 0)
+                            del_cmds += int(conn.execute(f"DELETE FROM commands WHERE vps_id IN ({vp})", vchunk).rowcount or 0)
                     del_jobs = 0
+                elif eff_owner is not None:
+                    del_hits = int(conn.execute("DELETE FROM hits WHERE owner_user = ?", (eff_owner,)).rowcount or 0)
+                    del_jobs = int(conn.execute("DELETE FROM jobs WHERE owner_user = ?", (eff_owner,)).rowcount or 0)
+                    del_cmds = int(
+                        conn.execute(
+                            "DELETE FROM commands WHERE vps_id IN (SELECT vps_id FROM nodes WHERE owner_user = ?)",
+                            (eff_owner,),
+                        ).rowcount
+                        or 0
+                    )
                 else:
                     del_hits = int(conn.execute("DELETE FROM hits").rowcount or 0)
                     del_jobs = int(conn.execute("DELETE FROM jobs").rowcount or 0)
@@ -1032,11 +1231,13 @@ class IndukDB:
         job_ids: list[str] | None = None,
         vps_ids: list[str] | None = None,
         hit_type: str | None = None,
+        owner_user: str | None = None,
     ) -> int:
         if job_ids is not None and not job_ids:
             return 0
         if vps_ids is not None and not vps_ids:
             return 0
+        eff_owner = owner_user.strip() if isinstance(owner_user, str) and owner_user.strip() else None
 
         def _op() -> int:
             conn = self._ensure_conn()
@@ -1049,6 +1250,9 @@ class IndukDB:
                     for vc in v_batches:
                         clauses: list[str] = []
                         params: list[str] = []
+                        if eff_owner is not None:
+                            clauses.append("owner_user = ?")
+                            params.append(eff_owner)
                         if ht:
                             clauses.append("hit_type = ?")
                             params.append(ht)
@@ -1065,10 +1269,13 @@ class IndukDB:
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def delete_hits_by_account_keys(self, norm_keys: list[str], hit_type: str = "VALID") -> int:
+    async def delete_hits_by_account_keys(
+        self, norm_keys: list[str], hit_type: str = "VALID", owner_user: str | None = None
+    ) -> int:
         clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
         if not clean_keys:
             return 0
+        eff_owner = owner_user.strip() if isinstance(owner_user, str) and owner_user.strip() else None
 
         def _op() -> int:
             conn = self._ensure_conn()
@@ -1077,24 +1284,45 @@ class IndukDB:
             with conn:
                 for chunk in _chunks(clean_keys, 400):
                     ph = ",".join("?" for _ in chunk)
-                    total += int(conn.execute(f"DELETE FROM hits WHERE hit_type = ? AND account_key IN ({ph})", [ht, *chunk]).rowcount or 0)
+                    if eff_owner is not None:
+                        total += int(
+                            conn.execute(
+                                f"DELETE FROM hits WHERE owner_user = ? AND hit_type = ? AND account_key IN ({ph})",
+                                [eff_owner, ht, *chunk],
+                            ).rowcount
+                            or 0
+                        )
+                    else:
+                        total += int(
+                            conn.execute(
+                                f"DELETE FROM hits WHERE hit_type = ? AND account_key IN ({ph})",
+                                [ht, *chunk],
+                            ).rowcount
+                            or 0
+                        )
             return total
 
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def list_withdrawn_keys(self) -> set[str]:
+    async def list_withdrawn_keys(self, owner_user: str = "lilvoda") -> set[str]:
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
+
         def _op() -> set[str]:
             conn = self._ensure_conn()
-            return {_norm_key(str(r["norm_key"])) for r in conn.execute("SELECT norm_key FROM bank_withdrawn").fetchall()}
+            return {
+                _norm_key(str(r["norm_key"]))
+                for r in conn.execute("SELECT norm_key FROM bank_withdrawn WHERE owner_user = ?", (eff_owner,)).fetchall()
+            }
 
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def unmark_withdrawn(self, norm_keys: list[str]) -> int:
+    async def unmark_withdrawn(self, norm_keys: list[str], owner_user: str = "lilvoda") -> int:
         clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
         if not clean_keys:
             return 0
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
 
         def _op() -> int:
             conn = self._ensure_conn()
@@ -1102,7 +1330,13 @@ class IndukDB:
             with conn:
                 for chunk in _chunks(clean_keys, 400):
                     ph = ",".join("?" for _ in chunk)
-                    removed += int(conn.execute(f"DELETE FROM bank_withdrawn WHERE norm_key IN ({ph})", chunk).rowcount or 0)
+                    removed += int(
+                        conn.execute(
+                            f"DELETE FROM bank_withdrawn WHERE owner_user = ? AND norm_key IN ({ph})",
+                            [eff_owner, *chunk],
+                        ).rowcount
+                        or 0
+                    )
             return removed
 
         async with self._lock:
@@ -1115,9 +1349,11 @@ class IndukDB:
         skip_withdrawn: bool = True,
         skip_tombstones: bool = False,
         prefer_newer: bool = False,
+        owner_user: str = "lilvoda",
     ) -> dict:
         if not records:
             return {"inserted": 0, "updated": 0, "skipped_withdrawn": 0}
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
 
         def _op() -> dict:
             conn = self._ensure_conn()
@@ -1138,12 +1374,18 @@ class IndukDB:
             if skip_withdrawn:
                 for chunk in _chunks(cand_keys, 400):
                     ph = ",".join("?" for _ in chunk)
-                    for row in conn.execute(f"SELECT norm_key FROM bank_withdrawn WHERE norm_key IN ({ph})", chunk).fetchall():
+                    for row in conn.execute(
+                        f"SELECT norm_key FROM bank_withdrawn WHERE owner_user = ? AND norm_key IN ({ph})",
+                        [eff_owner, *chunk],
+                    ).fetchall():
                         withdrawn.add(_norm_key(str(row["norm_key"])))
             if skip_tombstones:
                 for chunk in _chunks(cand_keys, 400):
                     ph = ",".join("?" for _ in chunk)
-                    for row in conn.execute(f"SELECT norm_key FROM bank_tombstones WHERE norm_key IN ({ph})", chunk).fetchall():
+                    for row in conn.execute(
+                        f"SELECT norm_key FROM bank_tombstones WHERE owner_user = ? AND norm_key IN ({ph})",
+                        [eff_owner, *chunk],
+                    ).fetchall():
                         tombstoned.add(_norm_key(str(row["norm_key"])))
 
             dedup_inc: dict[str, dict] = {}
@@ -1161,7 +1403,10 @@ class IndukDB:
             keys = list(dedup_inc.keys())
             for chunk in _chunks(keys, 400):
                 ph = ",".join("?" for _ in chunk)
-                for row in conn.execute(f"SELECT * FROM bank_items WHERE norm_key IN ({ph})", chunk).fetchall():
+                for row in conn.execute(
+                    f"SELECT * FROM bank_items WHERE owner_user = ? AND norm_key IN ({ph})",
+                    [eff_owner, *chunk],
+                ).fetchall():
                     existing_map[str(row["norm_key"])] = dict(row)
 
             inserted = 0
@@ -1185,13 +1430,14 @@ class IndukDB:
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO bank_items (
-                            norm_key, upas, status, collector_bucket, collector_raw,
+                            owner_user, norm_key, upas, status, collector_bucket, collector_raw,
                             rank_now, rank_now_group, rank_max, rank_max_group,
                             skin_count, nick, role_id, fa_active, unbind_clean,
                             not_banned, full_card, hit_line, source_folder, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
+                            eff_owner,
                             nk,
                             str(m.get("upas") or ""),
                             str(m.get("status") or "valid"),
@@ -1222,6 +1468,7 @@ class IndukDB:
     @staticmethod
     def _build_bank_where(
         *,
+        owner_user: str | None = "lilvoda",
         collector_buckets: list[str] | None = None,
         rank_groups: list[str] | None = None,
         rank_basis: str = "now",
@@ -1235,6 +1482,9 @@ class IndukDB:
     ) -> tuple[str, list]:
         clauses: list[str] = []
         params: list = []
+        if owner_user is not None:
+            clauses.append("owner_user = ?")
+            params.append(owner_user)
         bs = str(bank_status or "valid").strip().lower()
         if bs in ("valid", "2fa"):
             clauses.append("status = ?")
@@ -1266,10 +1516,11 @@ class IndukDB:
             params.extend([q, q, q, q, q, q])
         return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
 
-    async def query_bank_summary(self, rank_basis: str = "now", bank_status: str = "valid") -> dict:
+    async def query_bank_summary(self, rank_basis: str = "now", bank_status: str = "valid", owner_user: str = "lilvoda") -> dict:
         basis = "max" if str(rank_basis).lower() == "max" else "now"
         rcol = "rank_max_group" if basis == "max" else "rank_now_group"
         bs = "2fa" if str(bank_status).lower() == "2fa" else "valid"
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
 
         def _op() -> dict:
             conn = self._ensure_conn()
@@ -1281,22 +1532,23 @@ class IndukDB:
                     COALESCE(SUM(CASE WHEN status = ? AND full_card != '' THEN 1 ELSE 0 END), 0) AS full_cnt,
                     COALESCE(SUM(CASE WHEN status = 'valid' AND unbind_clean = 1 THEN 1 ELSE 0 END), 0) AS unbind_cnt
                 FROM bank_items
+                WHERE owner_user = ?
                 """,
-                (bs,),
+                (bs, eff_owner),
             ).fetchone()
             tot_valid = int(agg["tot_valid"] or 0)
             tot_2fa = int(agg["tot_2fa"] or 0)
             full_cnt = int(agg["full_cnt"] or 0)
             unbind_cnt = int(agg["unbind_cnt"] or 0)
-            wd_cnt = int(conn.execute("SELECT COUNT(*) FROM bank_withdrawn").fetchone()[0])
+            wd_cnt = int(conn.execute("SELECT COUNT(*) FROM bank_withdrawn WHERE owner_user = ?", (eff_owner,)).fetchone()[0])
 
             collector_totals: dict[str, int] = {k: 0 for k, _ in COLLECTOR_TIERS}
             rank_totals: dict[str, int] = {r: 0 for r in RANK_GROUPS}
             matrix: dict[str, dict[str, int]] = {k: {} for k, _ in COLLECTOR_TIERS}
 
             for row in conn.execute(
-                f"SELECT collector_bucket, {rcol} AS rg, COUNT(*) AS c FROM bank_items WHERE status = ? GROUP BY collector_bucket, {rcol}",
-                (bs,),
+                f"SELECT collector_bucket, {rcol} AS rg, COUNT(*) AS c FROM bank_items WHERE owner_user = ? AND status = ? GROUP BY collector_bucket, {rcol}",
+                (eff_owner, bs),
             ).fetchall():
                 cb = str(row["collector_bucket"])
                 rg = str(row["rg"])
@@ -1327,6 +1579,7 @@ class IndukDB:
     async def query_bank_items(
         self,
         *,
+        owner_user: str = "lilvoda",
         collector_buckets: list[str] | None = None,
         rank_groups: list[str] | None = None,
         rank_basis: str = "now",
@@ -1340,7 +1593,9 @@ class IndukDB:
         limit: int = 200,
         offset: int = 0,
     ) -> tuple[list[dict], int]:
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
         where, params = self._build_bank_where(
+            owner_user=eff_owner,
             collector_buckets=collector_buckets,
             rank_groups=rank_groups,
             rank_basis="max" if str(rank_basis).lower() == "max" else "now",
@@ -1367,10 +1622,11 @@ class IndukDB:
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def withdraw_bank_items(self, norm_keys: list[str], batch_tag: str = "") -> int:
+    async def withdraw_bank_items(self, norm_keys: list[str], batch_tag: str = "", owner_user: str = "lilvoda") -> int:
         clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
         if not clean_keys:
             return 0
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
 
         def _op() -> int:
             conn = self._ensure_conn()
@@ -1381,22 +1637,29 @@ class IndukDB:
                     ph = ",".join("?" for _ in chunk)
                     conn.execute(
                         f"""
-                        INSERT OR REPLACE INTO bank_withdrawn (norm_key, upas, batch_tag, withdrawn_at)
-                        SELECT norm_key, upas, ?, ? FROM bank_items WHERE norm_key IN ({ph})
+                        INSERT OR REPLACE INTO bank_withdrawn (owner_user, norm_key, upas, batch_tag, withdrawn_at)
+                        SELECT owner_user, norm_key, upas, ?, ? FROM bank_items WHERE owner_user = ? AND norm_key IN ({ph})
                         """,
-                        [batch_tag[:80], now, *chunk],
+                        [batch_tag[:80], now, eff_owner, *chunk],
                     )
-                    deleted += int(conn.execute(f"DELETE FROM bank_items WHERE norm_key IN ({ph})", chunk).rowcount or 0)
+                    deleted += int(
+                        conn.execute(
+                            f"DELETE FROM bank_items WHERE owner_user = ? AND norm_key IN ({ph})",
+                            [eff_owner, *chunk],
+                        ).rowcount
+                        or 0
+                    )
             return deleted
 
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def delete_bank_items_by_keys(self, norm_keys: list[str]) -> int:
+    async def delete_bank_items_by_keys(self, norm_keys: list[str], owner_user: str = "lilvoda") -> int:
         """Delete invalidated accounts from bank_items without modifying bank_withdrawn."""
         clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
         if not clean_keys:
             return 0
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
 
         def _op() -> int:
             conn = self._ensure_conn()
@@ -1404,17 +1667,24 @@ class IndukDB:
             with conn:
                 for chunk in _chunks(clean_keys, 400):
                     ph = ",".join("?" for _ in chunk)
-                    deleted += int(conn.execute(f"DELETE FROM bank_items WHERE norm_key IN ({ph})", chunk).rowcount or 0)
+                    deleted += int(
+                        conn.execute(
+                            f"DELETE FROM bank_items WHERE owner_user = ? AND norm_key IN ({ph})",
+                            [eff_owner, *chunk],
+                        ).rowcount
+                        or 0
+                    )
             return deleted
 
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def delete_withdrawn_keys(self, norm_keys: list[str]) -> int:
+    async def delete_withdrawn_keys(self, norm_keys: list[str], owner_user: str = "lilvoda") -> int:
         """Delete specific keys from bank_withdrawn so rechecked accounts can re-enter Bank."""
         clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
         if not clean_keys:
             return 0
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
 
         def _op() -> int:
             conn = self._ensure_conn()
@@ -1422,34 +1692,42 @@ class IndukDB:
             with conn:
                 for chunk in _chunks(clean_keys, 400):
                     ph = ",".join("?" for _ in chunk)
-                    deleted += int(conn.execute(f"DELETE FROM bank_withdrawn WHERE norm_key IN ({ph})", chunk).rowcount or 0)
+                    deleted += int(
+                        conn.execute(
+                            f"DELETE FROM bank_withdrawn WHERE owner_user = ? AND norm_key IN ({ph})",
+                            [eff_owner, *chunk],
+                        ).rowcount
+                        or 0
+                    )
             return deleted
 
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def clear_bank_data(self, clear_withdrawn: bool = False, bank_status: str = "") -> dict:
+    async def clear_bank_data(self, clear_withdrawn: bool = False, bank_status: str = "", owner_user: str = "lilvoda") -> dict:
         bs = str(bank_status or "").strip().lower()
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
 
         def _op() -> dict:
             conn = self._ensure_conn()
             with conn:
                 if bs in ("valid", "2fa"):
-                    bi = int(conn.execute("DELETE FROM bank_items WHERE status = ?", (bs,)).rowcount or 0)
+                    bi = int(conn.execute("DELETE FROM bank_items WHERE owner_user = ? AND status = ?", (eff_owner, bs)).rowcount or 0)
                 else:
-                    bi = int(conn.execute("DELETE FROM bank_items").rowcount or 0)
-                bw = int(conn.execute("DELETE FROM bank_withdrawn").rowcount or 0) if clear_withdrawn else 0
+                    bi = int(conn.execute("DELETE FROM bank_items WHERE owner_user = ?", (eff_owner,)).rowcount or 0)
+                bw = int(conn.execute("DELETE FROM bank_withdrawn WHERE owner_user = ?", (eff_owner,)).rowcount or 0) if clear_withdrawn else 0
             return {"bank_items": bi, "bank_withdrawn": bw}
 
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def record_bank_tombstones(self, norm_keys: list[str], reason: str = "cleared") -> int:
+    async def record_bank_tombstones(self, norm_keys: list[str], reason: str = "cleared", owner_user: str = "lilvoda") -> int:
         clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
         if not clean_keys:
             return 0
         now = time.time()
         rs = (reason or "cleared")[:32]
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
 
         def _op() -> int:
             conn = self._ensure_conn()
@@ -1458,8 +1736,8 @@ class IndukDB:
                 for chunk in _chunks(clean_keys, 400):
                     for k in chunk:
                         cur = conn.execute(
-                            "INSERT OR REPLACE INTO bank_tombstones(norm_key, reason, created_at) VALUES(?, ?, ?)",
-                            (k, rs, now),
+                            "INSERT OR REPLACE INTO bank_tombstones(owner_user, norm_key, reason, created_at) VALUES(?, ?, ?, ?)",
+                            (eff_owner, k, rs, now),
                         )
                         added += int(cur.rowcount or 0)
             return added
@@ -1467,8 +1745,9 @@ class IndukDB:
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def clear_bank_tombstones(self, norm_keys: list[str] | None = None, reason: str = "") -> int:
+    async def clear_bank_tombstones(self, norm_keys: list[str] | None = None, reason: str = "", owner_user: str = "lilvoda") -> int:
         rs = str(reason or "").strip()
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
 
         def _op() -> int:
             conn = self._ensure_conn()
@@ -1481,26 +1760,42 @@ class IndukDB:
                     for chunk in _chunks(clean_keys, 400):
                         ph = ",".join("?" for _ in chunk)
                         if rs:
-                            removed += int(conn.execute(f"DELETE FROM bank_tombstones WHERE reason = ? AND norm_key IN ({ph})", [rs, *chunk]).rowcount or 0)
+                            removed += int(
+                                conn.execute(
+                                    f"DELETE FROM bank_tombstones WHERE owner_user = ? AND reason = ? AND norm_key IN ({ph})",
+                                    [eff_owner, rs, *chunk],
+                                ).rowcount
+                                or 0
+                            )
                         else:
-                            removed += int(conn.execute(f"DELETE FROM bank_tombstones WHERE norm_key IN ({ph})", chunk).rowcount or 0)
+                            removed += int(
+                                conn.execute(
+                                    f"DELETE FROM bank_tombstones WHERE owner_user = ? AND norm_key IN ({ph})",
+                                    [eff_owner, *chunk],
+                                ).rowcount
+                                or 0
+                            )
                     return removed
                 if rs:
-                    return int(conn.execute("DELETE FROM bank_tombstones WHERE reason = ?", (rs,)).rowcount or 0)
-                return int(conn.execute("DELETE FROM bank_tombstones").rowcount or 0)
+                    return int(conn.execute("DELETE FROM bank_tombstones WHERE owner_user = ? AND reason = ?", (eff_owner, rs)).rowcount or 0)
+                return int(conn.execute("DELETE FROM bank_tombstones WHERE owner_user = ?", (eff_owner,)).rowcount or 0)
 
         async with self._lock:
             return await asyncio.to_thread(_op)
 
-    async def list_bank_tombstones(self, reason: str = "") -> set[str]:
+    async def list_bank_tombstones(self, reason: str = "", owner_user: str = "lilvoda") -> set[str]:
         rs = str(reason or "").strip()
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
 
         def _op() -> set[str]:
             conn = self._ensure_conn()
             if rs:
-                rows = conn.execute("SELECT norm_key FROM bank_tombstones WHERE reason = ?", (rs,)).fetchall()
+                rows = conn.execute(
+                    "SELECT norm_key FROM bank_tombstones WHERE owner_user = ? AND reason = ?",
+                    (eff_owner, rs),
+                ).fetchall()
             else:
-                rows = conn.execute("SELECT norm_key FROM bank_tombstones").fetchall()
+                rows = conn.execute("SELECT norm_key FROM bank_tombstones WHERE owner_user = ?", (eff_owner,)).fetchall()
             return {_norm_key(str(r["norm_key"])) for r in rows}
 
         async with self._lock:

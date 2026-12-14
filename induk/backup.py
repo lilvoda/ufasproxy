@@ -16,10 +16,10 @@ from induk.card_parser import parse_full_card, parse_hit_2fa_line, parse_hit_val
 from induk.db import IndukDB
 
 
-_BUNDLE_SUBDIRS = ("jobs", "vpn_pool", "vps_outputs", "files")
-_MAX_ARCHIVE_ENTRIES = 5000
+_BUNDLE_SUBDIRS = ("jobs", "vpn_pool", "vps_outputs", "files", "tenants")
+_MAX_ARCHIVE_ENTRIES = 25000
 _MAX_ENTRY_BYTES = 256 * 1024 * 1024
-_MAX_TOTAL_BYTES = 512 * 1024 * 1024
+_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 
 
 def _validate_rel_member(name: str) -> str:
@@ -160,10 +160,11 @@ async def export_induk_bundle(db: IndukDB, data_dir: str) -> bytes:
         shutil.rmtree(os.path.dirname(out_tgz), ignore_errors=True)
 
 
-async def restore_induk_bundle(raw_bytes: bytes, data_dir: str, db: IndukDB) -> dict:
+async def restore_induk_bundle(raw_bytes: bytes, data_dir: str, db: IndukDB, owner_user: str = "lilvoda") -> dict:
     """Safely validate and restore full backup (.tar.gz/.tgz flat or induk_data/ nested, .db, or bank .zip)."""
     if not raw_bytes:
         raise ValueError("Empty restore file")
+    eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
     os.makedirs(data_dir, exist_ok=True)
     restored_subdirs: list[str] = []
     with tempfile.TemporaryDirectory() as tmpd:
@@ -201,8 +202,11 @@ async def restore_induk_bundle(raw_bytes: bytes, data_dir: str, db: IndukDB) -> 
                 recs = await asyncio.to_thread(_parse_bank_zip)
                 if not recs:
                     raise ValueError("Invalid backup archive: missing induk.db or bank data")
-                await db.clear_bank_tombstones([str(r.get("norm_key") or "") for r in recs if r.get("norm_key")])
-                await db.upsert_bank_items(recs, skip_withdrawn=False, prefer_newer=False)
+                await db.clear_bank_tombstones(
+                    [str(r.get("norm_key") or "") for r in recs if r.get("norm_key")],
+                    owner_user=eff_owner,
+                )
+                await db.upsert_bank_items(recs, skip_withdrawn=False, prefer_newer=False, owner_user=eff_owner)
                 restored_subdirs = ["bank_zip"]
         else:
             await asyncio.to_thread(lambda: _safe_extract_tar(raw_bytes, tmpd))

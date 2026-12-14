@@ -126,9 +126,15 @@ class Hub:
                 self.agent_sockets.pop(vps_id, None)
             return False
 
-    async def broadcast_ui(self, event: dict) -> None:
+    async def broadcast_ui(self, event: dict, *, owner_user: str | None = None, include_owner: bool = False) -> None:
         dead: list[WebSocket] = []
         for ws in list(self.ui_sockets):
+            if owner_user is not None:
+                meta = self.ui_socket_meta.get(ws) or {}
+                ws_user = str(meta.get("username") or "")
+                ws_role = str(meta.get("role") or "")
+                if ws_user != owner_user and not (include_owner and ws_role == "owner"):
+                    continue
             try:
                 await asyncio.wait_for(ws.send_json(event), timeout=3.0)
             except Exception:
@@ -777,12 +783,39 @@ def create_app(
     ssh_tasks: set[asyncio.Task[None]] = set()
     prov_jobs: dict[str, dict] = {}
     job_locks: dict[str, asyncio.Lock] = {}
-    bank_lock = asyncio.Lock()
-    in_flight_withdraw: set[str] = set()
+    bank_locks: dict[str, asyncio.Lock] = {}
+    in_flight_withdraw: dict[str, set[str]] = {}
     pending_file_rpcs: dict[str, tuple[str, asyncio.Future]] = {}
     pending_cmd_acks: dict[str, tuple[str, asyncio.Event]] = {}
     _lookup_state: dict[str, object] = {"exec": None, "dm": None, "dm_mtime": -1.0, "closing": False}
     _lookup_init_lock = __import__("threading").Lock()
+
+    def _is_owner(user: dict | None) -> bool:
+        return bool(user and str(user.get("role") or "") == "owner")
+
+    def _tenant_of(user: dict | None) -> str:
+        return str((user or {}).get("username") or resolved_user)
+
+    def _list_scope_owner(user: dict | None) -> str | None:
+        return None if _is_owner(user) else _tenant_of(user)
+
+    def _tenant_subdir(owner_user: str | None, subdir: str) -> str:
+        eff = (owner_user or resolved_user).strip() or resolved_user
+        if eff == resolved_user:
+            return os.path.join(base_data, subdir)
+        return os.path.join(base_data, "tenants", eff, subdir)
+
+    def _get_bank_lock(owner_user: str | None = None) -> asyncio.Lock:
+        eff = (owner_user or resolved_user).strip() or resolved_user
+        lk = bank_locks.get(eff)
+        if lk is None:
+            lk = asyncio.Lock()
+            bank_locks[eff] = lk
+        return lk
+
+    def _get_withdraw_set(owner_user: str | None = None) -> set[str]:
+        eff = (owner_user or resolved_user).strip() or resolved_user
+        return in_flight_withdraw.setdefault(eff, set())
 
     def _invalidate_token_cache(vid: str | None = None) -> None:
         if vid is None:
@@ -1333,8 +1366,8 @@ def create_app(
         _latest_ver_cache["val"] = res
         return dict(res)
 
-    async def _list_nodes_live(self_db=None) -> tuple[list[dict], dict]:
-        nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+    async def _list_nodes_live(self_db=None, owner_user: str | None = None) -> tuple[list[dict], dict]:
+        nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s, owner_user=owner_user)
         if not live_nodes:
             return nodes, summary
         now = time.time()
@@ -1393,8 +1426,24 @@ def create_app(
         }
         return nodes, summary
 
-    async def _build_snapshot(*, strip_unchanged_inputs: bool = False) -> dict:
-        nodes, summary = await _list_nodes_live()
+    async def _assert_vps_access(user: dict, vps_ids: list[str]) -> list[dict]:
+        clean_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in vps_ids))
+        if not clean_ids:
+            return []
+        nodes, _ = await _list_nodes_live()
+        by_id = {n["vps_id"]: n for n in nodes}
+        unknown = [v for v in clean_ids if v not in by_id]
+        if unknown:
+            raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+        if not _is_owner(user):
+            uname = _tenant_of(user)
+            forbidden = [v for v in clean_ids if str(by_id[v].get("owner_user") or resolved_user) != uname]
+            if forbidden:
+                raise HTTPException(status_code=403, detail=f"Forbidden VPS IDs: {', '.join(forbidden)}")
+        return [by_id[v] for v in clean_ids]
+
+    async def _build_snapshot(*, strip_unchanged_inputs: bool = False, owner_user: str | None = None) -> dict:
+        nodes, summary = await _list_nodes_live(owner_user=owner_user)
         if strip_unchanged_inputs and nodes:
             last_inputs: dict = bcast_state["last_inputs"]  # type: ignore[assignment]
             trimmed: list[dict] = []
@@ -1421,7 +1470,22 @@ def create_app(
         if not hub.ui_sockets:
             return
         bcast_state["last_t"] = time.monotonic()
-        await hub.broadcast_ui(await _build_snapshot(strip_unchanged_inputs=strip_unchanged_inputs))
+        scopes: dict[str | None, list[WebSocket]] = defaultdict(list)
+        for ws in list(hub.ui_sockets):
+            meta = hub.ui_socket_meta.get(ws) or {}
+            scope = None if str(meta.get("role") or "") == "owner" else (str(meta.get("username") or "__none__"))
+            scopes[scope].append(ws)
+        for scope, ws_list in scopes.items():
+            snap = await _build_snapshot(strip_unchanged_inputs=strip_unchanged_inputs, owner_user=scope)
+            dead: list[WebSocket] = []
+            for ws in ws_list:
+                try:
+                    await asyncio.wait_for(ws.send_json(snap), timeout=3.0)
+                except Exception:
+                    dead.append(ws)
+            for ws in dead:
+                hub.ui_sockets.discard(ws)
+                hub.ui_socket_meta.pop(ws, None)
 
     def _schedule_snapshot_broadcast() -> None:
         if not hub.ui_sockets:
@@ -1436,9 +1500,8 @@ def create_app(
             try:
                 if delay > 0:
                     await asyncio.sleep(delay)
-                bcast_state["last_t"] = time.monotonic()
                 if hub.ui_sockets:
-                    await hub.broadcast_ui(await _build_snapshot(strip_unchanged_inputs=True))
+                    await _broadcast_snapshot(strip_unchanged_inputs=True)
             except asyncio.CancelledError:
                 pass
             finally:
@@ -1447,14 +1510,18 @@ def create_app(
         delay = 0.0 if elapsed >= 0.9 else max(0.05, 0.9 - elapsed)
         bcast_state["timer"] = asyncio.create_task(_emit_later(delay))
 
-    @app.get("/api/v1/vps", dependencies=[Depends(require_ui_auth)])
-    async def list_vps():
-        snap = await _build_snapshot(strip_unchanged_inputs=False)
+    @app.get("/api/v1/vps")
+    async def list_vps(user: dict = Depends(require_ui_auth)):
+        snap = await _build_snapshot(strip_unchanged_inputs=False, owner_user=_list_scope_owner(user))
         return {"nodes": snap["nodes"], "summary": snap["summary"], "latest_version": snap["latest_version"]}
 
-    @app.post("/api/v1/vps", status_code=201, dependencies=[Depends(require_ui_auth)])
-    async def register_vps(body: RegisterNodeBody):
+    @app.post("/api/v1/vps", status_code=201)
+    async def register_vps(body: RegisterNodeBody, user: dict = Depends(require_ui_auth)):
         vid = _validate_safe_id(body.vps_id, "vps_id")
+        eff_owner = _tenant_of(user)
+        existing_owner = await db.get_node_owner(vid)
+        if existing_owner is not None and existing_owner != eff_owner:
+            raise HTTPException(status_code=409, detail=f"VPS ID {vid!r} is already owned by another user")
         old_ws = hub.agent_sockets.pop(vid, None)
         if old_ws is not None:
             with contextlib.suppress(Exception):
@@ -1462,15 +1529,24 @@ def create_app(
         _invalidate_token_cache(vid)
         live_nodes.pop(vid, None)
         raw_token = secrets.token_urlsafe(32)
-        node = await db.register_node(
-            vid, body.name.strip() or vid, body.default_workers, raw_token, os_info=body.os_info
-        )
+        try:
+            node = await db.register_node(
+                vid,
+                body.name.strip() or vid,
+                body.default_workers,
+                raw_token,
+                os_info=body.os_info,
+                owner_user=eff_owner,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=409, detail=str(ve)) from ve
         await _broadcast_snapshot()
         return {**node, "agent_token": raw_token}
 
-    @app.post("/api/v1/vps/{vps_id}/rotate-token", dependencies=[Depends(require_ui_auth)])
-    async def rotate_token(vps_id: str):
+    @app.post("/api/v1/vps/{vps_id}/rotate-token")
+    async def rotate_token(vps_id: str, user: dict = Depends(require_ui_auth)):
         vid = _validate_safe_id(vps_id, "vps_id")
+        await _assert_vps_access(user, [vid])
         raw_token = secrets.token_urlsafe(32)
         if not await db.rotate_node_token(vid, raw_token):
             raise HTTPException(status_code=404, detail="VPS not found")
@@ -1481,9 +1557,11 @@ def create_app(
                 await old_ws.close(code=4001)
         return {"vps_id": vid, "agent_token": raw_token}
 
-    @app.delete("/api/v1/vps/{vps_id}", dependencies=[Depends(require_ui_auth)])
-    async def remove_vps(vps_id: str):
+    @app.delete("/api/v1/vps/{vps_id}")
+    async def remove_vps(vps_id: str, user: dict = Depends(require_ui_auth)):
         vid = _validate_safe_id(vps_id, "vps_id")
+        matched = await _assert_vps_access(user, [vid])
+        node_owner = str(matched[0].get("owner_user") or _tenant_of(user))
         _invalidate_token_cache(vid)
         live_nodes.pop(vid, None)
         bcast_state["last_inputs"].pop(vid, None)  # type: ignore[union-attr]
@@ -1494,7 +1572,7 @@ def create_app(
         if not await db.delete_node(vid):
             raise HTTPException(status_code=404, detail="VPS not found")
         with contextlib.suppress(OSError):
-            os.remove(os.path.join(base_data, "vps_outputs", f"{vid}.zip"))
+            os.remove(os.path.join(_tenant_subdir(node_owner, "vps_outputs"), f"{vid}.zip"))
         return {"deleted": vid}
 
     @app.post("/api/v1/commands/bulk")
@@ -1520,27 +1598,24 @@ def create_app(
             lc_p = str(payload.get("local_combo_path") or "").strip().replace("\\", "/")
             if lc_p and (lc_p.startswith(("/", "~")) or ".." in lc_p.split("/") or not lc_p.startswith("input/")):
                 raise HTTPException(status_code=400, detail="Invalid local_combo_path")
-        nodes, _ = await _list_nodes_live()
-        known = {n["vps_id"] for n in nodes}
-        unknown = [vid for vid in body.vps_ids if vid not in known]
-        if unknown:
-            raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+        await _assert_vps_access(user, body.vps_ids)
         queued = [await _push_command_to_node(vid, ctype, payload) for vid in body.vps_ids]
         return {"ok": True, "queued": queued}
 
-    @app.get("/api/v1/jobs", dependencies=[Depends(require_ui_auth)])
-    async def list_jobs():
-        jobs = await db.list_jobs()
+    @app.get("/api/v1/jobs")
+    async def list_jobs(user: dict = Depends(require_ui_auth)):
+        jobs = await db.list_jobs(owner_user=_list_scope_owner(user))
 
         def _annotate() -> None:
             for j in jobs:
-                jdir = os.path.join(base_data, "jobs", j["job_id"])
+                j_owner = str(j.get("owner_user") or resolved_user)
+                jdir = os.path.join(_tenant_subdir(j_owner, "jobs"), j["job_id"])
                 odir = os.path.join(jdir, "outputs")
                 j["outputs_count"] = len(os.listdir(odir)) if os.path.isdir(odir) else 0
                 j["tg_sent"] = os.path.isfile(os.path.join(jdir, ".tg_sent"))
 
         await asyncio.to_thread(_annotate)
-        return {"jobs": jobs, "tg_configured": bool(resolved_tg_tok and resolved_tg_chat)}
+        return {"jobs": jobs, "tg_configured": bool(resolved_tg_tok and resolved_tg_chat and _is_owner(user))}
 
     def _split_full_cards(text: str) -> list[str]:
         return _split_full_cards_helper((text or "").replace("\r\n", "\n").replace("\r", "\n"))
@@ -1626,15 +1701,18 @@ def create_app(
                     zf.writestr(entry_name, body.encode("utf-8"))
         return zip_name, buf.getvalue(), counts
 
-    async def _build_job_zip(job_id: str) -> tuple[str, bytes, dict]:
+    async def _build_job_zip(job_id: str, owner_user: str | None = None) -> tuple[str, bytes, dict]:
         job = await db.get_job(job_id)
         if not job:
             raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        j_owner = str(job.get("owner_user") or resolved_user)
+        if owner_user is not None and j_owner != owner_user:
+            raise HTTPException(status_code=403, detail="Forbidden job access")
         valid_rows = await db.export_hits(job_id, hit_type="VALID", dedup="per_job")
         otp_rows = await db.export_hits(job_id, hit_type="OTP", dedup="per_job")
 
         def _prep() -> tuple[str, bytes, dict]:
-            out_dir = os.path.join(base_data, "jobs", job_id, "outputs")
+            out_dir = os.path.join(_tenant_subdir(j_owner, "jobs"), job_id, "outputs")
             zpaths = (
                 [os.path.join(out_dir, fn) for fn in sorted(os.listdir(out_dir)) if fn.endswith(".zip")]
                 if os.path.isdir(out_dir)
@@ -1652,7 +1730,7 @@ def create_app(
 
         return await asyncio.to_thread(_prep)
 
-    async def _build_checked_vps_zip(vps_ids: list[str], scope: str = "latest") -> tuple[str, bytes, dict]:
+    async def _build_checked_vps_zip(vps_ids: list[str], scope: str = "latest", owner_user: str | None = None) -> tuple[str, bytes, dict]:
         clean_ids = [_validate_safe_id(v, "vps_id") for v in vps_ids]
         if not clean_ids:
             raise HTTPException(status_code=400, detail="Check at least 1 VPS")
@@ -1661,9 +1739,18 @@ def create_app(
         unknown = [v for v in clean_ids if v not in by_id]
         if unknown:
             raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+        if owner_user is not None:
+            forb = [v for v in clean_ids if str(by_id[v].get("owner_user") or resolved_user) != owner_user]
+            if forb:
+                raise HTTPException(status_code=403, detail=f"Forbidden VPS IDs: {', '.join(forb)}")
 
-        jobs = await db.list_jobs(limit=2000)
-        jobs_dir = os.path.join(base_data, "jobs")
+        jobs = await db.list_jobs(limit=2000, owner_user=owner_user)
+        job_owner_map = {j["job_id"]: str(j.get("owner_user") or resolved_user) for j in jobs}
+        owner_roots = sorted({str(by_id[v].get("owner_user") or resolved_user) for v in clean_ids} | ({owner_user} if owner_user else {resolved_user}))
+
+        def _job_zip_path(jid: str, vid: str) -> str:
+            jo = job_owner_map.get(jid) or str(by_id.get(vid, {}).get("owner_user") or owner_user or resolved_user)
+            return os.path.join(_tenant_subdir(jo, "jobs"), jid, "outputs", f"{vid}.zip")
 
         def _discover_pairs() -> tuple[set[tuple[str, str]], list[str]]:
             vid_set = set(clean_ids)
@@ -1676,7 +1763,7 @@ def create_app(
                         continue
                     for j in jobs:
                         jid = j["job_id"]
-                        zfp = os.path.join(jobs_dir, jid, "outputs", f"{vid}.zip")
+                        zfp = _job_zip_path(jid, vid)
                         if vid in (j.get("vps_ids") or []) or os.path.isfile(zfp):
                             pairs.add((jid, vid))
                             break
@@ -1684,25 +1771,28 @@ def create_app(
                 for j in jobs:
                     jid = j["job_id"]
                     for vid in clean_ids:
-                        zfp = os.path.join(jobs_dir, jid, "outputs", f"{vid}.zip")
+                        zfp = _job_zip_path(jid, vid)
                         if vid in (j.get("vps_ids") or []) or os.path.isfile(zfp):
                             pairs.add((jid, vid))
                 for vid in clean_ids:
                     cur_jid = str((by_id[vid].get("telemetry") or {}).get("job_id") or "").strip()
                     if cur_jid:
                         pairs.add((cur_jid, vid))
-                if os.path.isdir(jobs_dir):
-                    for jid in os.listdir(jobs_dir):
-                        od = os.path.join(jobs_dir, jid, "outputs")
-                        if not os.path.isdir(od):
-                            continue
-                        for vid in vid_set:
-                            if os.path.isfile(os.path.join(od, f"{vid}.zip")):
-                                pairs.add((jid, vid))
+                for ow in owner_roots:
+                    jobs_dir = _tenant_subdir(ow, "jobs")
+                    if os.path.isdir(jobs_dir):
+                        for jid in os.listdir(jobs_dir):
+                            od = os.path.join(jobs_dir, jid, "outputs")
+                            if not os.path.isdir(od):
+                                continue
+                            for vid in vid_set:
+                                if os.path.isfile(os.path.join(od, f"{vid}.zip")):
+                                    job_owner_map.setdefault(jid, ow)
+                                    pairs.add((jid, vid))
             zpaths = sorted(
-                os.path.join(jobs_dir, jid, "outputs", f"{vid}.zip")
+                _job_zip_path(jid, vid)
                 for jid, vid in pairs
-                if os.path.isfile(os.path.join(jobs_dir, jid, "outputs", f"{vid}.zip"))
+                if os.path.isfile(_job_zip_path(jid, vid))
             )
             return pairs, zpaths
 
@@ -1746,11 +1836,13 @@ def create_app(
         return {"ok": True, "zip_name": zip_name, "counts": counts}
 
     async def _dispatch_job_tg_zip(job_id: str) -> dict:
+        job = await db.get_job(job_id)
+        j_owner = str((job or {}).get("owner_user") or resolved_user)
         zip_name, zbytes, counts = await _build_job_zip(job_id)
         out = await _send_zip_to_telegram(zip_name, zbytes, counts)
 
         def _mark_sent() -> None:
-            jdir = os.path.join(base_data, "jobs", job_id)
+            jdir = os.path.join(_tenant_subdir(j_owner, "jobs"), job_id)
             os.makedirs(jdir, exist_ok=True)
             with open(os.path.join(jdir, ".tg_sent"), "w", encoding="utf-8") as f:
                 f.write(str(time.time()))
@@ -1775,17 +1867,27 @@ def create_app(
 
     async def _collect_merged_outputs(
         vps_ids: list[str] | None = None,
+        owner_user: str | None = None,
     ) -> tuple[list[str], list[str], dict[str, dict[str, list[str]]], dict[str, dict[str, list[str]]]]:
-        nodes, _ = await _list_nodes_live()
-        known = {n["vps_id"] for n in nodes}
+        all_nodes, _ = await _list_nodes_live()
+        all_by_id = {n["vps_id"]: n for n in all_nodes}
         if vps_ids:
             clean_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in vps_ids))
-            unknown = [v for v in clean_ids if v not in known]
+            unknown = [v for v in clean_ids if v not in all_by_id]
             if unknown:
                 raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+            if owner_user is not None:
+                forb = [v for v in clean_ids if str(all_by_id[v].get("owner_user") or resolved_user) != owner_user]
+                if forb:
+                    raise HTTPException(status_code=403, detail=f"Forbidden VPS IDs: {', '.join(forb)}")
+            scoped_nodes = [all_by_id[v] for v in clean_ids]
         else:
-            clean_ids = [n["vps_id"] for n in nodes]
-        jobs = await db.list_jobs(limit=2000)
+            scoped_nodes = [
+                n for n in all_nodes
+                if owner_user is None or str(n.get("owner_user") or resolved_user) == owner_user
+            ]
+            clean_ids = [n["vps_id"] for n in scoped_nodes]
+        jobs = await db.list_jobs(limit=2000, owner_user=owner_user)
         job_folder_map: dict[str, str] = {}
         for j in jobs:
             job_folder_map[j["job_id"]] = j.get("filename") or j["job_id"]
@@ -1798,14 +1900,25 @@ def create_app(
         valid_rows = await db.export_hits_for_vps(clean_ids, "VALID") if clean_ids else []
         otp_rows = await db.export_hits_for_vps(clean_ids, "OTP") if clean_ids else []
 
-        vps_out_dir = os.path.join(base_data, "vps_outputs")
         arc_blobs: list[bytes] = []
-        for vid in clean_ids:
-            az = os.path.join(vps_out_dir, f"{vid}.zip")
+        for n in scoped_nodes:
+            vid = n["vps_id"]
+            n_owner = str(n.get("owner_user") or resolved_user)
+            az = os.path.join(_tenant_subdir(n_owner, "vps_outputs"), f"{vid}.zip")
             async with _get_job_lock(f"arc_{vid}"):
                 raw_b = await asyncio.to_thread(lambda p=az: open(p, "rb").read() if os.path.isfile(p) else b"")
             if raw_b:
                 arc_blobs.append(raw_b)
+
+        jobs_roots = sorted(
+            {
+                _tenant_subdir(ow, "jobs")
+                for ow in (
+                    ({owner_user} if owner_user is not None else {resolved_user})
+                    | {str(n.get("owner_user") or resolved_user) for n in scoped_nodes}
+                )
+            }
+        )
 
         def _assemble_data() -> tuple[list[str], list[str], dict[str, dict[str, list[str]]], dict[str, dict[str, list[str]]]]:
             folder_lines: dict[str, dict[str, list[str]]] = {}
@@ -1853,26 +1966,28 @@ def create_app(
                     if ln:
                         _ingest(str(r["job_id"]), rel, ln)
 
-            jobs_dir = os.path.join(base_data, "jobs")
             target_set = set(clean_ids)
-            if target_set and os.path.isdir(jobs_dir):
-                for jid in sorted(os.listdir(jobs_dir)):
-                    od = os.path.join(jobs_dir, jid, "outputs")
-                    if not os.path.isdir(od):
+            if target_set:
+                for jobs_dir in jobs_roots:
+                    if not os.path.isdir(jobs_dir):
                         continue
-                    for fn in sorted(os.listdir(od)):
-                        if not fn.endswith(".zip"):
+                    for jid in sorted(os.listdir(jobs_dir)):
+                        od = os.path.join(jobs_dir, jid, "outputs")
+                        if not os.path.isdir(od):
                             continue
-                        vid = fn[:-4]
-                        if vid not in target_set:
-                            continue
-                        try:
-                            with open(os.path.join(od, fn), "rb") as f:
-                                parsed = _validate_and_read_output_zip(f.read(), entry_checker=_is_allowed_output_entry)
-                            for rel, raw_text in parsed.items():
-                                _ingest(jid, rel, raw_text)
-                        except Exception:
-                            continue
+                        for fn in sorted(os.listdir(od)):
+                            if not fn.endswith(".zip"):
+                                continue
+                            vid = fn[:-4]
+                            if vid not in target_set:
+                                continue
+                            try:
+                                with open(os.path.join(od, fn), "rb") as f:
+                                    parsed = _validate_and_read_output_zip(f.read(), entry_checker=_is_allowed_output_entry)
+                                for rel, raw_text in parsed.items():
+                                    _ingest(jid, rel, raw_text)
+                            except Exception:
+                                continue
 
             folders = sorted(set(folder_lines.keys()) | set(folder_cards.keys()))
             return clean_ids, folders, folder_lines, folder_cards
@@ -1891,8 +2006,8 @@ def create_app(
                 counts[tkey] = counts.get(tkey, 0) + 1
         return counts
 
-    async def _build_single_output_zip(vps_ids: list[str] | None = None) -> tuple[str, bytes, dict]:
-        clean_ids, folders, folder_lines, folder_cards = await _collect_merged_outputs(vps_ids)
+    async def _build_single_output_zip(vps_ids: list[str] | None = None, owner_user: str | None = None) -> tuple[str, bytes, dict]:
+        clean_ids, folders, folder_lines, folder_cards = await _collect_merged_outputs(vps_ids, owner_user=owner_user)
 
         def _pack_zip() -> tuple[str, bytes, dict]:
             tot_v = sum(len((folder_lines.get(fd) or {}).get("hit_valid.txt") or []) for fd in folders)
@@ -1948,35 +2063,31 @@ def create_app(
 
         return await asyncio.to_thread(_pack_zip)
 
-    @app.post("/api/v1/results/collectors", dependencies=[Depends(require_ui_auth)])
-    async def collector_tier_counts(body: OutputZipBody):
-        nodes, _ = await _list_nodes_live()
-        known = {n["vps_id"] for n in nodes}
+    @app.post("/api/v1/results/collectors")
+    async def collector_tier_counts(body: OutputZipBody, user: dict = Depends(require_ui_auth)):
+        scope_owner = _list_scope_owner(user)
         if body.vps_ids:
             clean_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in body.vps_ids))
-            unknown = [v for v in clean_ids if v not in known]
-            if unknown:
-                raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
-            target_set = set(clean_ids)
+            nodes = await _assert_vps_access(user, clean_ids)
         else:
+            nodes, _ = await _list_nodes_live(owner_user=scope_owner)
             clean_ids = [n["vps_id"] for n in nodes]
-            target_set = set(clean_ids)
+        target_set = set(clean_ids)
 
-        running_pairs: list[tuple[str, str]] = []
+        running_pairs: list[tuple[str, str, str]] = []
         for n in nodes:
             vid = n["vps_id"]
             if vid not in target_set or n.get("effective_state") not in ("RUNNING", "ROTATING", "STARTING"):
                 continue
             jid = str((n.get("telemetry") or {}).get("job_id") or "").strip()
             if jid and _VPS_ID_PAT.match(jid) and ".." not in jid:
-                running_pairs.append((vid, jid))
+                running_pairs.append((vid, jid, str(n.get("owner_user") or resolved_user)))
 
         def _count_tiers() -> dict:
             tier_counts: dict[str, int] = {k: 0 for k, _ in _COLLECTOR_TIERS}
             seen_per_job: dict[tuple[str, str], set[str]] = {}
-            jobs_dir = os.path.join(base_data, "jobs")
-            for vid, jid in running_pairs:
-                zp = os.path.join(jobs_dir, jid, "outputs", f"{vid}.zip")
+            for vid, jid, n_owner in running_pairs:
+                zp = os.path.join(_tenant_subdir(n_owner, "jobs"), jid, "outputs", f"{vid}.zip")
                 try:
                     st_z = os.stat(zp)
                 except OSError:
@@ -2009,16 +2120,16 @@ def create_app(
                         tier_counts[tkey] += cnt
             return {
                 "vps_ids": clean_ids,
-                "running_jobs": sorted({jid for _, jid in running_pairs}),
+                "running_jobs": sorted({jid for _, jid, _ in running_pairs}),
                 "tiers": [{"key": k, "label": lbl, "count": tier_counts[k]} for k, lbl in _COLLECTOR_TIERS],
                 "total_cards": sum(tier_counts.values()),
             }
 
         return await asyncio.to_thread(_count_tiers)
 
-    @app.post("/api/v1/results/output.zip", dependencies=[Depends(require_ui_auth)])
-    async def download_single_output_zip(body: OutputZipBody):
-        zip_name, zbytes, _ = await _build_single_output_zip(body.vps_ids or None)
+    @app.post("/api/v1/results/output.zip")
+    async def download_single_output_zip(body: OutputZipBody, user: dict = Depends(require_ui_auth)):
+        zip_name, zbytes, _ = await _build_single_output_zip(body.vps_ids or None, owner_user=_list_scope_owner(user))
         return Response(
             zbytes,
             media_type="application/zip",
@@ -2030,21 +2141,19 @@ def create_app(
         zip_name, zbytes, counts = await _build_single_output_zip(body.vps_ids or None)
         return await _send_zip_to_telegram(zip_name, zbytes, counts)
 
-    @app.post("/api/v1/results/clear", dependencies=[Depends(require_ui_auth)])
-    async def clear_client_and_server_outputs(body: ClearOutputsBody):
+    @app.post("/api/v1/results/clear")
+    async def clear_client_and_server_outputs(body: ClearOutputsBody, user: dict = Depends(require_ui_auth)):
         clr_mode = (body.mode or "all").strip().lower()
         if clr_mode != "all":
             raise HTTPException(status_code=400, detail="mode must be 'all'")
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-        by_id = {n["vps_id"]: n for n in nodes}
+        scope_owner = _list_scope_owner(user)
         if body.vps_ids:
             clean_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in body.vps_ids))
-            unknown = [v for v in clean_ids if v not in by_id]
-            if unknown:
-                raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+            scoped_nodes = await _assert_vps_access(user, clean_ids)
             scoped = True
         else:
-            clean_ids = [n["vps_id"] for n in nodes]
+            scoped_nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s, owner_user=scope_owner)
+            clean_ids = [n["vps_id"] for n in scoped_nodes]
             scoped = False
 
         queued = [
@@ -2054,55 +2163,64 @@ def create_app(
 
         server_stats = {"vps_zips": 0, "job_dirs": 0, "hits": 0, "jobs": 0, "commands": 0, "mode": "all"}
         if body.clear_server and (clean_ids or not scoped):
+            owner_roots = sorted(
+                ({scope_owner} if scope_owner is not None else {resolved_user})
+                | {str(n.get("owner_user") or resolved_user) for n in scoped_nodes}
+            )
+            node_owner_map = {n["vps_id"]: str(n.get("owner_user") or resolved_user) for n in scoped_nodes}
+
             async def _wipe_server_files() -> tuple[int, int]:
                 vps_mod = 0
                 job_mod = 0
-                vdir = os.path.join(base_data, "vps_outputs")
-                jroot = os.path.join(base_data, "jobs")
-                if os.path.isdir(vdir):
-                    for fn in sorted(os.listdir(vdir)):
-                        if not fn.endswith(".zip"):
-                            continue
-                        vid_fn = fn[:-4]
-                        if scoped and vid_fn not in clean_ids:
-                            continue
-                        zp = os.path.join(vdir, fn)
-                        async with _get_job_lock(f"arc_{vid_fn}"):
-                            if await asyncio.to_thread(os.path.isfile, zp):
-                                with contextlib.suppress(OSError):
-                                    await asyncio.to_thread(os.remove, zp)
-                                    vps_mod += 1
-                if os.path.isdir(jroot):
-                    for jid in sorted(os.listdir(jroot)):
-                        jp = os.path.join(jroot, jid)
-                        async with _get_job_lock(jid):
-                            if not scoped:
-                                await asyncio.to_thread(shutil.rmtree, jp, True)
-                                job_mod += 1
+                for ow in owner_roots:
+                    vdir = _tenant_subdir(ow, "vps_outputs")
+                    if os.path.isdir(vdir):
+                        for fn in sorted(os.listdir(vdir)):
+                            if not fn.endswith(".zip"):
                                 continue
-                            od = os.path.join(jp, "outputs")
-                            if not os.path.isdir(od):
+                            vid_fn = fn[:-4]
+                            if scoped and (vid_fn not in clean_ids or node_owner_map.get(vid_fn) != ow):
                                 continue
-                            for vid in clean_ids:
-                                for ext in (".zip", ".done"):
-                                    zp = os.path.join(od, f"{vid}{ext}")
-                                    if await asyncio.to_thread(os.path.isfile, zp):
-                                        with contextlib.suppress(OSError):
-                                            await asyncio.to_thread(os.remove, zp)
-                                            job_mod += 1
+                            zp = os.path.join(vdir, fn)
+                            async with _get_job_lock(f"arc_{vid_fn}"):
+                                if await asyncio.to_thread(os.path.isfile, zp):
+                                    with contextlib.suppress(OSError):
+                                        await asyncio.to_thread(os.remove, zp)
+                                        vps_mod += 1
+                    jroot = _tenant_subdir(ow, "jobs")
+                    if os.path.isdir(jroot):
+                        for jid in sorted(os.listdir(jroot)):
+                            jp = os.path.join(jroot, jid)
+                            async with _get_job_lock(jid):
+                                if not scoped:
+                                    await asyncio.to_thread(shutil.rmtree, jp, True)
+                                    job_mod += 1
+                                    continue
+                                od = os.path.join(jp, "outputs")
+                                if not os.path.isdir(od):
+                                    continue
+                                for vid in clean_ids:
+                                    if node_owner_map.get(vid) != ow:
+                                        continue
+                                    for ext in (".zip", ".done"):
+                                        zp = os.path.join(od, f"{vid}{ext}")
+                                        if await asyncio.to_thread(os.path.isfile, zp):
+                                            with contextlib.suppress(OSError):
+                                                await asyncio.to_thread(os.remove, zp)
+                                                job_mod += 1
                 return vps_mod, job_mod
 
-            async with bank_lock:
+            async with _get_bank_lock(_tenant_of(user)):
                 vps_del, job_del = await _wipe_server_files()
-                db_res = await db.clear_outputs_and_history(clean_ids if scoped else None)
+                db_res = await db.clear_outputs_and_history(clean_ids if scoped else None, owner_user=scope_owner)
             server_stats = {"vps_zips": vps_del, "job_dirs": job_del, **db_res, "mode": "all"}
 
         await _broadcast_snapshot()
         return {"ok": True, "queued": queued, "server": server_stats, "scoped": scoped, "skipped_running": []}
 
-    @app.post("/api/v1/results/checked/zip", dependencies=[Depends(require_ui_auth)])
-    async def download_checked_results_zip(body: CheckedResultsBody):
-        zip_name, zbytes, _ = await _build_checked_vps_zip(body.vps_ids, scope=body.scope)
+    @app.post("/api/v1/results/checked/zip")
+    async def download_checked_results_zip(body: CheckedResultsBody, user: dict = Depends(require_ui_auth)):
+        zip_name, zbytes, _ = await _build_checked_vps_zip(body.vps_ids, scope=body.scope, owner_user=_list_scope_owner(user))
         return Response(
             zbytes,
             media_type="application/zip",
@@ -2114,11 +2232,11 @@ def create_app(
         zip_name, zbytes, counts = await _build_checked_vps_zip(body.vps_ids, scope=body.scope)
         return await _send_zip_to_telegram(zip_name, zbytes, counts)
 
-    @app.get("/api/v1/results/{job_id}/zip", dependencies=[Depends(require_ui_auth)])
-    async def download_results_zip(job_id: str):
+    @app.get("/api/v1/results/{job_id}/zip")
+    async def download_results_zip(job_id: str, user: dict = Depends(require_ui_auth)):
         jid = _validate_safe_id(job_id, "job_id")
         async with _get_job_lock(jid):
-            zip_name, zbytes, _ = await _build_job_zip(jid)
+            zip_name, zbytes, _ = await _build_job_zip(jid, owner_user=_list_scope_owner(user))
         return Response(
             zbytes,
             media_type="application/zip",
@@ -2131,15 +2249,21 @@ def create_app(
         async with _get_job_lock(jid):
             return await _dispatch_job_tg_zip(jid)
 
-    @app.get("/api/v1/results/{job_id}", dependencies=[Depends(require_ui_auth)])
+    @app.get("/api/v1/results/{job_id}")
     async def get_results(
         job_id: str,
         hit_type: str = Query(default="VALID"),
         dedup: str = Query(default="per_job"),
         format: str = Query(default="json"),
+        user: dict = Depends(require_ui_auth),
     ):
         target_job = None if job_id == "all" else _validate_safe_id(job_id, "job_id")
-        rows = await db.export_hits(target_job, hit_type=hit_type, dedup=dedup)
+        scope_owner = _list_scope_owner(user)
+        if target_job is not None and scope_owner is not None:
+            jrow = await db.get_job(target_job)
+            if jrow is not None and str(jrow.get("owner_user") or resolved_user) != scope_owner:
+                raise HTTPException(status_code=403, detail="Forbidden job access")
+        rows = await db.export_hits(target_job, hit_type=hit_type, dedup=dedup, owner_user=scope_owner)
         if format == "txt":
             body = "\n".join(r["raw_line"] for r in rows) + ("\n" if rows else "")
             return PlainTextResponse(body, media_type="text/plain; charset=utf-8")
@@ -2161,10 +2285,11 @@ def create_app(
         exp = (existing or {}).get("config", {}).get("vps_ids") or []
         if exp and vps_id not in exp:
             raise HTTPException(status_code=403, detail="Job already belongs to another VPS")
+        agent_owner = await db.get_node_owner(vps_id) or resolved_user
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(body.filename or "")[0]).strip("._-")[:40]
-        await db.upsert_manual_job(jid, vps_id, stem)
+        await db.upsert_manual_job(jid, vps_id, stem, owner_user=agent_owner)
         await _touch_seen_throttled(vps_id)
-        await hub.broadcast_ui({"type": "job_output_ready", "job_id": jid, "vps_id": vps_id, "tg_sent": False})
+        await hub.broadcast_ui({"type": "job_output_ready", "job_id": jid, "vps_id": vps_id, "tg_sent": False}, owner_user=agent_owner, include_owner=True)
         return {"ok": True, "job_id": jid}
 
     @staticmethod
@@ -2212,14 +2337,14 @@ def create_app(
                 kept[k] = v
         return kept, changed
 
-    async def _is_bank_cleared() -> bool:
-        return "__meta__:bank_cleared" in await db.list_bank_tombstones("meta")
+    async def _is_bank_cleared(owner_user: str = "lilvoda") -> bool:
+        return "__meta__:bank_cleared" in await db.list_bank_tombstones("meta", owner_user=owner_user)
 
-    async def _set_bank_cleared(flag: bool) -> None:
+    async def _set_bank_cleared(flag: bool, owner_user: str = "lilvoda") -> None:
         if flag:
-            await db.record_bank_tombstones(["__meta__:bank_cleared"], reason="meta")
+            await db.record_bank_tombstones(["__meta__:bank_cleared"], reason="meta", owner_user=owner_user)
         else:
-            await db.clear_bank_tombstones(["__meta__:bank_cleared"], reason="meta")
+            await db.clear_bank_tombstones(["__meta__:bank_cleared"], reason="meta", owner_user=owner_user)
 
     async def _commit_bank_batches(
         norm_recs: list[dict],
@@ -2228,11 +2353,16 @@ def create_app(
         *,
         prefer_newer_norm: bool = False,
         skip_tombstones: bool = True,
+        owner_user: str = "lilvoda",
     ) -> dict:
         tot = {"inserted": 0, "updated": 0, "skipped_withdrawn": 0, "pruned_invalid": 0}
         if norm_recs:
             r = await db.upsert_bank_items(
-                norm_recs, skip_withdrawn=True, skip_tombstones=skip_tombstones, prefer_newer=prefer_newer_norm
+                norm_recs,
+                skip_withdrawn=True,
+                skip_tombstones=skip_tombstones,
+                prefer_newer=prefer_newer_norm,
+                owner_user=owner_user,
             )
             for k in ("inserted", "updated", "skipped_withdrawn"):
                 tot[k] += r[k]
@@ -2246,16 +2376,18 @@ def create_app(
             live_k = {r["norm_key"] for r in recs}
             inv_k = sorted(((rc_inv_by_fd.get(fd) or set()) | banned_k) - live_k)
             if inv_k:
-                tot["pruned_invalid"] += await db.delete_bank_items_by_keys(inv_k)
-                await db.record_bank_tombstones(inv_k, reason="invalidated")
+                tot["pruned_invalid"] += await db.delete_bank_items_by_keys(inv_k, owner_user=owner_user)
+                await db.record_bank_tombstones(inv_k, reason="invalidated", owner_user=owner_user)
             if recs:
-                await db.clear_bank_tombstones([r["norm_key"] for r in recs], reason="invalidated")
-                r = await db.upsert_bank_items(recs, skip_withdrawn=True, prefer_newer=True)
+                await db.clear_bank_tombstones([r["norm_key"] for r in recs], reason="invalidated", owner_user=owner_user)
+                r = await db.upsert_bank_items(recs, skip_withdrawn=True, prefer_newer=True, owner_user=owner_user)
                 for k in ("inserted", "updated", "skipped_withdrawn"):
                     tot[k] += r[k]
         return tot
 
-    async def _ingest_parsed_zip_to_bank(parsed: dict[str, str], *, default_folder: str = "", prefer_newer: bool = False) -> dict:
+    async def _ingest_parsed_zip_to_bank(
+        parsed: dict[str, str], *, default_folder: str = "", prefer_newer: bool = False, owner_user: str = "lilvoda"
+    ) -> dict:
         norm_recs: list[dict] = []
         rc_by_folder: dict[str, list[dict]] = {}
         rc_inv_by_folder: dict[str, set[str]] = {}
@@ -2285,11 +2417,16 @@ def create_app(
                     if inv_k := extract_done_key_from_line("invalid.txt", ln):
                         s_inv.add(inv_k)
         return await _commit_bank_batches(
-            norm_recs, rc_by_folder, rc_inv_by_folder, prefer_newer_norm=prefer_newer, skip_tombstones=True
+            norm_recs,
+            rc_by_folder,
+            rc_inv_by_folder,
+            prefer_newer_norm=prefer_newer,
+            skip_tombstones=True,
+            owner_user=owner_user,
         )
 
-    async def _sync_all_outputs_into_bank(*, prefer_newer: bool = False) -> dict:
-        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
+    async def _sync_all_outputs_into_bank(*, prefer_newer: bool = False, owner_user: str = "lilvoda") -> dict:
+        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None, owner_user=owner_user)
 
         def _build_records() -> tuple[list[dict], dict[str, list[dict]], dict[str, set[str]]]:
             norm_recs: list[dict] = []
@@ -2322,7 +2459,9 @@ def create_app(
             return norm_recs, rc_by_folder, rc_inv_by_folder
 
         norm_recs, rc_by_folder, rc_inv_by_folder = await asyncio.to_thread(_build_records)
-        return await _commit_bank_batches(norm_recs, rc_by_folder, rc_inv_by_folder, prefer_newer_norm=prefer_newer)
+        return await _commit_bank_batches(
+            norm_recs, rc_by_folder, rc_inv_by_folder, prefer_newer_norm=prefer_newer, owner_user=owner_user
+        )
 
     @app.post("/api/v1/agent/hits")
     async def upload_hits(body: HitsBatchBody, vps_id: str = Depends(require_agent_auth)):
@@ -2332,6 +2471,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Invalid hit_type: {htype}")
         if len(body.lines) > 10000:
             raise HTTPException(status_code=413, detail="Hit batch exceeds 10,000 lines limit")
+        agent_owner = await db.get_node_owner(vps_id) or resolved_user
         job = await db.get_job(jid)
         if job:
             expected_vps = set((job.get("config") or {}).get("vps_ids") or [])
@@ -2339,8 +2479,8 @@ def create_app(
                 raise HTTPException(status_code=403, detail="VPS not assigned to this job")
         if htype in ("VALID", "OTP") and bool(body.lines):
             parser = parse_hit_valid_line if htype == "VALID" else parse_hit_2fa_line
-            async with bank_lock:
-                withdrawn = await db.list_withdrawn_keys()
+            async with _get_bank_lock(agent_owner):
+                withdrawn = await db.list_withdrawn_keys(owner_user=agent_owner)
                 jcfg = (job or {}).get("config") or {}
                 fname_j = str(jcfg.get("output_name_override") or jcfg.get("filename") or "")
                 folder_hint = _canon_folder_name(fname_j or jid, {})
@@ -2348,16 +2488,20 @@ def create_app(
                 parsed_pairs = [(ln, parser(ln, source_folder=folder_hint)) for ln in body.lines]
                 raw_lines = [ln for ln, r in parsed_pairs if not r or r["norm_key"] not in withdrawn]
                 recs = [r for _, r in parsed_pairs if r and r["norm_key"] not in withdrawn]
-                inserted, _ = await db.insert_hits(jid, vps_id, body.hit_type, raw_lines)
+                inserted, _ = await db.insert_hits(jid, vps_id, body.hit_type, raw_lines, owner_user=agent_owner)
                 received = len(body.lines)
                 if recs:
-                    await db.clear_bank_tombstones([r["norm_key"] for r in recs], reason="invalidated")
-                    await db.upsert_bank_items(recs, skip_withdrawn=True, prefer_newer=is_rc_job)
+                    await db.clear_bank_tombstones([r["norm_key"] for r in recs], reason="invalidated", owner_user=agent_owner)
+                    await db.upsert_bank_items(recs, skip_withdrawn=True, prefer_newer=is_rc_job, owner_user=agent_owner)
         else:
-            inserted, received = await db.insert_hits(jid, vps_id, body.hit_type, body.lines)
+            inserted, received = await db.insert_hits(jid, vps_id, body.hit_type, body.lines, owner_user=agent_owner)
         await _touch_seen_throttled(vps_id)
         if inserted > 0:
-            await hub.broadcast_ui({"type": "hits_added", "job_id": jid, "vps_id": vps_id, "hit_type": body.hit_type, "inserted": inserted})
+            await hub.broadcast_ui(
+                {"type": "hits_added", "job_id": jid, "vps_id": vps_id, "hit_type": body.hit_type, "inserted": inserted},
+                owner_user=agent_owner,
+                include_owner=True,
+            )
         return {"ok": True, "inserted": inserted, "received": received}
 
     @app.post("/api/v1/agent/lookup-valid")
@@ -2403,6 +2547,8 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid output archive zip") from exc
 
+        agent_owner = await db.get_node_owner(vps_id) or resolved_user
+
         def _pack_filtered_bytes(kept: dict[str, str]) -> bytes:
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -2411,7 +2557,7 @@ def create_app(
             return buf.getvalue()
 
         def _save_archive(arc_bytes: bytes) -> None:
-            vdir = os.path.join(base_data, "vps_outputs")
+            vdir = _tenant_subdir(agent_owner, "vps_outputs")
             os.makedirs(vdir, exist_ok=True)
             dst = os.path.join(vdir, f"{vps_id}.zip")
             tmp = f"{dst}.tmp.{secrets.token_hex(4)}"
@@ -2419,17 +2565,17 @@ def create_app(
                 f.write(arc_bytes)
             os.replace(tmp, dst)
 
-        async with bank_lock:
-            withdrawn = await db.list_withdrawn_keys()
+        async with _get_bank_lock(agent_owner):
+            withdrawn = await db.list_withdrawn_keys(owner_user=agent_owner)
             async with _get_job_lock(f"arc_{vps_id}"):
                 filtered_parsed, was_stripped = await asyncio.to_thread(
                     _filter_zip_parsed_by_withdrawn, parsed, withdrawn, archive_mode=True
                 )
                 save_raw = (await asyncio.to_thread(_pack_filtered_bytes, filtered_parsed)) if was_stripped else raw
                 await asyncio.to_thread(_save_archive, save_raw)
-            await _ingest_parsed_zip_to_bank(filtered_parsed)
+            await _ingest_parsed_zip_to_bank(filtered_parsed, owner_user=agent_owner)
         await _touch_seen_throttled(vps_id)
-        await hub.broadcast_ui({"type": "job_output_ready", "job_id": "output.zip", "vps_id": vps_id, "tg_sent": False})
+        await hub.broadcast_ui({"type": "job_output_ready", "job_id": "output.zip", "vps_id": vps_id, "tg_sent": False}, owner_user=agent_owner, include_owner=True)
         return {"ok": True, "vps_id": vps_id, "files": len(filtered_parsed)}
 
     @app.post("/api/v1/agent/output/{job_id}")
@@ -2456,6 +2602,8 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid output zip") from exc
 
+        agent_owner = await db.get_node_owner(vps_id) or resolved_user
+
         def _pack_out_bytes(kept: dict[str, str]) -> bytes:
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -2463,18 +2611,19 @@ def create_app(
                     zf.writestr(rel_k, content.encode("utf-8"))
             return buf.getvalue()
 
-        async with bank_lock:
+        async with _get_bank_lock(agent_owner):
             job = await db.get_job(jid)
             if jid.startswith("manual_") and (not job or not (job.get("config") or {}).get("vps_ids")):
-                await db.upsert_manual_job(jid, vps_id, "")
+                await db.upsert_manual_job(jid, vps_id, "", owner_user=agent_owner)
                 job = await db.get_job(jid)
             if not job:
                 raise HTTPException(status_code=404, detail=f"Job not found: {jid}")
             expected = set((job.get("config") or {}).get("vps_ids") or [])
             if expected and vps_id not in expected:
                 raise HTTPException(status_code=403, detail="VPS not assigned to this job")
+            job_owner = str(job.get("owner_user") or agent_owner)
 
-            withdrawn = await db.list_withdrawn_keys()
+            withdrawn = await db.list_withdrawn_keys(owner_user=job_owner)
             async with _get_job_lock(jid):
                 filtered_out, was_stripped = await asyncio.to_thread(
                     _filter_zip_parsed_by_withdrawn, parsed_out, withdrawn, archive_mode=False
@@ -2482,7 +2631,7 @@ def create_app(
                 save_raw = (await asyncio.to_thread(_pack_out_bytes, filtered_out)) if was_stripped else raw
 
                 def _save_and_check() -> tuple[set[str], bool]:
-                    jdir = os.path.join(base_data, "jobs", jid)
+                    jdir = os.path.join(_tenant_subdir(job_owner, "jobs"), jid)
                     odir = os.path.join(jdir, "outputs")
                     os.makedirs(odir, exist_ok=True)
                     zdst = os.path.join(odir, f"{vps_id}.zip")
@@ -2505,10 +2654,10 @@ def create_app(
             jcfg = (job.get("config") or {}) if job else {}
             folder_name = _canon_folder_name(str(jcfg.get("output_name_override") or jcfg.get("filename") or jid), {})
             is_rc_out = jid.startswith(("rc_", "recheck_")) or folder_name.startswith(("rc_", "recheck_"))
-            await _ingest_parsed_zip_to_bank(filtered_out, default_folder=folder_name, prefer_newer=is_rc_out)
+            await _ingest_parsed_zip_to_bank(filtered_out, default_folder=folder_name, prefer_newer=is_rc_out, owner_user=job_owner)
 
         if not partial:
-            await hub.broadcast_ui({"type": "job_output_ready", "job_id": jid, "vps_id": vps_id, "tg_sent": False})
+            await hub.broadcast_ui({"type": "job_output_ready", "job_id": jid, "vps_id": vps_id, "tg_sent": False}, owner_user=job_owner, include_owner=True)
         return {"ok": True, "job_id": jid, "tg_auto_sent": False}
 
     def _resolve_gw_cfg(loopback: bool = True) -> tuple[str, str]:
@@ -2692,9 +2841,11 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"Invalid .txt filename: {raw!r}")
         return s
 
-    def _safe_files_subdir_path(subdir: str, filename: str, *, allow_add_ext: bool = False, sanitize_upload: bool = False) -> tuple[str, str]:
+    def _safe_files_subdir_path(
+        self_subdir: str, filename: str, *, allow_add_ext: bool = False, sanitize_upload: bool = False, owner_user: str | None = None
+    ) -> tuple[str, str]:
         name = _safe_txt_filename(filename, allow_add_ext=allow_add_ext, sanitize_upload=sanitize_upload)
-        root = os.path.join(base_data, subdir)
+        root = _tenant_subdir(owner_user, self_subdir)
         os.makedirs(root, exist_ok=True)
         if os.path.islink(root):
             raise HTTPException(status_code=500, detail="Storage directory symlink disallowed")
@@ -2734,24 +2885,24 @@ def create_app(
             chunks.append(blk)
         return b"".join(chunks)
 
-    def _unique_library_txt(stem_hint: str, explicit_name: str = "") -> tuple[str, str]:
+    def _unique_library_txt(self_stem_hint: str, explicit_name: str = "", *, owner_user: str | None = None) -> tuple[str, str]:
         if explicit_name.strip():
-            return _safe_files_subdir_path("files", explicit_name, allow_add_ext=True)
+            return _safe_files_subdir_path("files", explicit_name, allow_add_ext=True, owner_user=owner_user)
         ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
-        clean_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem_hint).strip("._-")[:50] or "combo"
+        clean_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", self_stem_hint).strip("._-")[:50] or "combo"
         cand = f"{clean_stem}_{ts}.txt"
-        name, fp = _safe_files_subdir_path("files", cand)
+        name, fp = _safe_files_subdir_path("files", cand, owner_user=owner_user)
         if os.path.exists(fp):
             cand = f"{clean_stem}_{ts}_{secrets.token_hex(2)}.txt"
-            name, fp = _safe_files_subdir_path("files", cand)
+            name, fp = _safe_files_subdir_path("files", cand, owner_user=owner_user)
         return name, fp
 
     def _make_staged_name(raw_name: str) -> str:
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(os.path.basename(raw_name))[0]).strip("._-")[:64] or "f"
         return _safe_txt_filename(f"{int(time.time())}_{secrets.token_hex(4)}_{stem}.txt")
 
-    def _cleanup_old_staged(max_age_s: float = 86400.0) -> None:
-        sdir = os.path.join(base_data, "staged_uploads")
+    def _cleanup_old_staged(max_age_s: float = 86400.0, owner_user: str | None = None) -> None:
+        sdir = _tenant_subdir(owner_user, "staged_uploads")
         if not os.path.isdir(sdir):
             return
         cutoff = time.time() - max_age_s
@@ -2761,16 +2912,22 @@ def create_app(
                 if os.path.isfile(fp) and os.path.getmtime(fp) < cutoff:
                     os.remove(fp)
 
-    async def _dispatch_job_internal(body: JobDispatchBody) -> dict:
+    async def _dispatch_job_internal(body: JobDispatchBody, *, owner_user: str | None = None, user: dict | None = None) -> dict:
         dedup_ids = list(dict.fromkeys(body.vps_ids))
         if not dedup_ids:
             raise HTTPException(status_code=400, detail="No VPS selected")
         validated_args = _validate_checker_args(body.args)
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-        by_id = {n["vps_id"]: n for n in nodes}
-        unknown = [vid for vid in dedup_ids if vid not in by_id]
-        if unknown:
-            raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+        if user is not None:
+            matched_nodes = await _assert_vps_access(user, dedup_ids)
+            by_id = {n["vps_id"]: n for n in matched_nodes}
+            eff_owner = _tenant_of(user)
+        else:
+            nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+            by_id = {n["vps_id"]: n for n in nodes}
+            unknown = [vid for vid in dedup_ids if vid not in by_id]
+            if unknown:
+                raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+            eff_owner = owner_user or str(by_id[dedup_ids[0]].get("owner_user") or resolved_user)
 
         local_path = (body.local_combo_path or "").strip().replace("\\", "/")
         if local_path:
@@ -2802,6 +2959,8 @@ def create_app(
             eff_mode = body.mode
 
         if body.distribute_vpn:
+            if user is not None and not _is_owner(user):
+                raise HTTPException(status_code=403, detail="Owner access required to distribute OpenVPN bundles")
             await _distribute_vpn_shards(dedup_ids, body.vpn_folders, sync_now=False)
 
         w_raw = str(body.workers or "auto").strip().lower()
@@ -2818,7 +2977,7 @@ def create_app(
         assigned_vps = [vid for vid in dedup_ids if assignments.get(vid)]
         # Mark prior single-node/fully-covered RUNNING jobs as STOPPED cleanly when superseded by a new dispatch.
         assigned_set = set(assigned_vps)
-        for pj in await db.list_jobs(limit=50):
+        for pj in await db.list_jobs(limit=50, owner_user=eff_owner):
             if pj.get("status") == "RUNNING":
                 pj_vps = set(pj.get("vps_ids") or [])
                 if pj_vps and pj_vps.issubset(assigned_set):
@@ -2835,8 +2994,9 @@ def create_app(
                 "per_vps_filenames": dict(body.per_vps_filenames) if body.per_vps_filenames else {},
                 "local_combo_path": local_path,
             },
+            owner_user=eff_owner,
         )
-        job_dir = os.path.join(base_data, "jobs", job_id)
+        job_dir = os.path.join(_tenant_subdir(eff_owner, "jobs"), job_id)
         os.makedirs(job_dir, exist_ok=True)
         queued = []
         has_w_arg = any(a in ("--workers", "-w") or a.startswith(("--workers=", "-w=")) for a in validated_args)
@@ -2875,9 +3035,9 @@ def create_app(
             queued.append(cmd)
         return {"ok": True, "job_id": job_id, "queued": queued}
 
-    @app.post("/api/v1/jobs/dispatch", dependencies=[Depends(require_ui_auth)])
-    async def dispatch_job(body: JobDispatchBody):
-        return await _dispatch_job_internal(body)
+    @app.post("/api/v1/jobs/dispatch")
+    async def dispatch_job(body: JobDispatchBody, user: dict = Depends(require_ui_auth)):
+        return await _dispatch_job_internal(body, owner_user=_tenant_of(user), user=user)
 
     async def _recheck_extract_save_run(
         raw_lines: list[str],
@@ -2885,22 +3045,27 @@ def create_app(
         fname_hint: str,
         stem_hint: str,
         body: RecheckValidBody,
+        user: dict,
     ) -> dict:
-        withdrawn = await db.list_withdrawn_keys()
+        eff_owner = _tenant_of(user)
+        withdrawn = await db.list_withdrawn_keys(owner_user=eff_owner)
         combos = [c for c in extract_recheck_combos(raw_lines, fname=fname_hint) if _norm_key(c) not in withdrawn]
         if not combos:
             raise HTTPException(status_code=400, detail="No checkable user:pass combos found")
         if body.run_now:
             _validate_checker_args(body.args)
-            nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-            targets = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in (body.target_vps_ids or body.vps_ids)))
-            if not targets:
+            req_targets = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in (body.target_vps_ids or body.vps_ids)))
+            if req_targets:
+                await _assert_vps_access(user, req_targets)
+                targets = req_targets
+            else:
+                nodes, _ = await _list_nodes_live(owner_user=_list_scope_owner(user))
                 targets = [n["vps_id"] for n in nodes if n.get("effective_state") != "OFFLINE"]
             if not targets:
                 raise HTTPException(status_code=400, detail="No target/online VPS available to run recheck")
         else:
             targets = []
-        save_name, save_fp = _unique_library_txt(stem_hint, body.save_name)
+        save_name, save_fp = _unique_library_txt(stem_hint, body.save_name, owner_user=eff_owner)
         await asyncio.to_thread(_write_bytes_atomic, save_fp, ("\n".join(combos) + "\n").encode("utf-8"))
         job_res = None
         if body.run_now:
@@ -2919,7 +3084,9 @@ def create_app(
                     output_name_override=out_override,
                     distribute_vpn=body.distribute_vpn,
                     vpn_folders=body.vpn_folders,
-                )
+                ),
+                owner_user=eff_owner,
+                user=user,
             )
         return {
             "ok": True,
@@ -2929,9 +3096,9 @@ def create_app(
             "job": job_res,
         }
 
-    @app.post("/api/v1/results/recheck-valid", dependencies=[Depends(require_ui_auth)])
-    async def recheck_all_valid(body: RecheckValidBody):
-        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(body.vps_ids or None)
+    @app.post("/api/v1/results/recheck-valid")
+    async def recheck_all_valid(body: RecheckValidBody, user: dict = Depends(require_ui_auth)):
+        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(body.vps_ids or None, owner_user=_list_scope_owner(user))
         line_hits: list[str] = []
         card_hits: list[str] = []
         for fd in folders:
@@ -2947,11 +3114,12 @@ def create_app(
             fname_hint="upas",
             stem_hint="recheck_valid",
             body=body,
+            user=user,
         )
 
-    @app.get("/api/v1/files/server", dependencies=[Depends(require_ui_auth)])
-    async def list_server_files():
-        fdir = os.path.join(base_data, "files")
+    @app.get("/api/v1/files/server")
+    async def list_server_files(user: dict = Depends(require_ui_auth)):
+        fdir = _tenant_subdir(_tenant_of(user), "files")
 
         def _scan() -> list[dict]:
             if not os.path.isdir(fdir):
@@ -2982,8 +3150,8 @@ def create_app(
 
         return {"files": await asyncio.to_thread(_scan)}
 
-    @app.post("/api/v1/files/server/upload", dependencies=[Depends(require_ui_auth)])
-    async def upload_server_file(file: UploadFile = File(...), name: str = Form(default="")):
+    @app.post("/api/v1/files/server/upload")
+    async def upload_server_file(file: UploadFile = File(...), name: str = Form(default=""), user: dict = Depends(require_ui_auth)):
         raw = await _read_upload_limited(file)
         clean_name = name.strip()
         fname, fp = _safe_files_subdir_path(
@@ -2991,14 +3159,15 @@ def create_app(
             clean_name or (file.filename or "upload.txt").strip() or "upload.txt",
             allow_add_ext=bool(clean_name),
             sanitize_upload=not bool(clean_name),
+            owner_user=_tenant_of(user),
         )
         await asyncio.to_thread(_write_bytes_atomic, fp, raw)
         lines = sum(1 for ln in raw.decode("utf-8", errors="ignore").splitlines() if ln.strip())
         return {"ok": True, "filename": fname, "size": len(raw), "lines": lines}
 
-    @app.post("/api/v1/files/server/save", dependencies=[Depends(require_ui_auth)])
-    async def save_server_file(body: ServerFileSaveBody):
-        fname, fp = _safe_files_subdir_path("files", body.filename, allow_add_ext=True)
+    @app.post("/api/v1/files/server/save")
+    async def save_server_file(body: ServerFileSaveBody, user: dict = Depends(require_ui_auth)):
+        fname, fp = _safe_files_subdir_path("files", body.filename, allow_add_ext=True, owner_user=_tenant_of(user))
         if not body.overwrite and os.path.exists(fp):
             raise HTTPException(status_code=409, detail="File already exists")
         raw = (body.content or "").encode("utf-8")
@@ -3008,9 +3177,9 @@ def create_app(
         lines = sum(1 for ln in body.content.splitlines() if ln.strip())
         return {"ok": True, "filename": fname, "size": len(raw), "lines": lines}
 
-    @app.get("/api/v1/files/server/{filename}/content", dependencies=[Depends(require_ui_auth)])
-    async def read_server_file_content(filename: str, limit: int = Query(default=524288, ge=1024, le=2097152)):
-        fname, fp = _safe_files_subdir_path("files", filename)
+    @app.get("/api/v1/files/server/{filename}/content")
+    async def read_server_file_content(filename: str, limit: int = Query(default=524288, ge=1024, le=2097152), user: dict = Depends(require_ui_auth)):
+        fname, fp = _safe_files_subdir_path("files", filename, owner_user=_tenant_of(user))
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="File not found")
 
@@ -3029,17 +3198,18 @@ def create_app(
 
         return await asyncio.to_thread(_read)
 
-    @app.get("/api/v1/files/server/{filename}/download", dependencies=[Depends(require_ui_auth)])
-    async def download_server_file(filename: str):
-        fname, fp = _safe_files_subdir_path("files", filename)
+    @app.get("/api/v1/files/server/{filename}/download")
+    async def download_server_file(filename: str, user: dict = Depends(require_ui_auth)):
+        fname, fp = _safe_files_subdir_path("files", filename, owner_user=_tenant_of(user))
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="File not found")
         return FileResponse(fp, media_type="text/plain; charset=utf-8", filename=fname)
 
-    @app.post("/api/v1/files/server/rename", dependencies=[Depends(require_ui_auth)])
-    async def rename_server_file(body: FileRenameBody):
-        old_n, old_p = _safe_files_subdir_path("files", body.old_name)
-        new_n, new_p = _safe_files_subdir_path("files", body.new_name, allow_add_ext=True)
+    @app.post("/api/v1/files/server/rename")
+    async def rename_server_file(body: FileRenameBody, user: dict = Depends(require_ui_auth)):
+        eff_owner = _tenant_of(user)
+        old_n, old_p = _safe_files_subdir_path("files", body.old_name, owner_user=eff_owner)
+        new_n, new_p = _safe_files_subdir_path("files", body.new_name, allow_add_ext=True, owner_user=eff_owner)
         if not os.path.isfile(old_p):
             raise HTTPException(status_code=404, detail=f"Not found: {old_n}")
         if os.path.exists(new_p):
@@ -3047,28 +3217,25 @@ def create_app(
         await asyncio.to_thread(os.replace, old_p, new_p)
         return {"ok": True, "old_name": old_n, "new_name": new_n}
 
-    @app.delete("/api/v1/files/server/{filename}", dependencies=[Depends(require_ui_auth)])
-    async def delete_server_file(filename: str):
-        fname, fp = _safe_files_subdir_path("files", filename)
+    @app.delete("/api/v1/files/server/{filename}")
+    async def delete_server_file(filename: str, user: dict = Depends(require_ui_auth)):
+        fname, fp = _safe_files_subdir_path("files", filename, owner_user=_tenant_of(user))
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="File not found")
         await asyncio.to_thread(os.remove, fp)
         return {"ok": True, "filename": fname}
 
-    @app.post("/api/v1/files/server/push", dependencies=[Depends(require_ui_auth)])
-    async def push_server_file_to_vps(body: ServerFilePushBody):
-        fname, fp = _safe_files_subdir_path("files", body.filename)
+    @app.post("/api/v1/files/server/push")
+    async def push_server_file_to_vps(body: ServerFilePushBody, user: dict = Depends(require_ui_auth)):
+        eff_owner = _tenant_of(user)
+        fname, fp = _safe_files_subdir_path("files", body.filename, owner_user=eff_owner)
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="Server file not found")
         dst_name = _safe_txt_filename(body.target_name.strip() or fname, allow_add_ext=True)
         dedup_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in body.vps_ids))
         if not dedup_ids:
             raise HTTPException(status_code=400, detail="No VPS selected")
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-        known = {n["vps_id"] for n in nodes}
-        unknown = [v for v in dedup_ids if v not in known]
-        if unknown:
-            raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+        await _assert_vps_access(user, dedup_ids)
         queued = [
             await _push_command_to_node(
                 vid,
@@ -3079,9 +3246,10 @@ def create_app(
         ]
         return {"ok": True, "filename": fname, "target_name": dst_name, "queued": queued}
 
-    @app.post("/api/v1/files/server/run", dependencies=[Depends(require_ui_auth)])
-    async def run_server_file(body: ServerFileRunBody):
-        fname, fp = _safe_files_subdir_path("files", body.filename)
+    @app.post("/api/v1/files/server/run")
+    async def run_server_file(body: ServerFileRunBody, user: dict = Depends(require_ui_auth)):
+        eff_owner = _tenant_of(user)
+        fname, fp = _safe_files_subdir_path("files", body.filename, owner_user=eff_owner)
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="Server file not found")
         combo_text = await asyncio.to_thread(lambda: open(fp, "r", encoding="utf-8", errors="ignore").read())
@@ -3097,17 +3265,18 @@ def create_app(
                 filename=fname,
                 distribute_vpn=body.distribute_vpn,
                 vpn_folders=body.vpn_folders,
-            )
+            ),
+            owner_user=eff_owner,
+            user=user,
         )
 
-    @app.get("/api/v1/files/vps/input", dependencies=[Depends(require_ui_auth)])
-    async def list_vps_input_files(vps_id: str = Query(default="")):
-        nodes, _ = await _list_nodes_live()
+    @app.get("/api/v1/files/vps/input")
+    async def list_vps_input_files(vps_id: str = Query(default=""), user: dict = Depends(require_ui_auth)):
+        nodes, _ = await _list_nodes_live(owner_user=_list_scope_owner(user))
         if vps_id.strip():
             vid = _validate_safe_id(vps_id, "vps_id")
+            await _assert_vps_access(user, [vid])
             nodes = [n for n in nodes if n["vps_id"] == vid]
-            if not nodes:
-                raise HTTPException(status_code=404, detail=f"Unknown VPS ID: {vid}")
         out = []
         for n in nodes:
             tel = n.get("telemetry") or {}
@@ -3123,23 +3292,21 @@ def create_app(
             out.append({"vps_id": n["vps_id"], "state": n.get("effective_state"), "files": files})
         return {"nodes": out}
 
-    @app.post("/api/v1/files/vps/input/upload", dependencies=[Depends(require_ui_auth)])
+    @app.post("/api/v1/files/vps/input/upload")
     async def upload_file_to_vps_input(
         vps_ids: str = Form(...),
         filename: str = Form(default=""),
         save_to_server: bool = Form(default=False),
         file: UploadFile = File(...),
+        user: dict = Depends(require_ui_auth),
     ):
+        eff_owner = _tenant_of(user)
         raw = await _read_upload_limited(file)
         clean_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in vps_ids.split(",") if v.strip()))
         if not clean_ids:
             raise HTTPException(status_code=400, detail="No VPS selected")
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-        known = {n["vps_id"] for n in nodes}
-        unknown = [v for v in clean_ids if v not in known]
-        if unknown:
-            raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
-        await asyncio.to_thread(_cleanup_old_staged)
+        await _assert_vps_access(user, clean_ids)
+        await asyncio.to_thread(_cleanup_old_staged, 86400.0, eff_owner)
         clean_fn = filename.strip()
         target_name = _safe_txt_filename(
             clean_fn or (file.filename or "upload.txt").strip() or "upload.txt",
@@ -3147,12 +3314,12 @@ def create_app(
             sanitize_upload=not bool(clean_fn),
         )
         if save_to_server:
-            _, sfp = _safe_files_subdir_path("files", target_name)
+            _, sfp = _safe_files_subdir_path("files", target_name, owner_user=eff_owner)
             await asyncio.to_thread(_write_bytes_atomic, sfp, raw)
             furl = f"/api/v1/agent/files/{target_name}"
         else:
             staged_name = _make_staged_name(target_name)
-            _, sfp = _safe_files_subdir_path("staged_uploads", staged_name)
+            _, sfp = _safe_files_subdir_path("staged_uploads", staged_name, owner_user=eff_owner)
             await asyncio.to_thread(_write_bytes_atomic, sfp, raw)
             furl = f"/api/v1/agent/staged/{staged_name}"
         queued = [
@@ -3161,15 +3328,17 @@ def create_app(
         ]
         return {"ok": True, "filename": target_name, "size": len(raw), "queued": queued}
 
-    @app.get("/api/v1/files/vps/file", dependencies=[Depends(require_ui_auth)])
+    @app.get("/api/v1/files/vps/file")
     async def fetch_vps_file(
         vps_id: str = Query(...),
         scope: str = Query(default="input"),
         path: str = Query(...),
         download: bool = Query(default=False),
         limit: int = Query(default=524288, ge=1024, le=2097152),
+        user: dict = Depends(require_ui_auth),
     ):
         vid = _validate_safe_id(vps_id, "vps_id")
+        await _assert_vps_access(user, [vid])
         if scope not in ("input", "output"):
             raise HTTPException(status_code=422, detail="scope must be input or output")
         if scope == "input":
@@ -3228,19 +3397,18 @@ def create_app(
             "content": raw[:limit].decode("utf-8", errors="replace"),
         }
 
-    @app.post("/api/v1/files/vps/input/save", dependencies=[Depends(require_ui_auth)])
-    async def save_vps_input_file(body: ServerFileSaveBody, vps_id: str = Query(...)):
+    @app.post("/api/v1/files/vps/input/save")
+    async def save_vps_input_file(body: ServerFileSaveBody, vps_id: str = Query(...), user: dict = Depends(require_ui_auth)):
+        eff_owner = _tenant_of(user)
         vid = _validate_safe_id(vps_id, "vps_id")
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-        if not any(n["vps_id"] == vid for n in nodes):
-            raise HTTPException(status_code=404, detail=f"Unknown VPS ID: {vid}")
+        await _assert_vps_access(user, [vid])
         fname = _safe_txt_filename(body.filename, allow_add_ext=True)
         raw = (body.content or "").encode("utf-8")
         if len(raw) > 50 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Content exceeds 50MB limit")
-        await asyncio.to_thread(_cleanup_old_staged)
+        await asyncio.to_thread(_cleanup_old_staged, 86400.0, eff_owner)
         staged_name = _make_staged_name(fname)
-        _, sfp = _safe_files_subdir_path("staged_uploads", staged_name)
+        _, sfp = _safe_files_subdir_path("staged_uploads", staged_name, owner_user=eff_owner)
         await asyncio.to_thread(_write_bytes_atomic, sfp, raw)
         cmd = await _push_command_to_node(
             vid,
@@ -3249,23 +3417,19 @@ def create_app(
         )
         return {"ok": True, "filename": fname, "command": cmd}
 
-    @app.post("/api/v1/files/vps/rename", dependencies=[Depends(require_ui_auth)])
-    async def rename_vps_input_file(body: VpsFileRenameBody):
+    @app.post("/api/v1/files/vps/rename")
+    async def rename_vps_input_file(body: VpsFileRenameBody, user: dict = Depends(require_ui_auth)):
         vid = _validate_safe_id(body.vps_id, "vps_id")
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-        if not any(n["vps_id"] == vid for n in nodes):
-            raise HTTPException(status_code=404, detail=f"Unknown VPS ID: {vid}")
+        await _assert_vps_access(user, [vid])
         src = _safe_txt_filename(body.src[len("input/") :] if body.src.startswith("input/") else body.src)
         dst = _safe_txt_filename(body.dst, allow_add_ext=True)
         cmd = await _push_command_to_node(vid, "RENAME_FILE", {"scope": "input", "src": src, "dst": dst})
         return {"ok": True, "command": cmd}
 
-    @app.delete("/api/v1/files/vps", dependencies=[Depends(require_ui_auth)])
-    async def delete_vps_file(vps_id: str = Query(...), scope: str = Query(default="input"), path: str = Query(...)):
+    @app.delete("/api/v1/files/vps")
+    async def delete_vps_file(vps_id: str = Query(...), scope: str = Query(default="input"), path: str = Query(...), user: dict = Depends(require_ui_auth)):
         vid = _validate_safe_id(vps_id, "vps_id")
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-        if not any(n["vps_id"] == vid for n in nodes):
-            raise HTTPException(status_code=404, detail=f"Unknown VPS ID: {vid}")
+        await _assert_vps_access(user, [vid])
         if scope == "input":
             clean_p = _safe_txt_filename(path[len("input/") :] if path.startswith("input/") else path)
         elif scope == "output":
@@ -3281,9 +3445,9 @@ def create_app(
         cmd = await _push_command_to_node(vid, "DELETE_FILE", {"scope": scope, "path": clean_p})
         return {"ok": True, "command": cmd}
 
-    @app.get("/api/v1/files/outputs", dependencies=[Depends(require_ui_auth)])
-    async def list_output_files():
-        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
+    @app.get("/api/v1/files/outputs")
+    async def list_output_files(user: dict = Depends(require_ui_auth)):
+        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None, owner_user=_list_scope_owner(user))
         items = []
         for fd in folders:
             fl = folder_lines.get(fd) or {}
@@ -3306,17 +3470,18 @@ def create_app(
             })
         return {"folders": items}
 
-    @app.get("/api/v1/files/outputs/file", dependencies=[Depends(require_ui_auth)])
+    @app.get("/api/v1/files/outputs/file")
     async def read_or_download_output_file(
         folder: str = Query(...),
         filename: str = Query(...),
         download: bool = Query(default=False),
         limit: int = Query(default=524288, ge=1024, le=2097152),
+        user: dict = Depends(require_ui_auth),
     ):
         fd = _validate_safe_id(folder, "folder")
         if not _is_allowed_output_entry(filename) or filename == ".done_valid.txt":
             raise HTTPException(status_code=422, detail="Disallowed output filename")
-        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
+        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None, owner_user=_list_scope_owner(user))
         if fd not in folders:
             raise HTTPException(status_code=404, detail="Output folder not found")
         fl = folder_lines.get(fd) or {}
@@ -3345,10 +3510,10 @@ def create_app(
             "content": raw_b[:limit].decode("utf-8", errors="replace"),
         }
 
-    @app.get("/api/v1/files/outputs/folder/{folder}/zip", dependencies=[Depends(require_ui_auth)])
-    async def download_output_folder_zip(folder: str):
+    @app.get("/api/v1/files/outputs/folder/{folder}/zip")
+    async def download_output_folder_zip(folder: str, user: dict = Depends(require_ui_auth)):
         fd = _validate_safe_id(folder, "folder")
-        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
+        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None, owner_user=_list_scope_owner(user))
         if fd not in folders:
             raise HTTPException(status_code=404, detail="Output folder not found")
 
@@ -3372,13 +3537,13 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="{fd}.zip"'},
         )
 
-    @app.post("/api/v1/files/outputs/recheck", dependencies=[Depends(require_ui_auth)])
-    async def recheck_output_file(body: OutputRecheckBody):
+    @app.post("/api/v1/files/outputs/recheck")
+    async def recheck_output_file(body: OutputRecheckBody, user: dict = Depends(require_ui_auth)):
         fd = _validate_safe_id(body.folder, "folder")
         fname = body.filename.strip()
         if not _is_allowed_output_entry(fname) or fname == ".done_valid.txt":
             raise HTTPException(status_code=422, detail="Disallowed output filename")
-        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(body.vps_ids or None)
+        _, folders, folder_lines, folder_cards = await _collect_merged_outputs(body.vps_ids or None, owner_user=_list_scope_owner(user))
         if fd not in folders:
             raise HTTPException(status_code=404, detail="Output folder not found")
         fl = folder_lines.get(fd) or {}
@@ -3396,16 +3561,18 @@ def create_app(
             fname_hint=hint,
             stem_hint=f"recheck_{fd}",
             body=body,
+            user=user,
         )
 
-    @app.delete("/api/v1/files/outputs", dependencies=[Depends(require_ui_auth)])
-    async def delete_output_files(folder: str = Query(...), filename: str = Query(default="")):
+    @app.delete("/api/v1/files/outputs")
+    async def delete_output_files(folder: str = Query(...), filename: str = Query(default=""), user: dict = Depends(require_ui_auth)):
         fd = _validate_safe_id(folder, "folder")
         fname = filename.strip()
         if fname and not _is_allowed_output_entry(fname):
             raise HTTPException(status_code=422, detail="Disallowed output filename")
-        nodes, _ = await _list_nodes_live()
-        jobs = await db.list_jobs(limit=2000)
+        scope_owner = _list_scope_owner(user)
+        nodes, _ = await _list_nodes_live(owner_user=scope_owner)
+        jobs = await db.list_jobs(limit=2000, owner_user=scope_owner)
         job_folder_map = {j["job_id"]: (j.get("filename") or j["job_id"]) for j in jobs}
         for n in nodes:
             if n.get("effective_state") in ("RUNNING", "ROTATING", "STARTING"):
@@ -3454,38 +3621,46 @@ def create_app(
             _write_bytes_atomic(zp, buf.getvalue())
             return True
 
+        owner_roots = sorted(
+            ({scope_owner} if scope_owner is not None else {resolved_user})
+            | {str(n.get("owner_user") or resolved_user) for n in nodes}
+        )
+        node_ids = {n["vps_id"] for n in nodes}
         mod_zips = 0
-        vdir = os.path.join(base_data, "vps_outputs")
-        if os.path.isdir(vdir):
-            for fn in sorted(os.listdir(vdir)):
-                if not fn.endswith(".zip"):
-                    continue
-                vid_fn = fn[:-4]
-                async with _get_job_lock(f"arc_{vid_fn}"):
-                    if await asyncio.to_thread(_strip_zip_target, os.path.join(vdir, fn), True):
-                        mod_zips += 1
-        jroot = os.path.join(base_data, "jobs")
-        if os.path.isdir(jroot):
-            for jid in sorted(os.listdir(jroot)):
-                if _canon_folder_name(jid, job_folder_map) != fd and jid != fd:
-                    continue
-                matched_jids.add(jid)
-                od = os.path.join(jroot, jid, "outputs")
-                if not os.path.isdir(od):
-                    continue
-                async with _get_job_lock(jid):
-                    for fn in sorted(os.listdir(od)):
-                        if not fn.endswith(".zip"):
-                            continue
-                        if await asyncio.to_thread(_strip_zip_target, os.path.join(od, fn), False):
+        for ow in owner_roots:
+            vdir = _tenant_subdir(ow, "vps_outputs")
+            if os.path.isdir(vdir):
+                for fn in sorted(os.listdir(vdir)):
+                    if not fn.endswith(".zip"):
+                        continue
+                    vid_fn = fn[:-4]
+                    if scope_owner is not None and vid_fn not in node_ids:
+                        continue
+                    async with _get_job_lock(f"arc_{vid_fn}"):
+                        if await asyncio.to_thread(_strip_zip_target, os.path.join(vdir, fn), True):
                             mod_zips += 1
-                        if not fname:
-                            with contextlib.suppress(OSError):
-                                os.remove(os.path.join(od, f"{fn[:-4]}.done"))
+            jroot = _tenant_subdir(ow, "jobs")
+            if os.path.isdir(jroot):
+                for jid in sorted(os.listdir(jroot)):
+                    if _canon_folder_name(jid, job_folder_map) != fd and jid != fd:
+                        continue
+                    matched_jids.add(jid)
+                    od = os.path.join(jroot, jid, "outputs")
+                    if not os.path.isdir(od):
+                        continue
+                    async with _get_job_lock(jid):
+                        for fn in sorted(os.listdir(od)):
+                            if not fn.endswith(".zip"):
+                                continue
+                            if await asyncio.to_thread(_strip_zip_target, os.path.join(od, fn), False):
+                                mod_zips += 1
+                            if not fname:
+                                with contextlib.suppress(OSError):
+                                    os.remove(os.path.join(od, f"{fn[:-4]}.done"))
         deleted_hits = 0
         if matched_jids and (not fname or fname in ("hit_valid.txt", "hit_2fa.txt")):
             htype = "VALID" if fname == "hit_valid.txt" else ("OTP" if fname == "hit_2fa.txt" else None)
-            deleted_hits = await db.delete_hits_scope(job_ids=list(matched_jids), hit_type=htype)
+            deleted_hits = await db.delete_hits_scope(job_ids=list(matched_jids), hit_type=htype, owner_user=scope_owner)
 
         rel_target = f"{fd}/{fname}" if fname else fd
         queued = [
@@ -3506,7 +3681,7 @@ def create_app(
         basis = "max" if str(rank_basis or "now").lower() == "max" else "now"
         return cb, rg, basis
 
-    async def _strip_keys_from_server_zips(rm_keys: set[str]) -> int:
+    async def _strip_keys_from_server_zips(rm_keys: set[str], owner_user: str = "lilvoda") -> int:
         if not rm_keys:
             return 0
 
@@ -3534,7 +3709,7 @@ def create_app(
             return True
 
         mod = 0
-        vdir = os.path.join(base_data, "vps_outputs")
+        vdir = _tenant_subdir(owner_user, "vps_outputs")
         if os.path.isdir(vdir):
             for fn in sorted(os.listdir(vdir)):
                 if not fn.endswith(".zip"):
@@ -3543,7 +3718,7 @@ def create_app(
                 async with _get_job_lock(f"arc_{vid_fn}"):
                     if await asyncio.to_thread(_strip_zip, os.path.join(vdir, fn), True):
                         mod += 1
-        jroot = os.path.join(base_data, "jobs")
+        jroot = _tenant_subdir(owner_user, "jobs")
         if os.path.isdir(jroot):
             for jid in sorted(os.listdir(jroot)):
                 od = os.path.join(jroot, jid, "outputs")
@@ -3618,8 +3793,9 @@ def create_app(
         return zip_name, zbytes, counts
 
     @app.post("/api/v1/bank/sync-backup", dependencies=[Depends(require_owner_auth)])
-    async def bank_sync_and_backup(body: BankSyncBackupBody):
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
+    async def bank_sync_and_backup(body: BankSyncBackupBody, user: dict = Depends(require_ui_auth)):
+        eff_owner = _tenant_of(user)
+        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s, owner_user=eff_owner)
         by_id = {n["vps_id"]: n for n in nodes}
         if body.vps_ids:
             targets = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in body.vps_ids))
@@ -3655,12 +3831,12 @@ def create_app(
                 for _, cid, _ in wait_pairs:
                     pending_cmd_acks.pop(cid, None)
 
-        async with bank_lock:
-            await _set_bank_cleared(False)
-            ingest_res = await _sync_all_outputs_into_bank()
-            items, _ = await db.query_bank_items(bank_status="valid", limit=0)
-            items_2fa, _ = await db.query_bank_items(bank_status="2fa", limit=0)
-            summary = await db.query_bank_summary(rank_basis="now", bank_status="valid")
+        async with _get_bank_lock(eff_owner):
+            await _set_bank_cleared(False, owner_user=eff_owner)
+            ingest_res = await _sync_all_outputs_into_bank(owner_user=eff_owner)
+            items, _ = await db.query_bank_items(owner_user=eff_owner, bank_status="valid", limit=0)
+            items_2fa, _ = await db.query_bank_items(owner_user=eff_owner, bank_status="2fa", limit=0)
+            summary = await db.query_bank_summary(rank_basis="now", bank_status="valid", owner_user=eff_owner)
             otp_seen: set[str] = set()
             otp_lines: list[str] = []
             for r in items_2fa:
@@ -3680,7 +3856,7 @@ def create_app(
                 tg_sent = True
             except HTTPException as exc:
                 tg_error = str(exc.detail)
-        await hub.broadcast_ui({"type": "bank_updated"})
+        await hub.broadcast_ui({"type": "bank_updated"}, owner_user=eff_owner, include_owner=True)
         return {
             "ok": True,
             "queued_vps": [q["vps_id"] for q in queued],
@@ -3700,22 +3876,24 @@ def create_app(
             raise HTTPException(status_code=400, detail="bank_status must be 'valid' or '2fa'")
         return bs
 
-    @app.get("/api/v1/bank/summary", dependencies=[Depends(require_ui_auth)])
+    @app.get("/api/v1/bank/summary")
     async def get_bank_summary(
         rank_basis: str = Query(default="now"),
         bank_status: str = Query(default="valid"),
         sync: bool = Query(default=False),
+        user: dict = Depends(require_ui_auth),
     ):
+        eff_owner = _tenant_of(user)
         basis = "max" if str(rank_basis).lower() == "max" else "now"
         bs = _validate_bank_status(bank_status)
-        async with bank_lock:
-            cur = await db.query_bank_summary(rank_basis=basis, bank_status=bs)
-            if sync or (not await _is_bank_cleared() and cur["total"] == 0 and cur["twofa_count"] == 0 and cur["withdrawn_count"] == 0):
-                await _sync_all_outputs_into_bank()
-                cur = await db.query_bank_summary(rank_basis=basis, bank_status=bs)
+        async with _get_bank_lock(eff_owner):
+            cur = await db.query_bank_summary(rank_basis=basis, bank_status=bs, owner_user=eff_owner)
+            if sync or (not await _is_bank_cleared(owner_user=eff_owner) and cur["total"] == 0 and cur["twofa_count"] == 0 and cur["withdrawn_count"] == 0):
+                await _sync_all_outputs_into_bank(owner_user=eff_owner)
+                cur = await db.query_bank_summary(rank_basis=basis, bank_status=bs, owner_user=eff_owner)
         return cur
 
-    @app.get("/api/v1/bank/items", dependencies=[Depends(require_ui_auth)])
+    @app.get("/api/v1/bank/items")
     async def list_bank_items(
         collector: str = Query(default=""),
         rank: str = Query(default=""),
@@ -3728,12 +3906,15 @@ def create_app(
         search: str = Query(default=""),
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
+        user: dict = Depends(require_ui_auth),
     ):
+        eff_owner = _tenant_of(user)
         c_list = [x.strip() for x in collector.split(",") if x.strip()] if collector else []
         r_list = [x.strip() for x in rank.split(",") if x.strip()] if rank else []
         cb, rg, basis = _validate_bank_filters(c_list, r_list, rank_basis)
         bs = _validate_bank_status(bank_status)
         rows, total = await db.query_bank_items(
+            owner_user=eff_owner,
             collector_buckets=cb or None,
             rank_groups=rg or None,
             rank_basis=basis,
@@ -3773,6 +3954,7 @@ def create_app(
 
     @app.post("/api/v1/bank/withdraw")
     async def withdraw_from_bank(body: BankWithdrawBody, user: dict = Depends(require_ui_auth)):
+        eff_owner = _tenant_of(user)
         fmt = (body.format or "zip").strip().lower()
         if fmt not in ("zip", "telegram"):
             raise HTTPException(status_code=400, detail="format must be 'zip' or 'telegram'")
@@ -3782,9 +3964,11 @@ def create_app(
         cb, rg, basis = _validate_bank_filters(body.collector_buckets, body.rank_groups, body.rank_basis)
         rows: list[dict] = []
         rm_keys: list[str] = []
-        async with bank_lock:
-            fetch_lim = 0 if body.limit <= 0 else (body.limit + len(in_flight_withdraw))
+        wd_set = _get_withdraw_set(eff_owner)
+        async with _get_bank_lock(eff_owner):
+            fetch_lim = 0 if body.limit <= 0 else (body.limit + len(wd_set))
             all_rows, total_matching = await db.query_bank_items(
+                owner_user=eff_owner,
                 collector_buckets=cb or None,
                 rank_groups=rg or None,
                 rank_basis=basis,
@@ -3797,10 +3981,10 @@ def create_app(
                 limit=fetch_lim,
                 offset=0,
             )
-            rows = [r for r in all_rows if r["norm_key"] not in in_flight_withdraw]
+            rows = [r for r in all_rows if r["norm_key"] not in wd_set]
             if body.limit > 0:
                 rows = rows[: body.limit]
-            avail_matching = max(0, total_matching - len(in_flight_withdraw & {r["norm_key"] for r in all_rows}))
+            avail_matching = max(0, total_matching - len(wd_set & {r["norm_key"] for r in all_rows}))
             if body.dry_run:
                 return {
                     "ok": True,
@@ -3816,7 +4000,7 @@ def create_app(
             if not rows:
                 raise HTTPException(status_code=404, detail="No matching accounts available in Bank")
             rm_keys = [r["norm_key"] for r in rows]
-            in_flight_withdraw.update(rm_keys)
+            wd_set.update(rm_keys)
 
         ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
         tag_prefix = "2fa_take" if bs == "2fa" else "bank_take"
@@ -3858,16 +4042,16 @@ def create_app(
                         "err.txt": 0,
                     },
                 )
-            async with bank_lock:
-                deleted_bank = await db.withdraw_bank_items(rm_keys, batch_tag=tag)
-                deleted_hits = await db.delete_hits_by_account_keys(rm_keys, hit_type="VALID")
-                deleted_hits += await db.delete_hits_by_account_keys(rm_keys, hit_type="OTP")
-                mod_zips = await _strip_keys_from_server_zips(set(rm_keys))
+            async with _get_bank_lock(eff_owner):
+                deleted_bank = await db.withdraw_bank_items(rm_keys, batch_tag=tag, owner_user=eff_owner)
+                deleted_hits = await db.delete_hits_by_account_keys(rm_keys, hit_type="VALID", owner_user=eff_owner)
+                deleted_hits += await db.delete_hits_by_account_keys(rm_keys, hit_type="OTP", owner_user=eff_owner)
+                mod_zips = await _strip_keys_from_server_zips(set(rm_keys), owner_user=eff_owner)
         finally:
-            async with bank_lock:
-                in_flight_withdraw.difference_update(rm_keys)
+            async with _get_bank_lock(eff_owner):
+                wd_set.difference_update(rm_keys)
 
-        await hub.broadcast_ui({"type": "bank_updated"})
+        await hub.broadcast_ui({"type": "bank_updated"}, owner_user=eff_owner, include_owner=True)
         if fmt == "telegram":
             return {
                 "ok": True,
@@ -3889,8 +4073,9 @@ def create_app(
             },
         )
 
-    @app.post("/api/v1/bank/recheck", dependencies=[Depends(require_ui_auth)])
-    async def recheck_bank_hits(body: BankRecheckBody):
+    @app.post("/api/v1/bank/recheck")
+    async def recheck_bank_hits(body: BankRecheckBody, user: dict = Depends(require_ui_auth)):
+        eff_owner = _tenant_of(user)
         bs = _validate_bank_status(body.bank_status)
         preset = (body.preset or "amateur_to_world").strip().lower()
         if preset not in ("amateur_to_world", "all", "custom", "upload"):
@@ -3907,11 +4092,7 @@ def create_app(
             targets = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in body.vps_ids))
             if not targets:
                 raise HTTPException(status_code=400, detail="Check at least 1 VPS in the table")
-            nodes_chk, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-            known_ids = {n["vps_id"] for n in nodes_chk}
-            unknown = [v for v in targets if v not in known_ids]
-            if unknown:
-                raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+            await _assert_vps_access(user, targets)
         else:
             targets = []
 
@@ -3946,10 +4127,11 @@ def create_app(
                 slug = "custom"
 
             if src == "bank":
-                async with bank_lock:
-                    if not await _is_bank_cleared():
-                        await _sync_all_outputs_into_bank()
+                async with _get_bank_lock(eff_owner):
+                    if not await _is_bank_cleared(owner_user=eff_owner):
+                        await _sync_all_outputs_into_bank(owner_user=eff_owner)
                     rows, _ = await db.query_bank_items(
+                        owner_user=eff_owner,
                         collector_buckets=buckets or None,
                         rank_groups=rg or None,
                         rank_basis=basis,
@@ -3962,8 +4144,8 @@ def create_app(
                         limit=0,
                     )
             else:
-                _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None)
-                withdrawn_out = await db.list_withdrawn_keys()
+                _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None, owner_user=_list_scope_owner(user))
+                withdrawn_out = await db.list_withdrawn_keys(owner_user=eff_owner)
 
                 def _scan_outputs() -> list[dict]:
                     merged_map: dict[str, dict] = {}
@@ -4064,21 +4246,21 @@ def create_app(
         if not combos:
             raise HTTPException(status_code=400, detail="No valid accounts match this recheck filter")
 
-        _, save_fp = _safe_files_subdir_path("files", fname)
+        _, save_fp = _safe_files_subdir_path("files", fname, owner_user=eff_owner)
         if os.path.exists(save_fp):
             stem = f"{stem[:31]}_{secrets.token_hex(2)}"
             fname = f"{stem}.txt"
-            _, save_fp = _safe_files_subdir_path("files", fname)
+            _, save_fp = _safe_files_subdir_path("files", fname, owner_user=eff_owner)
 
         removed_bank = 0
         removed_withdrawn = 0
         if preset == "upload":
             up_keys = [_norm_key(c) for c in combos]
-            async with bank_lock:
-                removed_bank = await db.delete_bank_items_by_keys(up_keys)
-                removed_withdrawn = await db.delete_withdrawn_keys(up_keys)
-                await db.clear_bank_tombstones(up_keys)
-            await hub.broadcast_ui({"type": "bank_updated"})
+            async with _get_bank_lock(eff_owner):
+                removed_bank = await db.delete_bank_items_by_keys(up_keys, owner_user=eff_owner)
+                removed_withdrawn = await db.delete_withdrawn_keys(up_keys, owner_user=eff_owner)
+                await db.clear_bank_tombstones(up_keys, owner_user=eff_owner)
+            await hub.broadcast_ui({"type": "bank_updated"}, owner_user=eff_owner, include_owner=True)
 
         job_res = await _dispatch_job_internal(
             JobDispatchBody(
@@ -4092,7 +4274,9 @@ def create_app(
                 filename=fname,
                 distribute_vpn=body.distribute_vpn,
                 vpn_folders=body.vpn_folders,
-            )
+            ),
+            owner_user=eff_owner,
+            user=user,
         )
         await asyncio.to_thread(_write_bytes_atomic, save_fp, ("\n".join(combos) + "\n").encode("utf-8"))
         return {
@@ -4105,26 +4289,34 @@ def create_app(
             "job": job_res,
         }
 
-    @app.delete("/api/v1/bank", dependencies=[Depends(require_ui_auth)])
-    async def clear_bank_endpoint(include_withdrawn: bool = Query(default=False), bank_status: str = Query(default="")):
+    @app.delete("/api/v1/bank")
+    async def clear_bank_endpoint(include_withdrawn: bool = Query(default=False), bank_status: str = Query(default=""), user: dict = Depends(require_ui_auth)):
+        eff_owner = _tenant_of(user)
         bs = str(bank_status or "").strip().lower()
         if bs and bs not in ("valid", "2fa"):
             raise HTTPException(status_code=400, detail="bank_status must be 'valid', '2fa', or empty")
-        async with bank_lock:
+        async with _get_bank_lock(eff_owner):
             if bs != "2fa":
-                await _set_bank_cleared(True)
-            res = await db.clear_bank_data(clear_withdrawn=include_withdrawn, bank_status=bs)
-        await hub.broadcast_ui({"type": "bank_updated"})
+                await _set_bank_cleared(True, owner_user=eff_owner)
+            res = await db.clear_bank_data(clear_withdrawn=include_withdrawn, bank_status=bs, owner_user=eff_owner)
+        await hub.broadcast_ui({"type": "bank_updated"}, owner_user=eff_owner, include_owner=True)
         return {"ok": True, **res}
 
-    @app.post("/api/v1/files/inspect", dependencies=[Depends(require_ui_auth)])
-    async def inspect_server_file(filename: str = Query(...), search: str = Query(default=""), save_clean_as: str = Query(default=""), save_unchecked_as: str = Query(default="")):
-        fname, fp = _safe_files_subdir_path("files", filename)
+    @app.post("/api/v1/files/inspect")
+    async def inspect_server_file(
+        filename: str = Query(...),
+        search: str = Query(default=""),
+        save_clean_as: str = Query(default=""),
+        save_unchecked_as: str = Query(default=""),
+        user: dict = Depends(require_ui_auth),
+    ):
+        eff_owner = _tenant_of(user)
+        fname, fp = _safe_files_subdir_path("files", filename, owner_user=eff_owner)
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="File not found")
         raw_text = await asyncio.to_thread(lambda: open(fp, "r", encoding="utf-8", errors="ignore").read())
-        _, folders, folder_lines, _ = await _collect_merged_outputs(None)
-        withdrawn_keys = await db.list_withdrawn_keys()
+        _, folders, folder_lines, _ = await _collect_merged_outputs(None, owner_user=_list_scope_owner(user))
+        withdrawn_keys = await db.list_withdrawn_keys(owner_user=eff_owner)
 
         def _analyze() -> dict:
             known_valid: set[str] = set(withdrawn_keys)
@@ -4194,28 +4386,26 @@ def create_app(
         cleaned_list = res.pop("_cleaned")
         unchecked_list = res.pop("_unchecked")
         if save_clean_as.strip():
-            cname, cfp = _safe_files_subdir_path("files", save_clean_as, allow_add_ext=True)
+            cname, cfp = _safe_files_subdir_path("files", save_clean_as, allow_add_ext=True, owner_user=eff_owner)
             await asyncio.to_thread(_write_bytes_atomic, cfp, ("\n".join(cleaned_list) + ("\n" if cleaned_list else "")).encode("utf-8"))
             res["saved_clean"] = cname
         if save_unchecked_as.strip():
-            uname, ufp = _safe_files_subdir_path("files", save_unchecked_as, allow_add_ext=True)
+            uname, ufp = _safe_files_subdir_path("files", save_unchecked_as, allow_add_ext=True, owner_user=eff_owner)
             await asyncio.to_thread(_write_bytes_atomic, ufp, ("\n".join(unchecked_list) + ("\n" if unchecked_list else "")).encode("utf-8"))
             res["saved_unchecked"] = uname
         return {"ok": True, **res}
 
-    @app.post("/api/v1/files/server/split-push", dependencies=[Depends(require_ui_auth)])
-    async def split_push_server_file(body: ServerFileSplitPushBody):
-        fname, fp = _safe_files_subdir_path("files", body.filename)
+    @app.post("/api/v1/files/server/split-push")
+    async def split_push_server_file(body: ServerFileSplitPushBody, user: dict = Depends(require_ui_auth)):
+        eff_owner = _tenant_of(user)
+        fname, fp = _safe_files_subdir_path("files", body.filename, owner_user=eff_owner)
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="Server file not found")
         dedup_ids = list(dict.fromkeys(_validate_safe_id(v, "vps_id") for v in body.vps_ids))
         if not dedup_ids:
             raise HTTPException(status_code=400, detail="No VPS selected")
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-        by_id = {n["vps_id"]: n for n in nodes}
-        unknown = [v for v in dedup_ids if v not in by_id]
-        if unknown:
-            raise HTTPException(status_code=404, detail=f"Unknown VPS IDs: {', '.join(unknown)}")
+        matched_nodes = await _assert_vps_access(user, dedup_ids)
+        by_id = {n["vps_id"]: n for n in matched_nodes}
         raw_text = await asyncio.to_thread(lambda: open(fp, "r", encoding="utf-8", errors="ignore").read())
         lines = clean_combos(raw_text)
         if not lines:
@@ -4240,9 +4430,11 @@ def create_app(
                     filename=fname,
                     distribute_vpn=body.distribute_vpn,
                     vpn_folders=body.vpn_folders,
-                )
+                ),
+                owner_user=eff_owner,
+                user=user,
             )
-        await asyncio.to_thread(_cleanup_old_staged)
+        await asyncio.to_thread(_cleanup_old_staged, 86400.0, eff_owner)
         staged_plan: list[tuple[str, str, str, list[str]]] = []
         for vid in dedup_ids:
             chunk = assignments.get(vid) or []
@@ -4250,7 +4442,7 @@ def create_app(
                 continue
             target_fn = _safe_txt_filename(f"{pfx}_{vid}.txt")
             staged_fn = _make_staged_name(target_fn)
-            _, sfp = _safe_files_subdir_path("staged_uploads", staged_fn)
+            _, sfp = _safe_files_subdir_path("staged_uploads", staged_fn, owner_user=eff_owner)
             staged_plan.append((vid, target_fn, staged_fn, chunk))
             await asyncio.to_thread(_write_bytes_atomic, sfp, ("\n".join(chunk) + "\n").encode("utf-8"))
         queued = []
@@ -4265,18 +4457,19 @@ def create_app(
             counts[vid] = len(chunk)
         return {"ok": True, "filename": fname, "total_lines": len(lines), "counts": counts, "queued": queued}
 
-    @app.post("/api/v1/files/server/merge", dependencies=[Depends(require_ui_auth)])
-    async def merge_or_subtract_server_files(body: ServerFilesMergeBody):
+    @app.post("/api/v1/files/server/merge")
+    async def merge_or_subtract_server_files(body: ServerFilesMergeBody, user: dict = Depends(require_ui_auth)):
+        eff_owner = _tenant_of(user)
         mode = (body.mode or "merge").strip().lower()
         if mode not in ("merge", "subtract"):
             raise HTTPException(status_code=400, detail="mode must be 'merge' or 'subtract'")
         if len(body.filenames) < 2:
             raise HTTPException(status_code=400, detail="Select at least 2 files")
-        paths = [_safe_files_subdir_path("files", fn) for fn in body.filenames]
+        paths = [_safe_files_subdir_path("files", fn, owner_user=eff_owner) for fn in body.filenames]
         for fn, fp in paths:
             if not os.path.isfile(fp):
                 raise HTTPException(status_code=404, detail=f"File not found: {fn}")
-        out_name, out_fp = _safe_files_subdir_path("files", body.output_name, allow_add_ext=True)
+        out_name, out_fp = _safe_files_subdir_path("files", body.output_name, allow_add_ext=True, owner_user=eff_owner)
 
         def _line_key(ln: str) -> str:
             if ":" in ln:
@@ -4318,7 +4511,9 @@ def create_app(
         jid = _validate_safe_id(job_id, "job_id")
         if target_vps_id != vps_id:
             raise HTTPException(status_code=403, detail="Forbidden")
-        fp = os.path.join(base_data, "jobs", jid, f"{vps_id}.txt")
+        j = await db.get_job(jid)
+        j_owner = str((j or {}).get("owner_user") or (await db.get_node_owner(vps_id)) or resolved_user)
+        fp = os.path.join(_tenant_subdir(j_owner, "jobs"), jid, f"{vps_id}.txt")
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="Combo chunk not found")
         return FileResponse(fp, media_type="text/plain; charset=utf-8")
@@ -4335,14 +4530,16 @@ def create_app(
 
     @app.get("/api/v1/agent/files/{filename}")
     async def agent_download_library_file(filename: str, vps_id: str = Depends(require_agent_auth)):
-        fname, fp = _safe_files_subdir_path("files", filename)
+        agent_owner = await db.get_node_owner(vps_id) or resolved_user
+        fname, fp = _safe_files_subdir_path("files", filename, owner_user=agent_owner)
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="Library file not found")
         return FileResponse(fp, media_type="text/plain; charset=utf-8", filename=fname)
 
     @app.get("/api/v1/agent/staged/{filename}")
     async def agent_download_staged_file(filename: str, vps_id: str = Depends(require_agent_auth)):
-        fname, fp = _safe_files_subdir_path("staged_uploads", filename)
+        agent_owner = await db.get_node_owner(vps_id) or resolved_user
+        fname, fp = _safe_files_subdir_path("staged_uploads", filename, owner_user=agent_owner)
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="Staged file not found")
         return FileResponse(fp, media_type="text/plain; charset=utf-8", filename=fname)
@@ -4394,7 +4591,7 @@ def create_app(
             return {"vps_id": vid, "status": "idle", "lines": []}
         return {"vps_id": vid, "status": st["status"], "lines": list(st["lines"])}
 
-    async def _prepare_restore_bundle(vid: str, start_payload: dict | None) -> bool:
+    async def _prepare_restore_bundle(vid: str, start_payload: dict | None, owner_user: str = "lilvoda") -> bool:
         last_jid = str((start_payload or {}).get("job_id") or "").strip()
         if last_jid and (not _VPS_ID_PAT.match(last_jid) or ".." in last_jid):
             last_jid = ""
@@ -4416,14 +4613,14 @@ def create_app(
 
         def _build_zip_sync() -> bool:
             merged: dict[str, str] = {}
-            vps_zip = os.path.join(base_data, "vps_outputs", f"{vid}.zip")
+            vps_zip = os.path.join(_tenant_subdir(owner_user, "vps_outputs"), f"{vid}.zip")
             vps_mtime = os.path.getmtime(vps_zip) if os.path.isfile(vps_zip) else 0.0
             if os.path.isfile(vps_zip):
                 with contextlib.suppress(Exception):
                     with open(vps_zip, "rb") as fh:
                         merged.update(_validate_and_read_output_zip(fh.read(), entry_checker=_is_allowed_archive_entry))
             if last_jid and folder_hint:
-                job_zip = os.path.join(base_data, "jobs", last_jid, "outputs", f"{vid}.zip")
+                job_zip = os.path.join(_tenant_subdir(owner_user, "jobs"), last_jid, "outputs", f"{vid}.zip")
                 job_mtime = os.path.getmtime(job_zip) if os.path.isfile(job_zip) else 0.0
                 if os.path.isfile(job_zip):
                     with contextlib.suppress(Exception):
@@ -4521,7 +4718,7 @@ def create_app(
                 pstate["lines"].append(line)
                 if len(pstate["lines"]) > 250:
                     del pstate["lines"][:-250]
-                await hub.broadcast_ui({"type": "provision_log", "vps_id": vid, "line": line})
+                await hub.broadcast_ui({"type": "provision_log", "vps_id": vid, "line": line}, owner_user=resolved_user, include_owner=True)
 
             async def _pre_register(os_tag: str, bench: dict) -> None:
                 if prev_snap is None:
@@ -4557,9 +4754,10 @@ def create_app(
                     known_hosts_path=os.path.join(base_data, "known_hosts"),
                 )
                 if replace_state:
+                    n_owner = str((prev_snap or {}).get("owner_user") or resolved_user)
                     await db.expire_unacked_commands(vid, reason="replaced")
                     last_start = await db.get_last_start_payload(vid)
-                    if await _prepare_restore_bundle(vid, last_start):
+                    if await _prepare_restore_bundle(vid, last_start, owner_user=n_owner):
                         await _push_command_to_node(
                             vid,
                             "RESTORE_OUTPUTS",
@@ -4570,7 +4768,7 @@ def create_app(
                         jid_r = str(last_start["job_id"])
                         has_combo = bool(
                             last_start.get("local_combo_path")
-                            or (_VPS_ID_PAT.match(jid_r) and ".." not in jid_r and os.path.isfile(os.path.join(base_data, "jobs", jid_r, f"{vid}.txt")))
+                            or (_VPS_ID_PAT.match(jid_r) and ".." not in jid_r and os.path.isfile(os.path.join(_tenant_subdir(n_owner, "jobs"), jid_r, f"{vid}.txt")))
                         )
                         if has_combo:
                             await _push_command_to_node(vid, "START", last_start)
@@ -4628,7 +4826,8 @@ def create_app(
         )
 
     @app.post("/api/v1/system/restore", dependencies=[Depends(require_owner_auth)])
-    async def upload_restore(bundle: UploadFile = File(...)):
+    async def upload_restore(bundle: UploadFile = File(...), user: dict = Depends(require_ui_auth)):
+        eff_owner = _tenant_of(user)
         max_bytes = 256 * 1024 * 1024
         chunks: list[bytes] = []
         total_rx = 0
@@ -4642,8 +4841,8 @@ def create_app(
             chunks.append(part)
         raw = b"".join(chunks)
         try:
-            async with bank_lock:
-                res = await restore_induk_bundle(raw, base_data, db)
+            async with _get_bank_lock(eff_owner):
+                res = await restore_induk_bundle(raw, base_data, db, owner_user=eff_owner)
                 _invalidate_token_cache(None)
                 live_nodes.clear()
                 bcast_state["last_inputs"] = {}
@@ -4657,16 +4856,15 @@ def create_app(
         await hub.broadcast_ui({"type": "bank_updated"})
         return res
 
-    @app.get("/api/v1/vps/{vps_id}/remaining-combo", dependencies=[Depends(require_ui_auth)])
-    async def get_vps_remaining_combo(vps_id: str, job_id: str = Query(default="")):
+    @app.get("/api/v1/vps/{vps_id}/remaining-combo")
+    async def get_vps_remaining_combo(vps_id: str, job_id: str = Query(default=""), user: dict = Depends(require_ui_auth)):
         vid = _validate_safe_id(vps_id, "vps_id")
-        nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
-        if not any(n["vps_id"] == vid for n in nodes):
-            raise HTTPException(status_code=404, detail=f"Unknown VPS: {vid}")
+        matched = await _assert_vps_access(user, [vid])
+        node_owner = str(matched[0].get("owner_user") or resolved_user)
 
         req_jid = _validate_safe_id(job_id, "job_id") if job_id.strip() else ""
-        jobs = await db.list_jobs(limit=100)
-        jobs_dir = os.path.join(base_data, "jobs")
+        jobs = await db.list_jobs(limit=100, owner_user=node_owner)
+        jobs_dir = _tenant_subdir(node_owner, "jobs")
         target_jid = ""
         if req_jid:
             if os.path.isfile(os.path.join(jobs_dir, req_jid, f"{vid}.txt")):
@@ -4864,7 +5062,12 @@ def create_app(
                     if ack_entry is not None:
                         ack_entry[1].set()
                     await _touch_seen_throttled(vps_id)
-                    await hub.broadcast_ui({"type": "cmd_ack", "vps_id": vps_id, "cmd_id": cmd_id, "cmd_type": cmd_type, "ok": ok, "message": msg})
+                    ack_owner = await db.get_node_owner(vps_id) or resolved_user
+                    await hub.broadcast_ui(
+                        {"type": "cmd_ack", "vps_id": vps_id, "cmd_id": cmd_id, "cmd_type": cmd_type, "ok": ok, "message": msg},
+                        owner_user=ack_owner,
+                        include_owner=True,
+                    )
                 elif mtype == "ping":
                     await _touch_seen_throttled(vps_id)
                     await ws.send_json({"type": "pong", "ts": time.time()})
@@ -4923,8 +5126,9 @@ def create_app(
             "username": str(ws_user.get("username") or ""),
             "role": str(ws_user.get("role") or "vip"),
         }
+        ws_scope = None if str(ws_user.get("role") or "") == "owner" else str(ws_user.get("username") or "")
         try:
-            await ws.send_json(await _build_snapshot(strip_unchanged_inputs=False))
+            await ws.send_json(await _build_snapshot(strip_unchanged_inputs=False, owner_user=ws_scope))
             while True:
                 msg = await ws.receive_text()
                 if msg == "ping":
