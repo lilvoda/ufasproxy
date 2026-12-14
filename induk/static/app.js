@@ -22,8 +22,6 @@ const state = {
   summary: {},
   selected: new Set(),
   comboFilename: "",
-  localInputFiles: [],
-  localPreviewMode: false,
   batchPerVps: null,
   logStream: [],
   logSeen: new Map(),
@@ -236,8 +234,6 @@ function clearAuth(label = "Login required") {
   state.summary = {};
   state.selected.clear();
   state.comboFilename = "";
-  state.localInputFiles = [];
-  state.localPreviewMode = false;
   state.batchPerVps = null;
   state.tierData = { tiers: [], total_cards: 0 };
   state.gwData = null;
@@ -266,7 +262,7 @@ function clearAuth(label = "Login required") {
   _lastLogRenderKey = "";
   if (typeof fmCloseViewer === "function") fmCloseViewer();
   if (typeof setReplaceMode === "function") setReplaceMode("");
-  for (const id of ["prov-log", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "bank-tbody", "fm-srv-tbody", "fm-vps-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note"]) {
+  for (const id of ["prov-log", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note"]) {
     const el = $(id);
     if (el) el.innerHTML = "";
   }
@@ -756,8 +752,6 @@ function updateOutNote() {
       ? `Target output.zip: ${ids.length} checked VPS (${ids.join(", ")}) — all folders under output/`
       : "Target output.zip: All registered VPS — all folders under output/";
   }
-  renderFmVpsOptions();
-  if (state.fmTab === "vps") renderFmVps();
 }
 
 function _targetLatestForNode(n) {
@@ -1584,49 +1578,6 @@ $("chk-all").onchange = (e) => {
   loadCollectors();
 };
 
-$("check-input-btn").onclick = async () => {
-  const btn = $("check-input-btn");
-  btn.disabled = true;
-  try {
-    await loadVps();
-    const ids = checkedIds();
-    const pool = ids.length ? state.nodes.filter((n) => ids.includes(n.vps_id)) : state.nodes;
-    const map = new Map();
-    for (const n of pool) {
-      for (const raw of ((n.telemetry && n.telemetry.local_inputs) || [])) {
-        const path = typeof raw === "string" ? raw : String((raw && raw.path) || "");
-        const size = typeof raw === "object" && raw ? num(raw.size) : 0;
-        if (!path) continue;
-        if (!map.has(path)) map.set(path, { path, size, vps: [n.vps_id] });
-        else map.get(path).vps.push(n.vps_id);
-      }
-    }
-    const list = [...map.values()].sort((a, b) => a.path.localeCompare(b.path));
-    state.localInputFiles = list;
-    state.localPreviewMode = true;
-    state.batchPerVps = null;
-    state.comboFilename = "";
-    $("combo-file").value = "";
-    $("combo-fname").textContent = list.length ? `${list.length} files in input/` : "";
-    if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
-    $("input-num").value = "";
-    if (!list.length) {
-      $("combo-text").value = "No .txt files in VPS input/ folder yet (or run Git Pull on the target VPS first).";
-    } else {
-      const hdrTxt = ids.length ? ids.join(", ") : "all VPS";
-      $("combo-text").value = `=== input/ List (${hdrTxt}) ===\n` +
-        list.map((it, i) => `${i + 1}. ${it.path}${it.size ? ` (${_fmtBytes(it.size)})` : ""} [${it.vps.join(",")}]`).join("\n");
-      $("input-num").focus();
-    }
-  } catch (e) { alert(e.message); }
-  finally { btn.disabled = false; }
-};
-$("input-num").oninput = () => {
-  const n = parseInt($("input-num").value, 10);
-  if (n >= 1 && state.localInputFiles[n - 1]) {
-    $("combo-fname").textContent = `Selected #${n}: ${state.localInputFiles[n - 1].path}`;
-  }
-};
 function _pairBatchFiles(filesList, targets, allNodes = state.nodes) {
   const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
   const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1708,9 +1659,7 @@ $("combo-file").onchange = async (e) => {
   const files = Array.from(e.target.files || []);
   if (!files.length) return;
   if (files.length === 1) {
-    state.localPreviewMode = false;
     state.batchPerVps = null;
-    $("input-num").value = "";
     const f = files[0];
     state.comboFilename = f.name || "";
     $("combo-fname").textContent = `Loading ${state.comboFilename}...`;
@@ -1751,9 +1700,6 @@ $("combo-file").onchange = async (e) => {
       $("combo-fname").textContent = "";
       return alert(paired.error);
     }
-    state.localPreviewMode = false;
-    $("input-num").value = "";
-    const { combos, names, viaMap } = paired;
     state.batchPerVps = { files: filesList, combos, names };
     state.comboFilename = `batch_${files.length}_files`;
     if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
@@ -1768,9 +1714,7 @@ $("combo-file").onchange = async (e) => {
   }
 };
 $("combo-text").oninput = () => {
-  state.localPreviewMode = false;
   state.batchPerVps = null;
-  $("input-num").value = "";
   state.comboFilename = "";
   $("combo-fname").textContent = "";
   if ($("dl-combo-btn")) $("dl-combo-btn").classList.toggle("hidden", !$("combo-text").value.trim());
@@ -1784,23 +1728,8 @@ $("dispatch-btn").onclick = async () => {
     const vps_ids = checkedIds();
     if (!vps_ids.length) return alert("Check at least 1 VPS.");
     const { workers, tabsVal, browsersVal, two_tab, args: runArgs } = _readRunOpts();
-    const pickNum = parseInt($("input-num").value, 10);
     let body;
-    if ($("input-num").value.trim() !== "") {
-      if (!Number.isFinite(pickNum) || pickNum < 1 || pickNum > state.localInputFiles.length) {
-        return alert("Invalid list number. Click 'Check input/' and enter a matching number.");
-      }
-      body = {
-        vps_ids,
-        mode: "local",
-        split_strategy: "weighted",
-        local_combo_path: state.localInputFiles[pickNum - 1].path,
-        workers,
-        two_tab,
-        filename: state.comboFilename,
-        args: runArgs,
-      };
-    } else if (state.batchPerVps) {
+    if (state.batchPerVps) {
       const filesList = state.batchPerVps.files || [];
       if (vps_ids.length !== filesList.length) {
         return alert(`Multi-file mode requires checked VPS count to match file count (${filesList.length} files, ${vps_ids.length} VPS checked). Splitting is disabled.`);
@@ -1817,8 +1746,6 @@ $("dispatch-btn").onclick = async () => {
         filename: state.comboFilename,
         args: runArgs,
       };
-    } else if (state.localPreviewMode) {
-      return alert("Enter a list number from the 'Check input/' field (or paste/upload a combo first).");
     } else {
       if (vps_ids.length !== 1) {
         return alert("1-file mode only supports 1 VPS (no splitting). Check exactly 1 VPS, or upload multiple files for multi-VPS.");
@@ -1844,9 +1771,7 @@ $("dispatch-btn").onclick = async () => {
     $("combo-text").value = "";
     $("combo-file").value = "";
     $("combo-fname").textContent = "";
-    $("input-num").value = "";
     state.comboFilename = "";
-    state.localPreviewMode = false;
     state.batchPerVps = null;
     if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
     await Promise.all([loadJobs(), loadCollectors()]);
@@ -2180,17 +2105,6 @@ if ($("gen-btn")) {
 }
 
 // --- Web File Manager ---
-function renderFmVpsOptions() {
-  const sel = $("fm-vps-select");
-  if (!sel) return;
-  const prev = sel.value;
-  const opts = ['<option value="">All VPS</option>'].concat(
-    state.nodes.map((n) => `<option value="${esc(n.vps_id)}">${esc(n.vps_id)} (${esc(n.effective_state || "-")})</option>`)
-  );
-  sel.innerHTML = opts.join("");
-  if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
-}
-
 function renderFmServer() {
   const tb = $("fm-srv-tbody");
   if (!tb) return;
@@ -2214,47 +2128,12 @@ function renderFmServer() {
         <button type="button" class="btn-sm" data-fm-act="srv-inspect" data-fn="${esc(f.name)}">Cek File</button>
         <button type="button" class="btn-sm" data-fm-act="srv-view" data-fn="${esc(f.name)}">View/Edit</button>
         <button type="button" class="btn-sm" data-fm-act="srv-dl" data-fn="${esc(f.name)}">DL</button>
-        <button type="button" class="btn-sm" data-fm-act="srv-push" data-fn="${esc(f.name)}">Push->VPS</button>
-        <button type="button" class="btn-sm" data-fm-act="srv-split" data-fn="${esc(f.name)}">Split->VPS</button>
         <button type="button" class="btn-sm primary" data-fm-act="srv-run" data-fn="${esc(f.name)}">Run</button>
         <button type="button" class="btn-sm" data-fm-act="srv-ren" data-fn="${esc(f.name)}">Rename</button>
         <button type="button" class="btn-sm danger" data-fm-act="srv-del" data-fn="${esc(f.name)}">Del</button>
       </div></td>
     </tr>
   `).join("");
-}
-
-function renderFmVps() {
-  const tb = $("fm-vps-tbody");
-  if (!tb) return;
-  const filterVid = ($("fm-vps-select") && $("fm-vps-select").value) || "";
-  const nodes = filterVid ? state.nodes.filter((n) => n.vps_id === filterVid) : state.nodes;
-  const rows = [];
-  for (const n of nodes) {
-    const inputs = (n.telemetry && n.telemetry.local_inputs) || [];
-    for (const f of inputs) {
-      const p = String(f.path || "");
-      const bn = p.startsWith("input/") ? p.slice(6) : p;
-      rows.push(`
-        <tr>
-          <td><strong>${esc(n.vps_id)}</strong> <span class="badge ${esc(n.effective_state)}">${esc(n.effective_state || "-")}</span></td>
-          <td>${esc(bn)}</td>
-          <td>${esc(_fmtBytes(f.size))}</td>
-          <td class="muted">${esc(_fmtTs(f.mtime))}</td>
-          <td><div class="bulk-bar">
-            <button type="button" class="btn-sm" data-fm-act="vps-view" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">View/Edit</button>
-            <button type="button" class="btn-sm" data-fm-act="vps-dl" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">DL</button>
-            <button type="button" class="btn-sm primary" data-fm-act="vps-run" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">Run</button>
-            <button type="button" class="btn-sm" data-fm-act="vps-ren" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">Rename</button>
-            <button type="button" class="btn-sm danger" data-fm-act="vps-del" data-vid="${esc(n.vps_id)}" data-path="${esc(p)}" data-fn="${esc(bn)}">Del</button>
-          </div></td>
-        </tr>
-      `);
-    }
-  }
-  tb.innerHTML = rows.length
-    ? rows.join("")
-    : '<tr><td colspan="5" class="muted">No files reported in VPS input/. Upload or push from Server Library.</td></tr>';
 }
 
 function renderFmOutputs() {
@@ -2458,7 +2337,6 @@ async function loadFileManager(silent = false) {
   const seq = ++state.fmLoadSeq;
   const tab = state.fmTab;
   try {
-    renderFmVpsOptions();
     if (tab === "bank") {
       const basis = ($("bank-rank-basis") && $("bank-rank-basis").value) || "now";
       const sum = await api(`/api/v1/bank/summary?rank_basis=${encodeURIComponent(basis)}&bank_status=${encodeURIComponent(state.bankStatus || "valid")}`);
@@ -2471,8 +2349,6 @@ async function loadFileManager(silent = false) {
       if (seq !== state.fmLoadSeq || state.fmTab !== tab) return;
       state.fmServerFiles = res.files || [];
       renderFmServer();
-    } else if (tab === "vps") {
-      renderFmVps();
     } else if (tab === "outputs") {
       const res = await api("/api/v1/files/outputs");
       if (seq !== state.fmLoadSeq || state.fmTab !== tab) return;
@@ -2490,14 +2366,12 @@ document.querySelectorAll("[data-fm-tab]").forEach((btn) => {
     document.querySelectorAll("[data-fm-tab]").forEach((b) => b.classList.toggle("active", b === btn));
     if ($("fm-panel-bank")) $("fm-panel-bank").classList.toggle("hidden", state.fmTab !== "bank");
     $("fm-panel-server").classList.toggle("hidden", state.fmTab !== "server");
-    $("fm-panel-vps").classList.toggle("hidden", state.fmTab !== "vps");
     $("fm-panel-outputs").classList.toggle("hidden", state.fmTab !== "outputs");
     loadFileManager(false);
   };
 });
 
 if ($("fm-refresh-btn")) $("fm-refresh-btn").onclick = () => loadFileManager(false);
-if ($("fm-vps-select")) $("fm-vps-select").onchange = () => renderFmVps();
 
 if ($("fm-srv-upload-btn")) $("fm-srv-upload-btn").onclick = async () => {
   const f = $("fm-srv-upload").files[0];
@@ -2527,34 +2401,12 @@ if ($("fm-srv-new-btn")) $("fm-srv-new-btn").onclick = () => {
   });
 };
 
-if ($("fm-vps-upload-btn")) $("fm-vps-upload-btn").onclick = async () => {
-  const f = $("fm-vps-upload").files[0];
-  if (!f) return alert("Select a .txt file first.");
-  const selVid = $("fm-vps-select").value;
-  const targets = selVid ? [selVid] : checkedIds();
-  if (!targets.length) return alert("Select a target VPS in the dropdown or check VPS boxes in the table.");
-  const btn = $("fm-vps-upload-btn");
-  btn.disabled = true;
-  try {
-    const fd = new FormData();
-    fd.append("file", f);
-    fd.append("vps_ids", targets.join(","));
-    fd.append("save_to_server", $("fm-vps-also-srv").checked ? "true" : "false");
-    const res = await api("/api/v1/files/vps/input/upload", { method: "POST", body: fd });
-    $("fm-vps-upload").value = "";
-    $("fm-msg").textContent = `Queued upload ${res.filename} to ${res.queued.length} VPS...`;
-    setTimeout(() => { if (state.authed) loadFileManager(true); }, 1500);
-  } catch (e) { alert(e.message); }
-  finally { btn.disabled = false; }
-};
-
 if ($("fm-view-close")) $("fm-view-close").onclick = fmCloseViewer;
 if ($("fm-view-dl")) $("fm-view-dl").onclick = async () => {
   const v = state.fmViewer;
   if (!v) return;
   try {
     if (v.kind === "server") await _downloadBlob(`/api/v1/files/server/${encodeURIComponent(v.filename)}/download`, {}, v.filename);
-    else if (v.kind === "vps") await _downloadBlob(`/api/v1/files/vps/file?vps_id=${encodeURIComponent(v.vpsId)}&scope=input&path=${encodeURIComponent(v.path)}&download=true`, {}, v.filename);
     else if (v.kind === "output") await _downloadBlob(`/api/v1/files/outputs/file?folder=${encodeURIComponent(v.folder)}&filename=${encodeURIComponent(v.filename)}&download=true`, {}, `${v.folder}_${v.filename}`);
     else if (v.kind === "bank_card") {
       const blob = new Blob([v.content || ""], { type: "text/plain;charset=utf-8" });
@@ -2591,14 +2443,6 @@ if ($("fm-view-save")) $("fm-view-save").onclick = async () => {
       v.isNew = false;
       fmOpenViewer({ ...v, content, title: `Server: ${res.filename}`, meta: `${_fmtBytes(res.size)} · Editable` });
       await loadFileManager(true);
-    } else if (v.kind === "vps") {
-      await api(`/api/v1/files/vps/input/save?vps_id=${encodeURIComponent(v.vpsId)}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename: v.filename, content, overwrite: true }),
-      });
-      $("fm-msg").textContent = `Queued save ${v.filename} -> ${v.vpsId} input/...`;
-      setTimeout(() => { if (state.authed) loadFileManager(true); }, 1500);
     }
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
@@ -2627,15 +2471,6 @@ if ($("file-mgr-card")) $("file-mgr-card").addEventListener("click", async (ev) 
       });
     } else if (act === "srv-dl") {
       await _downloadBlob(`/api/v1/files/server/${encodeURIComponent(fn)}/download`, {}, fn);
-    } else if (act === "srv-push") {
-      const targets = checkedIds();
-      if (!targets.length) return alert("Check target VPS boxes in the table above first.");
-      const res = await api("/api/v1/files/server/push", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename: fn, vps_ids: targets, overwrite: true }),
-      });
-      $("fm-msg").textContent = `Pushed ${res.filename} -> ${res.queued.length} VPS input/`;
     } else if (act === "srv-run") {
       const targets = checkedIds();
       if (!targets.length) return alert("Check target VPS boxes in the table above first.");
@@ -2660,45 +2495,6 @@ if ($("file-mgr-card")) $("file-mgr-card").addEventListener("click", async (ev) 
       if (!confirm(`Delete Server Library file ${fn}?`)) return;
       await api(`/api/v1/files/server/${encodeURIComponent(fn)}`, { method: "DELETE" });
       await loadFileManager(true);
-    } else if (act === "vps-view") {
-      $("fm-msg").textContent = `Fetching ${fn} from ${vid}...`;
-      const res = await api(`/api/v1/files/vps/file?vps_id=${encodeURIComponent(vid)}&scope=input&path=${encodeURIComponent(path)}`);
-      fmOpenViewer({
-        kind: "vps",
-        isNew: false,
-        editable: res.editable,
-        vpsId: vid,
-        path: res.path,
-        filename: res.filename,
-        title: `${vid} input/: ${res.filename}`,
-        meta: `${_fmtBytes(res.size)}${res.truncated ? " · Truncated preview only" : " · Editable"}`,
-        content: res.content,
-      });
-      $("fm-msg").textContent = "";
-    } else if (act === "vps-dl") {
-      await _downloadBlob(`/api/v1/files/vps/file?vps_id=${encodeURIComponent(vid)}&scope=input&path=${encodeURIComponent(path)}&download=true`, {}, fn);
-    } else if (act === "vps-run") {
-      const opts = _readRunOpts();
-      const res = await api("/api/v1/jobs/dispatch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ vps_ids: [vid], mode: "local", local_combo_path: path, filename: fn, workers: opts.workers, two_tab: opts.two_tab, args: opts.args }),
-      });
-      $("fm-msg").textContent = `Started ${vid}:${path} -> job ${res.job_id}`;
-      await Promise.all([loadJobs(), loadCollectors()]);
-    } else if (act === "vps-ren") {
-      const nn = prompt(`Rename ${vid} input/${fn} to:`, fn);
-      if (!nn || nn.trim() === fn) return;
-      await api("/api/v1/files/vps/rename", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ vps_id: vid, src: path, dst: nn.trim() }),
-      });
-      $("fm-msg").textContent = `Queued rename ${fn} -> ${nn.trim()} on ${vid}`;
-    } else if (act === "vps-del") {
-      if (!confirm(`Delete ${vid} ${path}?`)) return;
-      await api(`/api/v1/files/vps?vps_id=${encodeURIComponent(vid)}&scope=input&path=${encodeURIComponent(path)}`, { method: "DELETE" });
-      $("fm-msg").textContent = `Queued delete ${path} on ${vid}`;
     } else if (act === "out-view") {
       const res = await api(`/api/v1/files/outputs/file?folder=${encodeURIComponent(fd)}&filename=${encodeURIComponent(fn)}`);
       fmOpenViewer({
@@ -2755,23 +2551,6 @@ if ($("file-mgr-card")) $("file-mgr-card").addEventListener("click", async (ev) 
       } else {
         alert(msg);
       }
-    } else if (act === "srv-split") {
-      const checked = checkedIds();
-      if (!checked.length) return alert("Check at least 1 VPS in VPS Progress List for Split -> VPS.");
-      const targets = checked.filter((id) => {
-        const n = state.nodes.find((x) => x.vps_id === id);
-        return n && n.effective_state !== "OFFLINE";
-      });
-      if (!targets.length) return alert("All checked VPS nodes are OFFLINE.");
-      const offline = checked.filter((id) => !targets.includes(id));
-      const warn = offline.length ? `\n(Skipped OFFLINE: ${offline.join(", ")})` : "";
-      if (!confirm(`Split ${fn} and push to ${targets.length} VPS input/ (${targets.join(", ")})?${warn}`)) return;
-      const res = await api("/api/v1/files/server/split-push", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename: fn, vps_ids: targets, split_strategy: "weighted" }),
-      });
-      $("fm-msg").textContent = `Split & Push ${fn} (${res.total_lines} lines) -> ${targets.map((v) => `${v}:${res.counts[v] || 0}`).join(", ")}`;
     }
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }

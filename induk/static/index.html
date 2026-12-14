@@ -235,11 +235,6 @@
             <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
           </div>
         </div>
-        <div class="row row-inline">
-          <button type="button" id="check-input-btn">Check input/</button>
-          <label class="sr-only" for="input-num">List number</label>
-          <input type="number" id="input-num" min="1" placeholder="List #" />
-        </div>
         <div class="row">
           <label for="combo-file">Combo .txt:
             <input type="file" id="combo-file" accept=".txt" multiple />
@@ -310,7 +305,6 @@
           <div class="tabs" role="tablist" aria-label="File Manager Views">
             <button type="button" class="tab active" data-fm-tab="bank">Bank &amp; Rank</button>
             <button type="button" class="tab" data-fm-tab="server">Server Library</button>
-            <button type="button" class="tab" data-fm-tab="vps">VPS input/</button>
             <button type="button" class="tab" data-fm-tab="outputs">Output Files</button>
           </div>
           <button type="button" id="fm-refresh-btn">Refresh</button>
@@ -444,25 +438,6 @@
                 <tr><th><input type="checkbox" id="fm-srv-all" aria-label="Select all server files" /></th><th>File</th><th>Size</th><th>Lines</th><th>Modified</th><th>Actions</th></tr>
               </thead>
               <tbody id="fm-srv-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div id="fm-panel-vps" class="hidden">
-          <div class="row">
-            <label class="sr-only" for="fm-vps-select">Filter VPS node</label>
-            <select id="fm-vps-select"><option value="">All VPS</option></select>
-            <label class="sr-only" for="fm-vps-upload">Upload .txt to VPS input</label>
-            <input type="file" id="fm-vps-upload" accept=".txt" />
-            <label class="chk"><input type="checkbox" id="fm-vps-also-srv" /> Copy to Server</label>
-            <button type="button" class="primary" id="fm-vps-upload-btn">Upload to VPS input/</button>
-          </div>
-          <div class="table-wrap" role="region" aria-label="VPS Input Files" tabindex="0">
-            <table>
-              <thead>
-                <tr><th>VPS</th><th>File</th><th>Size</th><th>Modified</th><th>Actions</th></tr>
-              </thead>
-              <tbody id="fm-vps-tbody"></tbody>
             </table>
           </div>
         </div>
@@ -771,6 +746,6 @@
     <span>2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=45"></script>
+  <script src="/static/app.js?v=46"></script>
 </body>
 </html>

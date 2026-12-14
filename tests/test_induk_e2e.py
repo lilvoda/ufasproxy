@@ -550,7 +550,7 @@ def test_provision_autofills_gateway_preserves_existing_on_failure_and_logs(tmp_
         assert dl_split.status_code == 200
         assert dl_split.json()["queued"][0]["payload"]["output_name"] == "vps31"
         html_ui = client.get("/").text
-        assert "check-input-btn" in html_ui and "input-num" in html_ui
+        assert "check-input-btn" not in html_ui and "input-num" not in html_ui
         assert "update-card" in html_ui and "upd-tbody" in html_ui and "update-outdated-btn" in html_ui
         vps_res = client.get("/api/v1/vps", headers=hdr)
         assert vps_res.status_code == 200 and "latest_version" in vps_res.json()
