@@ -5147,7 +5147,7 @@ def create_app(
         raw_token = secrets.token_urlsafe(32)
         induk_url = (resolved_public_url or str(request.base_url)).rstrip("/")
         broker_url = f"{induk_url}/api/v1/agent/vpn"
-        client_repo = (os.environ.get("UFASPROXY_CLIENT_REPO_URL") or "https://github.com/lilvoda/ufasproxy-client.git").strip()
+        client_repo = (os.environ.get("UFASPROXY_CLIENT_REPO_URL") or "https://github.com/lilvoda/ufas-client.git").strip()
         try:
             script_unix = render_bootstrap_script(
                 induk_url,

@@ -24,7 +24,7 @@ def test_vip_bootstrap_zero_owner_secrets_and_quota(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     monkeypatch.setenv("UFASPROXY_URL", "http://188.166.183.155:8080")
     monkeypatch.setenv("UFASPROXY_TOKEN", "OWNER_GW_SECRET_TOKEN_XYZ")
-    monkeypatch.setenv("UFASPROXY_CLIENT_REPO_URL", "https://github.com/lilvoda/ufasproxy-client.git")
+    monkeypatch.delenv("UFASPROXY_CLIENT_REPO_URL", raising=False)
 
     app = create_app(
         db_path=str(data_dir / "induk.db"),
@@ -73,7 +73,7 @@ def test_vip_bootstrap_zero_owner_secrets_and_quota(tmp_path, monkeypatch):
 
         for body in (unix_body, win_body):
             assert "/api/v1/agent/vpn" in body
-            assert "https://github.com/lilvoda/ufasproxy-client.git" in body
+            assert "https://github.com/lilvoda/ufas-client.git" in body
             assert "188.166.183.155" not in body
             assert "OWNER_GW_SECRET_TOKEN_XYZ" not in body
             assert "9988776655:AAEsecretTelegramBotTokenPattern999" not in body
@@ -91,6 +91,7 @@ def test_build_client_dist_stage_and_audit(tmp_path: Path):
     assert bcd.main(["--repo", str(repo_root), "--out", str(out_dir), "--audit"]) == 0
     assert (out_dir / "agent.py").is_file()
     assert (out_dir / "old_browser_vpn.py").is_file()
+    assert (out_dir / "devices.txt").is_file()
     assert not (out_dir / "server.py").exists()
     assert not (out_dir / "induk").exists()
     assert not (out_dir / "token.env").exists()

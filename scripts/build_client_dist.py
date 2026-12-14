@@ -14,6 +14,7 @@ CLIENT_RUNTIME_FILES = (
     "agent.py",
     "old_browser_vpn.py",
     "info.py",
+    "devices.txt",
     "install.sh",
     "install.ps1",
     "requirements.txt",
