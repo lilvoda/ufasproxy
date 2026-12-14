@@ -1,0 +1,105 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import time
+
+from fastapi.testclient import TestClient
+
+from induk.app import create_app
+
+
+def _wait_gen_job(client: TestClient, hdr: dict[str, str], job_id: str, timeout_s: float = 15.0) -> dict:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        r = client.get(f"/api/v1/gen/jobs/{job_id}", headers=hdr)
+        assert r.status_code == 200, r.text
+        j = r.json()["job"]
+        if j["status"] in ("done", "failed"):
+            return j
+        time.sleep(0.05)
+    raise AssertionError(f"Gen job {job_id} did not finish within {timeout_s}s")
+
+
+def test_gen_queue_parallel_dedup_naming_and_isolation(tmp_path):
+    data_dir = tmp_path / "data"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+    today = datetime.now().strftime("%Y%m%d")
+
+    with TestClient(app) as client:
+        o_tok = client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]
+        ohdr = {"X-UI-Token": o_tok}
+
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "vip_a", "password": "VipAPass123!", "tier": "vip20"},
+            headers=ohdr,
+        ).status_code == 201
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "vip_b", "password": "VipBPass123!", "tier": "vip40"},
+            headers=ohdr,
+        ).status_code == 201
+
+        ahdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_a", "password": "VipAPass123!"}).json()["token"]}
+        bhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_b", "password": "VipBPass123!"}).json()["token"]}
+
+        # Invalid labels & path traversal rejected
+        for bad in ("../evil", "a/b", "vps 1", "a.b", ""):
+            r_bad = client.post("/api/v1/gen", json={"vps_label": bad, "count": 50}, headers=ahdr)
+            assert r_bad.status_code in (400, 422), (bad, r_bad.status_code)
+
+        # Simultaneous requests from 2 VIP users -> queued FIFO, zero SQLite lock errors, zero duplicates
+        def _submit(hdr, label, cnt):
+            return client.post("/api/v1/gen", json={"vps_label": label, "count": cnt}, headers=hdr)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_submit, ahdr, "vps1", 250)
+            f2 = pool.submit(_submit, bhdr, "vps2", 250)
+            r1, r2 = f1.result(), f2.result()
+
+        assert r1.status_code == 202, r1.text
+        assert r2.status_code == 202, r2.text
+        jid1 = r1.json()["job"]["job_id"]
+        jid2 = r2.json()["job"]["job_id"]
+
+        j1 = _wait_gen_job(client, ahdr, jid1)
+        j2 = _wait_gen_job(client, bhdr, jid2)
+        assert j1["status"] == "done" and j1["generated"] == 250, j1
+        assert j2["status"] == "done" and j2["generated"] == 250, j2
+        assert j1["filename"] == f"vip_a_{today}_vps1.txt"
+        assert j2["filename"] == f"vip_b_{today}_vps2.txt"
+
+        # Tenant isolation on job lookup & file listing
+        assert client.get(f"/api/v1/gen/jobs/{jid1}", headers=bhdr).status_code == 403
+        a_files = {f["name"] for f in client.get("/api/v1/files/server", headers=ahdr).json()["files"]}
+        b_files = {f["name"] for f in client.get("/api/v1/files/server", headers=bhdr).json()["files"]}
+        assert j1["filename"] in a_files and j2["filename"] not in a_files
+        assert j2["filename"] in b_files and j1["filename"] not in b_files
+
+        # Cross-user global combo_seen.db guarantee: zero overlapping usernames
+        c1 = client.get(f"/api/v1/files/server/{j1['filename']}/download", headers=ahdr).text.splitlines()
+        c2 = client.get(f"/api/v1/files/server/{j2['filename']}/download", headers=bhdr).text.splitlines()
+        u1 = {ln.split(":", 1)[0].lower() for ln in c1 if ":" in ln}
+        u2 = {ln.split(":", 1)[0].lower() for ln in c2 if ":" in ln}
+        assert len(u1) == 250 and len(u2) == 250
+        assert u1.isdisjoint(u2)
+
+        # Same-day collision appends _2.txt, _3.txt
+        r_col2 = client.post("/api/v1/gen", json={"vps_label": "vps1", "count": 40}, headers=ahdr)
+        r_col3 = client.post("/api/v1/gen", json={"vps_label": "vps1", "count": 40}, headers=ahdr)
+        assert r_col2.status_code == 202 and r_col3.status_code == 202
+        j_col2 = _wait_gen_job(client, ahdr, r_col2.json()["job"]["job_id"])
+        j_col3 = _wait_gen_job(client, ahdr, r_col3.json()["job"]["job_id"])
+        assert j_col2["filename"] == f"vip_a_{today}_vps1_2.txt"
+        assert j_col3["filename"] == f"vip_a_{today}_vps1_3.txt"
+
+        # Non-owner active queue cap (max 2 active jobs in queue) -> 3rd gets 429
+        # Submit 3 large-ish jobs rapidly so the 3rd checks active >= 2
+        statuses = []
+        for idx in range(3):
+            rr = client.post("/api/v1/gen", json={"vps_label": f"cap{idx}", "count": 4000}, headers=ahdr)
+            statuses.append(rr.status_code)
+            if rr.status_code == 202:
+                last_jid = rr.json()["job"]["job_id"]
+        assert statuses[:2] == [202, 202]
+        assert statuses[2] == 429
+        _wait_gen_job(client, ahdr, last_jid, timeout_s=30.0)

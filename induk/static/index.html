@@ -58,6 +58,7 @@
       <a class="nav-link" href="#sec-vps">VPS</a>
       <a class="nav-link" href="#sec-run">Run</a>
       <a class="nav-link" href="#file-mgr-card">Bank &amp; Files</a>
+      <a class="nav-link" href="#gen-card">Gen</a>
       <a class="nav-link" href="#sec-outputs" data-owner-only="1">Backup</a>
       <a class="nav-link" href="#sec-setup" data-owner-only="1">Setup</a>
       <a class="nav-link" href="#users-card" data-owner-only="1">Users</a>
@@ -493,6 +494,47 @@
         </div>
 
         <div id="fm-msg" class="muted" aria-live="polite"></div>
+      </section>
+
+      <section class="card dash-card" id="gen-card" data-card-id="gen" data-default-span="1">
+        <div class="win-bar" draggable="true">
+          <div class="win-title">
+            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
+            <h2>Combo Generator</h2>
+          </div>
+          <div class="win-actions">
+            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">1W</button>
+            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
+            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
+          </div>
+        </div>
+        <div class="row">
+          <label class="sr-only" for="gen-label">VPS Label</label>
+          <input type="text" id="gen-label" placeholder="VPS Label (e.g. vps1)" maxlength="32" />
+          <label class="sr-only" for="gen-count">Count</label>
+          <input type="number" id="gen-count" value="1000" min="1" max="50000" style="width:110px" />
+          <label class="sr-only" for="gen-gender">Gender</label>
+          <select id="gen-gender">
+            <option value="all">All</option>
+            <option value="male">Male</option>
+            <option value="female">Female</option>
+          </select>
+        </div>
+        <div class="row">
+          <label class="sr-only" for="gen-countries">Countries (optional, comma separated)</label>
+          <input type="text" id="gen-countries" placeholder="Countries (optional: ID,PH,MY)" />
+          <button type="button" class="primary" id="gen-btn">Generate Combo</button>
+        </div>
+        <div id="gen-seen-note" class="muted">Global Seen DB: 0 usernames</div>
+        <div id="gen-msg" class="muted" aria-live="polite"></div>
+        <div class="table-wrap" role="region" aria-label="Gen Queue Table" tabindex="0">
+          <table>
+            <thead>
+              <tr><th>File</th><th>Label</th><th>Count</th><th>Status</th><th>Action</th></tr>
+            </thead>
+            <tbody id="gen-tbody"></tbody>
+          </table>
+        </div>
       </section>
 
       <section class="card dash-card" id="sec-outputs" data-card-id="outputs" data-default-span="1" data-owner-only="1">

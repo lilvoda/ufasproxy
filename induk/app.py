@@ -60,6 +60,7 @@ from induk.combo_split import (
     split_combos,
 )
 from induk.db import IndukDB, _norm_key
+from induk.gen_service import GenQueueLimitError, GenQueueManager, count_seen_db
 from induk.provisioner import UnsupportedOSError, provision_via_ssh, render_bootstrap_script, render_bootstrap_windows
 from induk.vpn_pool import build_vpn_tarball, interleave_and_shard, scan_vpn_folders
 
@@ -218,6 +219,13 @@ class CheckedResultsBody(BaseModel):
 
 class OutputZipBody(BaseModel):
     vps_ids: list[str] = Field(default_factory=list)
+
+
+class GenRequestBody(BaseModel):
+    vps_label: str = Field(min_length=1, max_length=32)
+    count: int = Field(default=1000, ge=1, le=50000)
+    countries: list[str] | None = None
+    gender: str = "all"
 
 
 class ClearOutputsBody(BaseModel):
@@ -820,6 +828,25 @@ def create_app(
         eff = (owner_user or resolved_user).strip() or resolved_user
         return in_flight_withdraw.setdefault(eff, set())
 
+    async def _on_gen_job_done(job: dict) -> None:
+        await hub.broadcast_ui(
+            {
+                "type": "gen_updated",
+                "job_id": str(job.get("job_id") or ""),
+                "status": str(job.get("status") or ""),
+                "filename": str(job.get("filename") or ""),
+            },
+            owner_user=str(job.get("owner_user") or resolved_user),
+            include_owner=True,
+        )
+
+    gen_mgr = GenQueueManager(
+        names_db_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "names_db.json"),
+        seen_db_path=os.path.join(base_data, "combo_seen.db"),
+        tenant_files_dir_fn=lambda u: _tenant_subdir(u, "files"),
+        on_job_done=_on_gen_job_done,
+    )
+
     def _invalidate_token_cache(vid: str | None = None) -> None:
         if vid is None:
             token_hash_cache.clear()
@@ -905,9 +932,11 @@ def create_app(
             revoked_ui_tokens.update(await db.load_revoked_ui_tokens())
         with contextlib.suppress(Exception):
             await db.prune_old_commands()
+        gen_mgr.start()
         try:
             yield
         finally:
+            await gen_mgr.stop()
             t_bcast = bcast_state.get("timer")
             if t_bcast is not None:
                 with contextlib.suppress(Exception):
@@ -3293,6 +3322,38 @@ def create_app(
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="File not found")
         return FileResponse(fp, media_type="text/plain; charset=utf-8", filename=fname)
+
+    @app.post("/api/v1/gen", status_code=202)
+    async def enqueue_gen_job(body: GenRequestBody, user: dict = Depends(require_ui_auth)):
+        try:
+            job = gen_mgr.enqueue(
+                _tenant_of(user),
+                vps_label=body.vps_label,
+                count=body.count,
+                countries=body.countries,
+                gender=body.gender,
+                is_owner=_is_owner(user),
+            )
+        except GenQueueLimitError as gle:
+            raise HTTPException(status_code=429, detail=str(gle)) from gle
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve)) from ve
+        return {"ok": True, "job": job}
+
+    @app.get("/api/v1/gen/jobs")
+    async def list_gen_jobs(user: dict = Depends(require_ui_auth)):
+        jobs = gen_mgr.list_jobs(owner_user=_list_scope_owner(user))
+        seen_total = await asyncio.to_thread(count_seen_db, gen_mgr.seen_db_path)
+        return {"jobs": jobs, "seen_total": seen_total}
+
+    @app.get("/api/v1/gen/jobs/{job_id}")
+    async def get_gen_job(job_id: str, user: dict = Depends(require_ui_auth)):
+        job = gen_mgr.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Gen job not found")
+        if not _is_owner(user) and str(job.get("owner_user") or "") != _tenant_of(user):
+            raise HTTPException(status_code=403, detail="Forbidden")
+        return {"job": job}
 
     @app.post("/api/v1/files/server/rename")
     async def rename_server_file(body: FileRenameBody, user: dict = Depends(require_ui_auth)):

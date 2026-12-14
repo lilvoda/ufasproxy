@@ -48,6 +48,9 @@ const state = {
   bankTotal: 0,
   bankLoadSeq: 0,
   bankFilterTimer: null,
+  genJobs: [],
+  genPollTimer: null,
+  lastVpsRenderKey: "",
   bankSelCols: new Set(),
   bankSelRanks: new Set(),
   bankRcUpload: null,
@@ -76,7 +79,7 @@ function headers(extra = {}) {
 }
 
 const LAYOUT_KEY = "ufas_layout_v1";
-const DEFAULT_CARD_ORDER = ["kpi", "live", "vps", "run", "tiers", "files", "outputs", "gw", "setup", "users", "updates"];
+const DEFAULT_CARD_ORDER = ["kpi", "live", "vps", "run", "tiers", "files", "gen", "outputs", "gw", "setup", "users", "updates"];
 const DEFAULT_CARD_SPANS = { kpi: 2, files: 2 };
 let dragCardId = "";
 let _masonryRaf = 0;
@@ -210,6 +213,8 @@ function clearAuth(label = "Login required") {
   if (state.vpsRefreshTimer) { clearTimeout(state.vpsRefreshTimer); state.vpsRefreshTimer = null; }
   if (state.fmRefreshTimer) { clearTimeout(state.fmRefreshTimer); state.fmRefreshTimer = null; }
   if (state.bankFilterTimer) { clearTimeout(state.bankFilterTimer); state.bankFilterTimer = null; }
+  if (state.genPollTimer) { clearTimeout(state.genPollTimer); state.genPollTimer = null; }
+  state.genJobs = [];
   stopProvPoll();
   if (state.ws) { state.ws.close(); state.ws = null; }
   state.nodes = [];
@@ -1043,7 +1048,7 @@ async function loadVps() {
   state.summary = data.summary || {};
   state.latestVersion = data.latest_version || null;
   renderAll();
-  await Promise.all([loadJobs(), loadCollectors(), loadGateway(), loadUsers(), loadFileManager(true)]);
+  await Promise.all([loadJobs(), loadCollectors(), loadGateway(), loadUsers(), loadFileManager(true), loadGenJobs()]);
 }
 
 function scheduleFmRefresh(delayMs = 350) {
@@ -1121,6 +1126,7 @@ async function connectWs() {
     }
     else if (msg.type === "hits_added") { if (state.fmTab === "bank") scheduleFmRefresh(400); }
     else if (msg.type === "bank_updated") { if (state.fmTab === "bank") scheduleFmRefresh(350); }
+    else if (msg.type === "gen_updated") { loadGenJobs(); scheduleFmRefresh(250); }
     else if (msg.type === "job_output_ready") {
       if (msg.job_id === "output.zip" && msg.vps_id) $("sys-msg").textContent = `Archive output/ for VPS ${msg.vps_id} synced ✓`;
       loadCollectors();
@@ -1794,6 +1800,85 @@ $("update-all-btn").onclick = () => {
   const ids = state.nodes.filter((n) => n.effective_state !== "OFFLINE").map((n) => n.vps_id);
   triggerAgentUpdate(ids);
 };
+
+function renderGenJobs(seenTotal) {
+  if ($("gen-seen-note") && typeof seenTotal === "number") {
+    $("gen-seen-note").textContent = `Global Seen DB: ${_fmtNum(seenTotal)} usernames`;
+  }
+  const tb = $("gen-tbody");
+  if (!tb) return;
+  const rows = state.genJobs || [];
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="5" class="muted">No Gen jobs yet</td></tr>';
+    return;
+  }
+  tb.innerHTML = rows.map((j) => {
+    const st = j.status === "queued" && j.queue_pos ? `queued (#${j.queue_pos})` : j.status;
+    const cntTxt = j.status === "done" ? `${_fmtNum(j.generated)}/${_fmtNum(j.count)}` : _fmtNum(j.count);
+    const act = j.status === "done" && j.filename
+      ? `<button type="button" class="gen-dl-btn" data-fn="${esc(j.filename)}">Download</button>`
+      : (j.error ? `<span class="err">${esc(j.error)}</span>` : "-");
+    return `<tr>
+      <td>${j.filename ? `<strong>${esc(j.filename)}</strong>` : `<span class="muted">${esc(j.job_id)}</span>`}</td>
+      <td>${esc(j.vps_label)}</td>
+      <td>${cntTxt}</td>
+      <td><span class="badge">${esc(st)}</span></td>
+      <td>${act}</td>
+    </tr>`;
+  }).join("");
+  tb.querySelectorAll(".gen-dl-btn").forEach((el) => {
+    el.onclick = () => _downloadBlob(`/api/v1/files/server/${encodeURIComponent(el.dataset.fn)}/download`, {}, el.dataset.fn);
+  });
+}
+
+async function loadGenJobs() {
+  if (!state.authed || !$("gen-tbody")) return;
+  try {
+    const res = await api("/api/v1/gen/jobs");
+    const prevActive = (state.genJobs || []).some((j) => j.status === "queued" || j.status === "running");
+    state.genJobs = res.jobs || [];
+    renderGenJobs(num(res.seen_total, 0));
+    const hasActive = state.genJobs.some((j) => j.status === "queued" || j.status === "running");
+    if (prevActive && !hasActive) scheduleFmRefresh(200);
+    if (hasActive && !state.genPollTimer) {
+      state.genPollTimer = setTimeout(() => {
+        state.genPollTimer = null;
+        loadGenJobs();
+      }, 1500);
+    }
+  } catch (_) {}
+}
+
+if ($("gen-btn")) {
+  $("gen-btn").onclick = async () => {
+    const label = ($("gen-label").value || "").trim();
+    const count = parseInt($("gen-count").value || "1000", 10);
+    const gender = ($("gen-gender").value || "all").trim();
+    const rawC = ($("gen-countries").value || "").trim();
+    const countries = rawC ? rawC.split(",").map((x) => x.trim().toUpperCase()).filter(Boolean) : null;
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(label)) {
+      if ($("gen-msg")) $("gen-msg").textContent = "Invalid label: use 1..32 alphanumeric, _ or - characters";
+      return;
+    }
+    const btn = $("gen-btn");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/v1/gen", {
+        method: "POST",
+        body: JSON.stringify({ vps_label: label, count, countries, gender }),
+      });
+      if ($("gen-msg")) {
+        const qp = res.job && res.job.queue_pos ? ` (queue #${res.job.queue_pos})` : "";
+        $("gen-msg").textContent = `Queued ${res.job ? res.job.job_id : ""}${qp}`;
+      }
+      await loadGenJobs();
+    } catch (e) {
+      if ($("gen-msg")) $("gen-msg").textContent = e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
 
 // --- Web File Manager ---
 function renderFmVpsOptions() {
