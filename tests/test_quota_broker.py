@@ -18,7 +18,8 @@ def test_vip_quota_and_induk_vpn_broker(tmp_path):
 
     async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
         gw_calls.append((method, path, payload))
-        if path == "/api/lease":
+        assert path in ("/lease", "/heartbeat", "/rotate", "/release"), f"Unexpected gateway path: {path}"
+        if path == "/lease":
             cli = (payload or {}).get("client")
             ten = (payload or {}).get("tenant")
             if (payload or {}).get("replace_client") and cli:
@@ -33,12 +34,12 @@ def test_vip_quota_and_induk_vpn_broker(tmp_path):
                 "proxies": [f"http://u:p@127.0.0.1:{31000 + i}" for i in range(cnt)],
                 "expires_at": time.time() + 600.0,
             }
-        if path in ("/api/heartbeat", "/api/rotate"):
+        if path in ("/heartbeat", "/rotate"):
             lid = str((payload or {}).get("lease_id") or "")
             if lid not in gw_leases:
                 return 404, {"ok": False, "error": "lease not found"}
             return 200, {"ok": True, "expires_at": time.time() + 600.0}
-        if path == "/api/release":
+        if path == "/release":
             lid = str((payload or {}).get("lease_id") or "")
             gw_leases.pop(lid, None)
             return 200, {"ok": True}
