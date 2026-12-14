@@ -4,24 +4,24 @@ from induk.app import create_app
 
 
 def test_credential_login_basic_auth_and_rate_limit(tmp_path):
-    app = create_app(db_path=str(tmp_path / "cred.db"), data_dir=str(tmp_path))
+    app = create_app(db_path=str(tmp_path / "cred.db"), data_dir=str(tmp_path), password="test-owner-pass!")
     with TestClient(app) as client:
         # API key disabled unless explicitly configured
         assert client.get("/api/v1/vps", headers={"X-API-Key": "anything"}).status_code == 401
         assert client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "wrong"}).status_code == 401
 
-        res = client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "adminvoda@"})
+        res = client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "test-owner-pass!"})
         assert res.status_code == 200
         tok = res.json()["token"]
         assert client.get("/api/v1/vps", headers={"X-UI-Token": tok}).status_code == 200
 
         # Token survives server restart (new app instance with same credentials)
-        app_restarted = create_app(db_path=str(tmp_path / "cred.db"), data_dir=str(tmp_path))
+        app_restarted = create_app(db_path=str(tmp_path / "cred.db"), data_dir=str(tmp_path), password="test-owner-pass!")
         with TestClient(app_restarted) as c2:
             assert c2.get("/api/v1/vps", headers={"X-UI-Token": tok}).status_code == 200
 
         # HTTP Basic Auth works directly too
-        b64 = base64.b64encode(b"lilvoda:adminvoda@").decode("ascii")
+        b64 = base64.b64encode(b"lilvoda:test-owner-pass!").decode("ascii")
         assert client.get("/api/v1/vps", headers={"Authorization": f"Basic {b64}"}).status_code == 200
 
         # Logout revokes session token
@@ -409,16 +409,16 @@ def test_ui_secret_revocation_tombstones_and_hits_guards(tmp_path):
 
     db_file = str(tmp_path / "sec.db")
     data_dir = str(tmp_path / "data")
-    app1 = create_app(db_path=db_file, api_key="k", data_dir=data_dir)
+    app1 = create_app(db_path=db_file, api_key="k", data_dir=data_dir, password="test-owner-pass!")
     with TestClient(app1) as c1:
         hdr = {"X-API-Key": "k"}
         t1 = c1.post("/api/v1/vps", json={"vps_id": "v1"}, headers=hdr).json()["agent_token"]
         t2 = c1.post("/api/v1/vps", json={"vps_id": "v2"}, headers=hdr).json()["agent_token"]
 
-        lr1 = c1.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "adminvoda@"})
+        lr1 = c1.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "test-owner-pass!"})
         assert lr1.status_code == 200 and lr1.headers.get("x-content-type-options") == "nosniff"
         ui_keep = lr1.json()["token"]
-        ui_revoked = c1.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "adminvoda@"}).json()["token"]
+        ui_revoked = c1.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "test-owner-pass!"}).json()["token"]
         assert c1.post("/api/v1/auth/logout", headers={"X-UI-Token": ui_revoked}).status_code == 200
         assert c1.get("/api/v1/vps", headers={"X-UI-Token": ui_revoked}).status_code == 401
 
@@ -449,7 +449,7 @@ def test_ui_secret_revocation_tombstones_and_hits_guards(tmp_path):
 
 
 def test_hardened_web_login_cookie_csrf_and_csp(tmp_path):
-    app = create_app(db_path=str(tmp_path / "websec.db"), data_dir=str(tmp_path / "data"))
+    app = create_app(db_path=str(tmp_path / "websec.db"), data_dir=str(tmp_path / "data"), password="test-owner-pass!")
     with TestClient(app) as client:
         idx = client.get("/")
         assert idx.status_code == 200
@@ -466,14 +466,14 @@ def test_hardened_web_login_cookie_csrf_and_csp(tmp_path):
         assert (
             client.post(
                 "/api/v1/auth/login",
-                json={"username": "lilvoda", "password": "adminvoda@"},
+                json={"username": "lilvoda", "password": "test-owner-pass!"},
                 headers={"Origin": "https://evil.example"},
             ).status_code
             == 403
         )
 
         # Valid login issues HttpOnly + SameSite=Strict cookie and CSRF token
-        lr = client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "adminvoda@"})
+        lr = client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "test-owner-pass!"})
         assert lr.status_code == 200
         set_cookie = lr.headers.get("set-cookie") or ""
         assert "ufas_session=" in set_cookie and "httponly" in set_cookie.lower() and "samesite=strict" in set_cookie.lower()

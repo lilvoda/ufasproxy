@@ -112,6 +112,7 @@ class Hub:
     def __init__(self) -> None:
         self.agent_sockets: dict[str, WebSocket] = {}
         self.ui_sockets: set[WebSocket] = set()
+        self.ui_socket_meta: dict[WebSocket, dict] = {}
 
     async def push_to_agent(self, vps_id: str, message: dict) -> bool:
         ws = self.agent_sockets.get(vps_id)
@@ -134,6 +135,19 @@ class Hub:
                 dead.append(ws)
         for ws in dead:
             self.ui_sockets.discard(ws)
+            self.ui_socket_meta.pop(ws, None)
+
+    async def close_user_ui_sockets(self, username: str, code: int = 4001) -> None:
+        target = (username or "").strip()
+        if not target:
+            return
+        for ws in list(self.ui_sockets):
+            meta = self.ui_socket_meta.get(ws) or {}
+            if meta.get("username") == target:
+                self.ui_sockets.discard(ws)
+                self.ui_socket_meta.pop(ws, None)
+                with contextlib.suppress(Exception):
+                    await ws.close(code=code)
 
     async def close_all(self) -> None:
         for ws in list(self.agent_sockets.values()) + list(self.ui_sockets):
@@ -143,6 +157,7 @@ class Hub:
                 pass
         self.agent_sockets.clear()
         self.ui_sockets.clear()
+        self.ui_socket_meta.clear()
 
 
 _VPS_ID_PAT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
@@ -505,6 +520,33 @@ class LoginBody(BaseModel):
     password: str = Field(default="", max_length=256)
 
 
+class ChangePasswordBody(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=8, max_length=256)
+
+
+class CreateUserBody(BaseModel):
+    username: str = Field(min_length=2, max_length=32)
+    password: str = Field(min_length=8, max_length=256)
+    tier: str = Field(default="vip20", max_length=16)
+    max_vpn_slots: int | None = Field(default=None, ge=0, le=500)
+    max_vps: int | None = Field(default=None, ge=0, le=500)
+    expires_days: float = Field(default=0.0, ge=0.0, le=3650.0)
+    expires_at: float | None = Field(default=None, ge=0.0)
+    telegram_chat_id: str = Field(default="", max_length=64)
+
+
+class UpdateUserBody(BaseModel):
+    password: str | None = Field(default=None, min_length=8, max_length=256)
+    tier: str | None = Field(default=None, max_length=16)
+    max_vpn_slots: int | None = Field(default=None, ge=0, le=500)
+    max_vps: int | None = Field(default=None, ge=0, le=500)
+    status: str | None = Field(default=None, max_length=16)
+    expires_days: float | None = Field(default=None, ge=0.0, le=3650.0)
+    expires_at: float | None = Field(default=None, ge=0.0)
+    telegram_chat_id: str | None = Field(default=None, max_length=64)
+
+
 _UI_SESSION_COOKIE = "ufas_session"
 _UI_SESSION_TTL = 43200.0
 _UI_CSP = (
@@ -675,8 +717,8 @@ def create_app(
     base_data = os.path.abspath(data_dir or os.environ.get("INDUK_DATA_DIR", "induk_data"))
     resolved_db = db_path or os.environ.get("INDUK_DB_PATH") or os.path.join(base_data, "induk.db")
     resolved_repo = os.path.abspath(repo_dir or os.environ.get("INDUK_REPO_DIR", os.getcwd()))
-    resolved_user = username if username is not None else (os.environ.get("INDUK_USER") or "lilvoda")
-    resolved_pass = password if password is not None else (os.environ.get("INDUK_PASS") or "adminvoda@")
+    resolved_user = (username if username is not None else (os.environ.get("INDUK_USER") or "lilvoda")).strip() or "lilvoda"
+    resolved_pass = password if password is not None else os.environ.get("INDUK_PASS", "")
     resolved_key = api_key if api_key is not None else os.environ.get("INDUK_API_KEY", "")
     resolved_tg_tok = (
         tg_token
@@ -701,8 +743,9 @@ def create_app(
     db = IndukDB(resolved_db)
     hub = Hub()
     limiter = _RateLimiter()
+    user_limiter = _RateLimiter()
     agent_limiter = _RateLimiter()
-    ws_tickets: dict[str, tuple[float, str]] = {}
+    ws_tickets: dict[str, tuple[float, str, str, str]] = {}
     revoked_ui_tokens: dict[str, float] = {}
     token_hash_cache: dict[str, str] = {}
     live_nodes: dict[str, dict] = {}
@@ -730,9 +773,7 @@ def create_app(
         return new_sec
 
     _ui_secret_bytes = _load_or_create_ui_secret()
-    _ui_sign_key = hashlib.sha256(
-        f"{resolved_user}\0{resolved_pass}\0{resolved_key}\0ufasproxy-ui\0".encode("utf-8") + _ui_secret_bytes
-    ).digest()
+    _ui_sign_key = hashlib.sha256(b"ufasproxy-ui-v2\0" + _ui_secret_bytes).digest()
     ssh_tasks: set[asyncio.Task[None]] = set()
     prov_jobs: dict[str, dict] = {}
     job_locks: dict[str, asyncio.Lock] = {}
@@ -813,6 +854,17 @@ def create_app(
     async def lifespan(app: FastAPI):
         os.makedirs(base_data, exist_ok=True)
         await db.init()
+        _, bootstrap_pw = await db.ensure_owner_user(resolved_user, resolved_pass or None)
+        if bootstrap_pw:
+            boot_path = os.path.join(base_data, ".owner_bootstrap_password")
+            tmp_bp = f"{boot_path}.tmp.{secrets.token_hex(4)}"
+            with open(tmp_bp, "w", encoding="utf-8") as bf:
+                bf.write(bootstrap_pw + "\n")
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_bp, 0o600)
+            os.replace(tmp_bp, boot_path)
+            LOG.warning("No INDUK_PASS set; generated bootstrap owner password in %s", boot_path)
         with contextlib.suppress(Exception):
             revoked_ui_tokens.update(await db.load_revoked_ui_tokens())
         with contextlib.suppress(Exception):
@@ -860,33 +912,42 @@ def create_app(
     app.state.api_key = resolved_key
     app.state.username = resolved_user
 
-    def _verify_credentials(user: str, pw: str) -> bool:
-        if not (resolved_user and resolved_pass and user and pw):
-            return False
-        if any(ord(c) < 32 for c in user) or any(ord(c) < 32 for c in pw):
-            return False
-        u_ok = hmac.compare_digest(user.encode("utf-8"), resolved_user.encode("utf-8"))
-        p_ok = hmac.compare_digest(pw.encode("utf-8"), resolved_pass.encode("utf-8"))
-        return bool(u_ok & p_ok)
-
-    def _basic_auth_ok(auth_header: str | None) -> bool:
+    async def _basic_auth_user(auth_header: str | None) -> dict | None:
         if not auth_header:
-            return False
+            return None
         parts = auth_header.split(None, 1)
         if len(parts) != 2 or parts[0].lower() != "basic":
-            return False
+            return None
         try:
             decoded = base64.b64decode(parts[1].strip(), validate=True).decode("utf-8")
         except (binascii.Error, UnicodeDecodeError):
-            return False
+            return None
         if ":" not in decoded:
-            return False
+            return None
         u, p = decoded.split(":", 1)
-        return _verify_credentials(u, p)
+        return await db.authenticate_user(u.strip(), p)
 
-    def _issue_ui_token(ttl_s: float = _UI_SESSION_TTL) -> str:
+    async def _owner_api_key_user() -> dict:
+        u = await db.get_user(resolved_user)
+        if u is not None:
+            return u
+        return {
+            "username": resolved_user,
+            "role": "owner",
+            "tier": "owner",
+            "max_vpn_slots": 0,
+            "max_vps": 0,
+            "telegram_chat_id": "",
+            "status": "active",
+            "expires_at": 0.0,
+            "token_version": 1,
+        }
+
+    def _issue_ui_token(user: dict, ttl_s: float = _UI_SESSION_TTL) -> str:
         exp = int(time.time() + min(86400.0, max(60.0, float(ttl_s))))
-        payload = f"{exp}.{secrets.token_hex(12)}"
+        u_b64 = base64.urlsafe_b64encode(str(user["username"]).encode("utf-8")).decode("ascii").rstrip("=")
+        tv = int(user.get("token_version") or 1)
+        payload = f"{exp}.{u_b64}.{tv}.{secrets.token_hex(12)}"
         sig = hmac.new(_ui_sign_key, payload.encode("ascii"), hashlib.sha256).hexdigest()
         return f"{payload}.{sig}"
 
@@ -895,22 +956,43 @@ def create_app(
             return ""
         return hmac.new(_ui_sign_key, f"csrf:{tok}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
 
-    def _verify_ui_token(tok: str | None) -> bool:
+    def _verify_ui_token(tok: str | None) -> dict | None:
         if not tok:
-            return False
+            return None
         th = hashlib.sha256(tok.encode("utf-8")).hexdigest()
         if tok in revoked_ui_tokens or th in revoked_ui_tokens:
-            return False
+            return None
         parts = tok.split(".")
-        if len(parts) != 3 or not parts[0].isdigit() or not parts[1] or not parts[2]:
-            return False
+        if len(parts) != 5 or not parts[0].isdigit() or not parts[1] or not parts[2].isdigit() or not parts[3] or not parts[4]:
+            return None
         now_i = int(time.time())
         exp_i = int(parts[0])
         if exp_i <= now_i or (exp_i - now_i) > 86460:
-            return False
-        payload = f"{parts[0]}.{parts[1]}".encode("ascii")
+            return None
+        payload = f"{parts[0]}.{parts[1]}.{parts[2]}.{parts[3]}".encode("ascii")
         expected_sig = hmac.new(_ui_sign_key, payload, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(parts[2], expected_sig)
+        if not hmac.compare_digest(parts[4], expected_sig):
+            return None
+        pad = "=" * (-len(parts[1]) % 4)
+        try:
+            uname = base64.urlsafe_b64decode((parts[1] + pad).encode("ascii")).decode("utf-8")
+        except Exception:
+            return None
+        return {"username": uname, "token_version": int(parts[2]), "exp": exp_i}
+
+    async def _resolve_user_from_token(tok: str | None) -> dict | None:
+        info = _verify_ui_token(tok)
+        if info is None:
+            return None
+        u = await db.get_user(info["username"])
+        if u is None or str(u.get("status")) != "active":
+            return None
+        if int(u.get("token_version") or 1) != int(info["token_version"]):
+            return None
+        exp = float(u.get("expires_at") or 0.0)
+        if exp > 0.0 and exp <= time.time():
+            return None
+        return u
 
     async def require_ui_auth(
         request: Request,
@@ -918,20 +1000,31 @@ def create_app(
         x_ui_token: str | None = Header(default=None, alias="X-UI-Token"),
         x_csrf_token: str | None = Header(default=None, alias="X-CSRF-Token"),
         authorization: str | None = Header(default=None, alias="Authorization"),
-    ) -> None:
+    ) -> dict:
         ip = _client_ip(request)
         limiter.check(ip)
         header_tok = x_ui_token or _bearer_token(authorization)
-        header_tok_ok = _verify_ui_token(header_tok)
         key_ok = bool(resolved_key and x_api_key and hmac.compare_digest(x_api_key, resolved_key))
-        basic_ok = _basic_auth_ok(authorization)
         cookie_tok = request.cookies.get(_UI_SESSION_COOKIE)
         explicit_auth = bool(x_api_key or x_ui_token or authorization)
-        cookie_ok = _verify_ui_token(cookie_tok) if not explicit_auth else False
-        if not (header_tok_ok or key_ok or basic_ok or cookie_ok):
+
+        user: dict | None = None
+        via_cookie = False
+        if header_tok:
+            user = await _resolve_user_from_token(header_tok)
+        if user is None and key_ok:
+            user = await _owner_api_key_user()
+        if user is None and authorization:
+            user = await _basic_auth_user(authorization)
+        if user is None and not explicit_auth and cookie_tok:
+            user = await _resolve_user_from_token(cookie_tok)
+            if user is not None:
+                via_cookie = True
+
+        if user is None:
             limiter.record_fail(ip)
             raise HTTPException(status_code=401, detail="Invalid credentials")
-        if cookie_ok:
+        if via_cookie:
             if not _same_origin_ok(request.headers):
                 raise HTTPException(status_code=403, detail="Cross-origin request denied")
             if request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
@@ -939,6 +1032,13 @@ def create_app(
                 if not (x_csrf_token and exp_csrf and hmac.compare_digest(x_csrf_token, exp_csrf)):
                     raise HTTPException(status_code=403, detail="CSRF token mismatch")
         limiter.reset(ip)
+        request.state.user = user
+        return user
+
+    async def require_owner_auth(user: dict = Depends(require_ui_auth)) -> dict:
+        if str(user.get("role") or "") != "owner":
+            raise HTTPException(status_code=403, detail="Owner access required")
+        return user
 
     async def _verify_agent_token_cached(raw_tok: str) -> str | None:
         if not raw_tok:
@@ -982,6 +1082,7 @@ def create_app(
         return vps_id
 
     app.state.require_ui_auth = require_ui_auth
+    app.state.require_owner_auth = require_owner_auth
     app.state.require_agent_auth = require_agent_auth
 
     async def _push_command_to_node(
@@ -1009,20 +1110,34 @@ def create_app(
         if not _same_origin_ok(request.headers):
             raise HTTPException(status_code=403, detail="Cross-origin login denied")
         ip = _client_ip(request)
+        uname = body.username.strip()
+        ukey = f"u:{uname.lower()}" if uname else ""
         limiter.check(ip)
-        if not _verify_credentials(body.username.strip(), body.password):
+        if ukey:
+            user_limiter.check(ukey)
+        user = await db.authenticate_user(uname, body.password)
+        if not user:
             limiter.record_fail(ip)
+            if ukey:
+                user_limiter.record_fail(ukey)
             await asyncio.sleep(0.12)
             raise HTTPException(status_code=401, detail="Invalid username or password")
         limiter.reset(ip)
-        tok = _issue_ui_token(_UI_SESSION_TTL)
+        if ukey:
+            user_limiter.reset(ukey)
+        tok = _issue_ui_token(user, _UI_SESSION_TTL)
         csrf = _csrf_for_token(tok)
         resp = JSONResponse(
             {
                 "ok": True,
                 "token": tok,
                 "csrf_token": csrf,
-                "username": resolved_user,
+                "username": user["username"],
+                "role": user["role"],
+                "tier": user["tier"],
+                "max_vpn_slots": user["max_vpn_slots"],
+                "max_vps": user["max_vps"],
+                "expires_at": user["expires_at"],
                 "expires_in": int(_UI_SESSION_TTL),
             }
         )
@@ -1037,42 +1152,92 @@ def create_app(
         )
         return resp
 
-    @app.get("/api/v1/auth/me", dependencies=[Depends(require_ui_auth)])
+    @app.get("/api/v1/auth/me")
     async def ui_me(
         request: Request,
+        user: dict = Depends(require_ui_auth),
         x_ui_token: str | None = Header(default=None, alias="X-UI-Token"),
         authorization: str | None = Header(default=None, alias="Authorization"),
     ):
         tok = x_ui_token or _bearer_token(authorization) or request.cookies.get(_UI_SESSION_COOKIE) or ""
         csrf = _csrf_for_token(tok) if _verify_ui_token(tok) else ""
-        return {"ok": True, "username": resolved_user, "csrf_token": csrf}
+        return {
+            "ok": True,
+            "username": user["username"],
+            "role": user["role"],
+            "tier": user["tier"],
+            "max_vpn_slots": user["max_vpn_slots"],
+            "max_vps": user["max_vps"],
+            "expires_at": user["expires_at"],
+            "csrf_token": csrf,
+        }
 
-    @app.post("/api/v1/auth/logout", dependencies=[Depends(require_ui_auth)])
+    @app.post("/api/v1/auth/logout")
     async def ui_logout(
         request: Request,
+        user: dict = Depends(require_ui_auth),
         x_ui_token: str | None = Header(default=None, alias="X-UI-Token"),
         authorization: str | None = Header(default=None, alias="Authorization"),
     ):
         for tok in {x_ui_token, _bearer_token(authorization), request.cookies.get(_UI_SESSION_COOKIE)}:
-            if tok and _verify_ui_token(tok):
+            info = _verify_ui_token(tok)
+            if tok and info is not None:
                 now = time.time()
                 th = hashlib.sha256(tok.encode("utf-8")).hexdigest()
-                exp_ts = now + 86400.0
-                parts = tok.split(".")
-                if len(parts) == 3 and parts[0].isdigit():
-                    exp_ts = min(exp_ts, float(parts[0]))
+                exp_ts = min(now + 86400.0, float(info["exp"]))
                 for k in [k for k, exp in revoked_ui_tokens.items() if exp <= now]:
                     revoked_ui_tokens.pop(k, None)
                 if len(revoked_ui_tokens) >= 512:
                     revoked_ui_tokens.pop(next(iter(revoked_ui_tokens)), None)
                 revoked_ui_tokens[th] = exp_ts
                 await db.revoke_ui_token(th, exp_ts, is_hash=True)
+        await hub.close_user_ui_sockets(user["username"], code=4001)
         resp = JSONResponse({"ok": True})
         resp.delete_cookie(key=_UI_SESSION_COOKIE, path="/")
         return resp
 
-    @app.post("/api/v1/ui/ws-ticket", dependencies=[Depends(require_ui_auth)])
-    async def issue_ws_ticket(request: Request):
+    @app.post("/api/v1/auth/change-password")
+    async def ui_change_password(
+        body: ChangePasswordBody,
+        request: Request,
+        user: dict = Depends(require_ui_auth),
+    ):
+        uname = str(user["username"])
+        verified = await db.authenticate_user(uname, body.current_password)
+        if verified is None:
+            raise HTTPException(status_code=401, detail="Current password is incorrect")
+        try:
+            updated = await db.update_user(uname, password=body.new_password)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve)) from ve
+        if updated is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        await hub.close_user_ui_sockets(uname, code=4001)
+        tok = _issue_ui_token(updated, _UI_SESSION_TTL)
+        csrf = _csrf_for_token(tok)
+        resp = JSONResponse(
+            {
+                "ok": True,
+                "token": tok,
+                "csrf_token": csrf,
+                "username": updated["username"],
+                "role": updated["role"],
+                "tier": updated["tier"],
+            }
+        )
+        resp.set_cookie(
+            key=_UI_SESSION_COOKIE,
+            value=tok,
+            max_age=int(_UI_SESSION_TTL),
+            httponly=True,
+            samesite="strict",
+            secure=_is_https_request(request.headers, request.url.scheme),
+            path="/",
+        )
+        return resp
+
+    @app.post("/api/v1/ui/ws-ticket")
+    async def issue_ws_ticket(request: Request, user: dict = Depends(require_ui_auth)):
         ip = _client_ip(request)
         now = time.monotonic()
         expired = [k for k, rec in ws_tickets.items() if rec[0] <= now]
@@ -1081,8 +1246,67 @@ def create_app(
         while len(ws_tickets) >= 256:
             ws_tickets.pop(next(iter(ws_tickets)), None)
         ticket = secrets.token_urlsafe(24)
-        ws_tickets[ticket] = (now + 15.0, ip)
+        ws_tickets[ticket] = (now + 15.0, ip, str(user["username"]), str(user["role"]))
         return {"ticket": ticket}
+
+    @app.get("/api/v1/users", dependencies=[Depends(require_owner_auth)])
+    async def list_users_api():
+        return {"users": await db.list_users()}
+
+    @app.post("/api/v1/users", status_code=201, dependencies=[Depends(require_owner_auth)])
+    async def create_user_api(body: CreateUserBody):
+        exp_ts = float(body.expires_at) if body.expires_at is not None else (
+            (time.time() + float(body.expires_days) * 86400.0) if body.expires_days > 0 else 0.0
+        )
+        try:
+            u = await db.create_user(
+                body.username,
+                body.password,
+                tier=body.tier,
+                max_vpn_slots=body.max_vpn_slots,
+                max_vps=body.max_vps,
+                expires_at=exp_ts,
+                telegram_chat_id=body.telegram_chat_id,
+            )
+            return {"ok": True, "user": u}
+        except ValueError as ve:
+            msg = str(ve)
+            raise HTTPException(status_code=409 if "already exists" in msg.lower() else 400, detail=msg) from ve
+
+    @app.patch("/api/v1/users/{username}", dependencies=[Depends(require_owner_auth)])
+    async def update_user_api(username: str, body: UpdateUserBody):
+        exp_ts = body.expires_at
+        if exp_ts is None and body.expires_days is not None:
+            exp_ts = (time.time() + float(body.expires_days) * 86400.0) if body.expires_days > 0 else 0.0
+        try:
+            updated = await db.update_user(
+                username,
+                password=body.password,
+                tier=body.tier,
+                max_vpn_slots=body.max_vpn_slots,
+                max_vps=body.max_vps,
+                status=body.status,
+                expires_at=exp_ts,
+                telegram_chat_id=body.telegram_chat_id,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve)) from ve
+        if updated is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        if body.password is not None or str(updated.get("status")) == "suspended":
+            await hub.close_user_ui_sockets(updated["username"], code=4001)
+        return {"ok": True, "user": updated}
+
+    @app.delete("/api/v1/users/{username}", dependencies=[Depends(require_owner_auth)])
+    async def delete_user_api(username: str):
+        try:
+            ok = await db.delete_user(username)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve)) from ve
+        if not ok:
+            raise HTTPException(status_code=404, detail="User not found")
+        await hub.close_user_ui_sockets(username.strip(), code=4001)
+        return {"ok": True, "deleted": username.strip()}
 
     _latest_ver_cache: dict = {"ts": 0.0, "val": None}
 
@@ -1273,11 +1497,13 @@ def create_app(
             os.remove(os.path.join(base_data, "vps_outputs", f"{vid}.zip"))
         return {"deleted": vid}
 
-    @app.post("/api/v1/commands/bulk", dependencies=[Depends(require_ui_auth)])
-    async def bulk_commands(body: BulkCommandBody):
+    @app.post("/api/v1/commands/bulk")
+    async def bulk_commands(body: BulkCommandBody, user: dict = Depends(require_ui_auth)):
         ctype = body.type.strip().upper()
         if ctype not in _ALLOWED_COMMANDS:
             raise HTTPException(status_code=400, detail=f"Unknown command type: {ctype}")
+        if ctype in ("SET_INDUK", "SYNC_VPN") and str(user.get("role") or "") != "owner":
+            raise HTTPException(status_code=403, detail="Owner access required for this command")
         payload = dict(body.payload or {})
         if isinstance(payload.get("args"), list):
             payload["args"] = _validate_checker_args([str(x) for x in payload["args"]])
@@ -1799,7 +2025,7 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="{zip_name}"'},
         )
 
-    @app.post("/api/v1/results/output-zip/telegram", dependencies=[Depends(require_ui_auth)])
+    @app.post("/api/v1/results/output-zip/telegram", dependencies=[Depends(require_owner_auth)])
     async def send_single_output_zip_telegram(body: OutputZipBody):
         zip_name, zbytes, counts = await _build_single_output_zip(body.vps_ids or None)
         return await _send_zip_to_telegram(zip_name, zbytes, counts)
@@ -1883,7 +2109,7 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="{zip_name}"'},
         )
 
-    @app.post("/api/v1/results/checked/telegram", dependencies=[Depends(require_ui_auth)])
+    @app.post("/api/v1/results/checked/telegram", dependencies=[Depends(require_owner_auth)])
     async def send_checked_results_telegram(body: CheckedResultsBody):
         zip_name, zbytes, counts = await _build_checked_vps_zip(body.vps_ids, scope=body.scope)
         return await _send_zip_to_telegram(zip_name, zbytes, counts)
@@ -1899,7 +2125,7 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="{zip_name}"'},
         )
 
-    @app.post("/api/v1/results/{job_id}/telegram", dependencies=[Depends(require_ui_auth)])
+    @app.post("/api/v1/results/{job_id}/telegram", dependencies=[Depends(require_owner_auth)])
     async def send_results_telegram(job_id: str):
         jid = _validate_safe_id(job_id, "job_id")
         async with _get_job_lock(jid):
@@ -2310,7 +2536,7 @@ def create_app(
                 u = f"http://127.0.0.1:{pr.port}"
         return u.rstrip("/"), t
 
-    @app.get("/api/v1/vpn/gateway", dependencies=[Depends(require_ui_auth)])
+    @app.get("/api/v1/vpn/gateway", dependencies=[Depends(require_owner_auth)])
     async def get_vpn_gateway_status():
         gw_url, gw_tok = _resolve_gw_cfg()
         if not gw_url or not gw_tok:
@@ -2332,7 +2558,7 @@ def create_app(
         except Exception as exc:
             return {"ok": False, "configured": True, "error": str(exc)[:120]}
 
-    @app.post("/api/v1/vpn/gateway/release", dependencies=[Depends(require_ui_auth)])
+    @app.post("/api/v1/vpn/gateway/release", dependencies=[Depends(require_owner_auth)])
     async def release_vpn_gateway_lease(body: GatewayReleaseBody):
         gw_url, gw_tok = _resolve_gw_cfg()
         if not gw_url or not gw_tok:
@@ -2396,7 +2622,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)[:160]) from exc
 
-    @app.get("/api/v1/vpn/pool", dependencies=[Depends(require_ui_auth)])
+    @app.get("/api/v1/vpn/pool", dependencies=[Depends(require_owner_auth)])
     async def get_vpn_pool():
         pool = scan_vpn_folders(resolved_repo)
         return {
@@ -2438,7 +2664,7 @@ def create_app(
                 await _push_command_to_node(vid, "SYNC_VPN", {})
         return {"ok": True, "distributed": counts}
 
-    @app.post("/api/v1/vpn/distribute", dependencies=[Depends(require_ui_auth)])
+    @app.post("/api/v1/vpn/distribute", dependencies=[Depends(require_owner_auth)])
     async def distribute_vpn(body: VpnDistributeBody):
         return await _distribute_vpn_shards(body.vps_ids, body.folders, body.sync_now)
 
@@ -3391,7 +3617,7 @@ def create_app(
         }
         return zip_name, zbytes, counts
 
-    @app.post("/api/v1/bank/sync-backup", dependencies=[Depends(require_ui_auth)])
+    @app.post("/api/v1/bank/sync-backup", dependencies=[Depends(require_owner_auth)])
     async def bank_sync_and_backup(body: BankSyncBackupBody):
         nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s)
         by_id = {n["vps_id"]: n for n in nodes}
@@ -3545,11 +3771,13 @@ def create_app(
         ]
         return {"total": total, "items": items, "rank_basis": basis, "bank_status": bs}
 
-    @app.post("/api/v1/bank/withdraw", dependencies=[Depends(require_ui_auth)])
-    async def withdraw_from_bank(body: BankWithdrawBody):
+    @app.post("/api/v1/bank/withdraw")
+    async def withdraw_from_bank(body: BankWithdrawBody, user: dict = Depends(require_ui_auth)):
         fmt = (body.format or "zip").strip().lower()
         if fmt not in ("zip", "telegram"):
             raise HTTPException(status_code=400, detail="format must be 'zip' or 'telegram'")
+        if fmt == "telegram" and str(user.get("role") or "") != "owner":
+            raise HTTPException(status_code=403, detail="Owner access required for Telegram delivery")
         bs = _validate_bank_status(body.bank_status)
         cb, rg, basis = _validate_bank_filters(body.collector_buckets, body.rank_groups, body.rank_basis)
         rows: list[dict] = []
@@ -4158,7 +4386,7 @@ def create_app(
             fut.set_result(body)
         return {"ok": True}
 
-    @app.get("/api/v1/vps/provision/{vps_id}/logs", dependencies=[Depends(require_ui_auth)])
+    @app.get("/api/v1/vps/provision/{vps_id}/logs", dependencies=[Depends(require_owner_auth)])
     async def get_provision_logs(vps_id: str):
         vid = _validate_safe_id(vps_id, "vps_id")
         st = prov_jobs.get(vid)
@@ -4375,21 +4603,21 @@ def create_app(
         task.add_done_callback(ssh_tasks.discard)
         return {"ok": True, "vps_id": vid, "agent_token": raw_token, "status": "REPLACING" if replace_state else "PROVISIONING"}
 
-    @app.post("/api/v1/vps/provision", dependencies=[Depends(require_ui_auth)])
+    @app.post("/api/v1/vps/provision", dependencies=[Depends(require_owner_auth)])
     async def provision_vps(body: ProvisionBody, request: Request):
         vid = _validate_safe_id(body.vps_id, "vps_id")
         return await _launch_ssh_provision(
             vid, body, request, replace_state=bool(body.replace_state), auto_resume=bool(body.auto_resume)
         )
 
-    @app.post("/api/v1/vps/{vps_id}/replace", dependencies=[Depends(require_ui_auth)])
+    @app.post("/api/v1/vps/{vps_id}/replace", dependencies=[Depends(require_owner_auth)])
     async def replace_vps(vps_id: str, body: ReplaceVpsBody, request: Request):
         vid = _validate_safe_id(vps_id, "vps_id")
         return await _launch_ssh_provision(
             vid, body, request, replace_state=True, auto_resume=bool(body.auto_resume)
         )
 
-    @app.get("/api/v1/system/backup", dependencies=[Depends(require_ui_auth)])
+    @app.get("/api/v1/system/backup", dependencies=[Depends(require_owner_auth)])
     async def download_backup():
         bak_path = await export_induk_bundle_to_file(db, base_data)
         return FileResponse(
@@ -4399,7 +4627,7 @@ def create_app(
             background=BackgroundTask(shutil.rmtree, os.path.dirname(bak_path), True),
         )
 
-    @app.post("/api/v1/system/restore", dependencies=[Depends(require_ui_auth)])
+    @app.post("/api/v1/system/restore", dependencies=[Depends(require_owner_auth)])
     async def upload_restore(bundle: UploadFile = File(...)):
         max_bytes = 256 * 1024 * 1024
         chunks: list[bytes] = []
@@ -4504,7 +4732,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to read output {target_jid}/{vid}: {exc}") from exc
 
-    @app.post("/api/v1/system/migrate-induk", dependencies=[Depends(require_ui_auth)])
+    @app.post("/api/v1/system/migrate-induk", dependencies=[Depends(require_owner_auth)])
     async def migrate_induk(body: MigrateIndukBody):
         new_url = body.new_induk_url.strip().rstrip("/")
         new_gw = body.new_ufasproxy_url.strip().rstrip("/")
@@ -4673,18 +4901,28 @@ def create_app(
         ticket = ws.query_params.get("ticket", "")
         key = ws.headers.get("x-api-key") or ""
         t_rec = ws_tickets.pop(ticket, None) if ticket else None
-        ticket_ok = bool(t_rec and t_rec[0] > time.monotonic() and t_rec[1] == ip)
-        cookie_ok = bool(
-            _same_origin_ok(ws.headers) and _verify_ui_token(ws.cookies.get(_UI_SESSION_COOKIE))
-        )
-        key_ok = bool(resolved_key and key and hmac.compare_digest(key, resolved_key))
-        if not (ticket_ok or cookie_ok or key_ok):
+        ws_user: dict | None = None
+        if t_rec and t_rec[0] > time.monotonic() and t_rec[1] == ip:
+            cand_u = await db.get_user(t_rec[2])
+            if cand_u is not None and str(cand_u.get("status")) == "active":
+                exp = float(cand_u.get("expires_at") or 0.0)
+                if exp == 0.0 or exp > time.time():
+                    ws_user = cand_u
+        if ws_user is None and _same_origin_ok(ws.headers):
+            ws_user = await _resolve_user_from_token(ws.cookies.get(_UI_SESSION_COOKIE))
+        if ws_user is None and resolved_key and key and hmac.compare_digest(key, resolved_key):
+            ws_user = await _owner_api_key_user()
+        if ws_user is None:
             limiter.record_fail(ip)
             await ws.close(code=4401)
             return
         limiter.reset(ip)
         await ws.accept()
         hub.ui_sockets.add(ws)
+        hub.ui_socket_meta[ws] = {
+            "username": str(ws_user.get("username") or ""),
+            "role": str(ws_user.get("role") or "vip"),
+        }
         try:
             await ws.send_json(await _build_snapshot(strip_unchanged_inputs=False))
             while True:
@@ -4695,6 +4933,7 @@ def create_app(
             pass
         finally:
             hub.ui_sockets.discard(ws)
+            hub.ui_socket_meta.pop(ws, None)
 
     return app
 

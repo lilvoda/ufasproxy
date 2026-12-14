@@ -2,6 +2,11 @@ const state = {
   authed: false,
   csrfToken: "",
   username: "",
+  role: "",
+  tier: "",
+  maxVpnSlots: 0,
+  maxVps: 0,
+  users: [],
   nodes: [],
   latestVersion: null,
   updBatch: new Map(),
@@ -71,7 +76,7 @@ function headers(extra = {}) {
 }
 
 const LAYOUT_KEY = "ufas_layout_v1";
-const DEFAULT_CARD_ORDER = ["kpi", "live", "vps", "run", "tiers", "files", "outputs", "gw", "setup", "updates"];
+const DEFAULT_CARD_ORDER = ["kpi", "live", "vps", "run", "tiers", "files", "outputs", "gw", "setup", "users", "updates"];
 const DEFAULT_CARD_SPANS = { kpi: 2, files: 2 };
 let dragCardId = "";
 let _masonryRaf = 0;
@@ -175,6 +180,10 @@ function applyCardLayout() {
 function setAuthUi(loggedIn) {
   state.authed = Boolean(loggedIn);
   document.body.classList.toggle("authed", state.authed);
+  const isOwner = state.authed && state.role === "owner";
+  document.querySelectorAll('[data-owner-only="1"]').forEach((el) => {
+    el.classList.toggle("hidden", !isOwner);
+  });
   $("logout-btn").classList.toggle("hidden", !state.authed);
   $("logout-btn").textContent = state.username ? `Logout (${state.username})` : "Logout";
   if (state.authed) {
@@ -187,6 +196,11 @@ function clearAuth(label = "Login required") {
   state.authed = false;
   state.csrfToken = "";
   state.username = "";
+  state.role = "";
+  state.tier = "";
+  state.maxVpnSlots = 0;
+  state.maxVps = 0;
+  state.users = [];
   try {
     sessionStorage.removeItem("muse_ui_token");
     sessionStorage.removeItem("muse_ui_user");
@@ -231,11 +245,11 @@ function clearAuth(label = "Login required") {
   _lastLogRenderKey = "";
   if (typeof fmCloseViewer === "function") fmCloseViewer();
   if (typeof setReplaceMode === "function") setReplaceMode("");
-  for (const id of ["prov-log", "vps-tbody", "upd-tbody", "gw-providers", "gw-leases", "bank-tbody", "fm-srv-tbody", "fm-vps-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "bank-rc-note"]) {
+  for (const id of ["prov-log", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "bank-tbody", "fm-srv-tbody", "fm-vps-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note"]) {
     const el = $(id);
     if (el) el.innerHTML = "";
   }
-  for (const id of ["prov-pass", "prov-key", "combo-text", "bank-rc-file"]) {
+  for (const id of ["prov-pass", "prov-key", "combo-text", "bank-rc-file", "user-new-name", "user-new-pass"]) {
     const el = $(id);
     if (el) el.value = "";
   }
@@ -904,10 +918,52 @@ $("gw-rel-all-btn").onclick = async () => {
 };
 
 async function loadGateway() {
-  if (!state.authed) return;
+  if (!state.authed || state.role !== "owner") return;
   try {
     state.gwData = await api("/api/v1/vpn/gateway");
     renderGateway();
+  } catch (_) {}
+}
+
+function renderUsers() {
+  const tb = $("users-tbody");
+  if (!tb) return;
+  const rows = state.users || [];
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="muted">No users yet</td></tr>';
+    return;
+  }
+  tb.innerHTML = rows.map((u) => {
+    const isOwner = u.role === "owner";
+    const quotas = isOwner ? "Unlimited" : `${num(u.max_vpn_slots, 0)} VPN / ${num(u.max_vps, 0)} VPS`;
+    const expTxt = u.expires_at ? new Date(num(u.expires_at) * 1000).toLocaleDateString() : "Never";
+    const stCls = u.status === "active" ? "UP_TO_DATE" : "ERROR";
+    const stLbl = u.status === "active" ? "Active" : "Suspended";
+    const toggleLbl = u.status === "active" ? "Suspend" : "Activate";
+    const acts = isOwner
+      ? '<span class="muted">Owner</span>'
+      : `<div class="bulk-bar">` +
+        `<button type="button" class="btn-sm" data-user-act="toggle" data-username="${esc(u.username)}">${toggleLbl}</button>` +
+        `<button type="button" class="btn-sm" data-user-act="pw" data-username="${esc(u.username)}">Pass</button>` +
+        `<button type="button" class="btn-sm danger" data-user-act="del" data-username="${esc(u.username)}">Del</button>` +
+        `</div>`;
+    return `<tr>` +
+      `<td><strong>${esc(u.username)}</strong></td>` +
+      `<td>${esc((u.tier || u.role || "").toUpperCase())}</td>` +
+      `<td>${esc(quotas)}</td>` +
+      `<td><span class="badge ${stCls}">${stLbl}</span></td>` +
+      `<td>${esc(expTxt)}</td>` +
+      `<td>${acts}</td>` +
+      `</tr>`;
+  }).join("");
+}
+
+async function loadUsers() {
+  if (!state.authed || state.role !== "owner") return;
+  try {
+    const data = await api("/api/v1/users");
+    state.users = data.users || [];
+    renderUsers();
   } catch (_) {}
 }
 
@@ -966,7 +1022,7 @@ async function loadVps() {
   state.summary = data.summary || {};
   state.latestVersion = data.latest_version || null;
   renderAll();
-  await Promise.all([loadJobs(), loadCollectors(), loadGateway(), loadFileManager(true)]);
+  await Promise.all([loadJobs(), loadCollectors(), loadGateway(), loadUsers(), loadFileManager(true)]);
 }
 
 function scheduleFmRefresh(delayMs = 350) {
@@ -1098,7 +1154,11 @@ $("auth-form").onsubmit = async (e) => {
     const data = await res.json();
     state.csrfToken = data.csrf_token || "";
     state.username = data.username || username;
-    $("sys-msg").textContent = "";
+    state.role = data.role || "";
+    state.tier = data.tier || "";
+    state.maxVpnSlots = num(data.max_vpn_slots, 0);
+    state.maxVps = num(data.max_vps, 0);
+    if ($("sys-msg")) $("sys-msg").textContent = "";
     setAuthUi(true);
     await loadVps();
     await connectWs();
@@ -1140,13 +1200,29 @@ if ($("dash-grid")) {
       _saveLayoutPref(pref);
       applyCardLayout();
     } else if (act === "up" && idx > 0) {
-      [order[idx - 1], order[idx]] = [order[idx], order[idx - 1]];
-      _saveLayoutPref(pref);
-      applyCardLayout();
+      let swapIdx = idx - 1;
+      while (swapIdx >= 0) {
+        const el = grid.querySelector(`.dash-card[data-card-id="${order[swapIdx]}"]`);
+        if (el && !el.classList.contains("hidden")) break;
+        swapIdx -= 1;
+      }
+      if (swapIdx >= 0) {
+        [order[swapIdx], order[idx]] = [order[idx], order[swapIdx]];
+        _saveLayoutPref(pref);
+        applyCardLayout();
+      }
     } else if (act === "down" && idx >= 0 && idx < order.length - 1) {
-      [order[idx], order[idx + 1]] = [order[idx + 1], order[idx]];
-      _saveLayoutPref(pref);
-      applyCardLayout();
+      let swapIdx = idx + 1;
+      while (swapIdx < order.length) {
+        const el = grid.querySelector(`.dash-card[data-card-id="${order[swapIdx]}"]`);
+        if (el && !el.classList.contains("hidden")) break;
+        swapIdx += 1;
+      }
+      if (swapIdx < order.length) {
+        [order[idx], order[swapIdx]] = [order[swapIdx], order[idx]];
+        _saveLayoutPref(pref);
+        applyCardLayout();
+      }
     }
   });
   grid.addEventListener("dragstart", (ev) => {
@@ -2579,6 +2655,71 @@ async function _execSrvMerge(mode) {
 if ($("fm-srv-merge-btn")) $("fm-srv-merge-btn").onclick = () => _execSrvMerge("merge").catch((e) => alert(e.message));
 if ($("fm-srv-sub-btn")) $("fm-srv-sub-btn").onclick = () => _execSrvMerge("subtract").catch((e) => alert(e.message));
 
+if ($("user-create-btn")) {
+  $("user-create-btn").onclick = async () => {
+    const uname = ($("user-new-name") && $("user-new-name").value.trim()) || "";
+    const pw = ($("user-new-pass") && $("user-new-pass").value) || "";
+    const tier = ($("user-new-tier") && $("user-new-tier").value) || "vip20";
+    const days = Number(($("user-new-days") && $("user-new-days").value) || 0);
+    if (!uname || pw.length < 8) return alert("Enter a valid username and password (min 8 chars).");
+    const btn = $("user-create-btn");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/v1/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: uname, password: pw, tier, expires_days: days }),
+      });
+      if ($("user-new-name")) $("user-new-name").value = "";
+      if ($("user-new-pass")) $("user-new-pass").value = "";
+      if ($("user-msg")) $("user-msg").textContent = `Created ${res.user.username} (${res.user.tier.toUpperCase()})`;
+      await loadUsers();
+    } catch (e) {
+      alert(e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+if ($("users-tbody")) {
+  $("users-tbody").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("[data-user-act]");
+    if (!btn) return;
+    const uname = btn.dataset.username || "";
+    const act = btn.dataset.userAct || "";
+    if (!uname) return;
+    const target = (state.users || []).find((u) => u.username === uname);
+    try {
+      if (act === "toggle" && target) {
+        const nextSt = target.status === "active" ? "suspended" : "active";
+        await api(`/api/v1/users/${encodeURIComponent(uname)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: nextSt }),
+        });
+        if ($("user-msg")) $("user-msg").textContent = `${uname}: ${nextSt}`;
+        await loadUsers();
+      } else if (act === "pw") {
+        const npw = prompt(`New password for ${uname} (min 8 chars):`);
+        if (!npw) return;
+        await api(`/api/v1/users/${encodeURIComponent(uname)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: npw }),
+        });
+        if ($("user-msg")) $("user-msg").textContent = `Password updated for ${uname}`;
+      } else if (act === "del") {
+        if (!confirm(`Delete VIP user "${uname}"?`)) return;
+        await api(`/api/v1/users/${encodeURIComponent(uname)}`, { method: "DELETE" });
+        if ($("user-msg")) $("user-msg").textContent = `Deleted ${uname}`;
+        await loadUsers();
+      }
+    } catch (e) {
+      alert(e.message);
+    }
+  });
+}
+
 (async () => {
   try {
     sessionStorage.removeItem("muse_ui_token");
@@ -2591,6 +2732,10 @@ if ($("fm-srv-sub-btn")) $("fm-srv-sub-btn").onclick = () => _execSrvMerge("subt
       const me = await res.json();
       state.csrfToken = me.csrf_token || "";
       state.username = me.username || "";
+      state.role = me.role || "";
+      state.tier = me.tier || "";
+      state.maxVpnSlots = num(me.max_vpn_slots, 0);
+      state.maxVps = num(me.max_vps, 0);
       setAuthUi(true);
       await loadVps();
       await connectWs();
@@ -2600,5 +2745,7 @@ if ($("fm-srv-sub-btn")) $("fm-srv-sub-btn").onclick = () => _execSrvMerge("subt
 setInterval(() => {
   if (!state.authed || document.hidden || state.pollInFlight) return;
   state.pollInFlight = true;
-  Promise.allSettled([loadCollectors(), loadGateway()]).finally(() => { state.pollInFlight = false; });
+  const tasks = [loadCollectors()];
+  if (state.role === "owner") tasks.push(loadGateway());
+  Promise.allSettled(tasks).finally(() => { state.pollInFlight = false; });
 }, 5000);

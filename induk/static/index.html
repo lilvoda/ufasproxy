@@ -58,9 +58,10 @@
       <a class="nav-link" href="#sec-vps">VPS</a>
       <a class="nav-link" href="#sec-run">Run</a>
       <a class="nav-link" href="#file-mgr-card">Bank &amp; Files</a>
-      <a class="nav-link" href="#sec-outputs">Backup</a>
-      <a class="nav-link" href="#sec-setup">Setup</a>
-      <a class="nav-link" href="#update-card">Updates</a>
+      <a class="nav-link" href="#sec-outputs" data-owner-only="1">Backup</a>
+      <a class="nav-link" href="#sec-setup" data-owner-only="1">Setup</a>
+      <a class="nav-link" href="#users-card" data-owner-only="1">Users</a>
+      <a class="nav-link" href="#update-card" data-owner-only="1">Updates</a>
     </nav>
 
     <div class="auth-bar">
@@ -70,6 +71,7 @@
   </header>
 
   <main class="container" id="dash-main">
+    <div id="sys-msg" class="muted" aria-live="polite"></div>
     <div class="dash-grid" id="dash-grid">
       <section class="card dash-card" id="card-kpi" data-card-id="kpi" data-default-span="2">
         <div class="win-bar" draggable="true">
@@ -313,8 +315,8 @@
         <div id="fm-panel-bank">
           <div class="row" style="justify-content:space-between">
             <div class="row">
-              <button type="button" class="primary" id="bank-sync-tg-btn">Sync Outputs -&gt; Bank</button>
-              <label class="chk"><input type="checkbox" id="bank-sync-send-tg" checked /> Telegram ZIP</label>
+              <button type="button" class="primary" id="bank-sync-tg-btn" data-owner-only="1">Sync Outputs -&gt; Bank</button>
+              <label class="chk" data-owner-only="1"><input type="checkbox" id="bank-sync-send-tg" checked /> Telegram ZIP</label>
             </div>
             <div class="row">
               <div class="tabs" role="tablist" aria-label="Bank Storage Mode">
@@ -379,7 +381,7 @@
                 <input type="number" id="bank-take-qty" min="0" max="50000" value="0" placeholder="Qty (0 = all)" style="width:130px" />
                 <button type="button" id="bank-take-preview-btn">Preview</button>
                 <button type="button" class="primary" id="bank-take-dl-btn">Download ZIP</button>
-                <button type="button" id="bank-take-tg-btn">Send Telegram</button>
+                <button type="button" id="bank-take-tg-btn" data-owner-only="1">Send Telegram</button>
               </div>
               <div class="muted" id="bank-take-note"></div>
             </div>
@@ -493,7 +495,7 @@
         <div id="fm-msg" class="muted" aria-live="polite"></div>
       </section>
 
-      <section class="card dash-card" id="sec-outputs" data-card-id="outputs" data-default-span="1">
+      <section class="card dash-card" id="sec-outputs" data-card-id="outputs" data-default-span="1" data-owner-only="1">
         <div class="win-bar" draggable="true">
           <div class="win-title">
             <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
@@ -513,10 +515,9 @@
           <input type="file" id="restore-file" accept=".tar.gz,.tgz,.tar,.zip,.db,.sqlite" />
           <button type="button" class="danger" id="restore-btn">Full Restore Database</button>
         </div>
-        <div id="sys-msg" class="muted" aria-live="polite"></div>
       </section>
 
-      <section class="card dash-card" id="gw-card" data-card-id="gw" data-default-span="1">
+      <section class="card dash-card" id="gw-card" data-card-id="gw" data-default-span="1" data-owner-only="1">
         <div class="win-bar" draggable="true">
           <div class="win-title">
             <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
@@ -536,7 +537,7 @@
         <div id="gw-leases" class="muted"></div>
       </section>
 
-      <section class="card dash-card" id="sec-setup" data-card-id="setup" data-default-span="1">
+      <section class="card dash-card" id="sec-setup" data-card-id="setup" data-default-span="1" data-owner-only="1">
         <div class="win-bar" draggable="true">
           <div class="win-title">
             <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
@@ -591,7 +592,53 @@
         <pre id="prov-log" class="log-box"></pre>
       </section>
 
-      <section class="card dash-card" id="update-card" data-card-id="updates" data-default-span="1">
+      <section class="card dash-card" id="users-card" data-card-id="users" data-default-span="1" data-owner-only="1">
+        <div class="win-bar" draggable="true">
+          <div class="win-title">
+            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
+            <h2>Users &amp; VIP Tiers</h2>
+          </div>
+          <div class="win-actions">
+            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">1W</button>
+            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
+            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
+          </div>
+        </div>
+        <div class="row">
+          <label class="sr-only" for="user-new-name">New username</label>
+          <input type="text" id="user-new-name" placeholder="Username" maxlength="32" />
+          <label class="sr-only" for="user-new-pass">New user password</label>
+          <input type="password" id="user-new-pass" placeholder="Password (min 8)" maxlength="256" />
+        </div>
+        <div class="row">
+          <label class="sr-only" for="user-new-tier">VIP Tier</label>
+          <select id="user-new-tier">
+            <option value="vip20">VIP 20 (20 VPN / 5 VPS)</option>
+            <option value="vip40">VIP 40 (40 VPN / 10 VPS)</option>
+          </select>
+          <label class="sr-only" for="user-new-days">Expiry days (0 = never)</label>
+          <input type="number" id="user-new-days" min="0" max="3650" value="30" placeholder="Days (0=never)" style="width:120px" />
+          <button type="button" class="primary" id="user-create-btn">Create VIP</button>
+        </div>
+        <div class="table-wrap" role="region" aria-label="Users Table" tabindex="0">
+          <table>
+            <thead>
+              <tr>
+                <th>User</th>
+                <th>Tier</th>
+                <th>Quotas</th>
+                <th>Status</th>
+                <th>Expires</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="users-tbody"></tbody>
+          </table>
+        </div>
+        <div id="user-msg" class="muted" aria-live="polite"></div>
+      </section>
+
+      <section class="card dash-card" id="update-card" data-card-id="updates" data-default-span="1" data-owner-only="1">
         <div class="win-bar" draggable="true">
           <div class="win-title">
             <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
@@ -632,6 +679,6 @@
     <span>2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=38"></script>
+  <script src="/static/app.js?v=39"></script>
 </body>
 </html>

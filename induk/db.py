@@ -7,6 +7,8 @@ import hashlib
 import hmac
 import json
 import os
+import re
+import secrets
 import sqlite3
 import time
 import uuid
@@ -14,6 +16,83 @@ import uuid
 
 from induk.card_parser import COLLECTOR_TIERS, RANK_GROUPS, merge_bank_records, parse_full_card
 from induk.combo_split import extract_done_key_from_line
+
+
+TIER_PRESETS: dict[str, dict[str, object]] = {
+    "owner": {"role": "owner", "max_vpn_slots": 0, "max_vps": 0},
+    "vip20": {"role": "vip", "max_vpn_slots": 20, "max_vps": 5},
+    "vip40": {"role": "vip", "max_vpn_slots": 40, "max_vps": 10},
+}
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}\Z")
+_SCRYPT_N = 16384
+_SCRYPT_R = 8
+_SCRYPT_P = 1
+_SCRYPT_DKLEN = 32
+
+
+def _hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=_SCRYPT_N,
+        r=_SCRYPT_R,
+        p=_SCRYPT_P,
+        dklen=_SCRYPT_DKLEN,
+    )
+    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt.hex()}${dk.hex()}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    if not password or not stored_hash or any(ord(c) < 32 for c in password):
+        return False
+    parts = str(stored_hash).split("$")
+    if len(parts) != 6 or parts[0] != "scrypt":
+        return False
+    try:
+        n_v = int(parts[1])
+        r_v = int(parts[2])
+        p_v = int(parts[3])
+        salt = bytes.fromhex(parts[4])
+        expected = bytes.fromhex(parts[5])
+    except ValueError:
+        return False
+    if n_v < 1024 or r_v < 1 or p_v < 1 or not salt or not expected:
+        return False
+    try:
+        dk = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=n_v,
+            r=r_v,
+            p=p_v,
+            dklen=len(expected),
+        )
+    except (ValueError, MemoryError):
+        return False
+    return hmac.compare_digest(dk, expected)
+
+
+_DUMMY_PASSWORD_HASH = _hash_password("ufasproxy-timing-guard-placeholder")
+
+
+def _user_row_to_dict(row: sqlite3.Row, include_hash: bool = False) -> dict:
+    d = {
+        "username": str(row["username"]),
+        "role": str(row["role"]),
+        "tier": str(row["tier"]),
+        "max_vpn_slots": int(row["max_vpn_slots"]),
+        "max_vps": int(row["max_vps"]),
+        "telegram_chat_id": str(row["telegram_chat_id"] or ""),
+        "status": str(row["status"]),
+        "expires_at": float(row["expires_at"] or 0.0),
+        "token_version": int(row["token_version"] or 1),
+        "created_at": float(row["created_at"]),
+        "updated_at": float(row["updated_at"]),
+    }
+    if include_hash:
+        d["password_hash"] = str(row["password_hash"])
+    return d
 
 
 def _hash_token(raw_token: str) -> str:
@@ -110,6 +189,20 @@ CREATE TABLE IF NOT EXISTS revoked_ui_tokens (
     revoked_at REAL NOT NULL,
     expires_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS users (
+    username TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'vip',
+    tier TEXT NOT NULL DEFAULT 'vip20',
+    max_vpn_slots INTEGER NOT NULL DEFAULT 20,
+    max_vps INTEGER NOT NULL DEFAULT 5,
+    telegram_chat_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    expires_at REAL NOT NULL DEFAULT 0,
+    token_version INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_hits_type_vps
     ON hits(hit_type, vps_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_hits_type_key
@@ -169,6 +262,9 @@ class IndukDB:
 
     @staticmethod
     def _migrate_schema(conn: sqlite3.Connection) -> None:
+        ucols = {str(r[1]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if ucols and "token_version" not in ucols:
+            conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(bank_items)").fetchall()}
         if "status" not in cols:
             conn.execute("ALTER TABLE bank_items ADD COLUMN status TEXT NOT NULL DEFAULT 'valid'")
@@ -1406,6 +1502,292 @@ class IndukDB:
             else:
                 rows = conn.execute("SELECT norm_key FROM bank_tombstones").fetchall()
             return {_norm_key(str(r["norm_key"])) for r in rows}
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def ensure_owner_user(self, username: str, password: str | None) -> tuple[dict, str | None]:
+        uname = (username or "").strip() or "lilvoda"
+        if any(ord(c) < 32 for c in uname):
+            raise ValueError("Invalid owner username")
+        pw = password if password else None
+        if pw is not None and any(ord(c) < 32 for c in pw):
+            raise ValueError("Invalid owner password")
+
+        def _op() -> tuple[dict, str | None]:
+            conn = self._ensure_conn()
+            now = time.time()
+            row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+            with conn:
+                if pw is not None:
+                    if row is not None and _verify_password(pw, str(row["password_hash"])) and str(row["role"]) == "owner":
+                        if str(row["status"]) != "active" or float(row["expires_at"] or 0.0) != 0.0 or str(row["tier"]) != "owner":
+                            conn.execute(
+                                "UPDATE users SET status = 'active', tier = 'owner', expires_at = 0, updated_at = ? WHERE username = ?",
+                                (now, uname),
+                            )
+                            row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+                        assert row is not None
+                        return _user_row_to_dict(row), None
+                    pw_hash = _hash_password(pw)
+                    if row is None:
+                        conn.execute(
+                            """
+                            INSERT INTO users(username, password_hash, role, tier, max_vpn_slots, max_vps, status, expires_at, token_version, created_at, updated_at)
+                            VALUES(?, ?, 'owner', 'owner', 0, 0, 'active', 0, 1, ?, ?)
+                            """,
+                            (uname, pw_hash, now, now),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE users
+                            SET password_hash = ?, role = 'owner', tier = 'owner', max_vpn_slots = 0, max_vps = 0,
+                                status = 'active', expires_at = 0, token_version = token_version + 1, updated_at = ?
+                            WHERE username = ?
+                            """,
+                            (pw_hash, now, uname),
+                        )
+                    new_row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+                    assert new_row is not None
+                    return _user_row_to_dict(new_row), None
+
+                if row is not None and str(row["role"]) == "owner" and str(row["status"]) == "active":
+                    return _user_row_to_dict(row), None
+                existing_owner = conn.execute(
+                    "SELECT * FROM users WHERE role = 'owner' AND status = 'active' ORDER BY created_at ASC LIMIT 1"
+                ).fetchone()
+                if existing_owner is not None:
+                    return _user_row_to_dict(existing_owner), None
+
+                gen_pw = secrets.token_urlsafe(18)
+                pw_hash = _hash_password(gen_pw)
+                if row is None:
+                    conn.execute(
+                        """
+                        INSERT INTO users(username, password_hash, role, tier, max_vpn_slots, max_vps, status, expires_at, token_version, created_at, updated_at)
+                        VALUES(?, ?, 'owner', 'owner', 0, 0, 'active', 0, 1, ?, ?)
+                        """,
+                        (uname, pw_hash, now, now),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET password_hash = ?, role = 'owner', tier = 'owner', max_vpn_slots = 0, max_vps = 0,
+                            status = 'active', expires_at = 0, token_version = token_version + 1, updated_at = ?
+                        WHERE username = ?
+                        """,
+                        (pw_hash, now, uname),
+                    )
+                new_row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+                assert new_row is not None
+                return _user_row_to_dict(new_row), gen_pw
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def get_user(self, username: str) -> dict | None:
+        uname = (username or "").strip()
+        if not uname:
+            return None
+
+        def _op() -> dict | None:
+            row = self._ensure_conn().execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+            return _user_row_to_dict(row) if row is not None else None
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def list_users(self) -> list[dict]:
+        def _op() -> list[dict]:
+            rows = (
+                self._ensure_conn()
+                .execute("SELECT * FROM users ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, LOWER(username) ASC")
+                .fetchall()
+            )
+            return [_user_row_to_dict(r) for r in rows]
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def create_user(
+        self,
+        username: str,
+        password: str,
+        tier: str = "vip20",
+        max_vpn_slots: int | None = None,
+        max_vps: int | None = None,
+        expires_at: float = 0.0,
+        telegram_chat_id: str = "",
+    ) -> dict:
+        uname = (username or "").strip()
+        if not _USERNAME_RE.match(uname):
+            raise ValueError("Invalid username (2-32 chars: A-Z, 0-9, ., _, -)")
+        if not password or len(password) < 8 or any(ord(c) < 32 for c in password):
+            raise ValueError("Password must be at least 8 printable characters")
+        tkey = (tier or "vip20").strip().lower()
+        if tkey not in ("vip20", "vip40"):
+            raise ValueError("Tier must be 'vip20' or 'vip40'")
+        preset = TIER_PRESETS[tkey]
+        slots = int(preset["max_vpn_slots"]) if max_vpn_slots is None else int(max_vpn_slots)
+        vps_lim = int(preset["max_vps"]) if max_vps is None else int(max_vps)
+        if slots < 0 or vps_lim < 0:
+            raise ValueError("Quotas must be non-negative")
+        exp_val = max(0.0, float(expires_at or 0.0))
+        tg_chat = (telegram_chat_id or "").strip()[:64]
+
+        def _op() -> dict:
+            conn = self._ensure_conn()
+            now = time.time()
+            dup = conn.execute("SELECT username FROM users WHERE LOWER(username) = LOWER(?)", (uname,)).fetchone()
+            if dup is not None:
+                raise ValueError(f"User already exists: {uname}")
+            pw_hash = _hash_password(password)
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO users(username, password_hash, role, tier, max_vpn_slots, max_vps, telegram_chat_id, status, expires_at, token_version, created_at, updated_at)
+                    VALUES(?, ?, 'vip', ?, ?, ?, ?, 'active', ?, 1, ?, ?)
+                    """,
+                    (uname, pw_hash, tkey, slots, vps_lim, tg_chat, exp_val, now, now),
+                )
+            row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+            assert row is not None
+            return _user_row_to_dict(row)
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def update_user(
+        self,
+        username: str,
+        *,
+        password: str | None = None,
+        tier: str | None = None,
+        max_vpn_slots: int | None = None,
+        max_vps: int | None = None,
+        status: str | None = None,
+        expires_at: float | None = None,
+        telegram_chat_id: str | None = None,
+        bump_token_version: bool = False,
+    ) -> dict | None:
+        uname = (username or "").strip()
+        if not uname:
+            return None
+        if password is not None and (len(password) < 8 or any(ord(c) < 32 for c in password)):
+            raise ValueError("Password must be at least 8 printable characters")
+        if max_vpn_slots is not None and int(max_vpn_slots) < 0:
+            raise ValueError("max_vpn_slots must be non-negative")
+        if max_vps is not None and int(max_vps) < 0:
+            raise ValueError("max_vps must be non-negative")
+
+        def _op() -> dict | None:
+            conn = self._ensure_conn()
+            row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+            if row is None:
+                return None
+            is_owner = str(row["role"]) == "owner"
+            sets: list[str] = []
+            vals: list[object] = []
+            need_bump = bool(bump_token_version)
+
+            if password is not None:
+                sets.append("password_hash = ?")
+                vals.append(_hash_password(password))
+                need_bump = True
+            if tier is not None:
+                tkey = tier.strip().lower()
+                if is_owner:
+                    if tkey != "owner":
+                        raise ValueError("Cannot change owner tier")
+                elif tkey not in ("vip20", "vip40"):
+                    raise ValueError("Tier must be 'vip20' or 'vip40'")
+                else:
+                    sets.append("tier = ?")
+                    vals.append(tkey)
+                    if max_vpn_slots is None:
+                        sets.append("max_vpn_slots = ?")
+                        vals.append(int(TIER_PRESETS[tkey]["max_vpn_slots"]))
+                    if max_vps is None:
+                        sets.append("max_vps = ?")
+                        vals.append(int(TIER_PRESETS[tkey]["max_vps"]))
+            if max_vpn_slots is not None:
+                sets.append("max_vpn_slots = ?")
+                vals.append(int(max_vpn_slots))
+            if max_vps is not None:
+                sets.append("max_vps = ?")
+                vals.append(int(max_vps))
+            if status is not None:
+                st = status.strip().lower()
+                if st not in ("active", "suspended"):
+                    raise ValueError("Status must be 'active' or 'suspended'")
+                if is_owner and st != "active":
+                    raise ValueError("Cannot suspend owner account")
+                sets.append("status = ?")
+                vals.append(st)
+                if st == "suspended":
+                    need_bump = True
+            if expires_at is not None:
+                if is_owner and float(expires_at) > 0:
+                    raise ValueError("Cannot set expiry on owner account")
+                sets.append("expires_at = ?")
+                vals.append(max(0.0, float(expires_at)))
+            if telegram_chat_id is not None:
+                sets.append("telegram_chat_id = ?")
+                vals.append(telegram_chat_id.strip()[:64])
+            if need_bump:
+                sets.append("token_version = token_version + 1")
+
+            if sets:
+                sets.append("updated_at = ?")
+                vals.append(time.time())
+                vals.append(uname)
+                with conn:
+                    conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE username = ?", vals)
+            new_row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+            return _user_row_to_dict(new_row) if new_row is not None else None
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def delete_user(self, username: str) -> bool:
+        uname = (username or "").strip()
+        if not uname:
+            return False
+
+        def _op() -> bool:
+            conn = self._ensure_conn()
+            row = conn.execute("SELECT role FROM users WHERE username = ?", (uname,)).fetchone()
+            if row is None:
+                return False
+            if str(row["role"]) == "owner":
+                raise ValueError("Cannot delete owner account")
+            with conn:
+                cur = conn.execute("DELETE FROM users WHERE username = ?", (uname,))
+                return int(cur.rowcount or 0) > 0
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def authenticate_user(self, username: str, password: str) -> dict | None:
+        uname = (username or "").strip()
+        if not uname or not password or any(ord(c) < 32 for c in uname) or any(ord(c) < 32 for c in password):
+            return None
+
+        def _op() -> dict | None:
+            conn = self._ensure_conn()
+            row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+            stored = str(row["password_hash"]) if row is not None else _DUMMY_PASSWORD_HASH
+            pw_ok = _verify_password(password, stored)
+            if row is None or not pw_ok:
+                return None
+            if str(row["status"]) != "active":
+                return None
+            exp = float(row["expires_at"] or 0.0)
+            if exp > 0.0 and exp <= time.time():
+                return None
+            return _user_row_to_dict(row)
 
         async with self._lock:
             return await asyncio.to_thread(_op)
