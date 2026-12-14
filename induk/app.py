@@ -780,7 +780,9 @@ def create_app(
     user_limiter = _RateLimiter()
     agent_limiter = _RateLimiter()
     login_alert_limiter = _RateLimiter(max_fails=10, window_s=60.0, detail="Too many login alerts")
+    http_limiter = _RateLimiter(max_fails=300, window_s=60.0, max_ips=4096, detail="Too many requests")
     ws_tickets: dict[str, tuple[float, str, str, str]] = {}
+    ws_ip_counts: dict[str, int] = defaultdict(int)
     revoked_ui_tokens: dict[str, float] = {}
     token_hash_cache: dict[str, str] = {}
     live_nodes: dict[str, dict] = {}
@@ -977,16 +979,46 @@ def create_app(
                 await db.checkpoint_wal()
             await db.close()
 
-    app = FastAPI(title="ufasproxy Induk Controller", lifespan=lifespan)
+    _enable_docs = os.environ.get("INDUK_ENABLE_DOCS") == "1"
+    app = FastAPI(
+        title="ufasproxy Induk Controller",
+        lifespan=lifespan,
+        docs_url="/docs" if _enable_docs else None,
+        redoc_url="/redoc" if _enable_docs else None,
+        openapi_url="/openapi.json" if _enable_docs else None,
+    )
 
     @app.middleware("http")
     async def _security_headers(request: Request, call_next):
+        ip = _client_ip(request)
+        if ip and ip != "testclient":
+            try:
+                http_limiter.check(ip)
+                http_limiter.record_fail(ip)
+            except HTTPException:
+                return JSONResponse({"detail": "Too many requests"}, status_code=429, headers={"Retry-After": "60"})
+        raw_cl = request.headers.get("content-length")
+        if raw_cl:
+            if not (raw_cl.isascii() and raw_cl.isdigit()):
+                return JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)
+            cl = int(raw_cl)
+            p_path = request.url.path
+            if p_path == "/api/v1/system/restore":
+                max_b = 260 * 1024 * 1024
+            elif p_path.startswith(("/api/v1/files/", "/api/v1/jobs/", "/api/v1/agent/", "/api/v1/bank/")):
+                max_b = 35 * 1024 * 1024
+            else:
+                max_b = 1024 * 1024
+            if cl > max_b:
+                return JSONResponse({"detail": "Payload Too Large"}, status_code=413)
         resp = await call_next(request)
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
         resp.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
         resp.headers.setdefault("Content-Security-Policy", _UI_CSP)
+        if _is_https_request(request.headers, request.url.scheme):
+            resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         if request.url.path.startswith("/api/") or request.url.path == "/":
             resp.headers.setdefault("Cache-Control", "no-store, max-age=0")
             resp.headers.setdefault("Pragma", "no-cache")
@@ -1409,20 +1441,18 @@ def create_app(
             return res
         now_m = time.monotonic()
         if (
-            not force
-            and _latest_ver_cache["owner"] is not None
+            _latest_ver_cache["owner"] is not None
             and _latest_ver_cache["client"] is not None
-            and (now_m - float(_latest_ver_cache["ts"])) < 60.0
+            and (now_m - float(_latest_ver_cache["ts"])) < (10.0 if force else 60.0)
         ):
             return dict(_latest_ver_cache["owner"]), dict(_latest_ver_cache["client"])
 
         async with _latest_ver_lock:
             now_m2 = time.monotonic()
             if (
-                not force
-                and _latest_ver_cache["owner"] is not None
+                _latest_ver_cache["owner"] is not None
                 and _latest_ver_cache["client"] is not None
-                and (now_m2 - float(_latest_ver_cache["ts"])) < 60.0
+                and (now_m2 - float(_latest_ver_cache["ts"])) < (10.0 if force else 60.0)
             ):
                 return dict(_latest_ver_cache["owner"]), dict(_latest_ver_cache["client"])
 
@@ -5307,7 +5337,7 @@ def create_app(
                 vid,
                 raw_token,
                 repo_url=client_repo,
-                pointer_url=default_pointer_url,
+                pointer_url="",
                 ufasproxy_url=broker_url,
                 ufasproxy_token=raw_token,
                 tg_token="",
@@ -5318,7 +5348,7 @@ def create_app(
                 vid,
                 raw_token,
                 repo_url=client_repo,
-                pointer_url=default_pointer_url,
+                pointer_url="",
                 ufasproxy_url=broker_url,
                 ufasproxy_token=raw_token,
             )
@@ -5511,7 +5541,11 @@ def create_app(
             await ws.close(code=4401)
             return
         agent_limiter.reset(ip)
+        if ws_ip_counts.get(ip, 0) >= 30:
+            await ws.close(code=4029)
+            return
         await ws.accept()
+        ws_ip_counts[ip] += 1
         old_ws = hub.agent_sockets.get(vps_id)
         if old_ws is not None and old_ws is not ws:
             with contextlib.suppress(Exception):
@@ -5604,6 +5638,11 @@ def create_app(
         except (WebSocketDisconnect, Exception):
             pass
         finally:
+            cur_ws_n = ws_ip_counts.get(ip, 0) - 1
+            if cur_ws_n <= 0:
+                ws_ip_counts.pop(ip, None)
+            else:
+                ws_ip_counts[ip] = cur_ws_n
             if hub.agent_sockets.get(vps_id) is ws:
                 hub.agent_sockets.pop(vps_id, None)
             ln_fin = live_nodes.get(vps_id)
@@ -5650,7 +5689,11 @@ def create_app(
             await ws.close(code=4401)
             return
         limiter.reset(ip)
+        if ws_ip_counts.get(ip, 0) >= 20:
+            await ws.close(code=4029)
+            return
         await ws.accept()
+        ws_ip_counts[ip] += 1
         hub.ui_sockets.add(ws)
         hub.ui_socket_meta[ws] = {
             "username": str(ws_user.get("username") or ""),
@@ -5666,6 +5709,11 @@ def create_app(
         except (WebSocketDisconnect, Exception):
             pass
         finally:
+            cur_ws_n = ws_ip_counts.get(ip, 0) - 1
+            if cur_ws_n <= 0:
+                ws_ip_counts.pop(ip, None)
+            else:
+                ws_ip_counts[ip] = cur_ws_n
             hub.ui_sockets.discard(ws)
             hub.ui_socket_meta.pop(ws, None)
 

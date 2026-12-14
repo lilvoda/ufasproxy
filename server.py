@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from collections import Counter
+from collections import Counter, deque
 import contextlib
 from dataclasses import dataclass
 import hmac
@@ -1582,6 +1582,10 @@ class GatewayServer:
     LEASE_CONCURRENCY = 6
     MAX_LEASE_ATTEMPTS_PER_SLOT = 8
     MAX_ROTATE_ATTEMPTS = 12
+    MAX_API_CONNS = 128
+    AUTH_FAIL_MAX = 20
+    AUTH_FAIL_WINDOW_S = 60.0
+    AUTH_FAIL_MAX_IPS = 2048
 
     def __init__(
         self,
@@ -1697,6 +1701,7 @@ class GatewayServer:
         self._server: asyncio.AbstractServer | None = None
         self._reaper_task: asyncio.Task[None] | None = None
         self._client_tasks: set[asyncio.Task[None]] = set()
+        self._api_auth_fails: dict[str, deque[float]] = {}
         self._stopping = False
 
     async def start(self) -> None:
@@ -1759,9 +1764,42 @@ class GatewayServer:
                 await asyncio.wait_for(self._push_tg_status(offline=True), timeout=5.0)
 
     def _on_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._stopping or len(self._client_tasks) >= self.MAX_API_CONNS:
+            with contextlib.suppress(Exception):
+                writer.close()
+            return
         task = asyncio.create_task(self._handle_http(reader, writer))
         self._client_tasks.add(task)
         task.add_done_callback(self._client_tasks.discard)
+
+    def _is_auth_rate_limited(self, ip: str, now: float) -> bool:
+        q = self._api_auth_fails.get(ip)
+        if not q:
+            return False
+        cut = now - self.AUTH_FAIL_WINDOW_S
+        while q and q[0] < cut:
+            q.popleft()
+        if not q:
+            self._api_auth_fails.pop(ip, None)
+            return False
+        return len(q) >= self.AUTH_FAIL_MAX
+
+    def _record_auth_fail(self, ip: str, now: float) -> None:
+        if len(self._api_auth_fails) >= self.AUTH_FAIL_MAX_IPS and ip not in self._api_auth_fails:
+            cut = now - self.AUTH_FAIL_WINDOW_S
+            stale = [k for k, q in self._api_auth_fails.items() if not q or q[-1] < cut]
+            for k in stale[: self.AUTH_FAIL_MAX_IPS // 2]:
+                self._api_auth_fails.pop(k, None)
+            if len(self._api_auth_fails) >= self.AUTH_FAIL_MAX_IPS:
+                self._api_auth_fails.pop(next(iter(self._api_auth_fails)), None)
+        q = self._api_auth_fails.setdefault(ip, deque())
+        cut = now - self.AUTH_FAIL_WINDOW_S
+        while q and q[0] < cut:
+            q.popleft()
+        q.append(now)
+
+    def _clear_auth_fail(self, ip: str) -> None:
+        self._api_auth_fails.pop(ip, None)
 
     def _is_authorized(self, headers: dict[str, str]) -> bool:
         auth = headers.get("authorization", "")
@@ -2024,7 +2062,21 @@ class GatewayServer:
             method = method.upper()
             path = raw_path.split("?", 1)[0]
 
+            peer = writer.get_extra_info("peername")
+            peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
+            now_auth = time.monotonic()
+            if self._is_auth_rate_limited(peer_ip, now_auth):
+                await self._send_json(
+                    writer,
+                    429,
+                    "Too Many Requests",
+                    {"ok": False, "error": "too many failed auth attempts"},
+                    {"Retry-After": str(int(self.AUTH_FAIL_WINDOW_S))},
+                )
+                return
+
             if not self._is_authorized(headers):
+                self._record_auth_fail(peer_ip, now_auth)
                 await self._send_json(
                     writer,
                     401,
@@ -2033,6 +2085,7 @@ class GatewayServer:
                     {"WWW-Authenticate": 'Bearer realm="ufasproxy"'},
                 )
                 return
+            self._clear_auth_fail(peer_ip)
 
             if path == "/status":
                 if method != "GET":

@@ -1,0 +1,139 @@
+import asyncio
+import base64
+from pathlib import Path
+import re
+import socket
+
+from fastapi.testclient import TestClient
+
+import server as _srv
+from induk.app import create_app
+
+
+def _decode_unix(cmd: str) -> str:
+    m = re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d \| sh", cmd)
+    assert m
+    return base64.b64decode(m.group(1)).decode("utf-8")
+
+
+def _decode_win(cmd: str) -> str:
+    m = re.search(r"-EncodedCommand ([A-Za-z0-9+/=]+)", cmd)
+    assert m
+    return base64.b64decode(m.group(1)).decode("utf-16-le")
+
+
+def test_induk_openapi_disabled_hsts_body_limit_ratelimit_and_no_pointer_leak(tmp_path):
+    data_dir = tmp_path / "data"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+
+    with TestClient(app, client=("198.51.100.44", 50000)) as client:
+        for ep in ("/docs", "/redoc", "/openapi.json"):
+            assert client.get(ep).status_code == 404
+
+        r_h = client.get("/api/v1/health", headers={"X-Forwarded-Proto": "https"})
+        assert r_h.status_code == 200
+        assert "max-age=31536000" in r_h.headers.get("strict-transport-security", "")
+
+        # Oversized body rejected with 413 cleanly
+        r_big = client.post(
+            "/api/v1/auth/login",
+            content=b"{" + b" " * (1024 * 1024 + 64) + b"}",
+        )
+        assert r_big.status_code == 413
+
+        ohdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "vip_sec", "password": "VipSecPass123!", "tier": "vip20"},
+            headers=ohdr,
+        ).status_code == 201
+        vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_sec", "password": "VipSecPass123!"}).json()["token"]}
+        rb = client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "sec-v1"}, headers=vhdr)
+        assert rb.status_code == 200
+        unix_txt = _decode_unix(rb.json()["bootstrap_unix"])
+        win_txt = _decode_win(rb.json()["bootstrap_win"])
+        for body in (unix_txt, win_txt):
+            assert "pointer.json" not in body
+            assert "INDUK_POINTER_URL" not in body or "INDUK_POINTER_URL=''" in body or "INDUK_POINTER_URL=\n" in body or "INDUK_POINTER_URL=" not in body
+
+        # Global per-IP HTTP rate limiter rejects flood after 300 req/min
+        rl_hit = False
+        for _ in range(305):
+            if client.get("/api/v1/health").status_code == 429:
+                rl_hit = True
+                break
+        assert rl_hit
+
+
+def test_gateway_auth_rate_limit_and_conn_cap(tmp_path: Path):
+    (tmp_path / "cfg1.ovpn").write_text("client\nproto udp\nremote 1.2.3.4 1194\n", encoding="utf-8")
+
+    class _NoopSlotMgr:
+        async def start_slot(self, slot: int, cfg: str) -> bool:
+            return True
+
+        async def stop_slot(self, slot: int) -> None:
+            pass
+
+        async def stop_slots_batch(self, slots: list[int]) -> None:
+            pass
+
+        async def stop_all(self) -> None:
+            pass
+
+    async def _run():
+        with socket.socket() as s_tmp:
+            s_tmp.bind(("127.0.0.1", 0))
+            free_port = s_tmp.getsockname()[1]
+        gw = _srv.GatewayServer(
+            ovpn_dir=str(tmp_path),
+            host="127.0.0.1",
+            port=free_port,
+            token="gw-secret-tok",
+            max_slots=2,
+            public_ip="127.0.0.1",
+            slot_manager=_NoopSlotMgr(),
+        )
+        await gw.start()
+        try:
+            sock = gw._server.sockets[0]
+            port = sock.getsockname()[1]
+
+            async def _raw_req(tok: str) -> int:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                try:
+                    writer.write(f"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                    await writer.drain()
+                    line = await reader.readline()
+                    return int(line.split()[1])
+                finally:
+                    writer.close()
+
+            for _ in range(gw.AUTH_FAIL_MAX):
+                assert await _raw_req("wrong") == 401
+            assert await _raw_req("wrong") == 429
+
+            # Cap connections at MAX_API_CONNS
+            gw._api_auth_fails.clear()
+            dummy_tasks = [asyncio.create_task(asyncio.sleep(5)) for _ in range(gw.MAX_API_CONNS)]
+            gw._client_tasks.update(dummy_tasks)
+            try:
+                r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+                try:
+                    w2.write(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    await w2.drain()
+                    data = await r2.read()
+                    assert data == b""
+                except (ConnectionResetError, BrokenPipeError):
+                    pass
+                finally:
+                    w2.close()
+            finally:
+                for t in dummy_tasks:
+                    t.cancel()
+                await asyncio.gather(*dummy_tasks, return_exceptions=True)
+                gw._client_tasks.difference_update(dummy_tasks)
+        finally:
+            await gw.stop()
+
+    asyncio.run(_run())
