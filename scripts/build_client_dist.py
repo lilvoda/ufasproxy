@@ -50,6 +50,9 @@ SECRET_PATTERNS = (
     ("TG_BOT_TOKEN assignment", re.compile(r"(?m)^\s*(?:export\s+)?TG_BOT_TOKEN\s*=\s*['\"]?(?![\$%<])\S{8,}")),
     ("Legacy fallback password", re.compile(r"adminvoda@")),
     ("Raw Telegram bot token", re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{30,}\b")),
+    ("Production domain reference", re.compile(r"veil-store\.web\.id", re.I)),
+    ("Private SSH key block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("Hardcoded server IP", re.compile(r"\b(?:188\.166\.183\.155|43\.128\.98\.125)\b")),
 )
 
 
@@ -153,24 +156,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default="dist/client", help="Output distribution directory")
     ap.add_argument("--compile", action="store_true", help="Compile client modules with Cython (.so/.pyd)")
     ap.add_argument("--pyarmor", action="store_true", help="Obfuscate client modules with PyArmor")
-    ap.add_argument("--audit", action="store_true", help="Run zero-secret audit and fail non-zero on findings")
+    ap.add_argument("--audit", action="store_true", help="Run zero-secret audit (enabled by default)")
+    ap.add_argument("--no-audit", action="store_true", help="Skip zero-secret audit (not recommended)")
     ns = ap.parse_args(argv)
 
     copied = stage_client_dist(ns.repo, ns.out)
     print(f"Staged {len(copied)} client file(s) to {Path(ns.out).resolve()}")
-    if ns.compile:
-        built = compile_cython(ns.out)
-        print(f"Compiled {len(built)} native module(s)")
-    if ns.pyarmor:
-        obfuscate_pyarmor(ns.out)
-        print("Applied PyArmor obfuscation")
-    if ns.audit:
+    if not ns.no_audit:
         issues = audit_client_dist(ns.out)
         if issues:
             for item in issues:
                 print(f"[AUDIT FAIL] {item}", file=sys.stderr)
             return 1
         print("Client dist audit passed (0 issues)")
+    if ns.compile:
+        built = compile_cython(ns.out)
+        print(f"Compiled {len(built)} native module(s)")
+    if ns.pyarmor:
+        obfuscate_pyarmor(ns.out)
+        print("Applied PyArmor obfuscation")
     return 0
 
 

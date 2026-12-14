@@ -497,6 +497,7 @@ install_server() {
   fi
 
   write_token_env "$srv_url" "$srv_tok" "$tg_tok" "$tg_chat" "$tg_int"
+  chmod 600 "$TOKEN_FILE" 2>/dev/null || true
   ARG_URL="$(_read_env_val UFASPROXY_URL)"
   ARG_TOKEN="$(_read_env_val UFASPROXY_TOKEN)"
   tg_tok="$(_read_env_val UFASPROXY_TG_TOKEN)"
@@ -521,7 +522,9 @@ Telegram live status: $tg_note
 Start the gateway with:
   sudo python3 "$SCRIPT_DIR/server.py" --ovpn-dir /path/to/vpns-surfshark --udp-only --port 8080 --public-ip "$pub_ip"
 Sync other clients to this server with:
-  bash install.sh --client --url "$ARG_URL" --token "$ARG_TOKEN"
+  bash install.sh --client --url "$ARG_URL" --token '<GATEWAY_TOKEN_FROM_token.env>'
+Lock down Gateway port 8080 to Induk IP only (UFW):
+  sudo ufw allow from <INDUK_IP> to any port 8080 proto tcp && sudo ufw deny 8080/tcp
 Optional: --roll-token, --no-git-push, --tg-token, --tg-chat-id, --tg-interval, --restart, --base-proxy-port 20001, --max-slots 45, --ttl-s 180
 EOF
 }
@@ -621,7 +624,7 @@ PY
   fi
   if [[ -z "$induk_pass" ]]; then
     induk_pass="$(python3 -c "import secrets; print(secrets.token_urlsafe(18))")"
-    echo "[*] Generated random Induk password (saved in $env_file): $induk_pass"
+    echo "[*] Generated random Induk password -> saved securely in $env_file (chmod 600)"
   fi
 
   local tg_tok tg_chat
@@ -804,6 +807,7 @@ EOF
   fi
   if [[ -n "$cli_url" ]]; then
     write_token_env "$cli_url" "$cli_tok"
+    chmod 600 "$TOKEN_FILE" 2>/dev/null || true
     cli_url="$(_read_env_val UFASPROXY_URL)"
     echo "[*] API config saved -> $TOKEN_FILE"
   fi

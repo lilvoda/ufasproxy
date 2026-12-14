@@ -454,3 +454,119 @@ def test_audit_hardening_cross_tenant_bulk_args_and_provisioner(tmp_path: Path):
     sc = _render_gateway_setup_script("203.0.113.55", 22, "43.128.98.125", 8080, 80, "", "https://github.com/lilvoda/ufasproxy.git")
     assert "export GW_HOST=" in sc and "export API_PORT=8080" in sc and "export MAX_SLOTS=80" in sc
     assert "python3 - <<'PYSVC'" in sc and 'git clone --depth 1 -- "$REPO_URL"' in sc
+
+
+def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, monkeypatch):
+    import asyncio as _asyncio
+    import sys
+    import threading
+    import types
+    import pytest
+    from agent import MuseAgent
+
+    # 1. server.discover_ovpn_configs skips country-generic Proton aliases when numbered configs exist
+    pdir = tmp_path / "vpns-proton"
+    pdir.mkdir()
+    (pdir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (pdir / "nl.protonvpn.udp.ovpn").write_text("client\nremote 1.1.1.1 1194\n", encoding="utf-8")
+    (pdir / "nl-free-1.protonvpn.udp.ovpn").write_text("client\nremote 2.2.2.2 1194\n", encoding="utf-8")
+    (pdir / "sg-01.protonvpn.udp.ovpn").write_text("client\nremote 3.3.3.3 1194\n", encoding="utf-8")
+    (pdir / "jp.protonvpn.udp.ovpn").write_text("client\nremote 4.4.4.4 1194\n", encoding="utf-8")
+    cfgs, _ = _srv.discover_ovpn_configs(str(pdir))
+    bnames = {Path(c).name for c in cfgs}
+    assert "nl-free-1.protonvpn.udp.ovpn" in bnames and "sg-01.protonvpn.udp.ovpn" in bnames
+    assert "jp.protonvpn.udp.ovpn" in bnames  # country without numbered files kept
+    assert "nl.protonvpn.udp.ovpn" not in bnames  # redundant country alias skipped
+
+    # 2. agent._build_checker_cmd rejects disallowed flags and shell metacharacters
+    ag = MuseAgent(vps_id="ag-1", induk_url="https://induk.test", token="t", work_dir=str(tmp_path / "ws"), ufasproxy_url="http://10.0.0.1:8080")
+    with pytest.raises(ValueError):
+        ag._build_checker_cmd("c.txt", "out", "st.json", "rot.trig", {"args": ["--vpn-cmd", "whoami"]})
+    with pytest.raises(ValueError):
+        ag._build_checker_cmd("c.txt", "out", "st.json", "rot.trig", {"args": ["--workers=4;id"]})
+    assert "--workers=4" in ag._build_checker_cmd("c.txt", "out", "st.json", "rot.trig", {"args": ["--workers=4"]})
+
+    # 3. info.set_lookup_proxy routes BaseConnection via HTTP CONNECT tunnel
+    if "zstandard" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "zstandard", types.ModuleType("zstandard"))
+    if "Crypto.Cipher" not in sys.modules:
+        cr = types.ModuleType("Crypto")
+        cc = types.ModuleType("Crypto.Cipher")
+        cc.AES = object()
+        cr.Cipher = cc
+        monkeypatch.setitem(sys.modules, "Crypto", cr)
+        monkeypatch.setitem(sys.modules, "Crypto.Cipher", cc)
+    import info as _info_mod
+
+    seen_reqs: list[bytes] = []
+    psrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    psrv.bind(("127.0.0.1", 0))
+    psrv.listen(2)
+    pport = psrv.getsockname()[1]
+
+    def _serve_connect():
+        try:
+            conn, _ = psrv.accept()
+            with conn:
+                seen_reqs.append(conn.recv(1024))
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        except OSError:
+            pass
+
+    t_srv = threading.Thread(target=_serve_connect, daemon=True)
+    t_srv.start()
+    try:
+        _info_mod.set_lookup_proxy(f"http://u:p@127.0.0.1:{pport}")
+        bc = _info_mod.BaseConnection("example.org", 9443)
+        bc.connect()
+        assert bc.socket is not None
+        bc.cleanup()
+    finally:
+        _info_mod.set_lookup_proxy("")
+        psrv.close()
+        t_srv.join(timeout=2.0)
+    assert seen_reqs and b"CONNECT example.org:9443 HTTP/1.1" in seen_reqs[0] and b"Proxy-Authorization: Basic dTpw" in seen_reqs[0]
+
+    # 4. Cross-tenant isolation & suspended VIP agent HTTP/WS cutoff
+    for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN"):
+        monkeypatch.delenv(_k, raising=False)
+    data_dir = tmp_path / "induk_iso"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+    (data_dir / "vpn_pool").mkdir(parents=True, exist_ok=True)
+    (data_dir / "vpn_pool" / "vip-iso.tar.gz").write_bytes(b"fake-gz")
+    (data_dir / "restore_bundles").mkdir(parents=True, exist_ok=True)
+    (data_dir / "restore_bundles" / "vip-iso.zip").write_bytes(b"owner-secret-zip")
+
+    with TestClient(app) as client:
+        ohdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "vip_iso", "password": "VipIsoPass123!", "tier": "vip20"},
+            headers=ohdr,
+        ).status_code == 201
+        vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_iso", "password": "VipIsoPass123!"}).json()["token"]}
+        t_vip = client.post("/api/v1/vps", json={"vps_id": "vip-iso"}, headers=vhdr).json()["agent_token"]
+        ah_vip = {"Authorization": f"Bearer {t_vip}"}
+
+        assert client.get("/api/v1/agent/vpn-bundle/vip-iso", headers=ah_vip).status_code == 403
+        assert client.get("/api/v1/agent/restore-progress/vip-iso", headers=ah_vip).status_code == 404
+
+        async def _seed_hits():
+            await app.state.db.insert_hits("job-a", "vip-iso", "VALID", ["u_other:p1"], owner_user="lilvoda")
+            await app.state.db.insert_hits("job-b", "vip-iso", "VALID", ["u_vip:p2"], owner_user="vip_iso")
+            own_rows = await app.state.db.export_hits_for_vps(["vip-iso"], "VALID", owner_user="lilvoda")
+            vip_rows = await app.state.db.export_hits_for_vps(["vip-iso"], "VALID", owner_user="vip_iso")
+            return [r["raw_line"] for r in own_rows], [r["raw_line"] for r in vip_rows]
+
+        own_lines, vip_lines = _asyncio.run(_seed_hits())
+        assert own_lines == ["u_other:p1"] and vip_lines == ["u_vip:p2"]
+
+        assert client.patch("/api/v1/users/vip_iso", json={"status": "suspended"}, headers=ohdr).status_code == 200
+        assert client.get("/api/v1/agent/files/nonexistent.txt", headers=ah_vip).status_code == 403
+        ws_closed = False
+        try:
+            with client.websocket_connect("/ws/agent", headers=ah_vip):
+                pass
+        except Exception:
+            ws_closed = True
+        assert ws_closed

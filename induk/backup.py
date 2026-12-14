@@ -81,14 +81,23 @@ def _safe_extract_zip(zip_bytes: bytes, dest_dir: str) -> dict[str, bytes]:
                 rel = _validate_rel_member(info.filename)
                 if rel in (".", ""):
                     continue
-                data = zf.read(info.filename)
-                if len(data) > _MAX_ENTRY_BYTES:
-                    raise ValueError(f"Zip entry payload exceeds limit: {info.filename}")
-                out[rel] = data
                 target = os.path.join(dest_dir, *rel.split("/"))
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                with open(target, "wb") as f:
-                    f.write(data)
+                chunks: list[bytes] = []
+                entry_len = 0
+                with zf.open(info, "r") as zfh, open(target, "wb") as f:
+                    while True:
+                        blk = zfh.read(65536)
+                        if not blk:
+                            break
+                        entry_len += len(blk)
+                        if entry_len > _MAX_ENTRY_BYTES:
+                            raise ValueError(f"Zip entry payload exceeds limit: {info.filename}")
+                        if sum(len(v) for v in out.values()) + entry_len > _MAX_TOTAL_BYTES:
+                            raise ValueError("Zip archive exceeds uncompressed size limit")
+                        chunks.append(blk)
+                        f.write(blk)
+                out[rel] = b"".join(chunks)
     except (zipfile.BadZipFile, OSError, EOFError) as exc:
         raise ValueError(f"Invalid zip backup: {exc}") from exc
     return out

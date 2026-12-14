@@ -9,7 +9,9 @@ import contextlib
 import hashlib
 import hmac
 import html
+import http.client
 import io
+import ipaddress
 import json
 import logging
 import os
@@ -165,6 +167,13 @@ class Hub:
                 self.ui_socket_meta.pop(ws, None)
                 with contextlib.suppress(Exception):
                     await ws.close(code=code)
+
+    async def close_agent_sockets(self, vps_ids: list[str] | set[str], code: int = 4001) -> None:
+        for vid in list(vps_ids):
+            ws_a = self.agent_sockets.pop(vid, None)
+            if ws_a is not None:
+                with contextlib.suppress(Exception):
+                    await ws_a.close(code=code)
 
     async def close_all(self) -> None:
         for ws in list(self.agent_sockets.values()) + list(self.ui_sockets):
@@ -621,14 +630,14 @@ _UI_CSP_TURNSTILE = (
 )
 
 
-def _is_https_request(hdrs, scheme: str) -> bool:
+def _is_https_request(hdrs, scheme: str, direct_host: str = "") -> bool:
+    if (scheme or "").lower() == "https":
+        return True
     xfp = (hdrs.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    if xfp:
-        return xfp == "https"
-    return (scheme or "").lower() == "https"
+    return xfp == "https"
 
 
-def _same_origin_ok(hdrs) -> bool:
+def _same_origin_ok(hdrs, direct_host: str = "") -> bool:
     sfs = (hdrs.get("sec-fetch-site") or "").strip().lower()
     if sfs == "cross-site":
         return False
@@ -639,15 +648,19 @@ def _same_origin_ok(hdrs) -> bool:
         o_host = urlparse(origin).netloc.lower()
     except Exception:
         return False
-    req_host = (hdrs.get("x-forwarded-host") or hdrs.get("host") or "").split(",")[0].strip().lower()
+    if direct_host in ("", "127.0.0.1", "::1", "testclient"):
+        req_host = (hdrs.get("x-forwarded-host") or hdrs.get("host") or "").split(",")[0].strip().lower()
+    else:
+        req_host = (hdrs.get("host") or "").split(",")[0].strip().lower()
     return bool(o_host and req_host and o_host == req_host)
 
 
 def _trusted_forwarded_ip(hdrs, direct_host: str) -> str:
     if direct_host in ("127.0.0.1", "::1"):
-        cf = (hdrs.get("cf-connecting-ip") or "").strip()
-        if cf:
-            return cf[:64]
+        if os.environ.get("INDUK_TRUST_CF_HEADER") == "1":
+            cf = (hdrs.get("cf-connecting-ip") or "").strip()
+            if cf:
+                return cf[:64]
         xff = (hdrs.get("x-forwarded-for") or "").strip()
         if xff:
             parts = [p.strip() for p in xff.split(",") if p.strip()]
@@ -657,6 +670,10 @@ def _trusted_forwarded_ip(hdrs, direct_host: str) -> str:
             if parts:
                 return parts[0][:64]
     return direct_host or "unknown"
+
+
+class _BodyTooLargeError(Exception):
+    pass
 
 
 def _client_ip(request: Request) -> str:
@@ -900,7 +917,9 @@ def create_app(
     broker_reconcile_state: dict[str, float] = {"last_t": 0.0}
     gw_override: dict[str, str] = {"url": "", "tok": ""}
     _lookup_state: dict[str, object] = {"exec": None, "dm": None, "dm_mtime": -1.0, "closing": False}
+    _lookup_proxy_state: dict[str, object] = {"gw_url": "", "lease_id": "", "proxy_url": "", "expires_at": 0.0, "last_hb": 0.0}
     _lookup_init_lock = __import__("threading").Lock()
+    _lookup_proxy_lock = __import__("threading").Lock()
 
     def _is_owner(user: dict | None) -> bool:
         return bool(user and str(user.get("role") or "") == "owner")
@@ -955,8 +974,65 @@ def create_app(
             for th, owner in [item for item in token_hash_cache.items() if item[1] == vid]:
                 token_hash_cache.pop(th, None)
 
+    def _gw_sync_post(gw_url: str, gw_tok: str, path: str, payload: dict, timeout_s: float = 15.0) -> tuple[int, dict]:
+        req = urllib.request.Request(
+            f"{gw_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Accept": "application/json", "Content-Type": "application/json", "Authorization": f"Bearer {gw_tok}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as r:
+                raw = r.read().decode("utf-8", "replace")
+                return int(getattr(r, "status", 200)), (json.loads(raw) if raw.strip() else {})
+        except urllib.error.HTTPError as he:
+            code = int(he.code)
+            with contextlib.suppress(Exception):
+                he.close()
+            return code, {}
+        except Exception:
+            return 502, {}
+
+    def _acquire_lookup_proxy_sync() -> tuple[bool, str]:
+        gw_url, gw_tok = _resolve_gw_cfg()
+        if not gw_url or not gw_tok:
+            return False, ""
+        with _lookup_proxy_lock:
+            now = time.time()
+            lid = str(_lookup_proxy_state.get("lease_id") or "")
+            px = str(_lookup_proxy_state.get("proxy_url") or "")
+            exp_at = float(_lookup_proxy_state.get("expires_at") or 0.0)
+            last_hb = float(_lookup_proxy_state.get("last_hb") or 0.0)
+            if _lookup_proxy_state.get("gw_url") == gw_url and lid and px and exp_at - 90.0 > now:
+                if now - last_hb >= 150.0:
+                    st_hb, d_hb = _gw_sync_post(gw_url, gw_tok, "/heartbeat", {"lease_id": lid, "ttl_s": 420}, timeout_s=8.0)
+                    if 200 <= st_hb < 300 and d_hb.get("ok"):
+                        _lookup_proxy_state["expires_at"] = float(d_hb.get("expires_at") or (now + 420.0))
+                        _lookup_proxy_state["last_hb"] = now
+                        return True, px
+                else:
+                    return True, px
+            st_l, d_l = _gw_sync_post(
+                gw_url, gw_tok, "/lease",
+                {"count": 1, "ttl_s": 420, "client": "induk:lookup", "replace_client": True},
+                timeout_s=25.0,
+            )
+            proxies = d_l.get("proxies") if isinstance(d_l, dict) else None
+            if 200 <= st_l < 300 and d_l.get("lease_id") and isinstance(proxies, list) and proxies:
+                new_px = str(proxies[0].get("proxy_url") or proxies[0].get("http_url") or "")
+                if new_px:
+                    _lookup_proxy_state.update({
+                        "gw_url": gw_url,
+                        "lease_id": str(d_l["lease_id"]),
+                        "proxy_url": new_px,
+                        "expires_at": float(d_l.get("expires_at") or (now + 420.0)),
+                        "last_hb": now,
+                    })
+                    return True, new_px
+        raise RuntimeError("VPN lookup proxy unavailable")
+
     def _run_server_valid_lookup(guid: int, sess: str, upas: str) -> dict | None:
-        """Execute Moonton game-server info & ban lookup on Induk so worker IPs never connect directly."""
+        """Execute Moonton game-server info & ban lookup via VPN gateway so Induk IP stays hidden."""
         import sys as _sys
 
         if resolved_repo and resolved_repo not in _sys.path:
@@ -981,26 +1057,34 @@ def create_app(
                     dm_inst = _info_mod.DeviceManager("")
                 _lookup_state["dm"] = dm_inst
                 _lookup_state["dm_mtime"] = dev_mtime
+        use_px, px_url = _acquire_lookup_proxy_sync()
+        set_px = getattr(_info_mod, "set_lookup_proxy", None)
+        if use_px and set_px is not None:
+            set_px(px_url)
         res_info = None
         gfui = getattr(_info_mod, "get_full_upas_info", None)
         gpi = getattr(_info_mod, "get_player_info", None)
         try:
-            if gfui is not None:
-                res_info = gfui(guid, sess, dm_inst, upas)
-            elif gpi is not None:
-                res_info = gpi(guid, sess, dm_inst, 5)
-        except Exception as exc:
-            LOG.warning("server lookup_valid err (guid=%s): %s", guid, exc)
-        # get_full_upas_info already checks account ban internally; run standalone ban check only when gfui wasn't available
-        if res_info is None and gfui is None:
-            cab = getattr(_info_mod, "_check_account_ban", None)
-            if cab is not None:
-                try:
-                    b_ok, bi_fb, _ = cab(guid, sess, dm_inst, "and", time.monotonic() + 5.0)
-                    if b_ok:
-                        return {"status": "success", "full_data": {"ban_seen": True, "ban_info": bi_fb}}
-                except Exception:
-                    pass
+            try:
+                if gfui is not None:
+                    res_info = gfui(guid, sess, dm_inst, upas)
+                elif gpi is not None:
+                    res_info = gpi(guid, sess, dm_inst, 5)
+            except Exception as exc:
+                LOG.warning("server lookup_valid err (guid=%s): %s", guid, exc)
+            # get_full_upas_info already checks account ban internally; run standalone ban check only when gfui wasn't available
+            if res_info is None and gfui is None:
+                cab = getattr(_info_mod, "_check_account_ban", None)
+                if cab is not None:
+                    try:
+                        b_ok, bi_fb, _ = cab(guid, sess, dm_inst, "and", time.monotonic() + 5.0)
+                        if b_ok:
+                            return {"status": "success", "full_data": {"ban_seen": True, "ban_info": bi_fb}}
+                    except Exception:
+                        pass
+        finally:
+            if use_px and set_px is not None:
+                set_px("")
         return res_info
 
     def _get_job_lock(jid: str) -> asyncio.Lock:
@@ -1050,6 +1134,12 @@ def create_app(
                 _lookup_state["closing"] = True
                 lexec = _lookup_state.get("exec")
                 _lookup_state["exec"] = None
+            with _lookup_proxy_lock:
+                lk_lid = str(_lookup_proxy_state.get("lease_id") or "")
+                _lookup_proxy_state.update({"lease_id": "", "proxy_url": "", "expires_at": 0.0})
+            if lk_lid:
+                with contextlib.suppress(Exception):
+                    await _gw_http_call("POST", "/release", {"lease_id": lk_lid}, timeout_s=6.0)
             if isinstance(lexec, ThreadPoolExecutor):
                 lexec.shutdown(wait=False, cancel_futures=True)
             await hub.close_all()
@@ -1075,27 +1165,42 @@ def create_app(
                 http_limiter.record_fail(ip)
             except HTTPException:
                 return JSONResponse({"detail": "Too many requests"}, status_code=429, headers={"Retry-After": "60"})
+        p_path = request.url.path
+        if p_path == "/api/v1/system/restore":
+            max_b = 260 * 1024 * 1024
+        elif p_path.startswith(("/api/v1/files/", "/api/v1/jobs/", "/api/v1/agent/", "/api/v1/bank/")):
+            max_b = 150 * 1024 * 1024
+        else:
+            max_b = 1024 * 1024
         raw_cl = request.headers.get("content-length")
         if raw_cl:
             if not (raw_cl.isascii() and raw_cl.isdigit()):
                 return JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)
-            cl = int(raw_cl)
-            p_path = request.url.path
-            if p_path == "/api/v1/system/restore":
-                max_b = 260 * 1024 * 1024
-            elif p_path.startswith(("/api/v1/files/", "/api/v1/jobs/", "/api/v1/agent/", "/api/v1/bank/")):
-                max_b = 150 * 1024 * 1024
-            else:
-                max_b = 1024 * 1024
-            if cl > max_b:
+            if int(raw_cl) > max_b:
                 return JSONResponse({"detail": "Payload Too Large"}, status_code=413)
-        resp = await call_next(request)
+        elif request.method.upper() in ("POST", "PUT", "PATCH"):
+            orig_receive = request._receive
+            rx_state = [0]
+
+            async def _limited_receive():
+                msg = await orig_receive()
+                if msg.get("type") == "http.request":
+                    rx_state[0] += len(msg.get("body") or b"")
+                    if rx_state[0] > max_b:
+                        raise _BodyTooLargeError()
+                return msg
+
+            request._receive = _limited_receive
+        try:
+            resp = await call_next(request)
+        except _BodyTooLargeError:
+            return JSONResponse({"detail": "Payload Too Large"}, status_code=413)
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
         resp.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
         resp.headers.setdefault("Content-Security-Policy", _UI_CSP_TURNSTILE if ts_enabled else _UI_CSP)
-        if _is_https_request(request.headers, request.url.scheme):
+        if _is_https_request(request.headers, request.url.scheme, request.client.host if request.client else ""):
             resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         if request.url.path.startswith("/api/") or request.url.path == "/":
             resp.headers.setdefault("Cache-Control", "no-store, max-age=0")
@@ -1232,7 +1337,7 @@ def create_app(
             limiter.record_fail(ip)
             raise HTTPException(status_code=401, detail="Invalid credentials")
         if via_cookie:
-            if not _same_origin_ok(request.headers):
+            if not _same_origin_ok(request.headers, request.client.host if request.client else ""):
                 raise HTTPException(status_code=403, detail="Cross-origin request denied")
             if request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
                 exp_csrf = _csrf_for_token(cookie_tok)
@@ -1274,6 +1379,17 @@ def create_app(
             entry["last_db_seen"] = now
             await db.touch_seen(vid, state=state)
 
+    async def _assert_agent_active(vps_id: str) -> str:
+        eff_owner = await db.get_node_owner(vps_id) or resolved_user
+        if eff_owner != resolved_user:
+            u_rec = await db.get_user(eff_owner)
+            is_own = bool(u_rec and str(u_rec.get("role") or "") == "owner")
+            if not is_own:
+                exp_at = float((u_rec or {}).get("expires_at") or 0.0)
+                if u_rec is None or str(u_rec.get("status") or "") != "active" or (exp_at > 0 and exp_at <= time.time()):
+                    raise HTTPException(status_code=403, detail="Account suspended or expired")
+        return eff_owner
+
     async def require_agent_auth(
         request: Request,
         authorization: str | None = Header(default=None, alias="Authorization"),
@@ -1286,6 +1402,7 @@ def create_app(
             agent_limiter.record_fail(ip)
             raise HTTPException(status_code=401, detail="Invalid agent token")
         agent_limiter.reset(ip)
+        await _assert_agent_active(vps_id)
         return vps_id
 
     app.state.require_ui_auth = require_ui_auth
@@ -1350,7 +1467,7 @@ def create_app(
 
     @app.post("/api/v1/auth/login")
     async def ui_login(body: LoginBody, request: Request):
-        if not _same_origin_ok(request.headers):
+        if not _same_origin_ok(request.headers, request.client.host if request.client else ""):
             raise HTTPException(status_code=403, detail="Cross-origin login denied")
         ip = _client_ip(request)
         uname = body.username.strip()
@@ -1397,7 +1514,7 @@ def create_app(
             max_age=int(_UI_SESSION_TTL),
             httponly=True,
             samesite="strict",
-            secure=_is_https_request(request.headers, request.url.scheme),
+            secure=_is_https_request(request.headers, request.url.scheme, request.client.host if request.client else ""),
             path="/",
         )
         return resp
@@ -1437,8 +1554,6 @@ def create_app(
                 exp_ts = min(now + 86400.0, float(info["exp"]))
                 for k in [k for k, exp in revoked_ui_tokens.items() if exp <= now]:
                     revoked_ui_tokens.pop(k, None)
-                if len(revoked_ui_tokens) >= 512:
-                    revoked_ui_tokens.pop(next(iter(revoked_ui_tokens)), None)
                 revoked_ui_tokens[th] = exp_ts
                 await db.revoke_ui_token(th, exp_ts, is_hash=True)
         await hub.close_user_ui_sockets(user["username"], code=4001)
@@ -1452,10 +1567,18 @@ def create_app(
         request: Request,
         user: dict = Depends(require_ui_auth),
     ):
+        ip = _client_ip(request)
         uname = str(user["username"])
+        ukey = f"u:{uname.lower()}"
+        limiter.check(ip)
+        user_limiter.check(ukey)
         verified = await db.authenticate_user(uname, body.current_password)
         if verified is None:
+            limiter.record_fail(ip)
+            user_limiter.record_fail(ukey)
             raise HTTPException(status_code=401, detail="Current password is incorrect")
+        limiter.reset(ip)
+        user_limiter.reset(ukey)
         try:
             updated = await db.update_user(uname, password=body.new_password)
         except ValueError as ve:
@@ -1481,7 +1604,7 @@ def create_app(
             max_age=int(_UI_SESSION_TTL),
             httponly=True,
             samesite="strict",
-            secure=_is_https_request(request.headers, request.url.scheme),
+            secure=_is_https_request(request.headers, request.url.scheme, request.client.host if request.client else ""),
             path="/",
         )
         return resp
@@ -1489,14 +1612,16 @@ def create_app(
     @app.post("/api/v1/ui/ws-ticket")
     async def issue_ws_ticket(request: Request, user: dict = Depends(require_ui_auth)):
         ip = _client_ip(request)
+        uname = str(user["username"])
         now = time.monotonic()
         expired = [k for k, rec in ws_tickets.items() if rec[0] <= now]
         for k in expired:
             ws_tickets.pop(k, None)
-        while len(ws_tickets) >= 256:
-            ws_tickets.pop(next(iter(ws_tickets)), None)
+        user_tickets = [k for k, rec in ws_tickets.items() if rec[2] == uname]
+        while len(user_tickets) >= 16:
+            ws_tickets.pop(user_tickets.pop(0), None)
         ticket = secrets.token_urlsafe(24)
-        ws_tickets[ticket] = (now + 15.0, ip, str(user["username"]), str(user["role"]))
+        ws_tickets[ticket] = (now + 15.0, ip, uname, str(user["role"]))
         return {"ticket": ticket}
 
     @app.get("/api/v1/users", dependencies=[Depends(require_owner_auth)])
@@ -1548,6 +1673,8 @@ def create_app(
         if body.password is not None or is_inactive:
             await hub.close_user_ui_sockets(updated["username"], code=4001)
         if is_inactive:
+            unodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s, owner_user=updated["username"])
+            await hub.close_agent_sockets([str(n.get("vps_id") or "") for n in unodes if n.get("vps_id")], code=4403)
             await _release_broker_leases(owner_user=updated["username"])
         return {"ok": True, "user": updated}
 
@@ -1571,7 +1698,17 @@ def create_app(
             if ws_a is not None:
                 with contextlib.suppress(Exception):
                     await ws_a.close(code=4001)
+            for p_rm in (
+                os.path.join(base_data, "vpn_pool", f"{vid}.tar.gz"),
+                os.path.join(_tenant_subdir(uname, "restore_bundles"), f"{vid}.zip"),
+            ):
+                with contextlib.suppress(OSError):
+                    os.remove(p_rm)
             await db.delete_node(vid)
+        await db.purge_user_data(uname)
+        if uname and uname != resolved_user:
+            with contextlib.suppress(OSError):
+                await asyncio.to_thread(shutil.rmtree, os.path.join(base_data, "tenants", uname), True)
         await hub.close_user_ui_sockets(uname, code=4001)
         await _release_broker_leases(owner_user=uname)
         return {"ok": True, "deleted": uname}
@@ -1884,8 +2021,16 @@ def create_app(
         await _release_broker_leases(vps_id=vid)
         if not await db.delete_node(vid):
             raise HTTPException(status_code=404, detail="VPS not found")
-        with contextlib.suppress(OSError):
-            os.remove(os.path.join(_tenant_subdir(node_owner, "vps_outputs"), f"{vid}.zip"))
+        for p_rm in (
+            os.path.join(_tenant_subdir(node_owner, "vps_outputs"), f"{vid}.zip"),
+            os.path.join(base_data, "vpn_pool", f"{vid}.tar.gz"),
+            os.path.join(_tenant_subdir(node_owner, "restore_bundles"), f"{vid}.zip"),
+        ):
+            with contextlib.suppress(OSError):
+                os.remove(p_rm)
+        if node_owner == resolved_user:
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(base_data, "restore_bundles", f"{vid}.zip"))
         return {"deleted": vid}
 
     def _extract_workers_from_args(args: list[str] | None) -> int | None:
@@ -2097,8 +2242,17 @@ def create_app(
         owner_roots = sorted({str(by_id[v].get("owner_user") or resolved_user) for v in clean_ids} | ({owner_user} if owner_user else {resolved_user}))
 
         def _job_zip_path(jid: str, vid: str) -> str:
+            if not _VPS_ID_PAT.match(jid) or ".." in jid or not _VPS_ID_PAT.match(vid) or ".." in vid:
+                return ""
             jo = job_owner_map.get(jid) or str(by_id.get(vid, {}).get("owner_user") or owner_user or resolved_user)
-            return os.path.join(_tenant_subdir(jo, "jobs"), jid, "outputs", f"{vid}.zip")
+            jobs_root = os.path.realpath(_tenant_subdir(jo, "jobs"))
+            zp = os.path.realpath(os.path.join(jobs_root, jid, "outputs", f"{vid}.zip"))
+            try:
+                if os.path.commonpath([jobs_root, zp]) != jobs_root:
+                    return ""
+            except ValueError:
+                return ""
+            return zp
 
         def _discover_pairs() -> tuple[set[tuple[str, str]], list[str]]:
             vid_set = set(clean_ids)
@@ -2106,13 +2260,13 @@ def create_app(
             if scope == "latest":
                 for vid in clean_ids:
                     cur_jid = str((by_id[vid].get("telemetry") or {}).get("job_id") or "").strip()
-                    if cur_jid:
+                    if cur_jid and _VPS_ID_PAT.match(cur_jid) and ".." not in cur_jid:
                         pairs.add((cur_jid, vid))
                         continue
                     for j in jobs:
                         jid = j["job_id"]
                         zfp = _job_zip_path(jid, vid)
-                        if vid in (j.get("vps_ids") or []) or os.path.isfile(zfp):
+                        if vid in (j.get("vps_ids") or []) or (zfp and os.path.isfile(zfp)):
                             pairs.add((jid, vid))
                             break
             else:
@@ -2120,16 +2274,18 @@ def create_app(
                     jid = j["job_id"]
                     for vid in clean_ids:
                         zfp = _job_zip_path(jid, vid)
-                        if vid in (j.get("vps_ids") or []) or os.path.isfile(zfp):
+                        if vid in (j.get("vps_ids") or []) or (zfp and os.path.isfile(zfp)):
                             pairs.add((jid, vid))
                 for vid in clean_ids:
                     cur_jid = str((by_id[vid].get("telemetry") or {}).get("job_id") or "").strip()
-                    if cur_jid:
+                    if cur_jid and _VPS_ID_PAT.match(cur_jid) and ".." not in cur_jid:
                         pairs.add((cur_jid, vid))
                 for ow in owner_roots:
                     jobs_dir = _tenant_subdir(ow, "jobs")
                     if os.path.isdir(jobs_dir):
                         for jid in os.listdir(jobs_dir):
+                            if not _VPS_ID_PAT.match(jid) or ".." in jid:
+                                continue
                             od = os.path.join(jobs_dir, jid, "outputs")
                             if not os.path.isdir(od):
                                 continue
@@ -2138,20 +2294,19 @@ def create_app(
                                     job_owner_map.setdefault(jid, ow)
                                     pairs.add((jid, vid))
             zpaths = sorted(
-                _job_zip_path(jid, vid)
-                for jid, vid in pairs
-                if os.path.isfile(_job_zip_path(jid, vid))
+                p for p in (_job_zip_path(jid, vid) for jid, vid in pairs)
+                if p and os.path.isfile(p)
             )
             return pairs, zpaths
 
         target_pairs, zpaths = await asyncio.to_thread(_discover_pairs)
         target_jids = sorted({jid for jid, _ in target_pairs})
         valid_rows = [
-            r for r in await db.export_hits_for_vps(clean_ids, "VALID", target_jids)
+            r for r in await db.export_hits_for_vps(clean_ids, "VALID", target_jids, owner_user=owner_user)
             if (r["job_id"], r["vps_id"]) in target_pairs
         ]
         otp_rows = [
-            r for r in await db.export_hits_for_vps(clean_ids, "OTP", target_jids)
+            r for r in await db.export_hits_for_vps(clean_ids, "OTP", target_jids, owner_user=owner_user)
             if (r["job_id"], r["vps_id"]) in target_pairs
         ]
         label = "_".join(clean_ids[:3]) + (f"_+{len(clean_ids) - 3}" if len(clean_ids) > 3 else "")
@@ -2245,8 +2400,8 @@ def create_app(
                     if pstem:
                         job_folder_map.setdefault(f"{j['job_id']}:{pvid}", pstem)
 
-        valid_rows = await db.export_hits_for_vps(clean_ids, "VALID") if clean_ids else []
-        otp_rows = await db.export_hits_for_vps(clean_ids, "OTP") if clean_ids else []
+        valid_rows = await db.export_hits_for_vps(clean_ids, "VALID", owner_user=owner_user) if clean_ids else []
+        otp_rows = await db.export_hits_for_vps(clean_ids, "OTP", owner_user=owner_user) if clean_ids else []
 
         arc_blobs: list[bytes] = []
         for n in scoped_nodes:
@@ -3109,20 +3264,32 @@ def create_app(
                 body_b = _json.dumps(payload).encode("utf-8")
                 headers["Content-Type"] = "application/json"
             req = _ur.Request(target, data=body_b, headers=headers, method=method.upper())
-            try:
-                with _ur.urlopen(req, timeout=timeout_s) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace")
-                    code = int(getattr(resp, "status", 200))
-            except _ue.HTTPError as he:
-                code = int(he.code)
+            raw = ""
+            code = 200
+            for attempt in range(2):
                 try:
-                    raw = he.read().decode("utf-8", errors="replace")
-                except Exception:
-                    raw = ""
-                with contextlib.suppress(Exception):
-                    he.close()
-            except Exception as exc:
-                return 502, {"ok": False, "error": f"Gateway unreachable: {exc}"}
+                    with _ur.urlopen(req, timeout=timeout_s) as resp:
+                        raw = resp.read().decode("utf-8", errors="replace")
+                        code = int(getattr(resp, "status", 200))
+                    break
+                except _ue.HTTPError as he:
+                    code = int(he.code)
+                    try:
+                        raw = he.read().decode("utf-8", errors="replace")
+                    except Exception:
+                        raw = ""
+                    with contextlib.suppress(Exception):
+                        he.close()
+                    break
+                except (ConnectionResetError, http.client.RemoteDisconnected, BrokenPipeError, TimeoutError, _ue.URLError, OSError) as exc:
+                    if attempt == 0:
+                        time.sleep(0.4)
+                        continue
+                    LOG.warning("Gateway call %s %s failed: %s", method.upper(), path, exc)
+                    return 502, {"ok": False, "error": "VPN gateway unreachable"}
+                except Exception as exc:
+                    LOG.warning("Gateway call %s %s failed: %s", method.upper(), path, exc)
+                    return 502, {"ok": False, "error": "VPN gateway unreachable"}
             try:
                 parsed = _json.loads(raw) if raw.strip() else {}
             except Exception:
@@ -3182,8 +3349,13 @@ def create_app(
             return
 
         def _probe() -> tuple[int, dict]:
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+
+            opener = urllib.request.build_opener(_NoRedirect())
             req = urllib.request.Request(f"{gw_url}/status", headers={"Authorization": f"Bearer {gw_tok}"})
-            with urllib.request.urlopen(req, timeout=6.0) as r:
+            with opener.open(req, timeout=6.0) as r:
                 return int(getattr(r, "status", 200)), json.loads(r.read().decode("utf-8", "replace"))
 
         try:
@@ -3198,12 +3370,19 @@ def create_app(
     @app.post("/api/v1/vpn/gateway/switch", dependencies=[Depends(require_owner_auth)])
     async def switch_vpn_gateway(body: SwitchGatewayBody):
         clean_url = (body.gateway_url or "").strip().rstrip("/")
+        parsed_gw = urlparse(clean_url)
         if (
             not clean_url.startswith(("http://", "https://"))
             or any(ch.isspace() or ord(ch) < 32 for ch in clean_url)
-            or not urlparse(clean_url).netloc
+            or not parsed_gw.netloc
         ):
             raise HTTPException(status_code=400, detail="Invalid gateway_url (must be http:// or https://)")
+        try:
+            gw_ip = ipaddress.ip_address((parsed_gw.hostname or "").strip("[]"))
+            if gw_ip.is_link_local:
+                raise HTTPException(status_code=400, detail="Link-local gateway_url is forbidden")
+        except ValueError:
+            pass
         _, cur_tok = _resolve_gw_cfg()
         eff_tok = (body.gateway_token or cur_tok or "").strip()
         if not eff_tok:
@@ -3421,6 +3600,10 @@ def create_app(
     async def download_vpn_bundle(target_vps_id: str, vps_id: str = Depends(require_agent_auth)):
         if target_vps_id != vps_id:
             raise HTTPException(status_code=403, detail="Forbidden")
+        agent_owner = await db.get_node_owner(vps_id) or resolved_user
+        owner_rec = await db.get_user(agent_owner)
+        if not (owner_rec and str(owner_rec.get("role") or "") == "owner") and agent_owner != resolved_user:
+            raise HTTPException(status_code=403, detail="Owner node required for VPN bundle")
         fp = os.path.join(base_data, "vpn_pool", f"{vps_id}.tar.gz")
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="VPN bundle not prepared for this VPS")
@@ -3763,16 +3946,35 @@ def create_app(
 
         return {"files": await asyncio.to_thread(_scan)}
 
+    def _enforce_tenant_quota(owner_user: str, incoming_bytes: int) -> None:
+        if owner_user == resolved_user:
+            return
+        max_quota = 500 * 1024 * 1024
+        used = 0
+        for sd in ("files", "staged_uploads"):
+            dpath = _tenant_subdir(owner_user, sd)
+            if not os.path.isdir(dpath):
+                continue
+            with contextlib.suppress(OSError):
+                for ent in os.scandir(dpath):
+                    if ent.is_file():
+                        used += ent.stat().st_size
+        if used + incoming_bytes > max_quota:
+            raise HTTPException(status_code=413, detail="Tenant storage quota (500 MB) exceeded")
+
     @app.post("/api/v1/files/server/upload")
     async def upload_server_file(file: UploadFile = File(...), name: str = Form(default=""), user: dict = Depends(require_ui_auth)):
+        eff_owner = _tenant_of(user)
         raw = await _read_upload_limited(file)
+        if not _is_owner(user):
+            await asyncio.to_thread(_enforce_tenant_quota, eff_owner, len(raw))
         clean_name = name.strip()
         fname, fp = _safe_files_subdir_path(
             "files",
             clean_name or (file.filename or "upload.txt").strip() or "upload.txt",
             allow_add_ext=bool(clean_name),
             sanitize_upload=not bool(clean_name),
-            owner_user=_tenant_of(user),
+            owner_user=eff_owner,
         )
         await asyncio.to_thread(_write_bytes_atomic, fp, raw)
         lines = sum(1 for ln in raw.decode("utf-8", errors="ignore").splitlines() if ln.strip())
@@ -3780,12 +3982,15 @@ def create_app(
 
     @app.post("/api/v1/files/server/save")
     async def save_server_file(body: ServerFileSaveBody, user: dict = Depends(require_ui_auth)):
-        fname, fp = _safe_files_subdir_path("files", body.filename, allow_add_ext=True, owner_user=_tenant_of(user))
+        eff_owner = _tenant_of(user)
+        fname, fp = _safe_files_subdir_path("files", body.filename, allow_add_ext=True, owner_user=eff_owner)
         if not body.overwrite and os.path.exists(fp):
             raise HTTPException(status_code=409, detail="File already exists")
         raw = (body.content or "").encode("utf-8")
         if len(raw) > 100 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Content exceeds 100MB limit")
+        if not _is_owner(user):
+            await asyncio.to_thread(_enforce_tenant_quota, eff_owner, len(raw))
         await asyncio.to_thread(_write_bytes_atomic, fp, raw)
         lines = sum(1 for ln in body.content.splitlines() if ln.strip())
         return {"ok": True, "filename": fname, "size": len(raw), "lines": lines}
@@ -3952,6 +4157,8 @@ def create_app(
             raise HTTPException(status_code=400, detail="No VPS selected")
         await _assert_vps_access(user, clean_ids)
         await asyncio.to_thread(_cleanup_old_staged, 86400.0, eff_owner)
+        if not _is_owner(user):
+            await asyncio.to_thread(_enforce_tenant_quota, eff_owner, len(raw))
         clean_fn = filename.strip()
         target_name = _safe_txt_filename(
             clean_fn or (file.filename or "upload.txt").strip() or "upload.txt",
@@ -4997,12 +5204,19 @@ def create_app(
         mode = (body.mode or "merge").strip().lower()
         if mode not in ("merge", "subtract"):
             raise HTTPException(status_code=400, detail="mode must be 'merge' or 'subtract'")
-        if len(body.filenames) < 2:
-            raise HTTPException(status_code=400, detail="Select at least 2 files")
-        paths = [_safe_files_subdir_path("files", fn, owner_user=eff_owner) for fn in body.filenames]
+        unique_names = list(dict.fromkeys(str(fn) for fn in body.filenames if str(fn).strip()))
+        if len(unique_names) < 2:
+            raise HTTPException(status_code=400, detail="Select at least 2 distinct files")
+        if len(unique_names) > 20:
+            raise HTTPException(status_code=400, detail="Too many files (max 20)")
+        paths = [_safe_files_subdir_path("files", fn, owner_user=eff_owner) for fn in unique_names]
+        total_b = 0
         for fn, fp in paths:
             if not os.path.isfile(fp):
                 raise HTTPException(status_code=404, detail=f"File not found: {fn}")
+            total_b += os.path.getsize(fp)
+        if total_b > 100 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Combined input files exceed 100MB limit")
         out_name, out_fp = _safe_files_subdir_path("files", body.output_name, allow_add_ext=True, owner_user=eff_owner)
 
         def _line_key(ln: str) -> str:
@@ -5045,9 +5259,12 @@ def create_app(
         jid = _validate_safe_id(job_id, "job_id")
         if target_vps_id != vps_id:
             raise HTTPException(status_code=403, detail="Forbidden")
+        agent_owner = await db.get_node_owner(vps_id) or resolved_user
         j = await db.get_job(jid)
-        j_owner = str((j or {}).get("owner_user") or (await db.get_node_owner(vps_id)) or resolved_user)
-        fp = os.path.join(_tenant_subdir(j_owner, "jobs"), jid, f"{vps_id}.txt")
+        j_owner = str((j or {}).get("owner_user") or "")
+        if j is not None and j_owner and j_owner != agent_owner:
+            raise HTTPException(status_code=403, detail="Forbidden")
+        fp = os.path.join(_tenant_subdir(agent_owner, "jobs"), jid, f"{vps_id}.txt")
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="Combo chunk not found")
         return FileResponse(fp, media_type="text/plain; charset=utf-8")
@@ -5057,7 +5274,10 @@ def create_app(
         _validate_safe_id(target_vps_id, "vps_id")
         if target_vps_id != vps_id:
             raise HTTPException(status_code=403, detail="Forbidden")
-        fp = os.path.join(base_data, "restore_bundles", f"{vps_id}.zip")
+        agent_owner = await db.get_node_owner(vps_id) or resolved_user
+        fp = os.path.join(_tenant_subdir(agent_owner, "restore_bundles"), f"{vps_id}.zip")
+        if not os.path.isfile(fp) and agent_owner == resolved_user:
+            fp = os.path.join(base_data, "restore_bundles", f"{vps_id}.zip")
         if not os.path.isfile(fp):
             raise HTTPException(status_code=404, detail="Restore bundle not found")
         return FileResponse(fp, media_type="application/zip")
@@ -5208,9 +5428,23 @@ def create_app(
                 pending_broker_slots[eff_owner] = pend + count
                 reserved_pending = True
 
-            fwd = dict(body)
-            fwd["client"] = f"{eff_owner}:{vps_id}"
-            fwd["tenant"] = eff_owner
+            raw_ttl = body.get("ttl_s", 600)
+            try:
+                ttl_s = int(raw_ttl)
+            except (TypeError, ValueError):
+                ttl_s = 600
+            max_ttl = 3600 if is_own else 600
+            ttl_s = max(30, min(max_ttl, ttl_s))
+            fwd: dict[str, object] = {
+                "count": count,
+                "ttl_s": ttl_s,
+                "replace_client": replace_flag,
+                "client": f"{eff_owner}:{vps_id}",
+                "tenant": eff_owner,
+            }
+            for opt_k in ("providers", "region"):
+                if opt_k in body and body[opt_k] is not None:
+                    fwd[opt_k] = body[opt_k]
             status, gw_resp = await _gw_http_call("POST", "/lease", fwd, timeout_s=135.0)
             if 200 <= status < 300 and gw_resp.get("lease_id"):
                 new_lid = str(gw_resp["lease_id"])
@@ -5472,7 +5706,7 @@ def create_app(
                     merged[dk] = "\n".join(ex + add) + "\n"
             if not merged:
                 return False
-            rdir = os.path.join(base_data, "restore_bundles")
+            rdir = _tenant_subdir(owner_user, "restore_bundles")
             os.makedirs(rdir, exist_ok=True)
             dst = os.path.join(rdir, f"{vid}.zip")
             tmp = f"{dst}.tmp.{secrets.token_hex(4)}"
@@ -5524,7 +5758,7 @@ def create_app(
             try:
                 script = render_bootstrap_script(
                     induk_url, vid, raw_token, body.repo_url, eff_ptr_url, eff_gw_url, eff_gw_tok,
-                    tg_token=resolved_tg_tok, tg_chat_id=resolved_tg_chat,
+                    tg_token="", tg_chat_id="",
                 )
                 win_script = render_bootstrap_windows(
                     induk_url, vid, raw_token, body.repo_url, eff_ptr_url, eff_gw_url, eff_gw_tok,
@@ -5585,8 +5819,8 @@ def create_app(
                     pointer_url=eff_ptr_url,
                     ufasproxy_url=eff_gw_url,
                     ufasproxy_token=eff_gw_tok,
-                    tg_token=resolved_tg_tok,
-                    tg_chat_id=resolved_tg_chat,
+                    tg_token="",
+                    tg_chat_id="",
                     on_log=_emit,
                     on_ready=_pre_register,
                     known_hosts_path=os.path.join(base_data, "known_hosts"),
@@ -5889,6 +6123,11 @@ def create_app(
             await ws.close(code=4401)
             return
         agent_limiter.reset(ip)
+        try:
+            await _assert_agent_active(vps_id)
+        except HTTPException:
+            await ws.close(code=4403)
+            return
         if ws_ip_counts.get(ip, 0) >= 30:
             await ws.close(code=4029)
             return
@@ -5912,7 +6151,13 @@ def create_app(
             await _broadcast_snapshot()
 
             while True:
-                data = await ws.receive_json()
+                raw_txt = await ws.receive_text()
+                if len(raw_txt) > 131072:
+                    continue
+                try:
+                    data = json.loads(raw_txt)
+                except Exception:
+                    continue
                 if not isinstance(data, dict):
                     continue
                 mtype = str(data.get("type") or "")
@@ -5928,7 +6173,8 @@ def create_app(
                     new_st = str(data.get("agent_state") or "ONLINE").upper()
                     new_prog = data.get("progress") if isinstance(data.get("progress"), dict) else {}
                     new_chk = int(new_prog.get("checked") or 0)
-                    new_job = str(data.get("job_id") or "")
+                    raw_job = str(data.get("job_id") or "").strip()
+                    new_job = raw_job if (not raw_job or (_VPS_ID_PAT.match(raw_job) and ".." not in raw_job)) else ""
                     tel_at = now_t
                     if (
                         prev_tel_at > 0
@@ -5940,7 +6186,16 @@ def create_app(
                         and new_chk <= prev_chk
                     ):
                         tel_at = prev_tel_at
-                    clean_t = dict(data)
+                    _tel_keys = (
+                        "type", "agent_state", "os_info", "agent_version", "job_id",
+                        "progress", "smart", "vpn", "top_hits", "log_tail",
+                        "local_inputs", "host", "benchmark",
+                    )
+                    clean_t = {k: data[k] for k in _tel_keys if k in data}
+                    if new_job:
+                        clean_t["job_id"] = new_job
+                    else:
+                        clean_t.pop("job_id", None)
                     if isinstance(clean_t.get("log_tail"), list):
                         clean_t["log_tail"] = [str(x)[:220] for x in clean_t["log_tail"][-50:]]
                     ln.update(
@@ -6028,7 +6283,7 @@ def create_app(
                 exp = float(cand_u.get("expires_at") or 0.0)
                 if exp == 0.0 or exp > time.time():
                     ws_user = cand_u
-        if ws_user is None and _same_origin_ok(ws.headers):
+        if ws_user is None and _same_origin_ok(ws.headers, ws.client.host if ws.client else ""):
             ws_user = await _resolve_user_from_token(ws.cookies.get(_UI_SESSION_COOKIE))
         if ws_user is None and resolved_key and key and hmac.compare_digest(key, resolved_key):
             ws_user = await _owner_api_key_user()

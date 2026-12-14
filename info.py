@@ -1,8 +1,11 @@
+import base64
 import datetime
+import os
 import time
 import random
 import socket
 import struct
+import urllib.parse
 import zlib
 import threading
 import re
@@ -386,6 +389,52 @@ class DeviceManager:
             self.failed_devices.discard(device_id)
 
 
+_THREAD_PROXY = threading.local()
+
+
+def set_lookup_proxy(proxy_url: str) -> str:
+    """Set thread-local HTTP CONNECT proxy URL for BaseConnection and return previous URL."""
+    prev = str(getattr(_THREAD_PROXY, "proxy_url", "") or "")
+    _THREAD_PROXY.proxy_url = (proxy_url or "").strip()
+    return prev
+
+
+def _open_http_connect_socket(proxy_url: str, target_host: str, target_port: int, timeout_s: float) -> socket.socket:
+    """Connect TCP socket to target_host:target_port through an HTTP CONNECT proxy."""
+    pr = urllib.parse.urlsplit(proxy_url)
+    if not pr.hostname or not pr.port:
+        raise ValueError(f"Invalid proxy URL: {proxy_url!r}")
+    sock = socket.create_connection((pr.hostname, int(pr.port)), timeout=timeout_s)
+    try:
+        sock.settimeout(timeout_s)
+        hdrs = [
+            f"CONNECT {target_host}:{int(target_port)} HTTP/1.1",
+            f"Host: {target_host}:{int(target_port)}",
+        ]
+        if pr.username is not None:
+            raw_creds = f"{urllib.parse.unquote(pr.username)}:{urllib.parse.unquote(pr.password or '')}".encode("utf-8")
+            hdrs.append("Proxy-Authorization: Basic " + base64.b64encode(raw_creds).decode("ascii"))
+        sock.sendall(("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            if len(buf) > 8192:
+                raise ConnectionError("HTTP CONNECT response header too large")
+            chunk = sock.recv(1024)
+            if not chunk:
+                raise ConnectionError("Proxy closed during HTTP CONNECT")
+            buf += chunk
+        status_line = buf.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+        if " 200 " not in status_line:
+            raise ConnectionError(f"Proxy CONNECT rejected: {status_line[:80]}")
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
+
+
 class BaseConnection:
     def __init__(self, host: str, port: int):
         self.host = host
@@ -411,6 +460,10 @@ class BaseConnection:
         self.cleanup()
 
     def connect(self):
+        proxy_url = (getattr(_THREAD_PROXY, "proxy_url", "") or os.environ.get("INFO_PROXY_URL", "")).strip()
+        if proxy_url:
+            self.socket = _open_http_connect_socket(proxy_url, self.host, self.port, self._rem_to(3.0))
+            return
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.socket.settimeout(self._rem_to(3.0))
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

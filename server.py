@@ -97,6 +97,7 @@ def discover_ovpn_configs(ovpn_dir: str, shuffle: bool = False) -> tuple[list[st
     named_auth: dict[str, str] = {}
     dot_auth: list[str] = []
 
+    numbered_proton_cc: set[str] = set()
     # ponytail: flat ovpn_dir scan; switch to os.walk if nested provider trees are added.
     with os.scandir(ovpn_dir) as entries:
         for entry in entries:
@@ -106,11 +107,30 @@ def discover_ovpn_configs(ovpn_dir: str, shuffle: bool = False) -> tuple[list[st
             if low.endswith(".ovpn"):
                 if "-tor.protonvpn" in low:
                     continue
+                m_num = re.match(r"^([a-z]{2})-.*\.protonvpn\.", low)
+                if m_num:
+                    numbered_proton_cc.add(m_num.group(1))
                 (udp_cfgs if low.endswith("udp.ovpn") else other_cfgs).append(entry.path)
             elif low in AUTH_FILENAMES:
                 named_auth[low] = entry.path
             elif low.endswith(".auth"):
                 dot_auth.append(entry.path)
+
+    if numbered_proton_cc:
+        udp_cfgs = [
+            p for p in udp_cfgs
+            if not (
+                (m_gen := re.match(r"^([a-z]{2})\.protonvpn\.(udp|tcp)\.ovpn$", os.path.basename(p).lower()))
+                and m_gen.group(1) in numbered_proton_cc
+            )
+        ]
+        other_cfgs = [
+            p for p in other_cfgs
+            if not (
+                (m_gen := re.match(r"^([a-z]{2})\.protonvpn\.(udp|tcp)\.ovpn$", os.path.basename(p).lower()))
+                and m_gen.group(1) in numbered_proton_cc
+            )
+        ]
 
     if shuffle:
         random.shuffle(udp_cfgs)
@@ -364,6 +384,11 @@ async def probe_socks_mt_api(
             return True, rtt_ms, f"HTTP {status}"
         finally:
             await _close_writer(writer)
+            cur_api = self._per_ip_api_conns.get(peer_ip, 1) - 1
+            if cur_api <= 0:
+                self._per_ip_api_conns.pop(peer_ip, None)
+            else:
+                self._per_ip_api_conns[peer_ip] = cur_api
 
     try:
         return await asyncio.wait_for(_do_probe(), timeout=timeout_s)
@@ -624,7 +649,7 @@ class OvpnSlotManager:
             await self._ensure_iptables_rule(
                 None,
                 ["-C", "FORWARD", "-d", "198.18.0.0/16", "-j", "DROP"],
-                ["-A", "FORWARD", "-d", "198.18.0.0/16", "-j", "DROP"],
+                ["-I", "FORWARD", "2", "-d", "198.18.0.0/16", "-j", "DROP"],
             )
             await self._ensure_iptables_rule(
                 None,
@@ -656,8 +681,9 @@ class OvpnSlotManager:
             "ip", "netns", "exec", ns,
             "sysctl", "-w", "net.ipv6.conf.all.disable_ipv6=1", "net.ipv6.conf.default.disable_ipv6=1",
         )
-        for ch_name in ("INPUT", "OUTPUT", "FORWARD"):
-            await self._run("ip", "netns", "exec", ns, "ip6tables", "-w", "5", "-A", ch_name, "-j", "DROP")
+        if shutil.which("ip6tables"):
+            for ch_name in ("INPUT", "OUTPUT", "FORWARD"):
+                await self._run_checked("ip", "netns", "exec", ns, "ip6tables", "-w", "5", "-A", ch_name, "-j", "DROP")
 
         for cmd in (
             ("ip", "addr", "add", f"{ip_h}/30", "dev", vh),
@@ -671,8 +697,8 @@ class OvpnSlotManager:
 
         # Prevent microsocks inside netns from reaching host/RFC1918/metadata/cross-slot ranges.
         for blk_net in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "198.18.0.0/15", "100.64.0.0/10"):
-            await self._run("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-o", "tun+", "-d", blk_net, "-j", "REJECT")
-        await self._run("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-o", "lo", "-j", "REJECT")
+            await self._run_checked("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-o", "tun+", "-d", blk_net, "-j", "REJECT")
+        await self._run_checked("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-o", "lo", "-j", "REJECT")
 
         uid, _ = _nobody_uid_gid()
         ks_ok = True
@@ -705,9 +731,9 @@ class OvpnSlotManager:
         vw = f"ovw{slot}"
         host_ip = f"198.18.{slot}.1/32"
         return (
-            # Allow replies from bound microsocks :1080 back to host bridge while dropping host-subnet initiation on ovw{slot}.
+            # Allow replies from bound microsocks :1080 back to host bridge while blocking new/untracked egress out ovw{slot}.
             ("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-o", vw, "-d", host_ip, "-p", "tcp", "--sport", "1080", "-j", "ACCEPT"),
-            ("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-o", vw, "-d", host_ip, "-j", "DROP"),
+            ("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-o", vw, "-m", "conntrack", "!", "--ctstate", "ESTABLISHED,RELATED", "-j", "DROP"),
         )
 
     async def _spawn_microsocks(self, slot: int) -> asyncio.subprocess.Process:
@@ -1173,8 +1199,49 @@ async def _stop_server(srv: asyncio.AbstractServer | None, tasks: set[asyncio.Ta
             await asyncio.wait_for(srv.wait_closed(), timeout=2.0)
 
 
+class _AuthFailTracker:
+    """Sliding-window per-IP auth failure tracker shared by API and proxy listeners."""
+
+    def __init__(self, max_fails: int = 20, window_s: float = 60.0, max_ips: int = 2048) -> None:
+        self.max_fails = max_fails
+        self.window_s = window_s
+        self.max_ips = max_ips
+        self._fails: dict[str, deque[float]] = {}
+
+    def is_limited(self, ip: str, now: float) -> bool:
+        q = self._fails.get(ip)
+        if not q:
+            return False
+        cut = now - self.window_s
+        while q and q[0] < cut:
+            q.popleft()
+        if not q:
+            self._fails.pop(ip, None)
+            return False
+        return len(q) >= self.max_fails
+
+    def record_fail(self, ip: str, now: float) -> None:
+        if len(self._fails) >= self.max_ips and ip not in self._fails:
+            cut = now - self.window_s
+            stale = [k for k, q in self._fails.items() if not q or q[-1] < cut]
+            for k in stale[: self.max_ips // 2]:
+                self._fails.pop(k, None)
+            if len(self._fails) >= self.max_ips:
+                self._fails.pop(next(iter(self._fails)), None)
+        q = self._fails.setdefault(ip, deque())
+        cut = now - self.window_s
+        while q and q[0] < cut:
+            q.popleft()
+        q.append(now)
+
+    def clear(self, ip: str) -> None:
+        self._fails.pop(ip, None)
+
+
 class HttpToSocksBridge:
     """Authenticated HTTP CONNECT to SOCKS5 bridge."""
+
+    MAX_PER_IP_CONNS = 64
 
     def __init__(self, host: str = "0.0.0.0", idle_timeout_s: float = 180.0, allow_private_targets: bool = False) -> None:
         self.host = host
@@ -1186,6 +1253,8 @@ class HttpToSocksBridge:
         self._auth_fn: Callable[[str, str], bool] = lambda _u, _p: False
         self._server: asyncio.AbstractServer | None = None
         self._tasks: set[asyncio.Task[None]] = set()
+        self._per_ip_conns: dict[str, int] = {}
+        self._auth_fails = _AuthFailTracker()
 
     async def start(
         self,
@@ -1251,10 +1320,14 @@ class HttpToSocksBridge:
         try:
             ip = ipaddress.ip_address(h)
         except ValueError:
-            # Block non-canonical numeric/hex/octal IPv4 shorthands (e.g. 127.1, 0x7f000001, 2130706433)
+            # Block non-canonical numeric/hex/octal IPv4 shorthands (e.g. 127.1, 127.0.0.0x1, 0x7f000001, 2130706433)
             # that glibc getaddrinfo inside microsocks would resolve directly to local/metadata IPs.
             labels = h.split(".")
-            if not re.search(r"[a-z]", labels[-1]) or re.fullmatch(r"0x[0-9a-f]+", h):
+            if (
+                not re.search(r"[a-z]", labels[-1])
+                or any(re.fullmatch(r"0x[0-9a-f]+", lb) for lb in labels)
+                or all(re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)", lb) for lb in labels)
+            ):
                 return True
             return False
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
@@ -1272,12 +1345,19 @@ class HttpToSocksBridge:
         socks_writer: asyncio.StreamWriter | None = None
         t1: asyncio.Task[bool] | None = None
         t2: asyncio.Task[bool] | None = None
-        if len(self._tasks) > 256:
+        peer = writer.get_extra_info("peername")
+        peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
+        if len(self._tasks) > 256 or self._per_ip_conns.get(peer_ip, 0) >= self.MAX_PER_IP_CONNS:
             with contextlib.suppress(Exception):
                 await _send_resp(writer, b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")
             await _close_writer(writer)
             return
+        self._per_ip_conns[peer_ip] = self._per_ip_conns.get(peer_ip, 0) + 1
         try:
+            now_auth = time.monotonic()
+            if self._auth_fails.is_limited(peer_ip, now_auth):
+                await _send_resp(writer, b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n")
+                return
             head = await _read_http_head(reader, writer, timeout_s=10.0)
             if head is None:
                 return
@@ -1285,8 +1365,10 @@ class HttpToSocksBridge:
 
             creds = self._parse_basic_auth(headers.get("proxy-authorization", ""))
             if creds is None or not self._auth_fn(*creds):
+                self._auth_fails.record_fail(peer_ip, now_auth)
                 await _send_resp(writer, PROXY_407_RESPONSE)
                 return
+            self._auth_fails.clear(peer_ip)
 
             if method.upper() != "CONNECT":
                 await _send_resp(writer, b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")
@@ -1333,6 +1415,11 @@ class HttpToSocksBridge:
                     with contextlib.suppress(BaseException):
                         await t
             await asyncio.gather(_close_writer(writer), _close_writer(socks_writer), return_exceptions=True)
+            cur_cnt = self._per_ip_conns.get(peer_ip, 1) - 1
+            if cur_cnt <= 0:
+                self._per_ip_conns.pop(peer_ip, None)
+            else:
+                self._per_ip_conns[peer_ip] = cur_cnt
 
     async def stop(self) -> None:
         srv, self._server = self._server, None
@@ -1583,6 +1670,7 @@ class GatewayServer:
     MAX_LEASE_ATTEMPTS_PER_SLOT = 8
     MAX_ROTATE_ATTEMPTS = 12
     MAX_API_CONNS = 128
+    MAX_PER_IP_API_CONNS = 32
     AUTH_FAIL_MAX = 20
     AUTH_FAIL_WINDOW_S = 60.0
     AUTH_FAIL_MAX_IPS = 2048
@@ -1701,7 +1789,9 @@ class GatewayServer:
         self._server: asyncio.AbstractServer | None = None
         self._reaper_task: asyncio.Task[None] | None = None
         self._client_tasks: set[asyncio.Task[None]] = set()
-        self._api_auth_fails: dict[str, deque[float]] = {}
+        self._per_ip_api_conns: dict[str, int] = {}
+        self._auth_tracker = _AuthFailTracker(self.AUTH_FAIL_MAX, self.AUTH_FAIL_WINDOW_S, self.AUTH_FAIL_MAX_IPS)
+        self._api_auth_fails = self._auth_tracker._fails
         self._stopping = False
 
     async def start(self) -> None:
@@ -1764,42 +1854,25 @@ class GatewayServer:
                 await asyncio.wait_for(self._push_tg_status(offline=True), timeout=5.0)
 
     def _on_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if self._stopping or len(self._client_tasks) >= self.MAX_API_CONNS:
+        peer = writer.get_extra_info("peername")
+        peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
+        if self._stopping or len(self._client_tasks) >= self.MAX_API_CONNS or self._per_ip_api_conns.get(peer_ip, 0) >= self.MAX_PER_IP_API_CONNS:
             with contextlib.suppress(Exception):
                 writer.close()
             return
-        task = asyncio.create_task(self._handle_http(reader, writer))
+        self._per_ip_api_conns[peer_ip] = self._per_ip_api_conns.get(peer_ip, 0) + 1
+        task = asyncio.create_task(self._handle_http(reader, writer, peer_ip))
         self._client_tasks.add(task)
         task.add_done_callback(self._client_tasks.discard)
 
     def _is_auth_rate_limited(self, ip: str, now: float) -> bool:
-        q = self._api_auth_fails.get(ip)
-        if not q:
-            return False
-        cut = now - self.AUTH_FAIL_WINDOW_S
-        while q and q[0] < cut:
-            q.popleft()
-        if not q:
-            self._api_auth_fails.pop(ip, None)
-            return False
-        return len(q) >= self.AUTH_FAIL_MAX
+        return self._auth_tracker.is_limited(ip, now)
 
     def _record_auth_fail(self, ip: str, now: float) -> None:
-        if len(self._api_auth_fails) >= self.AUTH_FAIL_MAX_IPS and ip not in self._api_auth_fails:
-            cut = now - self.AUTH_FAIL_WINDOW_S
-            stale = [k for k, q in self._api_auth_fails.items() if not q or q[-1] < cut]
-            for k in stale[: self.AUTH_FAIL_MAX_IPS // 2]:
-                self._api_auth_fails.pop(k, None)
-            if len(self._api_auth_fails) >= self.AUTH_FAIL_MAX_IPS:
-                self._api_auth_fails.pop(next(iter(self._api_auth_fails)), None)
-        q = self._api_auth_fails.setdefault(ip, deque())
-        cut = now - self.AUTH_FAIL_WINDOW_S
-        while q and q[0] < cut:
-            q.popleft()
-        q.append(now)
+        self._auth_tracker.record_fail(ip, now)
 
     def _clear_auth_fail(self, ip: str) -> None:
-        self._api_auth_fails.pop(ip, None)
+        self._auth_tracker.clear(ip)
 
     def _is_authorized(self, headers: dict[str, str]) -> bool:
         auth = headers.get("authorization", "")
@@ -1811,7 +1884,11 @@ class GatewayServer:
     def _mark_cooldown(self, cfg: str, duration_s: float | None = None) -> None:
         if cfg:
             dur = self.COOLDOWN_S if duration_s is None else duration_s
-            self._cooldowns[cfg] = max(self._cooldowns.get(cfg, 0.0), time.monotonic() + dur)
+            exp = max(self._cooldowns.get(cfg, 0.0), time.monotonic() + dur)
+            meta = self._cfg_meta.get(cfg)
+            targets = self._prov_unique_cfgs.get(meta[0], {}).get(meta[4], [cfg]) if meta is not None else [cfg]
+            for sib in targets:
+                self._cooldowns[sib] = max(self._cooldowns.get(sib, 0.0), exp)
 
     def _mark_failed(self, cfg: str) -> None:
         """Apply escalating cooldown to repeat-failing configs and trip auth-level backoff on bursts."""
@@ -1891,21 +1968,25 @@ class GatewayServer:
                 return 0
             return min(9, max(1, (rtt_i - 600) // 300))
 
-        def _pick_from(cands: list[tuple[int, str, int, str]], balance_auth: bool = False, use_cooldown: bool = False) -> str | None:
-            fresh = [(idx, c, tier, ak) for idx, c, tier, ak in cands if self._cooldowns.get(c, 0.0) <= now]
+        used_bnames = {self._cfg_meta[c][4] for c in used if c in self._cfg_meta}
+
+        def _pick_from(cands: list[tuple[int, str, int, str, str]], balance_auth: bool = False, use_cooldown: bool = False) -> str | None:
+            fresh = [(idx, c, tier, ak, bn) for idx, c, tier, ak, bn in cands if self._cooldowns.get(c, 0.0) <= now]
             if fresh:
-                chosen_i, chosen_c, _, _ = min(
+                chosen_i, chosen_c, _, _, _ = min(
                     fresh,
                     key=lambda ic: (
+                        1 if ic[4] in used_bnames else 0,
                         ic[2],
                         _rtt_bucket(ic[1]),
                         active_by_auth.get(ic[3], 0) if balance_auth else 0,
                     ),
                 )
             elif use_cooldown:
-                chosen_i, chosen_c, _, _ = min(
+                chosen_i, chosen_c, _, _, _ = min(
                     cands,
                     key=lambda ic: (
+                        1 if ic[4] in used_bnames else 0,
                         self._fail_streaks.get(ic[1], 0),
                         int(max(0.0, self._cooldowns.get(ic[1], 0.0) - now) // 60),
                         ic[2],
@@ -1923,16 +2004,16 @@ class GatewayServer:
         for skip_bad_auth in (True, False):
             for enforce_cap in (True, False):
                 for use_cooldown in ((False, True) if allow_cooldown_fallback else (False,)):
-                    by_prov: dict[str, list[tuple[int, str, int, str]]] = {}
+                    by_prov: dict[str, list[tuple[int, str, int, str, str]]] = {}
                     for idx, c in rotated:
                         if c in used:
                             continue
-                        pr, tier, ak, cap, _ = self._cfg_meta[c]
+                        pr, tier, ak, cap, bn = self._cfg_meta[c]
                         if skip_bad_auth and self._auth_cooldowns.get(ak, 0.0) > now:
                             continue
                         if enforce_cap and cap > 0 and active_by_auth.get(ak, 0) >= cap:
                             continue
-                        by_prov.setdefault(pr, []).append((idx, c, tier, ak))
+                        by_prov.setdefault(pr, []).append((idx, c, tier, ak, bn))
                     if not by_prov:
                         continue
                     if enforce_cap and "proton" in by_prov:
@@ -2053,7 +2134,7 @@ class GatewayServer:
             return None
         return parsed
 
-    async def _handle_http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def _handle_http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, peer_ip: str = "unknown") -> None:
         try:
             head = await _read_http_head(reader, writer, timeout_s=self.REQUEST_TIMEOUT_S)
             if head is None:
@@ -2062,8 +2143,6 @@ class GatewayServer:
             method = method.upper()
             path = raw_path.split("?", 1)[0]
 
-            peer = writer.get_extra_info("peername")
-            peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
             now_auth = time.monotonic()
             if self._is_auth_rate_limited(peer_ip, now_auth):
                 await self._send_json(
@@ -2176,6 +2255,11 @@ class GatewayServer:
             pass
         finally:
             await _close_writer(writer)
+            cur_api = self._per_ip_api_conns.get(peer_ip, 1) - 1
+            if cur_api <= 0:
+                self._per_ip_api_conns.pop(peer_ip, None)
+            else:
+                self._per_ip_api_conns[peer_ip] = cur_api
 
     def _collect_status_locked(self, now: float) -> dict[str, Any]:
         """Collect consistent slot, per-provider pool/cooldown, and lease snapshot. Caller holds self._lock."""
@@ -2585,9 +2669,12 @@ class GatewayServer:
                 entry.cfg = ""
                 attempted: set[str] = {old_cfg} if old_cfg else set()
                 if old_cfg:
+                    prov_lbl = _provider_label(old_cfg)
+                    unique_cnt = len(self._prov_unique_cfgs.get(prov_lbl, {}))
+                    tier_cd = min(3600.0, self.COOLDOWN_S) if unique_cnt >= 400 else min(1200.0, self.COOLDOWN_S)
                     rot_cd = (
-                        min(1200.0, self.COOLDOWN_S) if _ovpn_region_tier(old_cfg) <= 2
-                        else min(self.COOLDOWN_S, max(900.0, self._pool_by_provider.get(_provider_label(old_cfg), 0) * 35.0))
+                        tier_cd if _ovpn_region_tier(old_cfg) <= 2
+                        else min(self.COOLDOWN_S, max(900.0, self._pool_by_provider.get(prov_lbl, 0) * 35.0))
                     )
                 else:
                     rot_cd = self.COOLDOWN_S

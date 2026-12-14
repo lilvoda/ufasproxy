@@ -1085,7 +1085,11 @@ class IndukDB:
             return await asyncio.to_thread(_op)
 
     async def export_hits_for_vps(
-        self, vps_ids: list[str], hit_type: str = "VALID", job_ids: list[str] | None = None
+        self,
+        vps_ids: list[str],
+        hit_type: str = "VALID",
+        job_ids: list[str] | None = None,
+        owner_user: str | None = None,
     ) -> list[dict]:
         ht = hit_type.upper()
         if not vps_ids or (job_ids is not None and not job_ids):
@@ -1094,6 +1098,8 @@ class IndukDB:
         def _op() -> list[dict]:
             conn = self._ensure_conn()
             out: list[dict] = []
+            ow_sql = " AND owner_user = ?" if owner_user is not None else ""
+            ow_arg = [owner_user] if owner_user is not None else []
             for vchunk in _chunks(vps_ids, 200):
                 vp = ",".join("?" for _ in vchunk)
                 if job_ids:
@@ -1102,16 +1108,16 @@ class IndukDB:
                         out.extend(
                             dict(r)
                             for r in conn.execute(
-                                f"SELECT account_key, raw_line, vps_id, job_id, created_at FROM hits WHERE hit_type = ? AND vps_id IN ({vp}) AND job_id IN ({jp})",
-                                [ht, *vchunk, *jchunk],
+                                f"SELECT account_key, raw_line, vps_id, job_id, created_at FROM hits WHERE hit_type = ? AND vps_id IN ({vp}) AND job_id IN ({jp}){ow_sql}",
+                                [ht, *vchunk, *jchunk, *ow_arg],
                             ).fetchall()
                         )
                 else:
                     out.extend(
                         dict(r)
                         for r in conn.execute(
-                            f"SELECT account_key, raw_line, vps_id, job_id, created_at FROM hits WHERE hit_type = ? AND vps_id IN ({vp})",
-                            [ht, *vchunk],
+                            f"SELECT account_key, raw_line, vps_id, job_id, created_at FROM hits WHERE hit_type = ? AND vps_id IN ({vp}){ow_sql}",
+                            [ht, *vchunk, *ow_arg],
                         ).fetchall()
                     )
             out.sort(key=lambda r: float(r.get("created_at") or 0.0))
@@ -2072,6 +2078,24 @@ class IndukDB:
             with conn:
                 cur = conn.execute("DELETE FROM users WHERE username = ?", (uname,))
                 return int(cur.rowcount or 0) > 0
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def purge_user_data(self, username: str) -> dict[str, int]:
+        """Delete all tenant DB records (hits, jobs, bank tables) for a deleted non-owner user."""
+        uname = (username or "").strip()
+        if not uname:
+            return {}
+
+        def _op() -> dict[str, int]:
+            conn = self._ensure_conn()
+            counts: dict[str, int] = {}
+            with conn:
+                for tbl in ("hits", "jobs", "bank_items", "bank_withdrawn", "bank_tombstones"):
+                    cur = conn.execute(f"DELETE FROM {tbl} WHERE owner_user = ?", (uname,))
+                    counts[tbl] = int(cur.rowcount or 0)
+            return counts
 
         async with self._lock:
             return await asyncio.to_thread(_op)

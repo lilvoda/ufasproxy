@@ -356,6 +356,9 @@ def test_replace_vps_restores_state_outputs_and_resumes_job(tmp_path, monkeypatc
 def test_agent_lookup_valid_endpoint(tmp_path, monkeypatch):
     import info as _info_mod
 
+    for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN"):
+        monkeypatch.delenv(_k, raising=False)
+
     app = create_app(
         db_path=str(tmp_path / "induk.db"),
         api_key="k",

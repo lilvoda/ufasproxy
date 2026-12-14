@@ -209,6 +209,9 @@ class MuseAgent:
         self.ufasproxy_token = (ufasproxy_token or os.environ.get("UFASPROXY_TOKEN") or "").strip()
         self.state_dir = os.path.join(self.work_dir, ".agent_state")
         os.makedirs(self.state_dir, exist_ok=True)
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(self.state_dir, 0o700)
         self.active_job_path = os.path.join(self.state_dir, "active_job.json")
         self.last_payload_path = os.path.join(self.state_dir, "last_payload.json")
         self.manual_job_path = os.path.join(self.state_dir, "manual_job.json")
@@ -371,12 +374,31 @@ class MuseAgent:
                     return False
                 jid = str(info.get("job_id") or "").strip()
                 pid = int(info.get("pid") or 0)
-                if not jid or not pid:
+                if not jid or not pid or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z", jid) or ".." in jid or pid <= 0:
+                    return False
+                ws_real = os.path.realpath(self.work_dir)
+
+                def _in_ws(raw_p: str) -> str:
+                    s = str(raw_p or "").strip()
+                    if not s:
+                        return ""
+                    rp = os.path.realpath(s if os.path.isabs(s) else os.path.join(self.work_dir, s))
+                    try:
+                        if os.path.commonpath([ws_real, rp]) != ws_real:
+                            return ""
+                    except ValueError:
+                        return ""
+                    return rp
+
+                out_dir = _in_ws(str(info.get("output_dir") or ""))
+                status_json = _in_ws(str(info.get("status_json") or ""))
+                rotate_trig = _in_ws(str(info.get("rotate_trigger") or ""))
+                combo_p = _in_ws(str(info.get("combo_path") or ""))
+                if not out_dir or not status_json:
                     return False
                 with contextlib.suppress(OSError):
                     os.remove(self.manual_job_path)
                 self.proc = None
-                out_dir = str(info.get("output_dir") or "")
                 raw_off = info.get("offsets")
                 init_offsets = (
                     dict(raw_off)
@@ -393,14 +415,14 @@ class MuseAgent:
                         "cmd_marker": str(info.get("cmd_marker") or ""),
                         "job_id": jid,
                         "output_dir": out_dir,
-                        "status_json": str(info.get("status_json") or ""),
-                        "rotate_trigger": str(info.get("rotate_trigger") or ""),
+                        "status_json": status_json,
+                        "rotate_trigger": rotate_trig,
                         "offsets": init_offsets,
                         "manual": True,
                         "manual_registered": False,
                         "payload": {
                             "job_id": jid,
-                            "local_combo_path": str(info.get("combo_path") or ""),
+                            "local_combo_path": combo_p,
                             "combo_name": str(info.get("combo_name") or ""),
                         },
                     }
@@ -673,12 +695,18 @@ class MuseAgent:
         if not pointer_url:
             return {}
         try:
+            sp = urllib.parse.urlsplit(pointer_url)
+            if sp.scheme.lower() != "https" and (sp.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+                return {}
             req = urllib.request.Request(
                 pointer_url,
                 headers={"User-Agent": "ufasproxy-agent/1.0", "Cache-Control": "no-cache"},
             )
             with urllib.request.urlopen(req, timeout=15) as r:
-                data = json.loads(r.read().decode("utf-8-sig"))
+                raw_p = r.read(256 * 1024 + 1)
+                if len(raw_p) > 256 * 1024:
+                    return {}
+                data = json.loads(raw_p.decode("utf-8-sig"))
             out: dict[str, str] = {}
             for k in ("induk_url", "ufasproxy_url"):
                 clean = self._is_valid_http_url(str(data.get(k) or ""))
@@ -762,7 +790,7 @@ class MuseAgent:
         return self._http_request_raw(method, path_or_url, data=data, content_type=ctype, timeout=timeout)
 
     def _http_request_raw(
-        self, method: str, path_or_url: str, data: bytes | None = None, content_type: str = "", timeout: float = 15.0
+        self, method: str, path_or_url: str, data: bytes | None = None, content_type: str = "", timeout: float = 15.0, max_bytes: int = 50 * 1024 * 1024
     ) -> bytes:
         is_abs = path_or_url.startswith(("http://", "https://"))
         url = path_or_url if is_abs else f"{self.induk_url}{path_or_url}"
@@ -776,12 +804,24 @@ class MuseAgent:
             headers["Authorization"] = f"Bearer {self.token}"
         if content_type:
             headers["Content-Type"] = content_type
+
+        class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                nsp = urllib.parse.urlsplit(newurl)
+                if nsp.scheme.lower() != u_sp.scheme.lower() or nsp.netloc.lower() != u_sp.netloc.lower():
+                    return None
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        opener = urllib.request.build_opener(_SameOriginRedirect())
         last_exc: Exception | None = None
         for attempt in range(3):
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    return resp.read()
+                with opener.open(req, timeout=timeout) as resp:
+                    raw_b = resp.read(max_bytes + 1)
+                    if len(raw_b) > max_bytes:
+                        raise ValueError("HTTP response exceeded size limit")
+                    return raw_b
             except urllib.error.HTTPError as exc:
                 if exc.code < 500 or attempt == 2:
                     raise
@@ -859,6 +899,9 @@ class MuseAgent:
         shutil.rmtree(backup, ignore_errors=True)
         if os.path.exists(dest):
             os.replace(dest, backup)
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(staging, 0o700)
         try:
             os.replace(staging, dest)
         except Exception:
@@ -870,7 +913,43 @@ class MuseAgent:
 
     def _build_checker_cmd(self, combo_path: str, out_dir: str, status_json: str, rotate_trig: str, payload: dict) -> list[str]:
         py_bin = self._resolve_checker_python()
-        args = [str(a) for a in (payload.get("args") or [])]
+        raw_args = [str(a) for a in (payload.get("args") or [])]
+        _bool_ok = {
+            "--two-tab", "--no-two-tab", "--skip-ovpn-test", "--retest-ovpn",
+            "--no-vpn-ip-check", "--no-proxy", "--allow-direct", "--headless",
+            "--no-headless", "--debug", "--ascii",
+        }
+        _val_ok = {
+            "-w", "--workers", "--tabs", "--browsers", "--vpn-ovpn-dir", "--vpn-api-url",
+            "--vpn-waf-threshold", "--waf-cooldown", "--vpn-rotate-every", "--vpn-wait", "--proxy-file",
+        }
+        args: list[str] = []
+        expect_val = ""
+        for tok in raw_args:
+            s = tok.strip()
+            if not s or any(c in s for c in ";|&$`\r\n\x00"):
+                raise ValueError(f"Disallowed character in checker arg: {s!r}")
+            if expect_val:
+                if s.startswith("-"):
+                    raise ValueError(f"{expect_val} missing value")
+                args.append(s)
+                expect_val = ""
+                continue
+            flag, has_eq, val = s.partition("=")
+            if flag in _bool_ok and not has_eq:
+                args.append(flag)
+            elif flag in _val_ok:
+                if has_eq:
+                    if not val or val.startswith("-"):
+                        raise ValueError(f"Invalid value for {flag}")
+                    args.append(s)
+                else:
+                    args.append(flag)
+                    expect_val = flag
+            else:
+                raise ValueError(f"Disallowed checker flag: {flag}")
+        if expect_val:
+            raise ValueError(f"{expect_val} missing value")
         if not any(a in ("--workers", "-w") or a.startswith(("--workers=", "-w=")) for a in args):
             args.extend(["--workers", "auto"])
         has_net_flag = any(
@@ -1618,33 +1697,7 @@ class MuseAgent:
             else:
                 os.chmod(dst, 0o755)
 
-            pam_line = "session optional pam_exec.so seteuid /usr/local/bin/login-notify.sh"
-            pam_files = [p for p in ("/etc/pam.d/sshd", "/etc/pam.d/login") if os.path.isfile(p)]
-            need_pam = []
-            for pam_f in pam_files:
-                with open(pam_f, "r", encoding="utf-8", errors="ignore") as pfh:
-                    ptxt = pfh.read()
-                if "/usr/local/bin/login-notify.sh" not in ptxt:
-                    need_pam.append((pam_f, ptxt))
-            if need_pam:
-                import glob as _glob
-                pam_cands = [
-                    p
-                    for bd in ("/lib", "/lib64", "/usr/lib", "/usr/lib64")
-                    for p in (
-                        os.path.join(bd, "security", "pam_exec.so"),
-                        os.path.join(bd, "x86_64-linux-gnu", "security", "pam_exec.so"),
-                        os.path.join(bd, "aarch64-linux-gnu", "security", "pam_exec.so"),
-                    )
-                ]
-                has_pam_exec = any(os.path.isfile(p) for p in pam_cands) or any(
-                    _glob.glob(f"{bd}/*/security/pam_exec.so") for bd in ("/lib", "/usr/lib")
-                )
-                if has_pam_exec:
-                    for pam_f, ptxt in need_pam:
-                        with open(pam_f, "a", encoding="utf-8") as pfh:
-                            pfh.write(("\n" if ptxt and not ptxt.endswith("\n") else "") + pam_line + "\n")
-
+            # shortcut: profile.d login alert only; avoid auto-editing /etc/pam.d/* auth stacks
             if os.path.isdir("/etc/profile.d"):
                 prof = "/etc/profile.d/login-notify.sh"
                 if not os.path.isfile(prof):
@@ -2010,7 +2063,7 @@ def main() -> None:
             import socket as _sock
             print("[*] Agent config missing — one-time setup (saved to .agent_state/agent.env)")
             if not os.environ.get("INDUK_URL"):
-                os.environ["INDUK_URL"] = input("  INDUK_URL (e.g. https://veil-store.web.id): ").strip()
+                os.environ["INDUK_URL"] = input("  INDUK_URL (e.g. https://your-induk-host): ").strip()
             if not os.environ.get("AGENT_TOKEN"):
                 os.environ["AGENT_TOKEN"] = input("  AGENT_TOKEN (from Induk): ").strip()
             if not os.environ.get("VPS_ID"):
@@ -2028,6 +2081,9 @@ def main() -> None:
             if not missing:
                 st_dir = os.path.join(work_dir, ".agent_state")
                 os.makedirs(st_dir, exist_ok=True)
+                if os.name != "nt":
+                    with contextlib.suppress(OSError):
+                        os.chmod(st_dir, 0o700)
                 ef = os.path.join(st_dir, "agent.env")
                 os.environ.setdefault("ENV_FILE", ef)
                 lines = [

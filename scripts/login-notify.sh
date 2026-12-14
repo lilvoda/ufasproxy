@@ -2,8 +2,8 @@
 # ==============================================================================
 # Real-Time VPS Login Security Alert via Telegram (SSH & VNC / Web Console)
 # Strictly sent ONLY to Owner(s) (never sent to groups or allowed users)
-# Supports: /root/vda_bot/config.js, /etc/ufasproxy-login-notify.env,
-#           /etc/ufasproxy-induk/env, /root/ufasproxy/token.env, /opt/ufasproxy/token.env
+# Supports: /etc/ufasproxy-login-notify.env, /etc/ufasproxy-induk/env,
+#           /root/ufasproxy/token.env, /opt/ufasproxy/token.env, or Induk agent relay
 # ==============================================================================
 
 # Prevent alerts on session close (PAM triggers open_session and close_session)
@@ -38,16 +38,8 @@ fi
     BOT_TOKEN=""
     OWNER_IDS=""
 
-    # 1. bot-deploy-vda config.js (highest priority when present)
-    CONFIG_FILE="/root/vda_bot/config.js"
-    if [ -f "$CONFIG_FILE" ] && [ -r "$CONFIG_FILE" ]; then
-        BOT_TOKEN=$(grep -oE "TG_BOT_TOKEN:[[:space:]]*['\"][^'\"]+['\"]" "$CONFIG_FILE" 2>/dev/null | head -1 | sed -E "s/.*['\"]([^'\"]+)['\"].*/\1/")
-        OWNER_IDS=$(grep "TG_OWNER_IDS" "$CONFIG_FILE" 2>/dev/null | grep -oE -- "-?[0-9]{5,18}" | tr '\n' ' ')
-    fi
-
-    # 2. Dedicated login-notify env or ufasproxy env fallbacks
-    if [ -z "$BOT_TOKEN" ] || [ -z "$OWNER_IDS" ]; then
-        for env_f in /etc/ufasproxy-login-notify.env /etc/ufasproxy-induk/env /root/ufasproxy/token.env /opt/ufasproxy/token.env /root/ufasproxy/.env; do
+    # 1. Dedicated login-notify env or ufasproxy env fallbacks
+    for env_f in /etc/ufasproxy-login-notify.env /etc/ufasproxy-induk/env /root/ufasproxy/token.env /opt/ufasproxy/token.env /root/ufasproxy/.env; do
             [ -f "$env_f" ] && [ -r "$env_f" ] || continue
             if [ -z "$BOT_TOKEN" ]; then
                 for k in TG_BOT_TOKEN UFASPROXY_LOGIN_TG_TOKEN INDUK_TG_TOKEN UFASPROXY_TG_TOKEN; do
@@ -66,7 +58,6 @@ fi
             fi
             [ -n "$BOT_TOKEN" ] && [ -n "$OWNER_IDS" ] && break
         done
-    fi
 
     # 3. Fallback: Induk agent relay (zero TG secrets needed on worker/VIP VPS)
     INDUK_RELAY_URL=""
@@ -84,7 +75,7 @@ fi
         # Strict token format guard before passing to curl config stdin
         printf '%s' "$BOT_TOKEN" | grep -qE '^[0-9]+:[A-Za-z0-9_-]+$' || exit 0
     elif [ -n "$INDUK_RELAY_URL" ] && [ -n "$INDUK_AGENT_TOK" ]; then
-        printf '%s' "$INDUK_RELAY_URL" | grep -qE '^https?://[^[:space:]]+$' || exit 0
+        printf '%s' "$INDUK_RELAY_URL" | grep -qE '^https?://[^[:space:]"\\]+$' || exit 0
         printf '%s' "$INDUK_AGENT_TOK" | grep -qE '^[A-Za-z0-9._-]+$' || exit 0
     else
         exit 0
@@ -174,14 +165,14 @@ fi
 
     GEO=""
     if [ -n "$RHOST" ] && [ "$RHOST" != "localhost" ] && [ "$RHOST" != "127.0.0.1" ] && [ "$RHOST" != "::1" ]; then
-        # Strict IPv4/IPv6 validation before GeoIP lookup
+        # Strict IPv4/IPv6 validation before HTTPS GeoIP lookup
         if printf '%s' "$RHOST" | grep -qE '^([0-9]{1,3}(\.[0-9]{1,3}){3}|[0-9a-fA-F:]+)$'; then
             if command -v curl >/dev/null 2>&1; then
-                RAW_GEO=$(curl -fsS --max-time 2 "http://ip-api.com/line/${RHOST}?fields=status,city,country,org" 2>/dev/null || true)
-                GEO_STATUS=$(printf '%s\n' "$RAW_GEO" | head -n 1)
-                if [ "$GEO_STATUS" = "success" ]; then
-                    GEO=$(printf '%s\n' "$RAW_GEO" | tail -n +2 | awk 'NF' | paste -sd ", " -)
-                fi
+                RAW_GEO=$(curl -fsS --max-time 2 "https://ipinfo.io/${RHOST}/org" 2>/dev/null | tr -d '\r\n' | head -c 120 || true)
+                case "$RAW_GEO" in
+                    ""|*error*|*\<*) GEO="" ;;
+                    *) GEO="$RAW_GEO" ;;
+                esac
             fi
         fi
         SAFE_RHOST=$(_html_esc "$RHOST")

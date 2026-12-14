@@ -3297,7 +3297,26 @@ class VpnCoordinator:
         if had_force_kill:
             await self._cleanup_win_ovpn_state()
 
+    @staticmethod
+    def _validate_ovpn_directives(cfg: str) -> None:
+        if not cfg or not os.path.isfile(cfg):
+            return
+        _bad_dir = re.compile(
+            r"^\s*-*(?:up|down|down-pre|route-up|route-pre-down|ipchange|tls-verify|"
+            r"auth-user-pass-verify|client-connect|client-disconnect|learn-address|"
+            r"plugin|script-security\s+[2-9])\b",
+            re.I,
+        )
+        with open(cfg, "r", encoding="utf-8", errors="ignore") as fh:
+            for ln in fh:
+                s = ln.strip()
+                if not s or s.startswith(("#", ";")):
+                    continue
+                if _bad_dir.match(s):
+                    raise ValueError(f"Unsafe directive in .ovpn {os.path.basename(cfg)}: {s.split()[0]}")
+
     def _build_ovpn_cmd(self, cfg: str, mgmt_port: int = 0, is_win: bool | None = None) -> list[str]:
+        self._validate_ovpn_directives(cfg)
         win = (os.name == 'nt') if is_win is None else bool(is_win)
         # ponytail: --ignore-unknown-option must precede --config so Linux OpenVPN skips Windows block-outside-dns
         cmd = [self.ovpn_bin or 'openvpn']
@@ -3309,7 +3328,7 @@ class VpnCoordinator:
                 '--pull-filter', 'ignore', 'route-ipv6',
                 '--pull-filter', 'ignore', 'tun-ipv6',
             ])
-        cmd.extend(['--config', cfg, '--auth-nocache'])
+        cmd.extend(['--config', cfg, '--script-security', '1', '--auth-nocache'])
         if mgmt_port:
             cmd.extend(['--management', '127.0.0.1', str(mgmt_port)])
         if win:
@@ -4012,8 +4031,12 @@ class VpnCoordinator:
                                 self.current_ip = cand_ip
                                 ip_changed = True
                                 break
-                        if not ip_changed and not _TUI_ACTIVE:
-                            p_out(f"{c(GOLD)}[!] Timeout 300s waiting for VPN IP change (still {old_ip}){W}")
+                        if not ip_changed:
+                            if not _TUI_ACTIVE:
+                                p_out(f"{c(RED)}[!] Timeout 300s waiting for VPN IP change (still {old_ip}){W}")
+                            self.ovpn_failed = True
+                            self.epoch += 1
+                            raise RuntimeError("VPN IP did not change within 300s - stopping to prevent real IP leak")
                     elif _IS_TTY and not _TUI_ACTIVE:
                         p_out(f"\n{c(GOLD)}[*] VPN {trigger}: switch VPN server then press Enter...{W}")
                         await asyncio.to_thread(input)
@@ -4155,12 +4178,27 @@ async def _launch_browser_smart_locked(headless=True, humanize=True):
             before_pids = set(_proc_descendants(os.getpid())) if os.name != 'nt' else set()
             try:
                 if _try == 0 and not _CB_BIN_READY:
-                    from cloakbrowser.download import ensure_binary as _ensure_cb_binary
-                    try:
-                        await asyncio.wait_for(asyncio.to_thread(_ensure_cb_binary, license_key=lic_key or None), timeout=20.0)
+                    _cache_root = os.environ.get('CLOAKBROWSER_CACHE_DIR', '')
+                    _cached_exe = None
+                    if _cache_root and os.path.isdir(_cache_root):
+                        for _cr, _cd, _cf in os.walk(_cache_root):
+                            for _fn in _cf:
+                                if _fn.lower() in ('chrome', 'chrome.exe', 'chromium', 'chromium.exe'):
+                                    _fp = os.path.join(_cr, _fn)
+                                    if os.path.isfile(_fp) and os.path.getsize(_fp) > 5 * 1024 * 1024:
+                                        _cached_exe = _fp
+                                        break
+                            if _cached_exe:
+                                break
+                    if _cached_exe:
                         _CB_BIN_READY = True
-                    except asyncio.TimeoutError:
-                        dbg("cloakbrowser ensure_binary timeout 20s; continuing with cached binary")
+                    else:
+                        from cloakbrowser.download import ensure_binary as _ensure_cb_binary
+                        try:
+                            await asyncio.wait_for(asyncio.to_thread(_ensure_cb_binary, license_key=lic_key or None), timeout=20.0)
+                            _CB_BIN_READY = True
+                        except asyncio.TimeoutError:
+                            dbg("cloakbrowser ensure_binary timeout 20s; continuing with cached binary")
                 _cb_kw = {'headless': headless, 'humanize': humanize, 'args': _bg_kill_args, 'license_key': lic_key or None}
                 if humanize:
                     _cb_kw['human_config'] = _FAST_HUMAN_CONFIG
@@ -7152,7 +7190,7 @@ async def async_main():
                             PROXY_FILE = os.path.join(BASE, 'vpn_proxies.txt')
         if PROXY_ENABLED and not _induk_lookup_cfg()[0]:
             if ask_yn("Enable Induk lookup for VALID hits? (needs INDUK_URL + AGENT_TOKEN)", default='n'):
-                _iu = ask("Induk URL (e.g. https://veil-store.web.id)", _gw_env.get('INDUK_URL', '')).strip().rstrip('/')
+                _iu = ask("Induk URL (e.g. https://your-induk-host)", _gw_env.get('INDUK_URL', '')).strip().rstrip('/')
                 if _iu:
                     _itok = ask("Agent token", _gw_env.get('AGENT_TOKEN', '')).strip()
                     os.environ['INDUK_URL'] = _iu
