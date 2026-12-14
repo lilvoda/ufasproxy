@@ -280,7 +280,11 @@ function clearAuth(label = "Login required") {
 }
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, { credentials: "same-origin", ...opts, headers: headers(opts.headers || {}) });
+  const hdrs = headers(opts.headers || {});
+  if (typeof opts.body === "string" && !Object.keys(hdrs).some((k) => k.toLowerCase() === "content-type")) {
+    hdrs["Content-Type"] = "application/json";
+  }
+  const res = await fetch(path, { credentials: "same-origin", ...opts, headers: hdrs });
   if (res.status === 401) clearAuth("Session expired");
   if (!res.ok) {
     const txt = await res.text();
@@ -2097,6 +2101,7 @@ if ($("gen-btn")) {
     try {
       const res = await api("/api/v1/gen", {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ vps_label: label, count, countries, gender }),
       });
       if ($("gen-msg")) {
