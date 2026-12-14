@@ -1668,6 +1668,9 @@ $("combo-file").onchange = async (e) => {
       $("combo-text").value = await f.text();
       $("combo-fname").textContent = `${state.comboFilename} (1 file -> 1 VPS)`;
       if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
+    } catch (err) {
+      $("combo-fname").textContent = "";
+      alert(`Failed to load files: ${err.message}`);
     } finally {
       $("dispatch-btn").disabled = false;
     }
@@ -1700,6 +1703,7 @@ $("combo-file").onchange = async (e) => {
       $("combo-fname").textContent = "";
       return alert(paired.error);
     }
+    const { combos, names, viaMap } = paired;
     state.batchPerVps = { files: filesList, combos, names };
     state.comboFilename = `batch_${files.length}_files`;
     if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
@@ -1709,6 +1713,9 @@ $("combo-file").onchange = async (e) => {
     });
     $("combo-text").value = `Multi-file batch ready (${preview.length} files -> ${preview.length} VPS):\n` + preview.join("\n");
     $("combo-fname").textContent = `${preview.length} files -> ${preview.length} VPS ✓`;
+  } catch (err) {
+    $("combo-fname").textContent = "";
+    alert(`Failed to load files: ${err.message}`);
   } finally {
     $("dispatch-btn").disabled = false;
   }
