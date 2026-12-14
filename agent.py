@@ -213,6 +213,7 @@ class MuseAgent:
         self._last_partial_sync_t = 0.0
         self._last_archive_sig: tuple[tuple[str, int, int], ...] | None = None
         self._fetch_tasks: set[asyncio.Task] = set()
+        self._cmd_tasks: set[asyncio.Task] = set()
         self._inflight_cmds: set[str] = set()
         self._dead_crash_logs: list[str] = []
 
@@ -1587,6 +1588,29 @@ class MuseAgent:
                         async with fetch_sem:
                             await asyncio.to_thread(self._upload_scoped_file_sync, fmsg)
 
+                    async def _run_cmd(cmd: dict) -> None:
+                        cmd_id = str(cmd.get("cmd_id") or "")
+                        if cmd_id and (cmd_id in self.seen_cmds or cmd_id in self._inflight_cmds):
+                            ok, detail = True, "duplicate ignored"
+                        else:
+                            if cmd_id:
+                                self._inflight_cmds.add(cmd_id)
+                            try:
+                                ok, detail = await asyncio.to_thread(self.execute_command, cmd)
+                            finally:
+                                if cmd_id:
+                                    self._inflight_cmds.discard(cmd_id)
+                            if ok and cmd_id:
+                                self.mark_cmd_seen(cmd_id)
+                        with contextlib.suppress(Exception):
+                            await ws.send(json.dumps({"type": "cmd_ack", "cmd_id": cmd_id, "ok": ok, "message": detail}))
+                        if self._pending_reconnect:
+                            self._pending_reconnect = False
+                            self._reconnect_needed = True
+                        if self._reload_pending:
+                            with contextlib.suppress(Exception):
+                                await ws.close()
+
                     async def _receiver() -> None:
                         async for raw in ws:
                             msg = json.loads(raw)
@@ -1598,51 +1622,35 @@ class MuseAgent:
                                 continue
                             if mtype == "command":
                                 cmd = msg.get("command") or {}
-                                cmd_id = str(cmd.get("cmd_id") or "")
-                                if cmd_id and (cmd_id in self.seen_cmds or cmd_id in self._inflight_cmds):
-                                    ok, detail = True, "duplicate ignored"
-                                else:
-                                    if cmd_id:
-                                        self._inflight_cmds.add(cmd_id)
-                                    try:
-                                        ok, detail = await asyncio.to_thread(self.execute_command, cmd)
-                                    finally:
-                                        if cmd_id:
-                                            self._inflight_cmds.discard(cmd_id)
-                                    if ok and cmd_id:
-                                        self.mark_cmd_seen(cmd_id)
-                                with contextlib.suppress(Exception):
-                                    await ws.send(json.dumps({"type": "cmd_ack", "cmd_id": cmd_id, "ok": ok, "message": detail}))
-                                if self._pending_reconnect:
-                                    self._pending_reconnect = False
-                                    self._reconnect_needed = True
-                                if self._reload_pending:
-                                    self._reload_pending = False
-                                    with contextlib.suppress(Exception):
-                                        await ws.close()
-                                    if os.name == "nt":
-                                        if os.environ.get("UFAS_AGENT_WRAPPER") == "1":
-                                            raise SystemExit(42)
-                                        det = getattr(subprocess, "DETACHED_PROCESS", 0)
-                                        cpg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                                        subprocess.Popen(
-                                            [sys.executable, os.path.abspath(sys.argv[0]), *sys.argv[1:]],
-                                            cwd=self.work_dir,
-                                            stdin=subprocess.DEVNULL,
-                                            close_fds=True,
-                                            creationflags=det | cpg,
-                                        )
-                                        raise SystemExit(0)
-                                    os.execv(sys.executable, [sys.executable, *sys.argv])
+                                task = asyncio.create_task(_run_cmd(cmd))
+                                self._cmd_tasks.add(task)
+                                task.add_done_callback(self._cmd_tasks.discard)
 
                     t_send = asyncio.create_task(_sender())
                     t_sync = asyncio.create_task(_syncer())
                     t_recv = asyncio.create_task(_receiver())
                     done, pending = await asyncio.wait((t_send, t_sync, t_recv), return_when=asyncio.FIRST_COMPLETED)
-                    for t in list(pending) + list(self._fetch_tasks):
+                    for t in list(pending) + list(self._fetch_tasks) + list(self._cmd_tasks):
                         t.cancel()
-                    await asyncio.gather(*pending, *list(self._fetch_tasks), return_exceptions=True)
+                    await asyncio.gather(*pending, *list(self._fetch_tasks), *list(self._cmd_tasks), return_exceptions=True)
                     self._fetch_tasks.clear()
+                    self._cmd_tasks.clear()
+                    if self._reload_pending:
+                        self._reload_pending = False
+                        if os.name == "nt":
+                            if os.environ.get("UFAS_AGENT_WRAPPER") == "1":
+                                raise SystemExit(42)
+                            det = getattr(subprocess, "DETACHED_PROCESS", 0)
+                            cpg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                            subprocess.Popen(
+                                [sys.executable, os.path.abspath(sys.argv[0]), *sys.argv[1:]],
+                                cwd=self.work_dir,
+                                stdin=subprocess.DEVNULL,
+                                close_fds=True,
+                                creationflags=det | cpg,
+                            )
+                            raise SystemExit(0)
+                        os.execv(sys.executable, [sys.executable, *sys.argv])
                     for t in done:
                         t.result()
             except Exception as exc:

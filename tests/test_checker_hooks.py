@@ -1159,4 +1159,64 @@ def test_prepare_err_recheck_requeues_errors_and_strips_err_file(tmp_path, monke
     assert "KeepOld:p9" in err_after
 
 
+def test_api_rotate_retries_first_503_and_disables_on_second(monkeypatch):
+    import asyncio as _asyncio
+    import old_browser_vpn as obv
+
+    pk = ("http://188.166.183.155:20001", "u1")
+    proxy = {"server": "http://188.166.183.155:20001", "username": "u1", "password": "p1"}
+
+    async def _fast_sleep(_s):
+        return None
+
+    async def _run():
+        # 1. Transient 503 then 200 keeps proxy alive with new credentials
+        seq1 = iter([(503, {"error": "busy"}), (200, {"ok": True, "proxy": "http://u2:p2@188.166.183.155:20001"})])
+
+        async def _gw1(url, tok, meth, path, body, timeout_s=0.0):
+            return next(seq1)
+
+        monkeypatch.setattr(obv, "_gw_api_call", _gw1)
+        monkeypatch.setattr(obv.asyncio, "sleep", _fast_sleep)
+        obv._VPNPOOL_CFG.update({
+            "api_url": "http://188.166.183.155:8080",
+            "api_token": "tok",
+            "api_lease_id": "lease1",
+            "proxy_urls": {pk: "http://u1:p1@188.166.183.155:20001"},
+            "dead_proxies": set(),
+            "rotating": set(),
+            "cooldown": {},
+            "rot_503": {},
+        })
+        obv._maybe_rotate_vpnpool_slot(proxy)
+        for t in list(obv._VPNPOOL_CFG["tasks"]):
+            await t
+        assert pk not in obv._VPNPOOL_CFG["dead_proxies"]
+        assert proxy["username"] == "u2" and proxy["password"] == "p2"
+
+        # 2. Two consecutive 503s disable the proxy slot
+        pk2 = ("http://188.166.183.155:20001", "u2")
+        seq2 = iter([(503, {"error": "down1"}), (503, {"error": "down2"})])
+
+        async def _gw2(url, tok, meth, path, body, timeout_s=0.0):
+            return next(seq2)
+
+        monkeypatch.setattr(obv, "_gw_api_call", _gw2)
+        obv._VPNPOOL_CFG["cooldown"].clear()
+        obv._VPNPOOL_CFG["rot_503"].clear()
+        obv._maybe_rotate_vpnpool_slot(proxy)
+        for t in list(obv._VPNPOOL_CFG["tasks"]):
+            await t
+        assert pk2 in obv._VPNPOOL_CFG["dead_proxies"]
+        assert pk2 not in obv._VPNPOOL_CFG["proxy_urls"]
+
+    prev_cfg = dict(obv._VPNPOOL_CFG)
+    try:
+        _asyncio.run(_run())
+    finally:
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(prev_cfg)
+
+
+
 

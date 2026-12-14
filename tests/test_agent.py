@@ -676,6 +676,94 @@ def test_agent_throttle_chunking_resume_cap_and_pending_reconnect(tmp_path):
         live_p.wait(timeout=5)
 
 
+def test_ws_receiver_dispatches_stop_without_waiting_on_slow_command(tmp_path):
+    import asyncio
+    import threading
+    import types
+
+    env_file = tmp_path / "agent.env"
+    env_file.write_text("VPS_ID=vps-nb\nINDUK_URL=http://1.1.1.1:8000\nAGENT_TOKEN=t\n")
+    ag = MuseAgent(vps_id="vps-nb", induk_url="http://1.1.1.1:8000", token="t", work_dir=str(tmp_path), env_file=str(env_file))
+
+    slow_release = threading.Event()
+    done_ev = asyncio.Event() if False else threading.Event()
+    ack_order = []
+    ws_count = [0]
+
+    def _exec(cmd):
+        cid = cmd["cmd_id"]
+        if cmd["type"] == "SLOW_OP":
+            slow_release.wait(timeout=3.0)
+            return True, "slow_done"
+        return True, f"fast_{cid}"
+
+    ag.execute_command = _exec
+    ag._http_request = lambda *a, **kw: b"[]"
+
+    class _FakeWS:
+        def __init__(self):
+            self._q = asyncio.Queue()
+            ws_count[0] += 1
+            if ws_count[0] == 1:
+                self._q.put_nowait(json.dumps({"type": "command", "command": {"cmd_id": "c_slow", "type": "SLOW_OP", "payload": {}}}))
+                self._q.put_nowait(json.dumps({"type": "command", "command": {"cmd_id": "c_stop", "type": "STOP", "payload": {}}}))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def send(self, raw):
+            msg = json.loads(raw)
+            if msg.get("type") == "cmd_ack":
+                ack_order.append(msg["cmd_id"])
+                if msg["cmd_id"] == "c_stop":
+                    slow_release.set()
+                elif len(ack_order) >= 2:
+                    done_ev.set()
+                    await self._q.put(None)
+
+        async def close(self):
+            await self._q.put(None)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            item = await self._q.get()
+            if item is None:
+                raise StopAsyncIteration
+            return item
+
+    fake_ws_mod = types.SimpleNamespace(connect=lambda *a, **kw: _FakeWS())
+    prev_ws = sys.modules.get("websockets")
+    sys.modules["websockets"] = fake_ws_mod
+
+    async def _drive():
+        task = asyncio.create_task(ag.run_forever())
+        for _ in range(150):
+            if done_ev.is_set():
+                break
+            await asyncio.sleep(0.02)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    try:
+        asyncio.run(_drive())
+    finally:
+        if prev_ws is not None:
+            sys.modules["websockets"] = prev_ws
+        else:
+            sys.modules.pop("websockets", None)
+
+    assert ack_order == ["c_stop", "c_slow"], f"STOP blocked by SLOW_OP: {ack_order}"
+
+
+
 
 
 

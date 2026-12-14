@@ -30,3 +30,4 @@ vpn_proxies.txt*
 .cloak_old_cache/
 gen/
 vault.db*
+input/*.txt

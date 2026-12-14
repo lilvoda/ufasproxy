@@ -4831,55 +4831,70 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None):
             while (_PROXY_LOAD.get(pk, 0) if is_api else _PROXY_LOAD.get(srv, 0)) > 0 and time.monotonic() < _drain_end and _active():
                 await asyncio.sleep(0.3)
             if is_api:
-                if not _active():
-                    return
-                full_raw = _VPNPOOL_CFG['proxy_urls'].get(pk, srv)
+                rot_503 = _VPNPOOL_CFG.setdefault('rot_503', {})
                 port_lbl = srv.rsplit(':', 1)[-1].split('/', 1)[0] if ':' in srv else srv
-                code, res = await _gw_api_call(
-                    api_url, _VPNPOOL_CFG.get('api_token', ''), 'POST', '/rotate',
-                    {'lease_id': api_lid, 'proxy': full_raw}, timeout_s=195.0,
-                )
-                if code == 200 and isinstance(res, dict) and res.get('ok'):
-                    ok_rot = True
-                    _PROXY_FAILS[pk] = 0
-                    _PROXY_WAF_STREAK.pop(pk, None)
-                    new_raw = res.get('proxy')
-                    if isinstance(new_raw, str) and new_raw:
-                        new_p = parse_proxy(new_raw)
-                        if new_p:
-                            new_pk = (new_p.get('server', ''), new_p.get('username') or '')
-                            done_cd_key = new_pk
-                            if new_pk != pk:
-                                _VPNPOOL_CFG['proxy_urls'].pop(pk, None)
-                                _PROXY_FAILS[new_pk] = 0
-                                _PROXY_WAF_STREAK.pop(new_pk, None)
-                            _VPNPOOL_CFG['proxy_urls'][new_pk] = new_raw
-                            if isinstance(proxy, dict):
-                                proxy['server'] = new_p['server']
-                                if new_p.get('username'):
-                                    proxy['username'] = new_p['username']
-                                else:
-                                    proxy.pop('username', None)
-                                proxy['password'] = new_p.get('password') or ''
-                        else:
-                            _VPNPOOL_CFG['proxy_urls'][pk] = new_raw
-                    _LIVE_LOGS.append(f" {c(CYAN)}*{W}  {c(CYAN)}API slot #{port_lbl} rotated ✓{W}")
+                code, res = 0, {}
+                for _attempt in range(2):
+                    if not _active():
+                        return
+                    full_raw = _VPNPOOL_CFG['proxy_urls'].get(pk, srv)
+                    code, res = await _gw_api_call(
+                        api_url, _VPNPOOL_CFG.get('api_token', ''), 'POST', '/rotate',
+                        {'lease_id': api_lid, 'proxy': full_raw}, timeout_s=195.0,
+                    )
+                    if code == 200 and isinstance(res, dict) and res.get('ok'):
+                        ok_rot = True
+                        rot_503.pop(pk, None)
+                        _PROXY_FAILS[pk] = 0
+                        _PROXY_WAF_STREAK.pop(pk, None)
+                        new_raw = res.get('proxy')
+                        if isinstance(new_raw, str) and new_raw:
+                            new_p = parse_proxy(new_raw)
+                            if new_p:
+                                new_pk = (new_p.get('server', ''), new_p.get('username') or '')
+                                rot_503.pop(new_pk, None)
+                                done_cd_key = new_pk
+                                if new_pk != pk:
+                                    _VPNPOOL_CFG['proxy_urls'].pop(pk, None)
+                                    _PROXY_FAILS[new_pk] = 0
+                                    _PROXY_WAF_STREAK.pop(new_pk, None)
+                                _VPNPOOL_CFG['proxy_urls'][new_pk] = new_raw
+                                if isinstance(proxy, dict):
+                                    proxy['server'] = new_p['server']
+                                    if new_p.get('username'):
+                                        proxy['username'] = new_p['username']
+                                    else:
+                                        proxy.pop('username', None)
+                                    proxy['password'] = new_p.get('password') or ''
+                            else:
+                                _VPNPOOL_CFG['proxy_urls'][pk] = new_raw
+                        _LIVE_LOGS.append(f" {c(CYAN)}*{W}  {c(CYAN)}API slot #{port_lbl} rotated ✓{W}")
+                        return
+                    if code == 503:
+                        n503 = rot_503.get(pk, 0) + 1
+                        rot_503[pk] = n503
+                        if n503 < 2 and _attempt == 0 and _active():
+                            await asyncio.sleep(2.0)
+                            continue
+                    break
+                err_r = res.get('error', f'HTTP {code}') if isinstance(res, dict) else f'HTTP {code}'
+                if code == 404 and 'lease' in str(err_r).lower():
+                    _VPNPOOL_CFG['api_lease_id'] = ''
+                    _VPNPOOL_CFG['api_lease_dead'] = True
+                    _LIVE_LOGS.append(f" {c(RED)}!{W}  {c(RED)}ufasproxy lease dead (404) — stopping workers{W}")
+                elif code == 503 and rot_503.get(pk, 0) >= 2:
+                    rot_503.pop(pk, None)
+                    _VPNPOOL_CFG['dead_proxies'].add(pk)
+                    if not usr:
+                        _VPNPOOL_CFG['dead_proxies'].add(srv)
+                    _VPNPOOL_CFG['proxy_urls'].pop(pk, None)
+                    _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}API slot #{port_lbl} dead (503) — disabled{W}")
                 else:
-                    err_r = res.get('error', f'HTTP {code}') if isinstance(res, dict) else f'HTTP {code}'
-                    if code == 404 and 'lease' in str(err_r).lower():
-                        _VPNPOOL_CFG['api_lease_id'] = ''
-                        _VPNPOOL_CFG['api_lease_dead'] = True
-                        _LIVE_LOGS.append(f" {c(RED)}!{W}  {c(RED)}ufasproxy lease dead (404) — stopping workers{W}")
-                    elif code == 503:
-                        _VPNPOOL_CFG['dead_proxies'].add(pk)
-                        if not usr:
-                            _VPNPOOL_CFG['dead_proxies'].add(srv)
-                        _VPNPOOL_CFG['proxy_urls'].pop(pk, None)
-                        _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}API slot #{port_lbl} dead (503) — disabled{W}")
-                    else:
-                        _PROXY_FAILS[pk] = min(_PROXY_FAILS.get(pk, 0), 1)
-                        _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}API slot #{port_lbl} failed to rotate{W}")
-                    dbg(f"api rotate slot #{port_lbl} failed ({code}): {err_r}")
+                    if code != 503:
+                        rot_503.pop(pk, None)
+                    _PROXY_FAILS[pk] = min(_PROXY_FAILS.get(pk, 0), 1)
+                    _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}API slot #{port_lbl} failed to rotate{W}")
+                dbg(f"api rotate slot #{port_lbl} failed ({code}): {err_r}")
                 return
             async with lk:
                 if not _active():

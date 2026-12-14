@@ -82,12 +82,16 @@ function _syncMasonry() {
   const grid = $("dash-grid");
   if (!grid || !state.authed) return;
   const mob = _isMobileView();
-  grid.querySelectorAll(".dash-card[data-card-id]").forEach((card) => {
-    if (mob) {
+  const cards = [...grid.querySelectorAll(".dash-card[data-card-id]")];
+  if (mob) {
+    for (const card of cards) {
       if (card.style.gridRowEnd) card.style.gridRowEnd = "";
-      return;
     }
-    const h = Math.ceil(card.offsetHeight);
+    return;
+  }
+  const heights = cards.map((card) => Math.ceil(card.offsetHeight));
+  cards.forEach((card, i) => {
+    const h = heights[i];
     if (h <= 0) return;
     const target = `span ${h + 12}`;
     if (card.style.gridRowEnd !== target) card.style.gridRowEnd = target;
@@ -196,11 +200,46 @@ function clearAuth(label = "Login required") {
   if (state.ws) { state.ws.close(); state.ws = null; }
   state.nodes = [];
   state.jobs = [];
+  state.summary = {};
+  state.selected.clear();
+  state.comboFilename = "";
+  state.localInputFiles = [];
+  state.localPreviewMode = false;
+  state.batchPerVps = null;
+  state.tierData = { tiers: [], total_cards: 0 };
+  state.gwData = null;
+  state.latestVersion = null;
+  state.updBatch.clear();
+  state.lastUpdRenderKey = "";
+  state.provTarget = "";
+  state.provBootUnix = "";
+  state.provBootWin = "";
+  state.replaceTarget = "";
+  state.fmServerFiles = [];
+  state.fmSrvSelected = [];
+  state.fmOutputFolders = [];
+  state.fmViewer = null;
   state.bankSummary = null;
   state.bankItems = [];
+  state.bankOffset = 0;
+  state.bankTotal = 0;
+  state.bankSelCols.clear();
+  state.bankSelRanks.clear();
+  state.bankRcUpload = null;
   state.logStream = [];
   state.logSeen.clear();
   _lastLogRenderKey = "";
+  if (typeof fmCloseViewer === "function") fmCloseViewer();
+  if (typeof setReplaceMode === "function") setReplaceMode("");
+  for (const id of ["prov-log", "vps-tbody", "upd-tbody", "gw-providers", "gw-leases", "bank-tbody", "fm-srv-tbody", "fm-vps-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "bank-rc-note"]) {
+    const el = $(id);
+    if (el) el.innerHTML = "";
+  }
+  for (const id of ["prov-pass", "prov-key", "combo-text", "bank-rc-file"]) {
+    const el = $(id);
+    if (el) el.value = "";
+  }
+  if ($("bank-rc-pick-btn")) $("bank-rc-pick-btn").textContent = "Upload .txt";
   if ($("live-logs")) delete $("live-logs").dataset.pinned;
   $("ws-dot").classList.remove("on");
   $("ws-label").textContent = label;
@@ -959,6 +998,7 @@ async function connectWs() {
     }
     return;
   }
+  if (!state.authed || !ticket) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws/ui?ticket=${encodeURIComponent(ticket)}`);
   state.ws = ws;
@@ -970,10 +1010,14 @@ async function connectWs() {
       if (state.ws === ws && ws.readyState === 1) ws.send("ping");
     }, 25000);
   };
-  ws.onclose = () => {
+  ws.onclose = (ev) => {
     if (state.ws !== ws) return;
     if (state.wsPingTimer) { clearInterval(state.wsPingTimer); state.wsPingTimer = null; }
     $("ws-dot").classList.remove("on");
+    if (ev && (ev.code === 4001 || ev.code === 4003)) {
+      clearAuth("Session ended");
+      return;
+    }
     $("ws-label").textContent = state.authed ? "Reconnecting..." : "Disconnected";
     if (state.authed && !state.wsReconnectTimer) {
       state.wsReconnectTimer = setTimeout(() => {
@@ -1434,8 +1478,10 @@ $("dispatch-btn").onclick = async () => {
 };
 
 let provPollTimer = null;
+let provPollInitTimer = null;
 function stopProvPoll() {
   if (provPollTimer) { clearInterval(provPollTimer); provPollTimer = null; }
+  if (provPollInitTimer) { clearTimeout(provPollInitTimer); provPollInitTimer = null; }
 }
 function startProvPoll(vid) {
   stopProvPoll();
@@ -1455,7 +1501,7 @@ function startProvPoll(vid) {
     } catch (_) {}
   };
   provPollTimer = setInterval(poll, 1500);
-  setTimeout(poll, 350);
+  provPollInitTimer = setTimeout(() => { provPollInitTimer = null; poll(); }, 350);
 }
 
 function setReplaceMode(vid) {
@@ -2470,7 +2516,7 @@ if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
     $("fm-msg").textContent = preset === "upload"
       ? `Upload recheck ${res.job.job_id} started on ${res.job.queued.length} VPS (${res.count} accounts, cleared ${res.removed_bank || 0} bank / ${res.removed_withdrawn || 0} withdrawn -> ${res.output_name})`
       : `Recheck job ${res.job.job_id} started on ${res.job.queued.length} VPS (${res.count} accounts -> ${res.output_name})`;
-    await Promise.all([loadJobs(), loadCollectors(), loadBankItems(0), loadFileManager(true)]);
+    await Promise.all([loadJobs(), loadCollectors(), loadFileManager(true)]);
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };

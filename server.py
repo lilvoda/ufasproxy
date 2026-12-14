@@ -455,6 +455,7 @@ class OvpnSlotManager:
         self._slots: dict[int, tuple[str, list[asyncio.subprocess.Process]]] = {}
         self._slot_killswitch: dict[int, bool] = {}
         self._last_rtt_ms: dict[str, int] = {}
+        self._auth_failed_events: dict[str, float] = {}
         self._watchers: dict[int, asyncio.Task[None]] = {}
         self._setup_lock = asyncio.Lock()
         self._wan_iface = ""
@@ -1592,7 +1593,7 @@ class GatewayServer:
         public_ip: str = "",
         ttl_s: float = 180.0,
         slot_manager: Any | None = None,
-        reap_interval_s: float = 15.0,
+        reap_interval_s: float = 5.0,
         shuffle_configs: bool = False,
         udp_only: bool = False,
         tg_token: str = "",
