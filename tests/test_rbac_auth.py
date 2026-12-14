@@ -171,7 +171,7 @@ def test_per_username_rate_limit_across_forwarded_ips_and_ui_contracts(tmp_path)
     html_txt = (root / "index.html").read_text(encoding="utf-8")
     js_txt = (root / "app.js").read_text(encoding="utf-8")
     assert 'data-owner-only="1"' in html_txt
-    assert "users-card" in html_txt and "users-tbody" in html_txt and "app.js?v=40" in html_txt
+    assert "users-card" in html_txt and "users-tbody" in html_txt and "app.js?v=41" in html_txt
     assert "onclick=" not in html_txt
     sec_out_start = html_txt.index('id="sec-outputs"')
     sec_out_end = html_txt.index("</section>", sec_out_start)

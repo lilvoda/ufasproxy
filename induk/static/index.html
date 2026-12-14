@@ -62,7 +62,7 @@
       <a class="nav-link" href="#sec-outputs" data-owner-only="1">Backup</a>
       <a class="nav-link" href="#sec-setup">Setup</a>
       <a class="nav-link" href="#users-card" data-owner-only="1">Users</a>
-      <a class="nav-link" href="#update-card" data-owner-only="1">Updates</a>
+      <a class="nav-link" href="#update-card">Updates</a>
     </nav>
 
     <div class="auth-bar">
@@ -680,12 +680,13 @@
         <div id="user-msg" class="muted" aria-live="polite"></div>
       </section>
 
-      <section class="card dash-card" id="update-card" data-card-id="updates" data-default-span="1" data-owner-only="1">
+      <section class="card dash-card" id="update-card" data-card-id="updates" data-default-span="1">
         <div class="win-bar" draggable="true">
           <div class="win-title">
             <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
             <h2>Agent Updates</h2>
             <span class="muted" id="latest-ver-note">-</span>
+            <span class="muted" id="upd-stats-note"></span>
           </div>
           <div class="win-actions">
             <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">1W</button>
@@ -694,6 +695,7 @@
           </div>
         </div>
         <div class="bulk-bar">
+          <button type="button" id="update-check-btn">Check</button>
           <button type="button" id="update-outdated-btn">Update Outdated</button>
           <button type="button" class="primary" id="update-all-btn">Update All</button>
         </div>
@@ -721,6 +723,6 @@
     <span>2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=40"></script>
+  <script src="/static/app.js?v=41"></script>
 </body>
 </html>

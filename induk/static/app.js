@@ -9,6 +9,7 @@ const state = {
   users: [],
   nodes: [],
   latestVersion: null,
+  latestClientVersion: null,
   updBatch: new Map(),
   lastUpdRenderKey: "",
   vpsRefreshTimer: null,
@@ -236,6 +237,7 @@ function clearAuth(label = "Login required") {
   state.tierData = { tiers: [], total_cards: 0 };
   state.gwData = null;
   state.latestVersion = null;
+  state.latestClientVersion = null;
   state.updBatch.clear();
   state.lastUpdRenderKey = "";
   state.lastVpsRenderKey = "";
@@ -751,15 +753,24 @@ function updateOutNote() {
   if (state.fmTab === "vps") renderFmVps();
 }
 
+function _targetLatestForNode(n) {
+  const mainCommit = (state.latestVersion && state.latestVersion.commit) || "";
+  if (state.role !== "owner") return mainCommit;
+  const av = (n.telemetry && n.telemetry.agent_version) || null;
+  const isClient = (av && av.track === "client") || (n.owner_user && n.owner_user !== state.username);
+  const clientCommit = (state.latestClientVersion && state.latestClientVersion.commit) || "";
+  return (isClient && clientCommit) ? clientCommit : mainCommit;
+}
+
 function _nodeVerStatus(n, latestCommit) {
   const av = (n.telemetry && n.telemetry.agent_version) || null;
   const commit = av && av.commit ? String(av.commit).slice(0, 7) : "";
-  const latest = latestCommit ? String(latestCommit).slice(0, 7) : "";
+  const target = latestCommit !== undefined ? String(latestCommit || "").slice(0, 7) : _targetLatestForNode(n);
   if (n.effective_state === "OFFLINE") return { code: "OFFLINE", label: "OFFLINE", verTxt: commit || "legacy" };
   if (!commit || commit === "unknown") return { code: "OUTDATED", label: "OUTDATED", verTxt: "legacy (version not reported)" };
   const body = `${commit}${av.subject ? " · " + av.subject : ""}`;
-  if (latest && commit === latest) return { code: "UP_TO_DATE", label: "UP-TO-DATE", verTxt: body };
-  if (latest && commit !== latest) return { code: "OUTDATED", label: "OUTDATED", verTxt: body };
+  if (target && commit === target) return { code: "UP_TO_DATE", label: "UP-TO-DATE", verTxt: body };
+  if (target && commit !== target) return { code: "OUTDATED", label: "OUTDATED", verTxt: body };
   return { code: "UP_TO_DATE", label: "ACTIVE", verTxt: body };
 }
 
@@ -771,16 +782,32 @@ function scheduleVpsRefresh(delayMs = 2500) {
   }, delayMs);
 }
 
+function _syncBatchFromSnapshot() {
+  if (!state.updBatch.size) return;
+  let changed = false;
+  for (const n of state.nodes || []) {
+    const b = state.updBatch.get(n.vps_id);
+    if (b && b.state === "ok") {
+      const vs = _nodeVerStatus(n);
+      if (vs.code === "UP_TO_DATE") {
+        state.updBatch.delete(n.vps_id);
+        changed = true;
+      }
+    }
+  }
+  if (changed) _renderUpdBatchSummary();
+}
+
 function _renderUpdBatchSummary() {
   const el = $("upd-msg");
-  if (!el || !state.updBatch.size) return;
+  if (!el) return;
+  if (!state.updBatch.size) return;
   const entries = [...state.updBatch.entries()];
   const errs = entries.filter(([, v]) => v.state === "err");
   const oks = entries.filter(([, v]) => v.state === "ok");
   const pend = entries.filter(([, v]) => v.state === "pending");
   if (errs.length) {
     el.textContent = `Update: ${oks.length} ok, ${pend.length} pending, FAILED (${errs.map(([k, v]) => `${k}: ${v.msg}`).join("; ")})`;
-    if (!pend.length) state.updBatch.clear();
   } else if (pend.length) {
     el.textContent = `Update: ${oks.length}/${entries.length} done, waiting for ${pend.map(([k]) => k).join(", ")}...`;
   } else {
@@ -794,7 +821,8 @@ async function triggerAgentUpdate(targetIds) {
     if ($("upd-msg")) $("upd-msg").textContent = "All VPS nodes are already up-to-date or offline.";
     return;
   }
-  state.updBatch = new Map(targetIds.map((id) => [id, { state: "pending", msg: "queued" }]));
+  targetIds.forEach((id) => state.updBatch.set(id, { state: "pending", msg: "queued" }));
+  renderUpdateBoard();
   try {
     if ($("upd-msg")) $("upd-msg").textContent = `Sending update (UPDATE_CODE) to: ${targetIds.join(", ")}...`;
     const res = await api("/api/v1/commands/bulk", {
@@ -806,9 +834,10 @@ async function triggerAgentUpdate(targetIds) {
     if (!anyAcked && state.updBatch.size && $("upd-msg")) {
       $("upd-msg").textContent = `Update sent to ${res.queued.length} VPS, waiting for agent reload...`;
     }
-    scheduleVpsRefresh(3500);
+    if (!state.ws || state.ws.readyState !== 1) scheduleVpsRefresh(4000);
   } catch (e) {
-    state.updBatch.clear();
+    targetIds.forEach((id) => state.updBatch.delete(id));
+    renderUpdateBoard();
     if ($("upd-msg")) $("upd-msg").textContent = `Update failed: ${e.message}`;
     alert(e.message);
   }
@@ -818,24 +847,71 @@ function renderUpdateBoard() {
   const tbody = $("upd-tbody");
   if (!tbody) return;
   const lv = state.latestVersion || {};
-  const latestCommit = lv.commit || "";
+  const lcv = state.latestClientVersion || {};
+  const mainCommit = lv.commit || "";
+  const clientCommit = lcv.commit || "";
   if ($("latest-ver-note")) {
-    $("latest-ver-note").textContent = latestCommit
-      ? `Latest: ${latestCommit}${lv.subject ? " — " + lv.subject : ""}`
-      : "Latest: -";
+    let note = mainCommit ? `Latest: ${mainCommit}${lv.subject ? " — " + lv.subject : ""}` : "Latest: -";
+    if (state.role === "owner" && clientCommit && clientCommit !== mainCommit) {
+      note += ` · Client: ${clientCommit}`;
+    }
+    $("latest-ver-note").textContent = note;
   }
-  const rows = state.nodes.map((n) => ({ n, vs: _nodeVerStatus(n, latestCommit) }));
-  const key = latestCommit + "|" + rows.map(({ n, vs }) => `${n.vps_id}:${n.effective_state}:${n.os_info}:${vs.code}:${vs.verTxt}`).join("|");
+  const rows = state.nodes.map((n) => {
+    const targetC = _targetLatestForNode(n);
+    const vs = _nodeVerStatus(n, targetC);
+    const b = state.updBatch.get(n.vps_id) || null;
+    return { n, vs, targetC, b };
+  });
+  if ($("upd-stats-note")) {
+    let nOut = 0, nUp = 0, nOff = 0;
+    for (const { vs } of rows) {
+      if (vs.code === "OFFLINE") nOff++;
+      else if (vs.code === "OUTDATED") nOut++;
+      else nUp++;
+    }
+    $("upd-stats-note").textContent = rows.length ? `${nOut} outdated · ${nUp} up-to-date · ${nOff} offline` : "";
+  }
+  const key = mainCommit + "|" + clientCommit + "|" + state.role + "|" + rows.map(({ n, vs, b }) =>
+    `${n.vps_id}:${n.owner_user || ""}:${n.effective_state}:${n.os_info}:${vs.code}:${vs.verTxt}:${b ? b.state + ":" + b.msg : ""}`
+  ).join("|");
   if (key === state.lastUpdRenderKey) return;
   state.lastUpdRenderKey = key;
-  tbody.innerHTML = rows.map(({ n, vs }) => {
-    const dis = n.effective_state === "OFFLINE" ? "disabled" : "";
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="muted">No VPS registered yet</td></tr>';
+    return;
+  }
+  tbody.innerHTML = rows.map(({ n, vs, b }) => {
+    let badgeCode = vs.code;
+    let badgeLbl = vs.label;
+    let btnLbl = "Update";
+    let dis = n.effective_state === "OFFLINE" ? "disabled" : "";
+    if (b) {
+      if (b.state === "pending") {
+        badgeCode = "RUNNING";
+        badgeLbl = "UPDATING...";
+        btnLbl = "Updating...";
+        dis = "disabled";
+      } else if (b.state === "err") {
+        badgeCode = "ERROR";
+        badgeLbl = "FAILED";
+        btnLbl = "Retry";
+      } else if (b.state === "ok" && vs.code !== "UP_TO_DATE") {
+        badgeCode = "ROTATING";
+        badgeLbl = "RELOADING...";
+        btnLbl = "Reloading...";
+        dis = "disabled";
+      }
+    }
+    const ownerTag = (state.role === "owner" && n.owner_user && n.owner_user !== state.username)
+      ? ` <span class="muted">(${esc(n.owner_user)})</span>`
+      : "";
     return `<tr>
-      <td><strong>${esc(n.vps_id)}</strong><div class="muted">${esc(n.os_info || "linux")}</div></td>
+      <td><strong>${esc(n.vps_id)}</strong>${ownerTag}<div class="muted">${esc(n.os_info || "linux")}</div></td>
       <td><span class="badge ${esc(n.effective_state)}">${esc(n.effective_state)}</span></td>
       <td class="ver-cell"><code>${esc(vs.verTxt)}</code></td>
-      <td><span class="badge ${esc(vs.code)}">${esc(vs.label)}</span></td>
-      <td><button class="upd-one-btn" data-id="${esc(n.vps_id)}" ${dis}>Update</button></td>
+      <td><span class="badge ${esc(badgeCode)}">${esc(badgeLbl)}</span></td>
+      <td><button type="button" class="upd-one-btn" data-id="${esc(n.vps_id)}" ${dis}>${btnLbl}</button></td>
     </tr>`;
   }).join("");
 }
@@ -1055,6 +1131,8 @@ async function loadVps() {
   state.nodes = data.nodes || [];
   state.summary = data.summary || {};
   state.latestVersion = data.latest_version || null;
+  state.latestClientVersion = data.latest_client_version || null;
+  _syncBatchFromSnapshot();
   renderAll();
   await Promise.all([loadJobs(), loadCollectors(), loadGateway(), loadUsers(), loadFileManager(true), loadGenJobs()]);
 }
@@ -1130,6 +1208,8 @@ async function connectWs() {
       });
       state.summary = msg.summary || {};
       if (msg.latest_version !== undefined) state.latestVersion = msg.latest_version;
+      if (msg.latest_client_version !== undefined) state.latestClientVersion = msg.latest_client_version;
+      _syncBatchFromSnapshot();
       renderAll();
     }
     else if (msg.type === "hits_added") { if (state.fmTab === "bank") scheduleFmRefresh(400); }
@@ -1158,7 +1238,8 @@ async function connectWs() {
       } else if ($("upd-msg")) {
         $("upd-msg").textContent = `${msg.vps_id}: ${m}`;
       }
-      if (msg.ok) scheduleVpsRefresh(2500);
+      renderUpdateBoard();
+      if (msg.ok && (!state.ws || state.ws.readyState !== 1)) scheduleVpsRefresh(2500);
     }
   };
 }
@@ -1805,10 +1886,26 @@ $("restore-btn").onclick = async () => {
   finally { btn.disabled = false; }
 };
 
+if ($("update-check-btn")) {
+  $("update-check-btn").onclick = async () => {
+    const btn = $("update-check-btn");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/v1/updates/check", { method: "POST" });
+      if (res.latest_version !== undefined) state.latestVersion = res.latest_version;
+      if (res.latest_client_version !== undefined) state.latestClientVersion = res.latest_client_version;
+      renderUpdateBoard();
+      if ($("upd-msg")) $("upd-msg").textContent = "Checked remote versions ✓";
+    } catch (e) {
+      if ($("upd-msg")) $("upd-msg").textContent = `Check failed: ${e.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
 $("update-outdated-btn").onclick = () => {
-  const latestCommit = (state.latestVersion && state.latestVersion.commit) || "";
   const ids = state.nodes
-    .filter((n) => n.effective_state !== "OFFLINE" && _nodeVerStatus(n, latestCommit).code === "OUTDATED")
+    .filter((n) => n.effective_state !== "OFFLINE" && _nodeVerStatus(n, _targetLatestForNode(n)).code === "OUTDATED")
     .map((n) => n.vps_id);
   triggerAgentUpdate(ids);
 };

@@ -106,6 +106,24 @@ def _read_os_info() -> str:
 
 
 def _read_git_version(work_dir: str) -> dict:
+    track = "main"
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        rem = subprocess.run(
+            ["git", "-c", f"safe.directory={work_dir}", "-C", work_dir, "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
+            timeout=2.0,
+        )
+        if rem.returncode == 0:
+            rlow = (rem.stdout or "").strip().lower()
+            if "ufas-client" in rlow or "-client" in rlow:
+                track = "client"
+    except Exception:
+        pass
     try:
         rc = subprocess.run(
             ["git", "-c", f"safe.directory={work_dir}", "-C", work_dir, "log", "-1", "--abbrev=7", "--format=%h|%ct|%s"],
@@ -113,14 +131,15 @@ def _read_git_version(work_dir: str) -> dict:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=git_env,
             timeout=2.0,
         )
         if rc.returncode == 0 and "|" in (rc.stdout or ""):
             h, ts_s, subj = (rc.stdout.strip().split("|", 2) + ["", "", ""])[:3]
-            return {"commit": h.strip()[:7], "ts": int(ts_s) if ts_s.isdigit() else 0, "subject": subj.strip()[:80]}
+            return {"commit": h.strip()[:7], "ts": int(ts_s) if ts_s.isdigit() else 0, "subject": subj.strip()[:80], "track": track}
     except Exception:
         pass
-    return {"commit": "unknown", "ts": 0, "subject": ""}
+    return {"commit": "unknown", "ts": 0, "subject": "", "track": track}
 
 
 def _read_mem_mb() -> tuple[int, float]:
@@ -1143,6 +1162,26 @@ class MuseAgent:
                     env=git_env,
                     timeout=30.0,
                 )
+                if rc.returncode != 0:
+                    rc_f = subprocess.run(
+                        ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "fetch", "--prune", "origin"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=git_env,
+                        timeout=20.0,
+                    )
+                    if rc_f.returncode == 0:
+                        rc = subprocess.run(
+                            ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "reset", "--hard", "FETCH_HEAD"],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            env=git_env,
+                            timeout=15.0,
+                        )
                 if rc.returncode == 0:
                     head_after = subprocess.run(
                         ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "rev-parse", "HEAD"],

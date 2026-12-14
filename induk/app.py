@@ -1397,30 +1397,84 @@ def create_app(
         await _release_broker_leases(owner_user=username.strip())
         return {"ok": True, "deleted": username.strip()}
 
-    _latest_ver_cache: dict = {"ts": 0.0, "val": None}
+    _latest_ver_cache: dict = {"ts": 0.0, "owner": None, "client": None}
+    _latest_ver_lock = asyncio.Lock()
 
-    def _read_latest_repo_version() -> dict:
+    async def _get_latest_versions(force: bool = False) -> tuple[dict, dict]:
+        custom_fn = getattr(app.state, "latest_versions_fn", None)
+        if custom_fn is not None:
+            res = custom_fn(force)
+            if asyncio.iscoroutine(res):
+                return await res
+            return res
         now_m = time.monotonic()
-        if _latest_ver_cache["val"] is not None and (now_m - _latest_ver_cache["ts"]) < 15.0:
-            return dict(_latest_ver_cache["val"])
-        res = {"commit": "", "ts": 0, "subject": ""}
-        try:
-            rc = subprocess.run(
-                ["git", "-c", f"safe.directory={resolved_repo}", "-C", resolved_repo, "log", "-1", "--abbrev=7", "--format=%h|%ct|%s"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=2.0,
-            )
-            if rc.returncode == 0 and "|" in (rc.stdout or ""):
-                h, ts_s, subj = (rc.stdout.strip().split("|", 2) + ["", "", ""])[:3]
-                res = {"commit": h.strip()[:7], "ts": int(ts_s) if ts_s.isdigit() else 0, "subject": subj.strip()[:80]}
-        except Exception:
-            pass
-        _latest_ver_cache["ts"] = now_m
-        _latest_ver_cache["val"] = res
-        return dict(res)
+        if (
+            not force
+            and _latest_ver_cache["owner"] is not None
+            and _latest_ver_cache["client"] is not None
+            and (now_m - float(_latest_ver_cache["ts"])) < 60.0
+        ):
+            return dict(_latest_ver_cache["owner"]), dict(_latest_ver_cache["client"])
+
+        async with _latest_ver_lock:
+            now_m2 = time.monotonic()
+            if (
+                not force
+                and _latest_ver_cache["owner"] is not None
+                and _latest_ver_cache["client"] is not None
+                and (now_m2 - float(_latest_ver_cache["ts"])) < 60.0
+            ):
+                return dict(_latest_ver_cache["owner"]), dict(_latest_ver_cache["client"])
+
+            prev_client = dict(_latest_ver_cache["client"]) if _latest_ver_cache["client"] else {"commit": "", "ts": 0, "subject": "ufas-client"}
+            client_repo_url = (os.environ.get("UFASPROXY_CLIENT_REPO_URL") or "https://github.com/lilvoda/ufas-client.git").strip()
+
+            def _fetch_sync() -> tuple[dict, dict]:
+                owner_res = {"commit": "", "ts": 0, "subject": ""}
+                git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+                try:
+                    rc = subprocess.run(
+                        ["git", "-c", f"safe.directory={resolved_repo}", "-C", resolved_repo, "log", "-1", "--abbrev=7", "--format=%h|%ct|%s"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=git_env,
+                        timeout=2.0,
+                    )
+                    if rc.returncode == 0 and "|" in (rc.stdout or ""):
+                        h, ts_s, subj = (rc.stdout.strip().split("|", 2) + ["", "", ""])[:3]
+                        owner_res = {"commit": h.strip()[:7], "ts": int(ts_s) if ts_s.isdigit() else 0, "subject": subj.strip()[:80]}
+                except Exception:
+                    pass
+
+                client_res = dict(prev_client)
+                if client_repo_url and client_repo_url.lower() not in ("off", "none"):
+                    try:
+                        rc2 = subprocess.run(
+                            ["git", "ls-remote", client_repo_url, "HEAD"],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            env=git_env,
+                            timeout=4.0,
+                        )
+                        if rc2.returncode == 0 and rc2.stdout:
+                            m_sha = re.match(r"^([0-9a-fA-F]{7,40})\s+", rc2.stdout.strip())
+                            if m_sha:
+                                client_res = {"commit": m_sha.group(1)[:7], "ts": 0, "subject": "ufas-client"}
+                    except Exception:
+                        pass
+                else:
+                    client_res = {"commit": "", "ts": 0, "subject": "ufas-client"}
+                return owner_res, client_res
+
+            owner_ver, client_ver = await asyncio.to_thread(_fetch_sync)
+            _latest_ver_cache["ts"] = time.monotonic()
+            _latest_ver_cache["owner"] = owner_ver
+            _latest_ver_cache["client"] = client_ver
+            return dict(owner_ver), dict(client_ver)
 
     async def _list_nodes_live(self_db=None, owner_user: str | None = None) -> tuple[list[dict], dict]:
         nodes, summary = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s, owner_user=owner_user)
@@ -1519,8 +1573,16 @@ def create_app(
                     last_inputs[vid] = sig
                 trimmed.append(n)
             nodes = trimmed
-        latest = await asyncio.to_thread(_read_latest_repo_version)
-        return {"type": "snapshot", "nodes": nodes, "summary": summary, "latest_version": latest}
+        owner_ver, client_ver = await _get_latest_versions()
+        if owner_user is not None and owner_user != resolved_user:
+            return {"type": "snapshot", "nodes": nodes, "summary": summary, "latest_version": client_ver}
+        return {
+            "type": "snapshot",
+            "nodes": nodes,
+            "summary": summary,
+            "latest_version": owner_ver,
+            "latest_client_version": client_ver,
+        }
 
     async def _broadcast_snapshot(*, strip_unchanged_inputs: bool = False) -> None:
         if not hub.ui_sockets:
@@ -1569,7 +1631,17 @@ def create_app(
     @app.get("/api/v1/vps")
     async def list_vps(user: dict = Depends(require_ui_auth)):
         snap = await _build_snapshot(strip_unchanged_inputs=False, owner_user=_list_scope_owner(user))
-        return {"nodes": snap["nodes"], "summary": snap["summary"], "latest_version": snap["latest_version"]}
+        out = {"nodes": snap["nodes"], "summary": snap["summary"], "latest_version": snap["latest_version"]}
+        if "latest_client_version" in snap:
+            out["latest_client_version"] = snap["latest_client_version"]
+        return out
+
+    @app.post("/api/v1/updates/check")
+    async def check_agent_updates(user: dict = Depends(require_ui_auth)):
+        owner_ver, client_ver = await _get_latest_versions(force=True)
+        if not _is_owner(user):
+            return {"ok": True, "latest_version": client_ver}
+        return {"ok": True, "latest_version": owner_ver, "latest_client_version": client_ver}
 
     @app.post("/api/v1/vps", status_code=201)
     async def register_vps(body: RegisterNodeBody, user: dict = Depends(require_ui_auth)):

@@ -159,3 +159,55 @@ def test_agent_login_alert_relay_and_ratelimit(tmp_path):
             assert client.post("/api/v1/agent/login-alert", json={"user": "root", "tty": "tty1"}, headers=ag_hdr).status_code == 200
         assert "CONSOLE / VNC LOGIN" in sent_msgs[-1]
         assert client.post("/api/v1/agent/login-alert", json={"user": "root", "tty": "tty1"}, headers=ag_hdr).status_code == 429
+
+
+def test_updates_check_and_vip_rbac_multi_repo(tmp_path):
+    data_dir = tmp_path / "data"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+    calls: list[bool] = []
+    app.state.latest_versions_fn = lambda force: (
+        calls.append(force),
+        (
+            {"commit": "own1234", "ts": 100, "subject": "owner-secret-subject"},
+            {"commit": "cli5678", "ts": 0, "subject": "ufas-client"},
+        ),
+    )[1]
+
+    with TestClient(app) as client:
+        ohdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        assert client.post("/api/v1/vps", json={"vps_id": "owner-n1"}, headers=ohdr).status_code == 201
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "vip_u", "password": "VipUpdPass123!", "tier": "vip20"},
+            headers=ohdr,
+        ).status_code == 201
+        vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_u", "password": "VipUpdPass123!"}).json()["token"]}
+        assert client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "vip-n1"}, headers=vhdr).status_code == 200
+
+        # Owner gets both owner and client latest versions
+        rv_o = client.get("/api/v1/vps", headers=ohdr).json()
+        assert rv_o["latest_version"]["commit"] == "own1234"
+        assert rv_o["latest_client_version"]["commit"] == "cli5678"
+
+        # VIP gets ONLY client_ver and zero owner repo commit/subject leak
+        rv_v = client.get("/api/v1/vps", headers=vhdr).json()
+        assert rv_v["latest_version"]["commit"] == "cli5678"
+        assert "latest_client_version" not in rv_v
+        assert "own1234" not in str(rv_v) and "owner-secret-subject" not in str(rv_v)
+
+        # POST /api/v1/updates/check refreshes versions per role
+        rc_v = client.post("/api/v1/updates/check", headers=vhdr)
+        assert rc_v.status_code == 200
+        assert rc_v.json()["latest_version"]["commit"] == "cli5678"
+        assert "latest_client_version" not in rc_v.json()
+        assert True in calls
+
+        # VIP can UPDATE_CODE on own VPS, denied 403 on owner VPS
+        assert client.post("/api/v1/commands/bulk", json={"vps_ids": ["vip-n1"], "type": "UPDATE_CODE", "payload": {}}, headers=vhdr).status_code == 200
+        assert client.post("/api/v1/commands/bulk", json={"vps_ids": ["owner-n1"], "type": "UPDATE_CODE", "payload": {}}, headers=vhdr).status_code == 403
+
+    root = Path(__file__).resolve().parents[1] / "induk" / "static"
+    html_txt = (root / "index.html").read_text(encoding="utf-8")
+    upd_tag = re.search(r'<section[^>]*id="update-card"[^>]*>', html_txt)
+    assert upd_tag and 'data-owner-only="1"' not in upd_tag.group(0)
+    assert 'id="update-check-btn"' in html_txt and "app.js?v=41" in html_txt
