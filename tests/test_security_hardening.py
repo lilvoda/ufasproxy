@@ -320,7 +320,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=44"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=45"):
             assert eid in html_txt
 
 
@@ -382,6 +382,6 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "app.js?v=44"):
+    for eid in ("turnstile-wrap", "turnstile-box", "app.js?v=45"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt

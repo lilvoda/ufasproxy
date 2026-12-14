@@ -136,11 +136,11 @@ def test_bank_sync_backup_withdraw_recheck_and_file_tools(tmp_path, monkeypatch)
             zf.writestr("batch1/full_info_by_collector/08_amateur_collector.txt", c_amt + sep)
             zf.writestr("batch1/invalid.txt", "inv1:p1|2026-12-06 01:00:00\n")
 
-        # Simulate live WS connected vps-1 responding to COLLECT_OUTPUTS during sync-backup
+        # Simulate live WS connected vps-1 responding to COLLECT_OUTPUTS during sync-backup (no Telegram send)
         sync_box = []
         with client.websocket_connect("/ws/agent", headers=ah1) as ws1:
             t_sync = threading.Thread(
-                target=lambda: sync_box.append(client.post("/api/v1/bank/sync-backup", json={"send_telegram": True}, headers=hdr))
+                target=lambda: sync_box.append(client.post("/api/v1/bank/sync-backup", json={}, headers=hdr))
             )
             t_sync.start()
             for _ in range(6):
@@ -153,9 +153,7 @@ def test_bank_sync_backup_withdraw_recheck_and_file_tools(tmp_path, monkeypatch)
 
         assert sync_box and sync_box[0].status_code == 200
         sj = sync_box[0].json()
-        assert sj["tg_sent"] is True and sj["summary"]["total"] == 2 and sj["summary"]["twofa_count"] == 1 and len(sent_tg) == 1
-        with zipfile.ZipFile(io.BytesIO(sent_tg[0]["bytes"]), "r") as zf:
-            assert "full_info_upas_valid.txt" in zf.namelist() and "hit_valid.txt" in zf.namelist()
+        assert sj["summary"]["total"] == 2 and sj["summary"]["twofa_count"] == 1 and len(sent_tg) == 0
 
         # Rank Explorer: Now vs Max summary + filter unbind (low1 with Moonton email went straight to 2FA Bank)
         sum_now = client.get("/api/v1/bank/summary?rank_basis=now", headers=hdr).json()
@@ -166,13 +164,9 @@ def test_bank_sync_backup_withdraw_recheck_and_file_tools(tmp_path, monkeypatch)
         unbind_items = client.get("/api/v1/bank/items?unbind_only=true&rank=Mythical%20Glory", headers=hdr).json()
         assert unbind_items["total"] == 1 and unbind_items["items"][0]["upas"] == "w1:pw1"
 
-        # Custom Bank Withdraw: fail-safe when Telegram fails does NOT delete Bank
-        def _fail_tg(*a, **kw):
-            raise OSError("tg down")
-
-        monkeypatch.setattr(_app_mod, "_send_telegram_zip_sync", _fail_tg)
+        # Withdraw only supports ZIP format (telegram delivery removed cleanly)
         fail_wd = client.post("/api/v1/bank/withdraw", json={"collector_buckets": ["01_world_collector.txt"], "format": "telegram"}, headers=hdr)
-        assert fail_wd.status_code == 502
+        assert fail_wd.status_code == 400
         assert client.get("/api/v1/bank/summary", headers=hdr).json()["total"] == 2
 
         # Withdraw ZIP succeeds and deletes taken account from Bank + Server ZIPs + DB hits + resists stale archive re-import
@@ -217,7 +211,7 @@ def test_bank_sync_backup_withdraw_recheck_and_file_tools(tmp_path, monkeypatch)
         assert sub["lines"] == 1
         sp = client.post("/api/v1/files/server/split-push", json={"filename": "m.txt", "vps_ids": ["vps-1", "vps-2"]}, headers=hdr).json()
         assert sp["total_lines"] == 3 and len(sp["queued"]) == 2
-        assert "bank-sync-tg-btn" in client.get("/").text
+        assert "bank-sync-btn" in client.get("/").text
 
 
 def test_card_parser_and_combo_split_audit_edge_cases():
@@ -407,7 +401,9 @@ def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch)
         root = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (root / "index.html").read_text(encoding="utf-8")
         js_txt = (root / "app.js").read_text(encoding="utf-8")
-        assert "app.js?v=44" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
+        assert "app.js?v=45" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
+        for removed in ("bank-sync-tg-btn", "bank-sync-send-tg", "bank-take-tg-btn", "Send Telegram", "Telegram ZIP"):
+            assert removed not in html_txt and removed not in js_txt
         assert 'value="upload"' in html_txt and "bank-rc-pick-btn" in html_txt and "bank-rc-file" in html_txt and "bankRcUpload" in js_txt
         assert "state.batchPerVps = null" in js_txt and "provPollInitTimer" in js_txt
         assert "login-screen" in html_txt and "dash-grid" in html_txt and "win-bar" in html_txt and "onclick=" not in html_txt

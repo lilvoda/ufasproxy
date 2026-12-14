@@ -103,8 +103,9 @@ def test_owner_user_crud_rbac_and_token_revocation(tmp_path):
         assert client.post("/api/v1/results/output-zip/telegram", json={}, headers=vhdr).status_code == 403
         assert client.post("/api/v1/results/checked/telegram", json={}, headers=vhdr).status_code == 403
         assert client.post("/api/v1/results/job1/telegram", headers=vhdr).status_code == 403
-        assert client.post("/api/v1/bank/sync-backup", json={}, headers=vhdr).status_code == 403
-        assert client.post("/api/v1/bank/withdraw", json={"format": "telegram"}, headers=vhdr).status_code == 403
+        assert client.post("/api/v1/bank/sync-backup", json={}, headers=vhdr).status_code == 200
+        assert client.post("/api/v1/bank/sync-backup", json={"vps_ids": ["owner-v1"]}, headers=vhdr).status_code == 404
+        assert client.post("/api/v1/bank/withdraw", json={"format": "telegram"}, headers=vhdr).status_code == 400
         assert client.post(
             "/api/v1/commands/bulk",
             json={"vps_ids": [], "type": "SET_INDUK", "payload": {"new_induk_url": "https://x.invalid"}},
@@ -171,7 +172,7 @@ def test_per_username_rate_limit_across_forwarded_ips_and_ui_contracts(tmp_path)
     html_txt = (root / "index.html").read_text(encoding="utf-8")
     js_txt = (root / "app.js").read_text(encoding="utf-8")
     assert 'data-owner-only="1"' in html_txt
-    assert "users-card" in html_txt and "users-tbody" in html_txt and "app.js?v=44" in html_txt
+    assert "users-card" in html_txt and "users-tbody" in html_txt and "app.js?v=45" in html_txt
     assert "onclick=" not in html_txt
     sec_out_start = html_txt.index('id="sec-outputs"')
     sec_out_end = html_txt.index("</section>", sec_out_start)

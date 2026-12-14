@@ -319,8 +319,7 @@
         <div id="fm-panel-bank">
           <div class="row" style="justify-content:space-between">
             <div class="row">
-              <button type="button" class="primary" id="bank-sync-tg-btn" data-owner-only="1">Sync Outputs -&gt; Bank</button>
-              <label class="chk" data-owner-only="1"><input type="checkbox" id="bank-sync-send-tg" checked /> Telegram ZIP</label>
+              <button type="button" class="primary" id="bank-sync-btn">Sync Outputs -&gt; Bank</button>
             </div>
             <div class="row">
               <div class="tabs" role="tablist" aria-label="Bank Storage Mode">
@@ -385,7 +384,6 @@
                 <input type="number" id="bank-take-qty" min="0" max="50000" value="0" placeholder="Qty (0 = all)" style="width:130px" />
                 <button type="button" id="bank-take-preview-btn">Preview</button>
                 <button type="button" class="primary" id="bank-take-dl-btn">Download ZIP</button>
-                <button type="button" id="bank-take-tg-btn" data-owner-only="1">Send Telegram</button>
               </div>
               <div class="muted" id="bank-take-note"></div>
             </div>
@@ -773,6 +771,6 @@
     <span>2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=44"></script>
+  <script src="/static/app.js?v=45"></script>
 </body>
 </html>

@@ -2778,18 +2778,17 @@ if ($("file-mgr-card")) $("file-mgr-card").addEventListener("click", async (ev) 
 });
 
 // Bank & Server Merge Event Bindings
-if ($("bank-sync-tg-btn")) $("bank-sync-tg-btn").onclick = async () => {
-  const btn = $("bank-sync-tg-btn");
+if ($("bank-sync-btn")) $("bank-sync-btn").onclick = async () => {
+  const btn = $("bank-sync-btn");
   btn.disabled = true;
   try {
     $("fm-msg").textContent = "Pulling VPS outputs -> syncing Server Bank...";
     const res = await api("/api/v1/bank/sync-backup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ vps_ids: checkedIds(), send_telegram: Boolean($("bank-sync-send-tg") && $("bank-sync-send-tg").checked) }),
+      body: JSON.stringify({ vps_ids: checkedIds() }),
     });
-    const tgTxt = res.tg_sent ? "Telegram sent ✓" : (res.tg_error ? `Telegram skipped/err: ${res.tg_error}` : "Telegram off");
-    $("fm-msg").textContent = `Sync OK ✓ ${res.queued_vps.length} VPS | +${res.ingest.inserted} new, ${res.ingest.updated} updated | Valid: ${res.summary.total} · 2FA: ${res.summary.twofa_count || 0} | ${tgTxt}`;
+    $("fm-msg").textContent = `Sync OK ✓ ${res.queued_vps.length} VPS | +${res.ingest.inserted} new, ${res.ingest.updated} updated | Valid: ${res.summary.total} · 2FA: ${res.summary.twofa_count || 0}`;
     await Promise.all([loadFileManager(true), loadCollectors()]);
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
@@ -2872,7 +2871,7 @@ if ($("bk-rank-none")) $("bk-rank-none").onclick = () => {
 async function _execBankWithdraw(format) {
   const rawQty = ($("bank-take-qty") && $("bank-take-qty").value) || "0";
   if (Number(rawQty) < 0) return alert("Qty cannot be negative.");
-  const btns = ["bank-take-preview-btn", "bank-take-dl-btn", "bank-take-tg-btn"].map((id) => $(id)).filter(Boolean);
+  const btns = ["bank-take-preview-btn", "bank-take-dl-btn"].map((id) => $(id)).filter(Boolean);
   btns.forEach((b) => { b.disabled = true; });
   try {
     const f = _readBankFilters();
@@ -2887,25 +2886,15 @@ async function _execBankWithdraw(format) {
       $("bank-take-note").textContent = `Ready: ${pre.count}/${pre.total_matching} (${pre.with_full_info} Full Info) · Sample: ${pre.sample.slice(0, 5).map((x) => x.upas).join(", ")}`;
       return;
     }
-    const destLbl = format === "telegram" ? "Send Telegram" : "Download ZIP (upas + full_info)";
-    if (!confirm(`${destLbl}: ${pre.count} accounts (${pre.with_full_info} Full Info)?\n\nWARNING: Withdrawn accounts are permanently removed from Bank & server archives.`)) return;
-    if (format === "telegram") {
-      const res = await api("/api/v1/bank/withdraw", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...f, limit, format: "telegram", dry_run: false }),
-      });
-      $("fm-msg").textContent = `Bank Take -> Telegram ✓ (${res.taken} upas, ${res.full_info} full info removed)`;
-    } else {
-      const dlRes = await _downloadBlob(
-        "/api/v1/bank/withdraw",
-        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...f, limit, format: "zip", dry_run: false }) },
-        "bank_withdraw.zip"
-      );
-      const taken = dlRes.headers.get("x-bank-withdrawn-count") || String(pre.count);
-      const fullCnt = dlRes.headers.get("x-bank-full-count") || String(pre.with_full_info);
-      $("fm-msg").textContent = `Bank Take -> ZIP ✓ (${taken} upas, ${fullCnt} full info removed)`;
-    }
+    if (!confirm(`Download ZIP (upas + full_info): ${pre.count} accounts (${pre.with_full_info} Full Info)?\n\nWARNING: Withdrawn accounts are permanently removed from Bank & server archives.`)) return;
+    const dlRes = await _downloadBlob(
+      "/api/v1/bank/withdraw",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...f, limit, format: "zip", dry_run: false }) },
+      "bank_withdraw.zip"
+    );
+    const taken = dlRes.headers.get("x-bank-withdrawn-count") || String(pre.count);
+    const fullCnt = dlRes.headers.get("x-bank-full-count") || String(pre.with_full_info);
+    $("fm-msg").textContent = `Bank Take -> ZIP ✓ (${taken} upas, ${fullCnt} full info removed)`;
     await Promise.all([loadFileManager(true), loadCollectors(), loadJobs()]);
   } finally {
     btns.forEach((b) => { b.disabled = false; });
@@ -2914,7 +2903,6 @@ async function _execBankWithdraw(format) {
 
 if ($("bank-take-preview-btn")) $("bank-take-preview-btn").onclick = () => _execBankWithdraw("preview").catch((e) => alert(e.message));
 if ($("bank-take-dl-btn")) $("bank-take-dl-btn").onclick = () => _execBankWithdraw("zip").catch((e) => alert(e.message));
-if ($("bank-take-tg-btn")) $("bank-take-tg-btn").onclick = () => _execBankWithdraw("telegram").catch((e) => alert(e.message));
 
 function _syncBankRcMode() {
   const isUp = ($("bank-rc-preset") && $("bank-rc-preset").value) === "upload";
