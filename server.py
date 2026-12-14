@@ -2441,6 +2441,7 @@ class GatewayServer:
                     return False
 
         tasks = [asyncio.create_task(_start_one(e)) for e in entries]
+        committed = False
         try:
             try:
                 results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=lease_budget_s)
@@ -2451,12 +2452,6 @@ class GatewayServer:
                 await asyncio.gather(*tasks, return_exceptions=True)
                 await self._rollback_reserved(entries, lease_id=lease_id)
                 return 503, {"ok": False, "error": f"lease timed out after {int(lease_budget_s)}s"}
-            except BaseException:
-                for t in tasks:
-                    t.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                await self._rollback_reserved(entries, lease_id=lease_id)
-                raise
 
             if self._stopping or abort_event.is_set():
                 await self._rollback_reserved(entries, lease_id=lease_id)
@@ -2489,7 +2484,6 @@ class GatewayServer:
                 slots={e.slot: e for e in commit_entries},
                 tenant=tenant,
             )
-            committed = False
             async with self._lock:
                 self._pending_leases.pop(lease_id, None)
                 self._pending_clients.pop(lease_id, None)
@@ -2509,6 +2503,14 @@ class GatewayServer:
                 "proxies": [e.proxy_url for e in commit_entries],
                 "expires_at": lease.expires_at,
             }
+        except BaseException:
+            if not committed:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await self._rollback_reserved(entries, lease_id=lease_id)
+            raise
         finally:
             self._pending_clients.pop(lease_id, None)
             self._pending_tenants.pop(lease_id, None)

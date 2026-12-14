@@ -286,3 +286,8 @@ def test_broker_lease_persists_and_reconciles_across_induk_restart(tmp_path: Pat
         assert c3.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": lid}, headers=h_kntr).status_code == 403
         r_gone = c3.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": "nonexistent-lease"}, headers=h_v4)
         assert r_gone.status_code == 404 and "lease" in r_gone.json()["error"].lower()
+
+        # Reconcile also prunes stale local leases absent from Gateway /status
+        gw_leases.clear()
+        r_pruned = c3.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": "missing-after-clear"}, headers=h_v4)
+        assert r_pruned.status_code == 404

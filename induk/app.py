@@ -1109,7 +1109,7 @@ def create_app(
     app.state.username = resolved_user
 
     async def _basic_auth_user(auth_header: str | None) -> dict | None:
-        if not auth_header:
+        if ts_enabled or not auth_header:
             return None
         parts = auth_header.split(None, 1)
         if len(parts) != 2 or parts[0].lower() != "basic":
@@ -1121,7 +1121,18 @@ def create_app(
         if ":" not in decoded:
             return None
         u, p = decoded.split(":", 1)
-        return await db.authenticate_user(u.strip(), p)
+        uname = u.strip()
+        ukey = f"u:{uname.lower()}" if uname else ""
+        if ukey:
+            user_limiter.check(ukey)
+        user = await db.authenticate_user(uname, p)
+        if user is None:
+            if ukey:
+                user_limiter.record_fail(ukey)
+            return None
+        if ukey:
+            user_limiter.reset(ukey)
+        return user
 
     async def _owner_api_key_user() -> dict:
         u = await db.get_user(resolved_user)
@@ -1532,23 +1543,38 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(ve)) from ve
         if updated is None:
             raise HTTPException(status_code=404, detail="User not found")
-        if body.password is not None or str(updated.get("status")) == "suspended":
+        exp_v = float(updated.get("expires_at") or 0.0)
+        is_inactive = str(updated.get("status")) != "active" or (exp_v > 0 and exp_v <= time.time())
+        if body.password is not None or is_inactive:
             await hub.close_user_ui_sockets(updated["username"], code=4001)
-        if str(updated.get("status")) != "active" or (float(updated.get("expires_at") or 0.0) > 0 and float(updated.get("expires_at") or 0.0) <= time.time()):
+        if is_inactive:
             await _release_broker_leases(owner_user=updated["username"])
         return {"ok": True, "user": updated}
 
     @app.delete("/api/v1/users/{username}", dependencies=[Depends(require_owner_auth)])
     async def delete_user_api(username: str):
+        uname = username.strip()
         try:
-            ok = await db.delete_user(username)
+            ok = await db.delete_user(uname)
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve)) from ve
         if not ok:
             raise HTTPException(status_code=404, detail="User not found")
-        await hub.close_user_ui_sockets(username.strip(), code=4001)
-        await _release_broker_leases(owner_user=username.strip())
-        return {"ok": True, "deleted": username.strip()}
+        user_nodes, _ = await db.list_nodes(offline_after_s=offline_s, stall_after_s=stall_s, owner_user=uname)
+        for n in user_nodes:
+            vid = str(n.get("vps_id") or "")
+            if not vid:
+                continue
+            _invalidate_token_cache(vid)
+            live_nodes.pop(vid, None)
+            ws_a = hub.agent_sockets.pop(vid, None)
+            if ws_a is not None:
+                with contextlib.suppress(Exception):
+                    await ws_a.close(code=4001)
+            await db.delete_node(vid)
+        await hub.close_user_ui_sockets(uname, code=4001)
+        await _release_broker_leases(owner_user=uname)
+        return {"ok": True, "deleted": uname}
 
     _latest_ver_cache: dict = {"ts": 0.0, "owner": None, "client": None}
     _latest_ver_lock = asyncio.Lock()
@@ -1821,9 +1847,11 @@ def create_app(
                 raw_token,
                 os_info=body.os_info,
                 owner_user=eff_owner,
+                max_vps=(None if _is_owner(user) else int(user.get("max_vps") or 0)),
             )
         except ValueError as ve:
-            raise HTTPException(status_code=409, detail=str(ve)) from ve
+            msg = str(ve)
+            raise HTTPException(status_code=(403 if "quota exceeded" in msg.lower() else 409), detail=msg) from ve
         await _broadcast_snapshot()
         return {**node, "agent_token": raw_token}
 
@@ -1860,12 +1888,34 @@ def create_app(
             os.remove(os.path.join(_tenant_subdir(node_owner, "vps_outputs"), f"{vid}.zip"))
         return {"deleted": vid}
 
+    def _extract_workers_from_args(args: list[str] | None) -> int | None:
+        if not args:
+            return None
+        found: int | None = None
+        i = 0
+        while i < len(args):
+            a = str(args[i]).strip()
+            val = ""
+            if a in ("--workers", "-w") and i + 1 < len(args):
+                val = str(args[i + 1]).strip()
+                i += 2
+            elif a.startswith(("--workers=", "-w=")):
+                val = a.split("=", 1)[1].strip()
+                i += 1
+            else:
+                i += 1
+                continue
+            if val.isdigit():
+                iv = int(val)
+                found = iv if found is None else max(found, iv)
+        return found
+
     @app.post("/api/v1/commands/bulk")
     async def bulk_commands(body: BulkCommandBody, user: dict = Depends(require_ui_auth)):
         ctype = body.type.strip().upper()
         if ctype not in _ALLOWED_COMMANDS:
             raise HTTPException(status_code=400, detail=f"Unknown command type: {ctype}")
-        if ctype in ("SET_INDUK", "SYNC_VPN") and str(user.get("role") or "") != "owner":
+        if ctype in ("SET_INDUK", "SYNC_VPN", "PUT_FILE", "DELETE_FILE", "RENAME_FILE", "RESTORE_OUTPUTS") and not _is_owner(user):
             raise HTTPException(status_code=403, detail="Owner access required for this command")
         payload = dict(body.payload or {})
         if isinstance(payload.get("args"), list):
@@ -1877,17 +1927,22 @@ def create_app(
                     raise HTTPException(status_code=400, detail=f"Invalid {k}")
         if ctype == "START":
             w_p = payload.get("workers")
+            eff_w = 0
             if w_p is not None and str(w_p).strip().lower() not in ("", "auto"):
                 if not str(w_p).isdigit() or not (1 <= int(w_p) <= 30):
                     raise HTTPException(status_code=400, detail="workers must be 1..30 or auto")
-                if not _is_owner(user):
-                    max_vpn_slots = int(user.get("max_vpn_slots") or 0)
-                    req_w = int(w_p) * max(1, len(body.vps_ids))
-                    if req_w > max_vpn_slots:
-                        raise HTTPException(
-                            status_code=403,
-                            detail=f"Requested workers ({req_w}) exceed VPN slot quota ({max_vpn_slots})",
-                        )
+                eff_w = int(w_p)
+            arg_w = _extract_workers_from_args(payload.get("args") if isinstance(payload.get("args"), list) else None)
+            if arg_w is not None:
+                eff_w = max(eff_w, arg_w)
+            if eff_w > 0 and not _is_owner(user):
+                max_vpn_slots = int(user.get("max_vpn_slots") or 0)
+                req_w = eff_w * max(1, len(body.vps_ids))
+                if req_w > max_vpn_slots:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Requested workers ({req_w}) exceed VPN slot quota ({max_vpn_slots})",
+                    )
             lc_p = str(payload.get("local_combo_path") or "").strip().replace("\\", "/")
             if lc_p and (lc_p.startswith(("/", "~")) or ".." in lc_p.split("/") or not lc_p.startswith("input/")):
                 raise HTTPException(status_code=400, detail="Invalid local_combo_path")
@@ -2574,11 +2629,13 @@ def create_app(
         jid = _validate_safe_id(body.job_id, "job_id")
         if not jid.startswith("manual_"):
             raise HTTPException(status_code=403, detail="Only manual jobs can be registered by agents")
+        agent_owner = await db.get_node_owner(vps_id) or resolved_user
         existing = await db.get_job(jid)
+        if existing and str(existing.get("owner_user") or resolved_user) != agent_owner:
+            raise HTTPException(status_code=403, detail="Job belongs to another tenant")
         exp = (existing or {}).get("config", {}).get("vps_ids") or []
         if exp and vps_id not in exp:
             raise HTTPException(status_code=403, detail="Job already belongs to another VPS")
-        agent_owner = await db.get_node_owner(vps_id) or resolved_user
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(body.filename or "")[0]).strip("._-")[:40]
         await db.upsert_manual_job(jid, vps_id, stem, owner_user=agent_owner)
         await _touch_seen_throttled(vps_id)
@@ -2767,6 +2824,8 @@ def create_app(
         agent_owner = await db.get_node_owner(vps_id) or resolved_user
         job = await db.get_job(jid)
         if job:
+            if str(job.get("owner_user") or resolved_user) != agent_owner:
+                raise HTTPException(status_code=403, detail="Job belongs to another tenant")
             expected_vps = set((job.get("config") or {}).get("vps_ids") or [])
             if expected_vps and vps_id not in expected_vps:
                 raise HTTPException(status_code=403, detail="VPS not assigned to this job")
@@ -2911,10 +2970,12 @@ def create_app(
                 job = await db.get_job(jid)
             if not job:
                 raise HTTPException(status_code=404, detail=f"Job not found: {jid}")
+            if str(job.get("owner_user") or resolved_user) != agent_owner:
+                raise HTTPException(status_code=403, detail="Job belongs to another tenant")
             expected = set((job.get("config") or {}).get("vps_ids") or [])
             if expected and vps_id not in expected:
                 raise HTTPException(status_code=403, detail="VPS not assigned to this job")
-            job_owner = str(job.get("owner_user") or agent_owner)
+            job_owner = agent_owner
 
             withdrawn = await db.list_withdrawn_keys(owner_user=job_owner)
             async with _get_job_lock(jid):
@@ -3147,12 +3208,15 @@ def create_app(
         eff_tok = (body.gateway_token or cur_tok or "").strip()
         if not eff_tok:
             raise HTTPException(status_code=400, detail="gateway_token required")
+        if any(ch.isspace() or ord(ch) < 32 for ch in eff_tok):
+            raise HTTPException(status_code=400, detail="Invalid gateway_token")
         if body.verify:
             await _probe_gw_status(clean_url, eff_tok)
         _persist_gw_cfg(clean_url, eff_tok)
         async with broker_lock:
             active_broker_leases.clear()
             _save_broker_leases_locked()
+        broker_reconcile_state["last_t"] = 0.0
         return {"ok": True, "gateway_url": clean_url}
 
     @app.post("/api/v1/vpn/gateway/provision", dependencies=[Depends(require_owner_auth)])
@@ -3162,6 +3226,8 @@ def create_app(
             raise HTTPException(status_code=400, detail="Valid gateway host/IP required")
         if not (body.password or "").strip() and not (body.private_key or "").strip():
             raise HTTPException(status_code=400, detail="SSH password or private_key required")
+        if body.gateway_token and any(ch.isspace() or ord(ch) < 32 for ch in body.gateway_token.strip()):
+            raise HTTPException(status_code=400, detail="Invalid gateway_token")
         if (prov_jobs.get("vpn-gateway") or {}).get("status") == "running":
             raise HTTPException(status_code=409, detail="Gateway provisioning already running")
         backup_tar = os.path.join(base_data, "gw_backup", "ufasvpn_gateway_backup_latest.tar.gz")
@@ -3219,6 +3285,7 @@ def create_app(
                     async with broker_lock:
                         active_broker_leases.clear()
                         _save_broker_leases_locked()
+                    broker_reconcile_state["last_t"] = 0.0
                     await _emit(f"[vpn-gateway] Auto-switched Induk gateway -> {new_url} ✓")
                 pstate["status"] = "done"
             except asyncio.CancelledError:
@@ -3292,11 +3359,17 @@ def create_app(
             }
 
         try:
-            return await asyncio.to_thread(_release_sync)
+            res_rel = await asyncio.to_thread(_release_sync)
         except KeyError as ke:
             raise HTTPException(status_code=404, detail=str(ke)) from ke
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)[:160]) from exc
+        if res_rel.get("released_leases"):
+            async with broker_lock:
+                for rlid in res_rel["released_leases"]:
+                    active_broker_leases.pop(rlid, None)
+                _save_broker_leases_locked()
+        return res_rel
 
     @app.get("/api/v1/vpn/pool", dependencies=[Depends(require_owner_auth)])
     async def get_vpn_pool():
@@ -3491,20 +3564,25 @@ def create_app(
             await _distribute_vpn_shards(dedup_ids, body.vpn_folders, sync_now=False)
 
         w_raw = str(body.workers or "auto").strip().lower()
+        eff_w_chk = 0
         if w_raw in ("0", "auto", ""):
             w_val = "auto"
         else:
             if not w_raw.isdigit() or not (1 <= int(w_raw) <= 30):
                 raise HTTPException(status_code=400, detail="workers must be 'auto' or 1..30")
             w_val = str(int(w_raw))
-            if user is not None and not _is_owner(user):
-                max_vpn_slots = int(user.get("max_vpn_slots") or 0)
-                req_w = int(w_val) * max(1, len(dedup_ids))
-                if req_w > max_vpn_slots:
-                    raise HTTPException(
-                        status_code=403,
-                        detail=f"Requested workers ({req_w}) exceed VPN slot quota ({max_vpn_slots})",
-                    )
+            eff_w_chk = int(w_val)
+        arg_w_chk = _extract_workers_from_args(validated_args)
+        if arg_w_chk is not None:
+            eff_w_chk = max(eff_w_chk, arg_w_chk)
+        if eff_w_chk > 0 and user is not None and not _is_owner(user):
+            max_vpn_slots = int(user.get("max_vpn_slots") or 0)
+            req_w = eff_w_chk * max(1, len(dedup_ids))
+            if req_w > max_vpn_slots:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Requested workers ({req_w}) exceed VPN slot quota ({max_vpn_slots})",
+                )
         stem_src = body.output_name_override or body.filename or (os.path.basename(local_path) if local_path else "")
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(stem_src)[0]).strip("._-")[:40]
         pfx = stem[:24] if (stem and stem[0].isalnum() and not stem.startswith("manual_")) else "job"
@@ -4601,7 +4679,7 @@ def create_app(
                         limit=0,
                     )
             else:
-                _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None, owner_user=_list_scope_owner(user))
+                _, folders, folder_lines, folder_cards = await _collect_merged_outputs(None, owner_user=eff_owner)
                 withdrawn_out = await db.list_withdrawn_keys(owner_user=eff_owner)
 
                 def _scan_outputs() -> list[dict]:
@@ -4709,16 +4787,6 @@ def create_app(
             fname = f"{stem}.txt"
             _, save_fp = _safe_files_subdir_path("files", fname, owner_user=eff_owner)
 
-        removed_bank = 0
-        removed_withdrawn = 0
-        if preset == "upload":
-            up_keys = [_norm_key(c) for c in combos]
-            async with _get_bank_lock(eff_owner):
-                removed_bank = await db.delete_bank_items_by_keys(up_keys, owner_user=eff_owner)
-                removed_withdrawn = await db.delete_withdrawn_keys(up_keys, owner_user=eff_owner)
-                await db.clear_bank_tombstones(up_keys, owner_user=eff_owner)
-            await hub.broadcast_ui({"type": "bank_updated"}, owner_user=eff_owner, include_owner=True)
-
         job_res = await _dispatch_job_internal(
             JobDispatchBody(
                 vps_ids=targets,
@@ -4735,6 +4803,15 @@ def create_app(
             owner_user=eff_owner,
             user=user,
         )
+        removed_bank = 0
+        removed_withdrawn = 0
+        if preset == "upload":
+            up_keys = [_norm_key(c) for c in combos]
+            async with _get_bank_lock(eff_owner):
+                removed_bank = await db.delete_bank_items_by_keys(up_keys, owner_user=eff_owner)
+                removed_withdrawn = await db.delete_withdrawn_keys(up_keys, owner_user=eff_owner)
+                await db.clear_bank_tombstones(up_keys, owner_user=eff_owner)
+            await hub.broadcast_ui({"type": "bank_updated"}, owner_user=eff_owner, include_owner=True)
         await asyncio.to_thread(_write_bytes_atomic, save_fp, ("\n".join(combos) + "\n").encode("utf-8"))
         return {
             "ok": True,
@@ -5032,28 +5109,35 @@ def create_app(
             if st != 200 or not isinstance(gw_st, dict) or not isinstance(gw_st.get("leases"), list):
                 return
             now_w = time.time()
+            rebuilt: dict[str, dict] = {}
+            for x in gw_st["leases"]:
+                if not isinstance(x, dict):
+                    continue
+                xlid = str(x.get("lease_id") or "").strip()
+                cli = str(x.get("client") or "").strip()
+                if not xlid or ":" not in cli:
+                    continue
+                own_p, vid_p = cli.split(":", 1)
+                own_p, vid_p = own_p.strip(), vid_p.strip()
+                ten_p = str(x.get("tenant") or "").strip()
+                if not own_p or not vid_p or (ten_p and ten_p != own_p):
+                    continue
+                if x.get("expires_at") is not None:
+                    exp_p = float(x["expires_at"])
+                elif x.get("rem_ttl_s") is not None:
+                    exp_p = now_w + float(x["rem_ttl_s"])
+                else:
+                    exp_p = now_w + 120.0
+                if exp_p > now_w:
+                    rebuilt[xlid] = {
+                        "owner": own_p,
+                        "vps_id": vid_p,
+                        "count": int(x.get("count") or 0),
+                        "expires_at": exp_p,
+                    }
             async with broker_lock:
-                _prune_expired_broker_leases_locked(now_w)
-                for x in gw_st["leases"]:
-                    if not isinstance(x, dict):
-                        continue
-                    xlid = str(x.get("lease_id") or "").strip()
-                    cli = str(x.get("client") or "").strip()
-                    if not xlid or ":" not in cli:
-                        continue
-                    own_p, vid_p = cli.split(":", 1)
-                    own_p, vid_p = own_p.strip(), vid_p.strip()
-                    ten_p = str(x.get("tenant") or "").strip()
-                    if not own_p or not vid_p or (ten_p and ten_p != own_p):
-                        continue
-                    exp_p = float(x.get("expires_at") or (now_w + float(x.get("rem_ttl_s") or 120.0)))
-                    if exp_p > now_w:
-                        active_broker_leases[xlid] = {
-                            "owner": own_p,
-                            "vps_id": vid_p,
-                            "count": int(x.get("count") or 0),
-                            "expires_at": exp_p,
-                        }
+                active_broker_leases.clear()
+                active_broker_leases.update(rebuilt)
                 _save_broker_leases_locked()
 
     async def _verify_or_reconcile_broker_lease(lid: str, eff_owner: str, vps_id: str, *, pop: bool = False) -> JSONResponse | None:
@@ -5620,9 +5704,11 @@ def create_app(
                 body.default_workers,
                 raw_token,
                 owner_user=eff_owner,
+                max_vps=(None if _is_owner(user) else int(user.get("max_vps") or 0)),
             )
         except ValueError as ve:
-            raise HTTPException(status_code=409, detail=str(ve)) from ve
+            msg = str(ve)
+            raise HTTPException(status_code=(403 if "quota exceeded" in msg.lower() else 409), detail=msg) from ve
         await _broadcast_snapshot()
         return {
             "ok": True,

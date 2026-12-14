@@ -680,7 +680,12 @@
           <select id="user-new-tier">
             <option value="vip20">VIP 20 (20 VPN / 5 VPS)</option>
             <option value="vip40">VIP 40 (40 VPN / 10 VPS)</option>
+            <option value="custom">Custom Slots</option>
           </select>
+          <label class="sr-only" for="user-new-slots">VPN Slots</label>
+          <input type="number" id="user-new-slots" min="1" max="500" value="20" placeholder="VPN Slots" title="Max VPN Slots" style="width:105px" />
+          <label class="sr-only" for="user-new-vps">Max VPS</label>
+          <input type="number" id="user-new-vps" min="1" max="500" value="5" placeholder="Max VPS" title="Max VPS Nodes" style="width:95px" />
           <label class="sr-only" for="user-new-days">Expiry days (0 = never)</label>
           <input type="number" id="user-new-days" min="0" max="3650" value="30" placeholder="Days (0=never)" style="width:120px" />
           <button type="button" class="primary" id="user-create-btn">Create VIP</button>
@@ -746,6 +751,6 @@
     <span>2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=47"></script>
+  <script src="/static/app.js?v=48"></script>
 </body>
 </html>

@@ -419,7 +419,15 @@ async def provision_via_ssh(
 _SAFE_HOST_PAT = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
 
 
-def _validate_gw_inputs(host: str, backup_tar_path: str, induk_ip: str, api_port: int, max_slots: int) -> tuple[str, str, int, int]:
+def _validate_gw_inputs(
+    host: str,
+    backup_tar_path: str,
+    induk_ip: str,
+    api_port: int,
+    max_slots: int,
+    gw_token: str = "",
+    repo_url: str = "https://github.com/lilvoda/ufasproxy.git",
+) -> tuple[str, str, int, int]:
     clean_host = (host or "").strip()
     if not clean_host or not _SAFE_HOST_PAT.fullmatch(clean_host) or clean_host.startswith("-"):
         raise ValueError("Invalid gateway host")
@@ -434,6 +442,11 @@ def _validate_gw_inputs(host: str, backup_tar_path: str, induk_ip: str, api_port
     clean_induk = (induk_ip or "").strip()
     if clean_induk:
         clean_induk = str(ipaddress.ip_address(clean_induk))
+    if gw_token and any(ch.isspace() or ord(ch) < 32 for ch in gw_token):
+        raise ValueError("Invalid gateway token")
+    clean_repo = (repo_url or "").strip()
+    if not clean_repo.startswith(("https://", "http://")) or any(ch.isspace() or ord(ch) < 32 for ch in clean_repo):
+        raise ValueError("Invalid repo_url")
     return clean_host, clean_induk, port_i, slots_i
 
 
@@ -450,11 +463,11 @@ def _render_gateway_setup_script(
     return "\n".join([
         "#!/usr/bin/env bash",
         "set -euo pipefail",
-        f"GW_HOST={q(host)}",
+        f"export GW_HOST={q(host)}",
         f"SSH_PORT={int(ssh_port)}",
         f"INDUK_IP={q(induk_ip)}",
-        f"API_PORT={int(api_port)}",
-        f"MAX_SLOTS={int(max_slots)}",
+        f"export API_PORT={int(api_port)}",
+        f"export MAX_SLOTS={int(max_slots)}",
         f"GW_TOK_OVR={q(gw_token)}",
         f"REPO_URL={q(repo_url)}",
         'TAR_PATH="/tmp/ufasvpn_gw_restore.tar.gz"',
@@ -474,7 +487,7 @@ def _render_gateway_setup_script(
         'echo "[gw] Syncing /root/ufasproxy repo..."',
         'if [ ! -d /root/ufasproxy/.git ]; then',
         '  rm -rf /root/ufasproxy',
-        '  git clone --depth 1 "$REPO_URL" /root/ufasproxy',
+        '  git clone --depth 1 -- "$REPO_URL" /root/ufasproxy',
         "else",
         '  git -C /root/ufasproxy fetch --depth 1 origin main && git -C /root/ufasproxy reset --hard FETCH_HEAD',
         "fi",
@@ -488,7 +501,7 @@ def _render_gateway_setup_script(
         '  printf "UFASPROXY_TOKEN=%s\\n" "$GEN_TOK" > /root/ufasproxy/token.env',
         "fi",
         "chmod 600 /root/ufasproxy/token.env",
-        "python3 - <<PYSVC",
+        "python3 - <<'PYSVC'",
         "import glob, os, re, shlex",
         "svc = '/etc/systemd/system/ufasproxy.service'",
         "host = os.environ.get('GW_HOST', '')",
@@ -550,7 +563,7 @@ def _render_gateway_setup_script(
         "systemctl daemon-reload",
         "systemctl enable ufasproxy >/dev/null",
         "systemctl restart ufasproxy",
-        'LOCAL_TOK=$(grep -m1 "^UFASPROXY_TOKEN=" /root/ufasproxy/token.env | cut -d= -f2-)',
+        'LOCAL_TOK=$(grep -m1 "^UFASPROXY_TOKEN=" /root/ufasproxy/token.env | cut -d= -f2- | tr -d "\\"\'\\r\\n")',
         "READY=0",
         "for _ in $(seq 1 30); do",
         '  if curl -fsS --max-time 2 -H "Authorization: Bearer $LOCAL_TOK" "http://127.0.0.1:${API_PORT}/status" >/dev/null 2>&1; then',
@@ -586,7 +599,7 @@ async def provision_gateway_via_ssh(
             await on_log(msg)
 
     clean_host, clean_induk, port_i, slots_i = _validate_gw_inputs(
-        host, backup_tar_path, induk_ip, api_port, max_slots,
+        host, backup_tar_path, induk_ip, api_port, max_slots, gw_token=gw_token, repo_url=repo_url,
     )
     conn_kw, clean_host, username, ssh_port = await _prepare_ssh_conn_kw(
         clean_host, port, username, password, private_key, known_hosts_path, _log, "vpn-gateway",
@@ -602,11 +615,7 @@ async def provision_gateway_via_ssh(
         script = _render_gateway_setup_script(
             clean_host, ssh_port, clean_induk, port_i, slots_i, gw_token, repo_url,
         )
-        run_cmd = (
-            f"sudo -n GW_HOST={shlex.quote(clean_host)} API_PORT={port_i} MAX_SLOTS={slots_i} bash -s"
-            if username != "root"
-            else f"GW_HOST={shlex.quote(clean_host)} API_PORT={port_i} MAX_SLOTS={slots_i} bash -s"
-        )
+        run_cmd = "sudo -n bash -s" if username != "root" else "bash -s"
         proc = await conn.create_process(run_cmd, input=script, stderr=asyncssh.STDOUT)
         async for line in proc.stdout:
             await _log(f"[vpn-gateway] {line.rstrip()}")
@@ -623,12 +632,13 @@ async def provision_gateway_via_ssh(
         resolved_tok = ""
         for ln in (tok_res.stdout or "").splitlines():
             if ln.startswith("UFASPROXY_TOKEN="):
-                resolved_tok = ln.split("=", 1)[1].strip()
+                resolved_tok = ln.split("=", 1)[1].strip().strip('"').strip("'")
                 break
         if not resolved_tok:
             raise RuntimeError("Gateway provisioned but UFASPROXY_TOKEN missing in /root/ufasproxy/token.env")
+        url_host = f"[{clean_host}]" if ":" in clean_host and not clean_host.startswith("[") else clean_host
         return {
-            "gateway_url": f"http://{clean_host}:{port_i}",
+            "gateway_url": f"http://{url_host}:{port_i}",
             "gateway_token": resolved_tok,
             "os_info": os_tag,
         }

@@ -14,6 +14,7 @@ fi
 # Run entirely in background so it NEVER delays or blocks SSH/Console login
 (
     umask 077
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
     _read_env_key() {
         local file="$1" key="$2"

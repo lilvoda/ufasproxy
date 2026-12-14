@@ -579,9 +579,12 @@ class MuseAgent:
         out: list[str] = []
         found = False
         prefix = f"{key}="
+        key_pat = re.compile(rf"^\s*(export\s+)?{re.escape(key)}\s*=")
         for ln in lines:
-            if ln.startswith(prefix):
-                out.append(f"{prefix}{value}")
+            m_kv = key_pat.match(ln)
+            if m_kv:
+                exp_p = "export " if m_kv.group(1) else ""
+                out.append(f"{exp_p}{prefix}{value}")
                 found = True
             else:
                 out.append(ln)
@@ -1012,8 +1015,8 @@ class MuseAgent:
             self._safe_flush_hits()
             if upload_prev:
                 self._safe_upload_finished_output(force=True)
-            with self._job_lock:
-                self.save_active_job(None)
+                with self._job_lock:
+                    self.save_active_job(None)
         # Perform potentially slow network/filesystem sync outside _job_lock so build_telemetry() never stalls.
         raw_out = str(payload.get("output_name") or "").strip()
         out_name = raw_out if (raw_out and _SAFE_ID_RE.match(raw_out) and ".." not in raw_out) else job_id
@@ -1173,8 +1176,14 @@ class MuseAgent:
                         timeout=20.0,
                     )
                     if rc_f.returncode == 0:
+                        up_ref = subprocess.run(
+                            ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+                            capture_output=True, text=True, env=git_env, timeout=10.0,
+                        ).stdout.strip()
+                        if not up_ref or up_ref == "@{u}":
+                            up_ref = "origin/main"
                         rc = subprocess.run(
-                            ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "reset", "--hard", "FETCH_HEAD"],
+                            ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "reset", "--hard", up_ref],
                             capture_output=True,
                             text=True,
                             encoding="utf-8",
@@ -1328,6 +1337,12 @@ class MuseAgent:
                     new_gw_tok = self.token
                 if not new_url and not new_gw and not new_gw_tok:
                     return False, "missing new_induk_url or new_ufasproxy_url"
+                if new_url and not self._is_valid_http_url(new_url):
+                    return False, "invalid new_induk_url"
+                if new_gw and not self._is_valid_http_url(new_gw):
+                    return False, "invalid new_ufasproxy_url"
+                if new_gw_tok and any(c in ("\n", "\r", "\x00") or ord(c) < 32 for c in new_gw_tok):
+                    return False, "invalid new_ufasproxy_token"
                 if new_url and not self.apply_new_induk(new_url, reconnect_now=False):
                     return False, "invalid new_induk_url"
                 if (new_gw or new_gw_tok) and not self.apply_new_ufasproxy(new_gw, new_gw_tok):
@@ -1578,7 +1593,7 @@ class MuseAgent:
 
     def _ensure_login_notify_installed(self) -> None:
         """Install/refresh PAM & profile.d SSH/console login alert on Linux root hosts."""
-        if os.name == "nt" or os.path.isdir("/data/data/com.termux"):
+        if os.name == "nt" or os.path.isdir("/data/data/com.termux") or self.os_info.startswith("termux-"):
             return
         try:
             if hasattr(os, "geteuid") and os.geteuid() != 0:

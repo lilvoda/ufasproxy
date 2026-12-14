@@ -1164,6 +1164,7 @@ function renderUsers() {
       ? '<span class="muted">Owner</span>'
       : `<div class="bulk-bar">` +
         `<button type="button" class="btn-sm" data-user-act="toggle" data-username="${esc(u.username)}">${toggleLbl}</button>` +
+        `<button type="button" class="btn-sm" data-user-act="slots" data-username="${esc(u.username)}">Slots</button>` +
         `<button type="button" class="btn-sm" data-user-act="pw" data-username="${esc(u.username)}">Pass</button>` +
         `<button type="button" class="btn-sm danger" data-user-act="del" data-username="${esc(u.username)}">Del</button>` +
         `</div>`;
@@ -2834,24 +2835,59 @@ async function _execSrvMerge(mode) {
 if ($("fm-srv-merge-btn")) $("fm-srv-merge-btn").onclick = () => _execSrvMerge("merge").catch((e) => alert(e.message));
 if ($("fm-srv-sub-btn")) $("fm-srv-sub-btn").onclick = () => _execSrvMerge("subtract").catch((e) => alert(e.message));
 
+if ($("user-new-tier")) {
+  $("user-new-tier").onchange = () => {
+    const t = $("user-new-tier").value;
+    if (t === "vip20") {
+      if ($("user-new-slots")) $("user-new-slots").value = "20";
+      if ($("user-new-vps")) $("user-new-vps").value = "5";
+    } else if (t === "vip40") {
+      if ($("user-new-slots")) $("user-new-slots").value = "40";
+      if ($("user-new-vps")) $("user-new-vps").value = "10";
+    } else if (t === "custom" && $("user-new-slots")) {
+      $("user-new-slots").focus();
+    }
+  };
+}
+const _syncTierFromSlots = () => {
+  if (!$("user-new-tier") || !$("user-new-slots") || !$("user-new-vps")) return;
+  const s = num($("user-new-slots").value, 0);
+  const v = num($("user-new-vps").value, 0);
+  if (s === 20 && v === 5) $("user-new-tier").value = "vip20";
+  else if (s === 40 && v === 10) $("user-new-tier").value = "vip40";
+  else $("user-new-tier").value = "custom";
+};
+if ($("user-new-slots")) $("user-new-slots").addEventListener("input", _syncTierFromSlots);
+if ($("user-new-vps")) $("user-new-vps").addEventListener("input", _syncTierFromSlots);
+
 if ($("user-create-btn")) {
   $("user-create-btn").onclick = async () => {
     const uname = ($("user-new-name") && $("user-new-name").value.trim()) || "";
     const pw = ($("user-new-pass") && $("user-new-pass").value) || "";
     const tier = ($("user-new-tier") && $("user-new-tier").value) || "vip20";
+    const slots = Math.floor(num($("user-new-slots") && $("user-new-slots").value, tier === "vip40" ? 40 : 20));
+    const vpsLim = Math.floor(num($("user-new-vps") && $("user-new-vps").value, tier === "vip40" ? 10 : 5));
     const days = Number(($("user-new-days") && $("user-new-days").value) || 0);
     if (!uname || pw.length < 8) return alert("Enter a valid username and password (min 8 chars).");
+    if (slots < 1 || slots > 500 || vpsLim < 1 || vpsLim > 500) return alert("VPN Slots and Max VPS must be 1..500.");
     const btn = $("user-create-btn");
     btn.disabled = true;
     try {
       const res = await api("/api/v1/users", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: uname, password: pw, tier, expires_days: days }),
+        body: JSON.stringify({
+          username: uname,
+          password: pw,
+          tier,
+          max_vpn_slots: slots,
+          max_vps: vpsLim,
+          expires_days: days,
+        }),
       });
       if ($("user-new-name")) $("user-new-name").value = "";
       if ($("user-new-pass")) $("user-new-pass").value = "";
-      if ($("user-msg")) $("user-msg").textContent = `Created ${res.user.username} (${res.user.tier.toUpperCase()})`;
+      if ($("user-msg")) $("user-msg").textContent = `Created ${res.user.username} (${res.user.max_vpn_slots} VPN / ${res.user.max_vps} VPS)`;
       await loadUsers();
     } catch (e) {
       alert(e.message);
@@ -2877,6 +2913,25 @@ if ($("users-tbody")) {
           body: JSON.stringify({ status: nextSt }),
         });
         if ($("user-msg")) $("user-msg").textContent = `${uname}: ${nextSt}`;
+        await loadUsers();
+      } else if (act === "slots" && target) {
+        const curSlots = num(target.max_vpn_slots, 20);
+        const curVps = num(target.max_vps, 5);
+        const ns = prompt(`Max VPN Slots for ${uname} (1-500):`, String(curSlots));
+        if (ns === null) return;
+        const nv = prompt(`Max VPS Nodes for ${uname} (1-500):`, String(curVps));
+        if (nv === null) return;
+        const slotsVal = Math.floor(Number(ns));
+        const vpsVal = Math.floor(Number(nv));
+        if (!Number.isFinite(slotsVal) || slotsVal < 1 || slotsVal > 500 || !Number.isFinite(vpsVal) || vpsVal < 1 || vpsVal > 500) {
+          return alert("VPN Slots and Max VPS must be numbers between 1 and 500.");
+        }
+        await api(`/api/v1/users/${encodeURIComponent(uname)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tier: "custom", max_vpn_slots: slotsVal, max_vps: vpsVal }),
+        });
+        if ($("user-msg")) $("user-msg").textContent = `Updated ${uname}: ${slotsVal} VPN / ${vpsVal} VPS`;
         await loadUsers();
       } else if (act === "pw") {
         const npw = prompt(`New password for ${uname} (min 8 chars):`);

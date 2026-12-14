@@ -4877,11 +4877,11 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None):
                             await asyncio.sleep(2.0)
                             continue
                     break
-                err_r = res.get('error', f'HTTP {code}') if isinstance(res, dict) else f'HTTP {code}'
-                if code == 404 and 'lease' in str(err_r).lower():
+                err_r = (res.get('error') or res.get('detail') or f'HTTP {code}') if isinstance(res, dict) else f'HTTP {code}'
+                if code in (401, 403) or (code == 404 and 'lease' in str(err_r).lower()):
                     _VPNPOOL_CFG['api_lease_id'] = ''
                     _VPNPOOL_CFG['api_lease_dead'] = True
-                    _LIVE_LOGS.append(f" {c(RED)}!{W}  {c(RED)}ufasproxy lease dead (404) — stopping workers{W}")
+                    _LIVE_LOGS.append(f" {c(RED)}!{W}  {c(RED)}ufasproxy lease dead ({code}) — stopping workers{W}")
                 elif code == 503 and rot_503.get(pk, 0) >= 2:
                     rot_503.pop(pk, None)
                     _VPNPOOL_CFG['dead_proxies'].add(pk)
@@ -7513,7 +7513,7 @@ async def async_main():
                 p_out(f"{c(RED)}[!] Failed to contact ufasproxy ({vpn_api_url}): {e_l}{W}")
                 return
             if st_l != 200 or not isinstance(res_l, dict) or not res_l.get('lease_id') or not res_l.get('proxies'):
-                err_l = res_l.get('error', f'HTTP {st_l}') if isinstance(res_l, dict) else f'HTTP {st_l}'
+                err_l = (res_l.get('error') or res_l.get('detail') or f'HTTP {st_l}') if isinstance(res_l, dict) else f'HTTP {st_l}'
                 hint_l = " (slots full / capacity exhausted)" if st_l == 409 else ""
                 p_out(f"{c(RED)}[!] ufasproxy lease failed ({st_l}): {err_l}{hint_l}{W}")
                 return
@@ -7549,14 +7549,16 @@ async def async_main():
                         )
                         if hc == 200:
                             _hb_wait = 45.0
-                        elif hc == 404:
+                        elif hc in (401, 403, 404):
                             _VPNPOOL_CFG['api_lease_id'] = ''
                             _VPNPOOL_CFG['api_lease_dead'] = True
-                            _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}ufasproxy lease {api_lease_id[:8]} expired/closed (404){W}")
-                            dbg(f"ufasproxy heartbeat 404 (lease {api_lease_id[:8]} closed)")
+                            hb_msg = (hres.get('error') or hres.get('detail') or '') if isinstance(hres, dict) else ''
+                            _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}ufasproxy lease {api_lease_id[:8]} expired/revoked ({hc}){W}")
+                            dbg(f"ufasproxy heartbeat {hc} (lease {api_lease_id[:8]} closed): {hb_msg}")
                             break
                         else:
-                            dbg(f"ufasproxy heartbeat HTTP {hc}: {hres.get('error', '') if isinstance(hres, dict) else ''}")
+                            hb_err = (hres.get('error') or hres.get('detail') or '') if isinstance(hres, dict) else ''
+                            dbg(f"ufasproxy heartbeat HTTP {hc}: {hb_err}")
                     except asyncio.CancelledError:
                         raise
                     except Exception as he:

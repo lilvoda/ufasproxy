@@ -36,6 +36,7 @@ SUFFIXES = tuple(dict.fromkeys(HOT_NUMS + NUMS_2D + ALL_YEARS + NUMS_1D + SPECIA
 VALID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{5,19}$")
 PASS_VALID_RE = re.compile(r"^(?=.*[A-Z])(?=.*[a-z])[A-Za-z0-9]{6,20}$")
 SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}\Z")
+SAFE_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}\Z")
 
 
 class GenQueueLimitError(PermissionError):
@@ -105,15 +106,24 @@ def _open_seen_db(seen_db: str) -> sqlite3.Connection:
     return con
 
 
+def validate_gen_username(username: str) -> str:
+    val = (username or "").strip()
+    if not SAFE_USER_RE.fullmatch(val) or ".." in val:
+        raise ValueError("Invalid username for combo generator")
+    return val
+
+
 def count_seen_db(seen_db: str) -> int:
     if not seen_db or not os.path.exists(seen_db):
         return 0
-    with _SEEN_LOCK:
-        con = _open_seen_db(seen_db)
-        try:
-            return int(con.execute("SELECT COUNT(*) FROM seen").fetchone()[0])
-        finally:
-            con.close()
+    con = sqlite3.connect(seen_db, timeout=30.0)
+    try:
+        row = con.execute("SELECT COUNT(*) FROM seen").fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.OperationalError:
+        return 0
+    finally:
+        con.close()
 
 
 def save_seen_keys(keys: list[str], seen_db: str) -> None:
@@ -297,7 +307,8 @@ def build_unique_output_path(
     *,
     now: datetime | None = None,
 ) -> tuple[str, str]:
-    safe_user = validate_vps_label(username)
+    safe_user_raw = validate_gen_username(username)
+    safe_user = re.sub(r"[^A-Za-z0-9_-]+", "_", safe_user_raw).strip("_-") or "user"
     safe_label = validate_vps_label(vps_label)
     os.makedirs(target_dir, exist_ok=True)
     date_str = (now or datetime.now()).strftime("%Y%m%d")
@@ -418,7 +429,7 @@ class GenQueueManager:
     ) -> dict:
         if self._queue is None or self._worker_task is None or self._worker_task.done():
             self.start()
-        safe_user = validate_vps_label(username)
+        safe_user = validate_gen_username(username)
         safe_label = validate_vps_label(vps_label)
         if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > 50000:
             raise ValueError("count must be an integer 1..50000")

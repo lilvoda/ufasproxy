@@ -62,6 +62,24 @@ def test_owner_user_crud_rbac_and_token_revocation(tmp_path):
         u40 = r40.json()["user"]
         assert u40["max_vpn_slots"] == 40 and u40["max_vps"] == 10
 
+        # Custom VIP creation & slot editing
+        rcust = client.post(
+            "/api/v1/users",
+            json={"username": "vip_custom", "password": "CustomPass123!", "tier": "custom", "max_vpn_slots": 12, "max_vps": 3},
+            headers=ohdr,
+        )
+        assert rcust.status_code == 201
+        uc = rcust.json()["user"]
+        assert uc["tier"] == "custom" and uc["max_vpn_slots"] == 12 and uc["max_vps"] == 3
+        r_upd_c = client.patch(
+            "/api/v1/users/vip_custom",
+            json={"tier": "custom", "max_vpn_slots": 35, "max_vps": 7},
+            headers=ohdr,
+        )
+        assert r_upd_c.status_code == 200
+        assert r_upd_c.json()["user"]["max_vpn_slots"] == 35 and r_upd_c.json()["user"]["max_vps"] == 7
+        assert client.delete("/api/v1/users/vip_custom", headers=ohdr).status_code == 200
+
         ul = client.get("/api/v1/users", headers=ohdr)
         assert ul.status_code == 200
         assert [u["username"] for u in ul.json()["users"]] == ["lilvoda", "vip_alice", "vip_bob"]
@@ -172,7 +190,9 @@ def test_per_username_rate_limit_across_forwarded_ips_and_ui_contracts(tmp_path)
     html_txt = (root / "index.html").read_text(encoding="utf-8")
     js_txt = (root / "app.js").read_text(encoding="utf-8")
     assert 'data-owner-only="1"' in html_txt
-    assert "users-card" in html_txt and "users-tbody" in html_txt and "app.js?v=47" in html_txt
+    assert "users-card" in html_txt and "users-tbody" in html_txt and "app.js?v=48" in html_txt
+    assert "user-new-slots" in html_txt and "user-new-vps" in html_txt and 'value="custom"' in html_txt
+    assert 'data-user-act="slots"' in js_txt
     assert "onclick=" not in html_txt
     sec_out_start = html_txt.index('id="sec-outputs"')
     sec_out_end = html_txt.index("</section>", sec_out_start)

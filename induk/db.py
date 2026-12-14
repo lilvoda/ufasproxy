@@ -22,6 +22,7 @@ TIER_PRESETS: dict[str, dict[str, object]] = {
     "owner": {"role": "owner", "max_vpn_slots": 0, "max_vps": 0},
     "vip20": {"role": "vip", "max_vpn_slots": 20, "max_vps": 5},
     "vip40": {"role": "vip", "max_vpn_slots": 40, "max_vps": 10},
+    "custom": {"role": "vip", "max_vpn_slots": 20, "max_vps": 5},
 }
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}\Z")
 _SCRYPT_N = 16384
@@ -480,6 +481,7 @@ class IndukDB:
         os_info: str = "",
         benchmark: dict | None = None,
         owner_user: str = "lilvoda",
+        max_vps: int | None = None,
     ) -> dict:
         now = time.time()
         thash = _hash_token(raw_token)
@@ -491,6 +493,14 @@ class IndukDB:
             cur_row = conn.execute("SELECT owner_user FROM nodes WHERE vps_id = ?", (vps_id,)).fetchone()
             if cur_row is not None and str(cur_row["owner_user"] or "lilvoda") != eff_owner:
                 raise ValueError(f"VPS ID {vps_id!r} is already owned by another user")
+            if cur_row is None and max_vps is not None:
+                cnt_row = conn.execute(
+                    "SELECT COUNT(*) FROM nodes WHERE COALESCE(owner_user, 'lilvoda') = ?",
+                    (eff_owner,),
+                ).fetchone()
+                cnt = int(cnt_row[0] or 0) if cnt_row is not None else 0
+                if cnt >= int(max_vps):
+                    raise ValueError(f"VPS quota exceeded ({cnt}/{int(max_vps)})")
             conn.execute(
                 """
                 INSERT INTO nodes(vps_id, name, os_info, token_hash, default_workers, benchmark_json, owner_user, created_at)
@@ -1026,8 +1036,8 @@ class IndukDB:
                 eff_owner = str(nr["owner_user"] or "lilvoda") if nr is not None else "lilvoda"
             with conn:
                 conn.execute(
-                    "INSERT OR IGNORE INTO jobs(job_id, mode, status, config_json, owner_user, created_at) VALUES(?, 'manual', 'RUNNING', '{}', ?, ?)",
-                    (job_id, eff_owner, now),
+                    "INSERT OR IGNORE INTO jobs(job_id, mode, status, config_json, owner_user, created_at) VALUES(?, 'manual', 'RUNNING', ?, ?, ?)",
+                    (job_id, json.dumps({"vps_ids": [vps_id]}), eff_owner, now),
                 )
                 inserted = 0
                 for ln in cleaned:
@@ -1922,8 +1932,8 @@ class IndukDB:
         if not password or len(password) < 8 or any(ord(c) < 32 for c in password):
             raise ValueError("Password must be at least 8 printable characters")
         tkey = (tier or "vip20").strip().lower()
-        if tkey not in ("vip20", "vip40"):
-            raise ValueError("Tier must be 'vip20' or 'vip40'")
+        if tkey not in ("vip20", "vip40", "custom"):
+            raise ValueError("Tier must be 'vip20', 'vip40', or 'custom'")
         preset = TIER_PRESETS[tkey]
         slots = int(preset["max_vpn_slots"]) if max_vpn_slots is None else int(max_vpn_slots)
         vps_lim = int(preset["max_vps"]) if max_vps is None else int(max_vps)
@@ -1996,17 +2006,18 @@ class IndukDB:
                 if is_owner:
                     if tkey != "owner":
                         raise ValueError("Cannot change owner tier")
-                elif tkey not in ("vip20", "vip40"):
-                    raise ValueError("Tier must be 'vip20' or 'vip40'")
+                elif tkey not in ("vip20", "vip40", "custom"):
+                    raise ValueError("Tier must be 'vip20', 'vip40', or 'custom'")
                 else:
                     sets.append("tier = ?")
                     vals.append(tkey)
-                    if max_vpn_slots is None:
-                        sets.append("max_vpn_slots = ?")
-                        vals.append(int(TIER_PRESETS[tkey]["max_vpn_slots"]))
-                    if max_vps is None:
-                        sets.append("max_vps = ?")
-                        vals.append(int(TIER_PRESETS[tkey]["max_vps"]))
+                    if tkey != "custom":
+                        if max_vpn_slots is None:
+                            sets.append("max_vpn_slots = ?")
+                            vals.append(int(TIER_PRESETS[tkey]["max_vpn_slots"]))
+                        if max_vps is None:
+                            sets.append("max_vps = ?")
+                            vals.append(int(TIER_PRESETS[tkey]["max_vps"]))
             if max_vpn_slots is not None:
                 sets.append("max_vpn_slots = ?")
                 vals.append(int(max_vpn_slots))

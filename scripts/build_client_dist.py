@@ -26,6 +26,12 @@ FORBIDDEN_NAMES = {
     "vault.py",
     "sync_ovpn.py",
     "token.env",
+    "gateway.env",
+    ".env",
+    "agent.env",
+    "broker_leases.json",
+    "auth.txt",
+    ".tg_status_state.json",
     "combo_seen.db",
     "names_db.json",
     ".owner_bootstrap_password",
@@ -34,9 +40,14 @@ FORBIDDEN_NAMES = {
 FORBIDDEN_DIRS = {"induk", "induk_data", "tests", ".git", "vpn_pool"}
 FORBIDDEN_EXTS = {".ovpn", ".db", ".db-wal", ".db-shm"}
 SECRET_PATTERNS = (
-    ("INDUK_PASS assignment", re.compile(r"(?m)^\s*(?:export\s+)?INDUK_PASS\s*=\s*['\"]?(?![\$%])[^\s'\"#]{4,}")),
-    ("UFASPROXY_TOKEN assignment", re.compile(r"(?m)^\s*(?:export\s+)?UFASPROXY_TOKEN\s*=\s*['\"]?(?![\$%])[A-Za-z0-9._-]{8,}")),
-    ("UFASPROXY_TG_TOKEN assignment", re.compile(r"(?m)^\s*(?:export\s+)?UFASPROXY_TG_TOKEN\s*=\s*['\"]?(?![\$%])\S{8,}")),
+    ("INDUK_PASS assignment", re.compile(r"(?m)^\s*(?:export\s+)?INDUK_PASS\s*=\s*['\"]?(?![\$%<])[^\s'\"#]{4,}")),
+    ("UFASPROXY_TOKEN assignment", re.compile(r"(?m)^\s*(?:export\s+)?UFASPROXY_TOKEN\s*=\s*['\"]?(?![\$%<])[A-Za-z0-9._-]{8,}")),
+    ("UFASPROXY_TG_TOKEN assignment", re.compile(r"(?m)^\s*(?:export\s+)?UFASPROXY_TG_TOKEN\s*=\s*['\"]?(?![\$%<])\S{8,}")),
+    ("TURNSTILE_SECRET_KEY assignment", re.compile(r"(?m)^\s*(?:export\s+)?(?:CF_)?TURNSTILE_SECRET_KEY\s*=\s*['\"]?(?![\$%<])\S{8,}")),
+    ("INDUK_GATEWAY_TOKEN assignment", re.compile(r"(?m)^\s*(?:export\s+)?INDUK_GATEWAY_TOKEN\s*=\s*['\"]?(?![\$%<])\S{8,}")),
+    ("AGENT_TOKEN assignment", re.compile(r"(?m)^\s*(?:export\s+)?AGENT_TOKEN\s*=\s*['\"]?(?![\$%<])[A-Za-z0-9._-]{16,}")),
+    ("INDUK_TG_TOKEN assignment", re.compile(r"(?m)^\s*(?:export\s+)?INDUK_TG_TOKEN\s*=\s*['\"]?(?![\$%<])\S{8,}")),
+    ("TG_BOT_TOKEN assignment", re.compile(r"(?m)^\s*(?:export\s+)?TG_BOT_TOKEN\s*=\s*['\"]?(?![\$%<])\S{8,}")),
     ("Legacy fallback password", re.compile(r"adminvoda@")),
     ("Raw Telegram bot token", re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{30,}\b")),
 )

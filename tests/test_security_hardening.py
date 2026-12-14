@@ -320,7 +320,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=47"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=48"):
             assert eid in html_txt
 
 
@@ -379,9 +379,78 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
         )
         assert r_pass.status_code == 200 and r_pass.json().get("token")
 
+        # HTTP Basic Auth must NOT bypass Turnstile when enabled
+        b64_cred = base64.b64encode(b"lilvoda:OwnerPass123!").decode("ascii")
+        assert c_on.get("/api/v1/auth/me", headers={"Authorization": f"Basic {b64_cred}"}).status_code == 401
+
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "app.js?v=47"):
+    for eid in ("turnstile-wrap", "turnstile-box", "app.js?v=48"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
+
+
+def test_audit_hardening_cross_tenant_bulk_args_and_provisioner(tmp_path: Path):
+    import io
+    import zipfile
+    from induk.provisioner import _render_gateway_setup_script
+
+    data_dir = tmp_path / "data"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+    with TestClient(app) as client:
+        ohdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "vip_aud", "password": "VipAudPass123!", "tier": "custom", "max_vpn_slots": 4, "max_vps": 2},
+            headers=ohdr,
+        ).status_code == 201
+        vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_aud", "password": "VipAudPass123!"}).json()["token"]}
+
+        t_own = client.post("/api/v1/vps", json={"vps_id": "own-1"}, headers=ohdr).json()["agent_token"]
+        t_vip = client.post("/api/v1/vps", json={"vps_id": "vip-1"}, headers=vhdr).json()["agent_token"]
+
+        # Owner agent uploads hits to a manual job -> VIP agent cannot poison that job or output even if vps_ids were empty
+        assert client.post(
+            "/api/v1/agent/hits",
+            json={"job_id": "manual_own_1", "hit_type": "VALID", "lines": ["a1:p1"]},
+            headers={"Authorization": f"Bearer {t_own}"},
+        ).status_code == 200
+        assert client.post(
+            "/api/v1/agent/hits",
+            json={"job_id": "manual_own_1", "hit_type": "VALID", "lines": ["evil:p2"]},
+            headers={"Authorization": f"Bearer {t_vip}"},
+        ).status_code == 403
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            zf.writestr("hit_valid.txt", "evil:p2\n")
+        assert client.post(
+            "/api/v1/agent/output/manual_own_1",
+            content=zbuf.getvalue(),
+            headers={"Authorization": f"Bearer {t_vip}"},
+        ).status_code == 403
+
+        # VIP blocked from PUT_FILE via bulk commands and blocked from --workers arg bypass
+        assert client.post(
+            "/api/v1/commands/bulk",
+            json={"vps_ids": ["vip-1"], "type": "PUT_FILE", "payload": {"path": "x.txt", "file_url": "/api/v1/agent/files/x.txt"}},
+            headers=vhdr,
+        ).status_code == 403
+        assert client.post(
+            "/api/v1/commands/bulk",
+            json={"vps_ids": ["vip-1"], "type": "START", "payload": {"workers": "auto", "args": ["--workers", "10"]}},
+            headers=vhdr,
+        ).status_code == 403
+
+        # Deleting VIP user revokes their nodes too
+        assert client.delete("/api/v1/users/vip_aud", headers=ohdr).status_code == 200
+        assert client.post(
+            "/api/v1/agent/hits",
+            json={"job_id": "manual_vip_dead", "hit_type": "VALID", "lines": ["x:y"]},
+            headers={"Authorization": f"Bearer {t_vip}"},
+        ).status_code == 401
+
+    # Provisioner exports GW_HOST/API_PORT/MAX_SLOTS and uses quoted 'PYSVC' heredoc
+    sc = _render_gateway_setup_script("203.0.113.55", 22, "43.128.98.125", 8080, 80, "", "https://github.com/lilvoda/ufasproxy.git")
+    assert "export GW_HOST=" in sc and "export API_PORT=8080" in sc and "export MAX_SLOTS=80" in sc
+    assert "python3 - <<'PYSVC'" in sc and 'git clone --depth 1 -- "$REPO_URL"' in sc
