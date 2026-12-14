@@ -1118,3 +1118,45 @@ def test_post_slider_callback_waits_for_req_sent_without_double_submit(monkeypat
     _asyncio.run(_run())
 
 
+def test_prepare_err_recheck_requeues_errors_and_strips_err_file(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+    import old_browser_vpn as obv
+
+    monkeypatch.setattr(obv, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setitem(obv.stats, "checked", 10)
+    monkeypatch.setitem(obv.stats, "error", 2)
+
+    (tmp_path / obv.FILES["VALID"]).write_text("DoneU:ok|tok|1|Nick|2026-12-14 01:00:00\n", encoding="utf-8")
+    (tmp_path / obv.FILES["ERR"]).write_text(
+        "\n".join([
+            "WafUser:pa|ss|waf_challenge_unsolved|2026-12-14 01:00:01",
+            "DoneU:ok|timeout_waiting_response|2026-12-14 01:00:02",
+            "KeepOld:p9|PROXY_HTTP_ERR|2026-12-14 01:00:03",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    done = obv.load_done()
+    assert obv._norm_combo_key("DoneU", "ok") in done
+    assert obv._extract_done_norm_key("WafUser:pa|ss|waf_challenge_unsolved|2026-12-14 01:00:01", obv.FILES["ERR"]) == "wafuser:pa|ss"
+
+    err_map = {
+        "wafuser:pa|ss": ("WafUser", "pa|ss"),
+        "doneu:ok": ("DoneU", "ok"),
+    }
+    acct_retries = {"wafuser:pa|ss": 7}
+    q = _asyncio.Queue()
+
+    requeued = obv._prepare_err_recheck(err_map, done, q, acct_retries)
+    assert requeued == 1
+    assert q.get_nowait() == ("WafUser", "pa|ss")
+    assert q.empty()
+    assert err_map == {} and acct_retries == {}
+    assert obv.stats["checked"] == 9 and obv.stats["error"] == 1
+
+    err_after = (tmp_path / obv.FILES["ERR"]).read_text(encoding="utf-8")
+    assert "WafUser:pa|ss" not in err_after
+    assert "KeepOld:p9" in err_after
+
+
+
