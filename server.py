@@ -1986,30 +1986,38 @@ class GatewayServer:
         used_bnames = {self._cfg_meta[c][4] for c in used if c in self._cfg_meta}
         used_ips = {self._cfg_meta[c][5] for c in used if c in self._cfg_meta and self._cfg_meta[c][5]}
 
-        def _pick_from(cands: list[tuple[int, str, int, str, str, str]], balance_auth: bool = False, use_cooldown: bool = False) -> str | None:
-            fresh = [(idx, c, tier, ak, bn, rip) for idx, c, tier, ak, bn, rip in cands if self._cooldowns.get(c, 0.0) <= now]
+        def _prov_util(pr: str) -> float:
+            pcap = self._prov_caps.get(pr, 0) or self._pool_by_provider.get(pr, 1)
+            return active_by_prov.get(pr, 0) / max(1, pcap)
+
+        def _pick_from(cands: list[tuple[int, str, str, int, str, str, str]], balance_auth: bool = False, use_cooldown: bool = False) -> str | None:
+            fresh = [(idx, c, pr, tier, ak, bn, rip) for idx, c, pr, tier, ak, bn, rip in cands if self._cooldowns.get(c, 0.0) <= now]
             if fresh:
-                chosen_i, chosen_c, _, _, _, _ = min(
+                chosen_i, chosen_c, _, _, _, _, _ = min(
                     fresh,
                     key=lambda ic: (
-                        1 if (ic[5] and ic[5] in used_ips) else 0,
-                        1 if ic[4] in used_bnames else 0,
-                        ic[2],
+                        1 if (ic[6] and ic[6] in used_ips) else 0,
+                        1 if ic[5] in used_bnames else 0,
+                        ic[3],
                         _rtt_bucket(ic[1]),
-                        active_by_auth.get(ic[3], 0) if balance_auth else 0,
+                        _prov_util(ic[2]),
+                        active_by_auth.get(ic[4], 0) if balance_auth else 0,
+                        self._PROVIDER_ORDER.get(ic[2], 99),
                     ),
                 )
             elif use_cooldown:
-                chosen_i, chosen_c, _, _, _, _ = min(
+                chosen_i, chosen_c, _, _, _, _, _ = min(
                     cands,
                     key=lambda ic: (
-                        1 if (ic[5] and ic[5] in used_ips) else 0,
-                        1 if ic[4] in used_bnames else 0,
+                        1 if (ic[6] and ic[6] in used_ips) else 0,
+                        1 if ic[5] in used_bnames else 0,
                         self._fail_streaks.get(ic[1], 0),
                         int(max(0.0, self._cooldowns.get(ic[1], 0.0) - now) // 60),
-                        ic[2],
+                        ic[3],
                         _rtt_bucket(ic[1]),
-                        active_by_auth.get(ic[3], 0) if balance_auth else 0,
+                        _prov_util(ic[2]),
+                        active_by_auth.get(ic[4], 0) if balance_auth else 0,
+                        self._PROVIDER_ORDER.get(ic[2], 99),
                     ),
                 )
             else:
@@ -2022,7 +2030,7 @@ class GatewayServer:
         for skip_bad_auth in (True, False):
             for enforce_cap in (True, False):
                 for use_cooldown in ((False, True) if allow_cooldown_fallback else (False,)):
-                    by_prov: dict[str, list[tuple[int, str, int, str, str, str]]] = {}
+                    all_cands: list[tuple[int, str, str, int, str, str, str]] = []
                     for idx, c in rotated:
                         if c in used:
                             continue
@@ -2031,23 +2039,12 @@ class GatewayServer:
                             continue
                         if enforce_cap and cap > 0 and active_by_auth.get(ak, 0) >= cap:
                             continue
-                        by_prov.setdefault(pr, []).append((idx, c, tier, ak, bn, rip))
-                    if not by_prov:
+                        all_cands.append((idx, c, pr, tier, ak, bn, rip))
+                    if not all_cands:
                         continue
-                    if enforce_cap and "proton" in by_prov:
-                        picked = _pick_from(by_prov["proton"], balance_auth=True, use_cooldown=use_cooldown)
-                        if picked is not None:
-                            return picked
-                    other_provs = [p for p in by_prov if p != "proton"]
-                    other_provs.sort(key=lambda p: (active_by_prov.get(p, 0), self._PROVIDER_ORDER.get(p, 99), p))
-                    for prov in other_provs:
-                        picked = _pick_from(by_prov[prov], use_cooldown=use_cooldown)
-                        if picked is not None:
-                            return picked
-                    if "proton" in by_prov and not enforce_cap:
-                        picked = _pick_from(by_prov["proton"], balance_auth=True, use_cooldown=use_cooldown)
-                        if picked is not None:
-                            return picked
+                    picked = _pick_from(all_cands, balance_auth=True, use_cooldown=use_cooldown)
+                    if picked is not None:
+                        return picked
         return None
 
     async def _handle_unexpected_exit(self, slot: int, cfg: str) -> None:
@@ -4072,7 +4069,7 @@ async def _selftest_gateway_async() -> None:
                             assert gw_c2._auth_cap_for("/vpns-pia/auth.txt") == 20
                             assert gw_c2._auth_cap_for("/vpns-express/auth.txt") == 10
 
-                            # 40-slot allocation: Proton fills 28 first (9+9+9+1), remaining 12 split 4/4/4 across Surfshark/PIA/Express
+                            # 40-slot allocation: unified proportional utilization across all healthy providers & per-auth caps enforced
                             with tempfile.TemporaryDirectory() as d_bal:
                                 spec = [("vpns-proton", 12), ("vpns-proton-2", 12), ("vpns-proton-3", 12), ("vpns-proton-free", 3),
                                         ("vpns-surfshark", 10), ("vpns-pia", 10), ("vpns-express", 10)]
@@ -4105,7 +4102,12 @@ async def _selftest_gateway_async() -> None:
                                         assert pb is not None
                                         gw_b._reserved_cfgs[s_idx] = pb
                                     dist = Counter(_provider_label(v) for v in gw_b._reserved_cfgs.values())
-                                    assert dict(dist) == {"proton": 28, "surfshark": 4, "pia": 4, "express": 4}, dict(dist)
+                                    assert sum(dist.values()) == 40, dict(dist)
+                                    assert all(dist[p] > 0 for p in ("proton", "surfshark", "pia", "express")), dict(dist)
+                                    assert dist["proton"] >= dist["surfshark"] >= dist["express"] and dist["proton"] < 28, dict(dist)
+                                    assert sum(1 for v in gw_b._reserved_cfgs.values() if "vpns-proton-free" + os.sep in v) <= 1, dict(dist)
+                                    for pdir in ("vpns-proton", "vpns-proton-2", "vpns-proton-3"):
+                                        assert sum(1 for v in gw_b._reserved_cfgs.values() if pdir + os.sep in v) <= 9, dict(dist)
                                 finally:
                                     await gw_b.stop()
                         finally:

@@ -639,3 +639,34 @@ def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, m
     assert nxt == str(us1)
     gw_ip._mark_cooldown(str(sg1), 600.0)
     assert gw_ip._cooldowns.get(str(sg2), 0.0) > 0.0
+
+    # 8. Option 2: cross-provider Tier-first + proportional utilization selection
+    opt2_dir = tmp_path / "opt2"
+    p_dir = opt2_dir / "vpns-proton"
+    s_dir = opt2_dir / "vpns-surfshark"
+    p_dir.mkdir(parents=True)
+    s_dir.mkdir(parents=True)
+    (p_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (s_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    p_sg1 = p_dir / "sg-01.protonvpn.udp.ovpn"
+    p_sg2 = p_dir / "sg-02.protonvpn.udp.ovpn"
+    p_us1 = p_dir / "us-01.protonvpn.udp.ovpn"
+    s_sg1 = s_dir / "sg-sin.prod.surfshark.com_udp.ovpn"
+    s_us1 = s_dir / "us-nyc.prod.surfshark.com_udp.ovpn"
+    p_sg1.write_text("client\nremote 10.0.0.1 1194\n", encoding="utf-8")
+    p_sg2.write_text("client\nremote 10.0.0.2 1194\n", encoding="utf-8")
+    p_us1.write_text("client\nremote 10.0.0.3 1194\n", encoding="utf-8")
+    s_sg1.write_text("client\nremote sg-sin.prod.surfshark.com 1194\n", encoding="utf-8")
+    s_us1.write_text("client\nremote us-nyc.prod.surfshark.com 1194\n", encoding="utf-8")
+    gw_opt2 = _srv.GatewayServer(
+        ovpn_dir=[str(p_dir), str(s_dir)], host="127.0.0.1", port=18081, token="t",
+        max_slots=5, public_ip="127.0.0.1", tg_token="", tg_chat_id="",
+    )
+    picked_opt2: list[str] = []
+    for idx in range(1, 4):
+        c = gw_opt2._pick_next_config(exclude=set(), allow_cooldown_fallback=False)
+        assert c is not None
+        gw_opt2._reserved_cfgs[idx] = c
+        picked_opt2.append(c)
+    assert {_srv._provider_label(c) for c in picked_opt2[:2]} == {"proton", "surfshark"}, picked_opt2
+    assert set(picked_opt2) == {str(p_sg1), str(p_sg2), str(s_sg1)}, picked_opt2
