@@ -1,9 +1,10 @@
-/* Flat 2D Real-Time System Traffic Topology (zero external dependencies, CSP-safe) */
+/* Flat 2D Canva-Style Real-Time System Traffic Board (zero external deps, CSP-safe) */
 (() => {
   "use strict";
 
   const MAX_PARTICLES = 120;
   const MAX_FEED = 6;
+  const POS_STORAGE_KEY = "ufas_traffic_pos_v1";
 
   const COL = {
     induk: "#2dd4bf",
@@ -96,6 +97,25 @@
     h: 360,
     dpr: 1,
 
+    panX: 0,
+    panY: 0,
+    zoom: 1.0,
+    targetPanX: 0,
+    targetPanY: 0,
+    targetZoom: 1.0,
+
+    customPos: new Map(),
+    dragNodeId: "",
+    dragOffX: 0,
+    dragOffY: 0,
+    panning: false,
+    ptrId: null,
+    ptrMoved: false,
+    startScreenX: 0,
+    startScreenY: 0,
+    startPanX: 0,
+    startPanY: 0,
+
     selectedId: "",
     hoveredId: "",
     hitBoxes: [],
@@ -115,6 +135,32 @@
     feed: [],
     ambientAccum: 0,
   };
+
+  function loadSavedPositions() {
+    S.customPos.clear();
+    try {
+      const raw = JSON.parse(localStorage.getItem(POS_STORAGE_KEY) || "{}") || {};
+      if (raw && typeof raw === "object") {
+        for (const [id, pt] of Object.entries(raw)) {
+          if (pt && typeof pt === "object" && Number.isFinite(Number(pt.x)) && Number.isFinite(Number(pt.y))) {
+            S.customPos.set(String(id), { x: Number(pt.x), y: Number(pt.y) });
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  function savePositions() {
+    try {
+      const obj = {};
+      for (const [id, pt] of S.customPos.entries()) {
+        if (Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+          obj[id] = { x: Math.round(pt.x), y: Math.round(pt.y) };
+        }
+      }
+      localStorage.setItem(POS_STORAGE_KEY, JSON.stringify(obj));
+    } catch (_) {}
+  }
 
   function isActiveVps(n) {
     const st = String((n && n.effective_state) || "OFFLINE").toUpperCase();
@@ -191,6 +237,11 @@
     const narrow = w < 560;
 
     const addNode = (item) => {
+      const saved = S.customPos.get(item.id);
+      if (saved) {
+        item.x = saved.x;
+        item.y = saved.y;
+      }
       topo.push(item);
       byId.set(item.id, item);
     };
@@ -200,7 +251,6 @@
       : `${totalLiveProxies} proxies`;
 
     if (narrow) {
-      // Mobile: top rows VPS grid, middle Vault & Induk, bottom Gateway & Moonton
       const count = nodes.length;
       const cols = count > 4 ? 3 : Math.max(1, Math.min(2, count));
       const rows = Math.max(1, Math.ceil(count / cols));
@@ -261,7 +311,6 @@
         color: COL.target, active: totalRate > 0.05,
       });
     } else {
-      // Desktop: 4 crisp columns left-to-right (VPS -> Bank/Induk -> VPN Gateway -> Moonton API)
       const count = nodes.length;
       const twoCols = count > 6;
       const vW = twoCols ? clamp(w * 0.125, 88, 114) : clamp(w * 0.15, 96, 132);
@@ -331,7 +380,6 @@
       });
     }
 
-    // Build curved 2D connections
     nodes.forEach((n, idx) => {
       const vId = `vps:${n.vps_id}`;
       const vn = byId.get(vId);
@@ -340,29 +388,18 @@
       const spread = ((idx % 3) - 1) * 14;
 
       roads.push({
-        from: vId,
-        to: "induk",
-        kind: "control",
-        color: COL.induk,
-        width: online ? 1.5 : 1.0,
-        alpha: online ? 0.36 : 0.14,
-        dashed: !online,
-        curve: 16 + spread,
-        active: online,
+        from: vId, to: "induk", kind: "control", color: COL.induk,
+        width: online ? 1.5 : 1.0, alpha: online ? 0.38 : 0.14, dashed: !online,
+        curve: 16 + spread, active: online,
       });
 
       if (online) {
         const tunnelOn = vn.proxyLive > 0 || isActiveVps(n);
         roads.push({
-          from: vId,
-          to: "gateway",
-          kind: "tunnel",
-          color: COL.gateway,
+          from: vId, to: "gateway", kind: "tunnel", color: COL.gateway,
           width: tunnelOn ? clamp(1.3 + vn.proxyLive * 0.14, 1.3, 2.8) : 0.9,
-          alpha: tunnelOn ? 0.42 : 0.14,
-          dashed: !tunnelOn,
-          curve: -(24 + (idx % 4) * 10),
-          active: tunnelOn,
+          alpha: tunnelOn ? 0.44 : 0.14, dashed: !tunnelOn,
+          curve: -(24 + (idx % 4) * 10), active: tunnelOn,
         });
       }
     });
@@ -388,10 +425,7 @@
         roads.push({
           from: "gateway", to: "target", kind: pname || "stream", color: pcol,
           width: pa > 0 ? clamp(1.5 + pa * 0.09, 1.5, 3.6) : 1.0,
-          alpha: pa > 0 ? 0.56 : 0.18,
-          dashed: pa === 0,
-          curve: cOff,
-          active: pa > 0,
+          alpha: pa > 0 ? 0.56 : 0.18, dashed: pa === 0, curve: cOff, active: pa > 0,
         });
       });
     } else {
@@ -399,9 +433,7 @@
         from: "gateway", to: "target", kind: "stream", color: COL.proton,
         width: totalLiveProxies > 0 ? 2.2 : 1.1,
         alpha: totalLiveProxies > 0 ? 0.52 : 0.18,
-        dashed: totalLiveProxies === 0,
-        curve: 0,
-        active: totalLiveProxies > 0,
+        dashed: totalLiveProxies === 0, curve: 0, active: totalLiveProxies > 0,
       });
     }
 
@@ -638,34 +670,71 @@
     }
   }
 
-  function curveControl2D(n1, n2, curveOffset) {
+  function screenToWorld(sx, sy) {
+    const z = S.zoom || 1;
+    return {
+      x: (sx - S.w * 0.5 - S.panX) / z + S.w * 0.5,
+      y: (sy - S.h * 0.5 - S.panY) / z + S.h * 0.5,
+    };
+  }
+
+  // Canva/flow-style border port anchors + cubic bezier control points
+  function edgeGeometry(n1, n2, curveOffset) {
     const dx = n2.x - n1.x;
     const dy = n2.y - n1.y;
+    const horiz = Math.abs(dx) >= Math.abs(dy) * 0.85;
+    let p0x; let p0y; let p3x; let p3y; let c1x; let c1y; let c2x; let c2y;
     const len = Math.hypot(dx, dy) || 1;
-    const nx = -dy / len;
-    const ny = dx / len;
-    return {
-      cx: (n1.x + n2.x) * 0.5 + nx * curveOffset,
-      cy: (n1.y + n2.y) * 0.5 + ny * curveOffset,
-    };
+    const nx = (-dy / len) * curveOffset;
+    const ny = (dx / len) * curveOffset;
+
+    if (horiz) {
+      const sgn = dx >= 0 ? 1 : -1;
+      p0x = n1.x + sgn * n1.w * 0.5;
+      p0y = n1.y + clamp(curveOffset * 0.15, -n1.h * 0.28, n1.h * 0.28);
+      p3x = n2.x - sgn * n2.w * 0.5;
+      p3y = n2.y + clamp(curveOffset * 0.15, -n2.h * 0.28, n2.h * 0.28);
+      const handle = clamp(Math.abs(p3x - p0x) * 0.45, 28, 120);
+      c1x = p0x + sgn * handle + nx * 0.45;
+      c1y = p0y + ny * 0.45;
+      c2x = p3x - sgn * handle + nx * 0.45;
+      c2y = p3y + ny * 0.45;
+    } else {
+      const sgn = dy >= 0 ? 1 : -1;
+      p0x = n1.x + clamp(curveOffset * 0.2, -n1.w * 0.28, n1.w * 0.28);
+      p0y = n1.y + sgn * n1.h * 0.5;
+      p3x = n2.x + clamp(curveOffset * 0.2, -n2.w * 0.28, n2.w * 0.28);
+      p3y = n2.y - sgn * n2.h * 0.5;
+      const handle = clamp(Math.abs(p3y - p0y) * 0.45, 24, 110);
+      c1x = p0x + nx * 0.45;
+      c1y = p0y + sgn * handle + ny * 0.45;
+      c2x = p3x + nx * 0.45;
+      c2y = p3y - sgn * handle + ny * 0.45;
+    }
+    return { p0x, p0y, c1x, c1y, c2x, c2y, p3x, p3y };
   }
 
-  function evalCurve2D(n1, n2, t, curveOffset) {
-    const { cx, cy } = curveControl2D(n1, n2, curveOffset);
+  function evalCubic2D(g, t) {
     const u = 1 - t;
+    const u2 = u * u;
+    const t2 = t * t;
     return {
-      x: u * u * n1.x + 2 * u * t * cx + t * t * n2.x,
-      y: u * u * n1.y + 2 * u * t * cy + t * t * n2.y,
+      x: u2 * u * g.p0x + 3 * u2 * t * g.c1x + 3 * u * t2 * g.c2x + t2 * t * g.p3x,
+      y: u2 * u * g.p0y + 3 * u2 * t * g.c1y + 3 * u * t2 * g.c2y + t2 * t * g.p3y,
     };
   }
 
-  function drawDotGrid(ctx) {
-    ctx.save();
-    ctx.fillStyle = "rgba(148, 163, 184, 0.12)";
+  function drawWorldDotGrid(ctx) {
+    const tl = screenToWorld(0, 0);
+    const br = screenToWorld(S.w, S.h);
     const gap = 28;
-    for (let x = gap * 0.5; x < S.w; x += gap) {
-      for (let y = gap * 0.5; y < S.h; y += gap) {
-        ctx.fillRect(x, y, 1.2, 1.2);
+    const x0 = Math.floor(tl.x / gap) * gap;
+    const y0 = Math.floor(tl.y / gap) * gap;
+    ctx.save();
+    ctx.fillStyle = "rgba(148, 163, 184, 0.13)";
+    for (let x = x0; x <= br.x; x += gap) {
+      for (let y = y0; y <= br.y; y += gap) {
+        ctx.fillRect(x, y, 1.3, 1.3);
       }
     }
     ctx.restore();
@@ -675,15 +744,24 @@
     const n1 = S.nodeById.get(r.from);
     const n2 = S.nodeById.get(r.to);
     if (!n1 || !n2) return;
-    const { cx, cy } = curveControl2D(n1, n2, r.curve);
+    const g = edgeGeometry(n1, n2, r.curve);
+    const hi = S.dragNodeId && (S.dragNodeId === r.from || S.dragNodeId === r.to);
     ctx.save();
     ctx.beginPath();
-    ctx.moveTo(n1.x, n1.y);
-    ctx.quadraticCurveTo(cx, cy, n2.x, n2.y);
+    ctx.moveTo(g.p0x, g.p0y);
+    ctx.bezierCurveTo(g.c1x, g.c1y, g.c2x, g.c2y, g.p3x, g.p3y);
     if (r.dashed) ctx.setLineDash([4, 5]);
-    ctx.strokeStyle = hexRgba(r.color, r.alpha);
-    ctx.lineWidth = r.width;
+    ctx.strokeStyle = hexRgba(r.color, hi ? Math.min(0.9, r.alpha + 0.35) : r.alpha);
+    ctx.lineWidth = hi ? r.width + 0.8 : r.width;
     ctx.stroke();
+
+    // Subtle port dots on connected borders
+    ctx.setLineDash([]);
+    ctx.fillStyle = hexRgba(r.color, hi ? 0.9 : Math.min(0.65, r.alpha + 0.15));
+    ctx.beginPath();
+    ctx.arc(g.p0x, g.p0y, 2.1, 0, Math.PI * 2);
+    ctx.arc(g.p3x, g.p3y, 2.1, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
   }
 
@@ -702,30 +780,42 @@
     const y = node.y - node.h * 0.5;
     const flash = S.flashes.get(node.id);
     const activeCol = flash && flash.power > 0.25 ? flash.color : node.color;
-    const isSel = S.selectedId === node.id || S.hoveredId === node.id;
+    const isDrag = S.dragNodeId === node.id;
+    const isSel = isDrag || S.selectedId === node.id || S.hoveredId === node.id;
 
     ctx.save();
 
-    // Subtle outer glow on active/selected nodes
+    if (isDrag) {
+      ctx.shadowColor = hexRgba(activeCol, 0.35);
+      ctx.shadowBlur = 16;
+    }
+
     if (isSel || flash || node.dropWarn) {
       drawRoundedRect(ctx, x - 3, y - 3, node.w + 6, node.h + 6, 11);
       ctx.strokeStyle = hexRgba(
         node.dropWarn ? COL.drop : activeCol,
-        isSel ? 0.75 : (flash ? clamp(flash.power, 0.2, 0.8) : 0.42)
+        isSel ? 0.85 : (flash ? clamp(flash.power, 0.2, 0.8) : 0.42)
       );
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = isDrag ? 2.0 : 1.6;
       ctx.stroke();
     }
 
-    // Flat glass body
     drawRoundedRect(ctx, x, y, node.w, node.h, 9);
-    ctx.fillStyle = node.kind === "core" ? "rgba(13, 21, 34, 0.92)" : "rgba(11, 17, 28, 0.88)";
+    ctx.fillStyle = node.kind === "core" ? "rgba(13, 21, 34, 0.94)" : "rgba(11, 17, 28, 0.90)";
     ctx.fill();
-    ctx.strokeStyle = hexRgba(activeCol, isSel ? 0.95 : (node.active ? 0.48 : 0.22));
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = hexRgba(activeCol, isSel ? 0.95 : (node.active ? 0.50 : 0.22));
     ctx.lineWidth = isSel ? 1.7 : 1.1;
     ctx.stroke();
 
-    // Status LED dot (left edge)
+    // Drag grip subtle dots on top-right corner
+    ctx.fillStyle = hexRgba("#94a3b8", isSel ? 0.65 : 0.24);
+    for (let gx = 0; gx < 2; gx += 1) {
+      for (let gy = 0; gy < 2; gy += 1) {
+        ctx.fillRect(x + node.w - 11 + gx * 3.5, y + 6 + gy * 3.5, 1.8, 1.8);
+      }
+    }
+
     const ledR = node.kind === "core" ? 4.2 : 3.4;
     const pulse = node.active && !S.reducedMotion ? (0.65 + 0.35 * Math.sin(S.animTime * 4 + node.x * 0.05)) : 1;
     ctx.beginPath();
@@ -733,9 +823,8 @@
     ctx.fillStyle = hexRgba(activeCol, pulse);
     ctx.fill();
 
-    // Title & subtext
     const textX = x + 21;
-    const textMaxW = Math.max(30, node.w - 27);
+    const textMaxW = Math.max(28, node.w - 34);
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
 
@@ -747,7 +836,6 @@
     ctx.fillStyle = node.dropWarn ? COL.drop : (node.kind === "core" ? "#94a3b8" : activeCol);
     ctx.fillText(fitText(ctx, node.sub, textMaxW), textX, y + node.h * 0.68);
 
-    // Micro CPU bar along bottom of VPS nodes
     if (node.kind === "vps" && node.cpuPct > 0) {
       const bw = Math.max(0, node.w - 14);
       const fillW = (bw * clamp(node.cpuPct, 0, 100)) / 100;
@@ -770,7 +858,8 @@
       const n1 = S.nodeById.get(pt.fromId);
       const n2 = S.nodeById.get(pt.toId);
       if (!n1 || !n2) continue;
-      const pos = evalCurve2D(n1, n2, pt.t, pt.curve);
+      const g = edgeGeometry(n1, n2, pt.curve);
+      const pos = evalCubic2D(g, pt.t);
       alive.push({ pt, pos });
     }
     S.particles = alive.map((x) => x.pt);
@@ -805,6 +894,11 @@
     S.lastFrameMs = ts;
     S.animTime += dt;
 
+    const damp = 1 - Math.exp(-14 * dt);
+    S.panX += (S.targetPanX - S.panX) * damp;
+    S.panY += (S.targetPanY - S.panY) * damp;
+    S.zoom += (S.targetZoom - S.zoom) * damp;
+
     for (const [fid, fl] of S.flashes.entries()) {
       fl.power -= dt * 1.6;
       if (fl.power <= 0) S.flashes.delete(fid);
@@ -817,12 +911,22 @@
     ctx.setTransform(S.dpr, 0, 0, S.dpr, 0, 0);
     ctx.clearRect(0, 0, S.w, S.h);
 
-    drawDotGrid(ctx);
+    ctx.translate(S.w * 0.5 + S.panX, S.h * 0.5 + S.panY);
+    ctx.scale(S.zoom, S.zoom);
+    ctx.translate(-S.w * 0.5, -S.h * 0.5);
+
+    drawWorldDotGrid(ctx);
     for (const r of S.roads) drawRoad(ctx, r);
     drawParticles(ctx, dt);
 
     const hits = [];
-    for (const nd of S.topoNodes) drawNode(ctx, nd, hits);
+    for (const nd of S.topoNodes) {
+      if (nd.id !== S.dragNodeId) drawNode(ctx, nd, hits);
+    }
+    if (S.dragNodeId) {
+      const dragged = S.nodeById.get(S.dragNodeId);
+      if (dragged) drawNode(ctx, dragged, hits);
+    }
     S.hitBoxes = hits;
 
     ctx.restore();
@@ -850,14 +954,13 @@
     }
   }
 
-  function pickHit(clientX, clientY) {
+  function pickHitScreen(clientX, clientY) {
     if (!S.canvas) return "";
     const rect = S.canvas.getBoundingClientRect();
-    const x = clientX - rect.left;
-    const y = clientY - rect.top;
+    const wp = screenToWorld(clientX - rect.left, clientY - rect.top);
     for (let i = S.hitBoxes.length - 1; i >= 0; i -= 1) {
       const hb = S.hitBoxes[i];
-      if (x >= hb.x && x <= hb.x + hb.w && y >= hb.y && y <= hb.y + hb.h) return hb.id;
+      if (wp.x >= hb.x && wp.x <= hb.x + hb.w && wp.y >= hb.y && wp.y <= hb.y + hb.h) return hb.id;
     }
     return "";
   }
@@ -865,26 +968,124 @@
   function bindInput() {
     const cv = S.canvas;
     if (!cv) return;
+
+    cv.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      const rect = cv.getBoundingClientRect();
+      const sx = ev.clientX - rect.left;
+      const sy = ev.clientY - rect.top;
+      const hit = pickHitScreen(ev.clientX, ev.clientY);
+
+      if (hit) {
+        const node = S.nodeById.get(hit);
+        if (!node) return;
+        const wp = screenToWorld(sx, sy);
+        S.dragNodeId = hit;
+        S.dragOffX = wp.x - node.x;
+        S.dragOffY = wp.y - node.y;
+        S.panning = false;
+        S.ptrId = ev.pointerId;
+        S.ptrMoved = false;
+        S.startScreenX = ev.clientX;
+        S.startScreenY = ev.clientY;
+        if (ev.pointerType === "touch") cv.style.touchAction = "none";
+        cv.style.cursor = "grabbing";
+        try { cv.setPointerCapture(ev.pointerId); } catch (_) {}
+      } else if (ev.pointerType !== "touch") {
+        S.dragNodeId = "";
+        S.panning = true;
+        S.ptrId = ev.pointerId;
+        S.ptrMoved = false;
+        S.startScreenX = ev.clientX;
+        S.startScreenY = ev.clientY;
+        S.startPanX = S.targetPanX;
+        S.startPanY = S.targetPanY;
+        cv.style.cursor = "grabbing";
+        try { cv.setPointerCapture(ev.pointerId); } catch (_) {}
+      }
+    });
+
     cv.addEventListener("pointermove", (ev) => {
-      const hit = pickHit(ev.clientX, ev.clientY);
+      if (S.ptrId === ev.pointerId && S.dragNodeId) {
+        if (Math.hypot(ev.clientX - S.startScreenX, ev.clientY - S.startScreenY) > 3) S.ptrMoved = true;
+        const rect = cv.getBoundingClientRect();
+        const wp = screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+        const node = S.nodeById.get(S.dragNodeId);
+        if (node) {
+          node.x = Math.round(wp.x - S.dragOffX);
+          node.y = Math.round(wp.y - S.dragOffY);
+          S.customPos.set(S.dragNodeId, { x: node.x, y: node.y });
+          if (S.userPaused) {
+            S.userPaused = false;
+            updateButtons();
+          }
+          ensureLoop();
+        }
+        return;
+      }
+      if (S.ptrId === ev.pointerId && S.panning) {
+        const dx = ev.clientX - S.startScreenX;
+        const dy = ev.clientY - S.startScreenY;
+        if (Math.hypot(dx, dy) > 3) S.ptrMoved = true;
+        S.targetPanX = S.startPanX + dx;
+        S.targetPanY = S.startPanY + dy;
+        S.panX = S.targetPanX;
+        S.panY = S.targetPanY;
+        return;
+      }
+      const hit = pickHitScreen(ev.clientX, ev.clientY);
       if (hit !== S.hoveredId) {
         S.hoveredId = hit;
-        cv.style.cursor = hit ? "pointer" : "default";
+        cv.style.cursor = hit ? "grab" : "default";
         if (!S.selectedId) renderInspector();
       }
     });
-    cv.addEventListener("mouseleave", () => {
-      if (S.hoveredId) {
-        S.hoveredId = "";
+
+    // Ensure touch drag on a node never triggers page scroll
+    cv.addEventListener("touchmove", (ev) => {
+      if (S.dragNodeId) ev.preventDefault();
+    }, { passive: false });
+
+    const endPtr = (ev) => {
+      if (S.ptrId !== ev.pointerId) return;
+      const wasDragNode = S.dragNodeId;
+      const moved = S.ptrMoved;
+      S.dragNodeId = "";
+      S.panning = false;
+      S.ptrId = null;
+      cv.style.touchAction = "pan-y";
+      if (wasDragNode) {
+        if (moved) {
+          savePositions();
+        } else {
+          S.selectedId = S.selectedId === wasDragNode ? "" : wasDragNode;
+          renderInspector();
+        }
+      }
+      const hit = pickHitScreen(ev.clientX, ev.clientY);
+      cv.style.cursor = hit ? "grab" : "default";
+    };
+    cv.addEventListener("pointerup", endPtr);
+    cv.addEventListener("pointercancel", (ev) => {
+      if (S.ptrId === ev.pointerId) {
+        if (S.dragNodeId && S.ptrMoved) savePositions();
+        S.dragNodeId = "";
+        S.panning = false;
+        S.ptrId = null;
+        cv.style.touchAction = "pan-y";
         cv.style.cursor = "default";
-        if (!S.selectedId) renderInspector();
       }
     });
-    cv.addEventListener("click", (ev) => {
-      const hit = pickHit(ev.clientX, ev.clientY);
-      S.selectedId = (hit && S.selectedId === hit) ? "" : hit;
-      renderInspector();
+
+    cv.addEventListener("dblclick", (ev) => {
+      if (!pickHitScreen(ev.clientX, ev.clientY)) fitView();
     });
+
+    cv.addEventListener("wheel", (ev) => {
+      if (!ev.ctrlKey && !ev.shiftKey) return;
+      ev.preventDefault();
+      zoomBy(ev.deltaY < 0 ? 1.12 : 0.89);
+    }, { passive: false });
   }
 
   function updateButtons() {
@@ -915,7 +1116,9 @@
     S.pauseBtn = document.getElementById("t3d-pause-btn");
     S.docVisible = !document.hidden;
     S.reducedMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    canvas.style.touchAction = "pan-y";
 
+    loadSavedPositions();
     resizeCanvas();
     bindInput();
 
@@ -931,7 +1134,16 @@
       S.io.observe(stage);
     }
     document.addEventListener("visibilitychange", onVisChange);
+
     if (S.pauseBtn) S.pauseBtn.onclick = () => togglePause();
+    const zIn = document.getElementById("t3d-zoom-in");
+    const zOut = document.getElementById("t3d-zoom-out");
+    const fitBtn = document.getElementById("t3d-fit-btn");
+    const rstBtn = document.getElementById("t3d-reset-btn");
+    if (zIn) zIn.onclick = () => zoomBy(1.16);
+    if (zOut) zOut.onclick = () => zoomBy(0.86);
+    if (fitBtn) fitBtn.onclick = () => fitView();
+    if (rstBtn) rstBtn.onclick = () => resetLayout();
 
     updateButtons();
     rebuildTopology();
@@ -952,7 +1164,19 @@
     S.gwData = S.role === "owner" ? (payload.gwData || null) : null;
     S.genJobs = Array.isArray(payload.genJobs) ? payload.genJobs : [];
 
+    // Preserve active node coordinate while dragging smoothly
+    let dragSnap = null;
+    if (S.dragNodeId && S.nodeById.has(S.dragNodeId)) {
+      const cur = S.nodeById.get(S.dragNodeId);
+      dragSnap = { id: S.dragNodeId, x: cur.x, y: cur.y };
+    }
     rebuildTopology();
+    if (dragSnap && S.nodeById.has(dragSnap.id)) {
+      const d = S.nodeById.get(dragSnap.id);
+      d.x = dragSnap.x;
+      d.y = dragSnap.y;
+    }
+
     detectDeltas(S.nodes);
     renderSummaryPills();
     renderInspector();
@@ -987,6 +1211,50 @@
     }
   }
 
+  function zoomBy(factor) {
+    S.targetZoom = clamp(S.targetZoom * safeNum(factor, 1), 0.55, 1.85);
+    ensureLoop();
+  }
+
+  function fitView() {
+    if (!S.topoNodes.length) {
+      S.targetPanX = 0;
+      S.targetPanY = 0;
+      S.targetZoom = 1.0;
+      return;
+    }
+    let minX = Infinity; let maxX = -Infinity;
+    let minY = Infinity; let maxY = -Infinity;
+    for (const n of S.topoNodes) {
+      minX = Math.min(minX, n.x - n.w * 0.5);
+      maxX = Math.max(maxX, n.x + n.w * 0.5);
+      minY = Math.min(minY, n.y - n.h * 0.5);
+      maxY = Math.max(maxY, n.y + n.h * 0.5);
+    }
+    const bw = Math.max(80, maxX - minX + 48);
+    const bh = Math.max(80, maxY - minY + 48);
+    const z = clamp(Math.min(S.w / bw, S.h / bh), 0.55, 1.35);
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    S.targetZoom = z;
+    S.targetPanX = (S.w * 0.5 - cx) * z;
+    S.targetPanY = (S.h * 0.5 - cy) * z;
+    ensureLoop();
+  }
+
+  function resetLayout() {
+    S.customPos.clear();
+    try { localStorage.removeItem(POS_STORAGE_KEY); } catch (_) {}
+    S.targetPanX = 0;
+    S.targetPanY = 0;
+    S.targetZoom = 1.0;
+    S.selectedId = "";
+    S.hoveredId = "";
+    rebuildTopology();
+    renderInspector();
+    ensureLoop();
+  }
+
   function togglePause() {
     S.userPaused = !S.userPaused;
     updateButtons();
@@ -1008,10 +1276,13 @@
     S.feed = [];
     S.selectedId = "";
     S.hoveredId = "";
+    S.dragNodeId = "";
+    S.panning = false;
+    S.ptrId = null;
     if (S.inspector) { S.inspector.classList.add("hidden"); clearEl(S.inspector); }
     clearEl(S.feedEl);
     clearEl(S.summaryEl);
   }
 
-  window.Traffic3D = { mount, sync, pushEvent, togglePause, destroy };
+  window.Traffic3D = { mount, sync, pushEvent, togglePause, zoomBy, fitView, resetLayout, destroy };
 })();
