@@ -836,7 +836,7 @@ details.card-collapse[open] > summary { margin-bottom: 6px; }
 .t3d-stage {
   position: relative;
   width: 100%;
-  height: 410px;
+  height: 360px;
   border-radius: 12px;
   overflow: hidden;
   border: 1px solid var(--glass-border);
@@ -848,8 +848,7 @@ details.card-collapse[open] > summary { margin-bottom: 6px; }
   display: block;
   width: 100%;
   height: 100%;
-  cursor: grab;
-  touch-action: none;
+  cursor: default;
 }
 .t3d-hint {
   position: absolute;
@@ -985,6 +984,6 @@ details.card-collapse[open] > summary { margin-bottom: 6px; }
 .t3d-k-gen, .t3d-k-output { border-color: rgba(45, 212, 191, 0.4); color: #2dd4bf; }
 
 @media (max-width: 640px) {
-  .t3d-stage { height: 310px; }
+  .t3d-stage { height: 380px; }
   .t3d-hint { font-size: 9.5px; }
 }
