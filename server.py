@@ -384,11 +384,6 @@ async def probe_socks_mt_api(
             return True, rtt_ms, f"HTTP {status}"
         finally:
             await _close_writer(writer)
-            cur_api = self._per_ip_api_conns.get(peer_ip, 1) - 1
-            if cur_api <= 0:
-                self._per_ip_api_conns.pop(peer_ip, None)
-            else:
-                self._per_ip_api_conns[peer_ip] = cur_api
 
     try:
         return await asyncio.wait_for(_do_probe(), timeout=timeout_s)

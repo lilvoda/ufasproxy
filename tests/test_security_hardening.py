@@ -570,3 +570,11 @@ def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, m
         except Exception:
             ws_closed = True
         assert ws_closed
+
+    # 5. server.probe_socks_mt_api finally block never raises NameError
+    ps_probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ps_probe.bind(("127.0.0.1", 0))
+    dead_port = ps_probe.getsockname()[1]
+    ps_probe.close()
+    ok_p, _rtt, reason_p = _asyncio.run(_srv.probe_socks_mt_api("127.0.0.1", dead_port, timeout_s=1.0))
+    assert ok_p is False and "NameError" not in reason_p
