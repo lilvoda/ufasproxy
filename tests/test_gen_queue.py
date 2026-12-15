@@ -117,11 +117,12 @@ def test_real_names_db_pure_name_plus_digits(tmp_path):
 
     db_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "induk", "names_db.json")
     codes, pools, _ = load_names_db(db_path, split_gender=True)
-    assert len(codes) >= 14 and all(len(p) >= 50 for p in pools)
+    expected_codes = {"RU", "KZ", "UA", "MX", "PE", "AR", "EG", "PK", "BD", "DE", "FR", "PL", "JP", "KR"}
+    assert len(codes) >= 25 and expected_codes.issubset(set(codes)) and all(len(p) >= 60 for p in pools)
 
     combos = generate_combos(400, db_path=db_path, seen_db=str(tmp_path / "seen.db"))
     assert len(combos) == 400
-    banned = {"bank", "mouse", "beer", "phoenix", "king", "star", "golf", "team", "kocak", "gaming", "gamer"}
+    banned = {"bank", "mouse", "beer", "phoenix", "king", "star", "golf", "team", "kocak", "gaming", "gamer", "server", "ball", "oven", "usa"}
     for row in combos:
         user, _ = row.split(":", 1)
         m = re.fullmatch(r"([A-Za-z]{3,10})([0-9]{1,5})", user)

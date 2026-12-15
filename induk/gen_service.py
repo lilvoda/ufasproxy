@@ -185,7 +185,7 @@ def _pick_name(pool: list[str], wide: bool) -> str:
         return ""
     if wide or len(pool) <= 1:
         return random.choice(pool)
-    return pool[min(len(pool) - 1, int(len(pool) * (random.random() ** 1.6)))]
+    return pool[min(len(pool) - 1, int(len(pool) * (random.random() ** 1.35)))]
 
 
 def make_username(
