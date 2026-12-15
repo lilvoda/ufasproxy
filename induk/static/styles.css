@@ -800,3 +800,191 @@ details.card-collapse[open] > summary { margin-bottom: 6px; }
   body::before { animation: none !important; }
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }
+
+/* 3D Live System Traffic Dashboard */
+.t3d-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.t3d-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.t3d-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 36, 0.72);
+  border: 1px solid var(--glass-border);
+  color: var(--text-body);
+}
+.t3d-controls {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.t3d-controls .btn-sm.active {
+  border-color: var(--accent-bright);
+  color: var(--accent-bright);
+  background: rgba(20, 184, 166, 0.14);
+}
+.t3d-stage {
+  position: relative;
+  width: 100%;
+  height: 410px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--glass-border);
+  background:
+    radial-gradient(circle at 50% 45%, rgba(20, 184, 166, 0.08), rgba(6, 10, 16, 0.94) 72%),
+    #060a10;
+}
+#t3d-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  touch-action: none;
+}
+.t3d-hint {
+  position: absolute;
+  left: 10px;
+  bottom: 8px;
+  font-size: 10.5px;
+  color: var(--muted);
+  pointer-events: none;
+  background: rgba(6, 10, 16, 0.65);
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+.t3d-inspector {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: min(280px, calc(100% - 20px));
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(11, 18, 28, 0.88);
+  border: 1px solid var(--glass-border-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(10px);
+  font-size: 11.5px;
+  z-index: 4;
+}
+.t3d-insp-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.t3d-insp-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+}
+.t3d-insp-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.t3d-insp-close {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 4px;
+}
+.t3d-insp-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.t3d-insp-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.t3d-insp-tail {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.t3d-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.t3d-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.t3d-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.t3d-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.t3d-c-induk { background: #2dd4bf; }
+.t3d-c-gw { background: #60a5fa; }
+.t3d-c-proton { background: #818cf8; }
+.t3d-c-surf { background: #2dd4bf; }
+.t3d-c-valid { background: #34d399; }
+.t3d-c-otp { background: #fbbf24; }
+.t3d-c-waf { background: #c084fc; }
+.t3d-c-err { background: #f87171; }
+.t3d-feed {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  min-height: 22px;
+}
+.t3d-feed-empty {
+  font-size: 11px;
+  color: var(--muted);
+}
+.t3d-feed-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(15, 23, 36, 0.72);
+  border: 1px solid var(--border);
+}
+.t3d-feed-ts { color: var(--muted); }
+.t3d-k-valid { border-color: rgba(52, 211, 153, 0.45); color: #34d399; }
+.t3d-k-otp { border-color: rgba(251, 191, 36, 0.45); color: #fbbf24; }
+.t3d-k-err { border-color: rgba(248, 113, 113, 0.45); color: #f87171; }
+.t3d-k-rotate, .t3d-k-cmd { border-color: rgba(56, 189, 248, 0.4); color: #38bdf8; }
+.t3d-k-gen, .t3d-k-output { border-color: rgba(45, 212, 191, 0.4); color: #2dd4bf; }
+
+@media (max-width: 640px) {
+  .t3d-stage { height: 310px; }
+  .t3d-hint { font-size: 9.5px; }
+}

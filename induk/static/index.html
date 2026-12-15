@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ufasproxy Induk Controller</title>
-  <link rel="stylesheet" href="/static/styles.css?v=19" />
+  <link rel="stylesheet" href="/static/styles.css?v=20" />
 </head>
 <body>
   <main class="login-screen" id="login-screen">
@@ -57,6 +57,7 @@
 
     <nav class="top-nav" aria-label="Dashboard sections">
       <a class="nav-link" href="#card-kpi">Overview</a>
+      <a class="nav-link" href="#sec-traffic3d">3D Traffic</a>
       <a class="nav-link" href="#sec-live">Live</a>
       <a class="nav-link" href="#sec-vps">VPS</a>
       <a class="nav-link" href="#sec-run">Run</a>
@@ -97,6 +98,48 @@
           <div class="kpi"><span class="k-lbl">WAF</span><strong id="k-waf">0/0</strong></div>
           <div class="kpi"><span class="k-lbl">ACTIVE VPS</span><strong id="k-vps">0 / 0</strong></div>
           <div class="kpi"><span class="k-lbl">WORKERS</span><strong id="k-wrk">0 / 0</strong></div>
+        </div>
+      </section>
+
+      <section class="card dash-card t3d-card" id="sec-traffic3d" data-card-id="traffic3d" data-default-span="2" aria-label="3D Live System Traffic">
+        <div class="win-bar" draggable="true">
+          <div class="win-title">
+            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
+            <h2>3D Live System Traffic</h2>
+          </div>
+          <div class="win-actions">
+            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">2W</button>
+            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
+            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
+          </div>
+        </div>
+        <div class="t3d-toolbar">
+          <div class="t3d-summary" id="t3d-summary"></div>
+          <div class="t3d-controls">
+            <button type="button" class="btn-sm" id="t3d-orbit-btn">Auto-Orbit: On</button>
+            <button type="button" class="btn-sm" id="t3d-zoom-out" title="Zoom out">-</button>
+            <button type="button" class="btn-sm" id="t3d-zoom-in" title="Zoom in">+</button>
+            <button type="button" class="btn-sm" id="t3d-reset-btn">Reset</button>
+            <button type="button" class="btn-sm" id="t3d-pause-btn">Pause</button>
+          </div>
+        </div>
+        <div class="t3d-stage" id="t3d-stage">
+          <canvas id="t3d-canvas"></canvas>
+          <div class="t3d-inspector hidden" id="t3d-inspector"></div>
+          <div class="t3d-hint">Drag to orbit · Click node for live details · Shift+Scroll zoom</div>
+        </div>
+        <div class="t3d-footer">
+          <div class="t3d-legend">
+            <span><i class="t3d-dot t3d-c-induk"></i>Control/WS</span>
+            <span><i class="t3d-dot t3d-c-gw"></i>VPN Tunnel</span>
+            <span><i class="t3d-dot t3d-c-proton"></i>Proton</span>
+            <span><i class="t3d-dot t3d-c-surf"></i>Surfshark</span>
+            <span><i class="t3d-dot t3d-c-valid"></i>Valid</span>
+            <span><i class="t3d-dot t3d-c-otp"></i>2FA</span>
+            <span><i class="t3d-dot t3d-c-waf"></i>WAF</span>
+            <span><i class="t3d-dot t3d-c-err"></i>Error</span>
+          </div>
+          <div class="t3d-feed" id="t3d-feed" aria-live="polite"></div>
         </div>
       </section>
 
@@ -751,6 +794,7 @@
     <span>2-Way Live Sync</span>
   </footer>
 
-  <script src="/static/app.js?v=49"></script>
+  <script src="/static/traffic3d.js?v=1"></script>
+  <script src="/static/app.js?v=50"></script>
 </body>
 </html>

@@ -83,8 +83,8 @@ function headers(extra = {}) {
 }
 
 const LAYOUT_KEY = "ufas_layout_v1";
-const DEFAULT_CARD_ORDER = ["kpi", "live", "vps", "run", "tiers", "files", "gen", "outputs", "gw", "setup", "users", "updates"];
-const DEFAULT_CARD_SPANS = { kpi: 2, files: 2 };
+const DEFAULT_CARD_ORDER = ["kpi", "traffic3d", "live", "vps", "run", "tiers", "files", "gen", "outputs", "gw", "setup", "users", "updates"];
+const DEFAULT_CARD_SPANS = { kpi: 2, traffic3d: 2, files: 2 };
 let dragCardId = "";
 let _masonryRaf = 0;
 let _cardRO = null;
@@ -204,7 +204,23 @@ function setAuthUi(loggedIn) {
   if (state.authed) {
     if ($("auth-msg")) $("auth-msg").textContent = "";
     applyCardLayout();
+    if (window.Traffic3D) {
+      window.Traffic3D.mount();
+      syncTraffic3D();
+    }
   }
+}
+
+function syncTraffic3D() {
+  if (!window.Traffic3D || !state.authed) return;
+  window.Traffic3D.sync({
+    nodes: state.nodes,
+    summary: state.summary,
+    gwData: state.role === "owner" ? state.gwData : null,
+    genJobs: state.genJobs,
+    role: state.role,
+    authed: state.authed,
+  });
 }
 
 function clearAuth(label = "Login required") {
@@ -274,6 +290,7 @@ function clearAuth(label = "Login required") {
   if ($("live-logs")) delete $("live-logs").dataset.pinned;
   $("ws-dot").classList.remove("on");
   $("ws-label").textContent = label;
+  if (window.Traffic3D) window.Traffic3D.destroy();
   setAuthUi(false);
   if (typeof resetTurnstile === "function") resetTurnstile();
   if (typeof initTurnstile === "function") initTurnstile();
@@ -747,6 +764,7 @@ function renderAll() {
   updateOutNote();
   renderUpdateBoard();
   syncChkAll();
+  syncTraffic3D();
 }
 
 function updateOutNote() {
@@ -1040,6 +1058,7 @@ async function loadGateway() {
   try {
     state.gwData = await api("/api/v1/vpn/gateway");
     renderGateway();
+    syncTraffic3D();
   } catch (_) {}
 }
 
@@ -1327,13 +1346,24 @@ async function connectWs() {
       _syncBatchFromSnapshot();
       renderAll();
     }
-    else if (msg.type === "hits_added") { if (state.fmTab === "bank") scheduleFmRefresh(400); }
-    else if (msg.type === "bank_updated") { if (state.fmTab === "bank") scheduleFmRefresh(350); }
-    else if (msg.type === "gen_updated") { loadGenJobs(); scheduleFmRefresh(250); }
+    else if (msg.type === "hits_added") {
+      if (state.fmTab === "bank") scheduleFmRefresh(400);
+      if (window.Traffic3D) window.Traffic3D.pushEvent({ kind: "hits_added", label: "Hits saved" });
+    }
+    else if (msg.type === "bank_updated") {
+      if (state.fmTab === "bank") scheduleFmRefresh(350);
+      if (window.Traffic3D) window.Traffic3D.pushEvent({ kind: "bank_updated", label: "Bank updated" });
+    }
+    else if (msg.type === "gen_updated") {
+      loadGenJobs();
+      scheduleFmRefresh(250);
+      if (window.Traffic3D) window.Traffic3D.pushEvent({ kind: "gen_updated", label: "Combo gen update" });
+    }
     else if (msg.type === "job_output_ready") {
       if (msg.job_id === "output.zip" && msg.vps_id) $("sys-msg").textContent = `Archive output/ for VPS ${msg.vps_id} synced ✓`;
       loadCollectors();
       if (state.fmTab === "outputs" || state.fmTab === "bank") scheduleFmRefresh(350);
+      if (window.Traffic3D) window.Traffic3D.pushEvent({ kind: "job_output_ready", vpsId: msg.vps_id || "", label: msg.job_id || "Output synced" });
     }
     else if (msg.type === "provision_log") {
       if (msg.vps_id === "vpn-gateway") {
@@ -1352,6 +1382,7 @@ async function connectWs() {
       if ($("fm-msg")) $("fm-msg").textContent = `${msg.vps_id}: ${msg.cmd_type} ${msg.ok ? "OK" : "FAILED"} (${msg.message || ""})`;
       if (msg.ok) scheduleVpsRefresh(800);
       scheduleFmRefresh(1500);
+      if (window.Traffic3D) window.Traffic3D.pushEvent({ kind: "cmd_ack", vpsId: msg.vps_id || "", ok: msg.ok, label: msg.cmd_type });
     }
     else if (msg.type === "cmd_ack" && msg.cmd_type === "UPDATE_CODE") {
       const m = msg.message || (msg.ok ? "OK" : "FAILED");
@@ -1363,6 +1394,7 @@ async function connectWs() {
       }
       renderUpdateBoard();
       if (msg.ok && (!state.ws || state.ws.readyState !== 1)) scheduleVpsRefresh(2500);
+      if (window.Traffic3D) window.Traffic3D.pushEvent({ kind: "cmd_ack", vpsId: msg.vps_id || "", ok: msg.ok, label: "UPDATE_CODE" });
     }
   };
 }
@@ -2074,6 +2106,7 @@ async function loadGenJobs() {
     const prevActive = (state.genJobs || []).some((j) => j.status === "queued" || j.status === "running");
     state.genJobs = res.jobs || [];
     renderGenJobs(num(res.seen_total, 0));
+    syncTraffic3D();
     const hasActive = state.genJobs.some((j) => j.status === "queued" || j.status === "running");
     if (prevActive && !hasActive) scheduleFmRefresh(200);
     if (hasActive && !state.genPollTimer) {
