@@ -132,8 +132,17 @@ if [ "$(id -u)" -ne 0 ]; then
   fi
 fi
 if command -v apt-get >/dev/null 2>&1; then
-  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 update -y
-  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends bash git curl ca-certificates python3 python3-venv python3-pip
+  _apt_ok=0
+  for _ in $(seq 1 36); do
+    if $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 update -y && \
+       $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends bash git curl ca-certificates python3 python3-venv python3-pip; then
+      _apt_ok=1
+      break
+    fi
+    echo "[*] Waiting for apt lock..." >&2
+    sleep 5
+  done
+  [ "$_apt_ok" -eq 1 ] || exit 100
 elif command -v pacman >/dev/null 2>&1; then
   $SUDO pacman -Sy --noconfirm --needed bash git curl ca-certificates python python-pip
 elif command -v dnf >/dev/null 2>&1; then
@@ -475,8 +484,17 @@ def _render_gateway_setup_script(
         'echo "[gw] Installing gateway packages (openvpn, microsocks, ufw, fail2ban)..."',
         "if command -v apt-get >/dev/null 2>&1; then",
         "  export DEBIAN_FRONTEND=noninteractive",
-        "  apt-get -o Dpkg::Lock::Timeout=120 update -qq",
-        "  apt-get -o Dpkg::Lock::Timeout=120 install -y --no-install-recommends git python3 curl ca-certificates openssl openvpn microsocks ufw fail2ban iproute2",
+        "  _apt_ok=0",
+        "  for _ in $(seq 1 36); do",
+        "    if apt-get -o DPkg::Lock::Timeout=120 update -qq && \\",
+        "       apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends git python3 curl ca-certificates openssl openvpn microsocks ufw fail2ban iproute2; then",
+        "      _apt_ok=1",
+        "      break",
+        "    fi",
+        '    echo "[gw] Waiting for apt lock..."',
+        "    sleep 5",
+        "  done",
+        '  [ "$_apt_ok" -eq 1 ] || exit 100',
         "elif command -v dnf >/dev/null 2>&1; then",
         "  dnf install -y git python3 curl ca-certificates openssl openvpn ufw fail2ban iproute",
         "elif command -v pacman >/dev/null 2>&1; then",
@@ -509,7 +527,14 @@ def _render_gateway_setup_script(
         "max_slots = int(os.environ.get('MAX_SLOTS', '80'))",
         "raw = open(svc, encoding='utf-8').read() if os.path.isfile(svc) else ''",
         "def _discover_ovpn_dirs():",
-        "    dirs = [d for d in sorted(glob.glob('/root/ufasvpn/*')) if os.path.isdir(d) and glob.glob(os.path.join(d, '*.ovpn'))]",
+        "    dirs = [",
+        "        d for d in sorted(glob.glob('/root/ufasvpn/*'))",
+        "        if os.path.isdir(d) and not os.path.basename(d).startswith('_archived_')",
+        "        and os.path.isfile(os.path.join(d, 'auth.txt')) and glob.glob(os.path.join(d, '*.ovpn'))",
+        "    ]",
+        "    has_paid_proton = any('proton' in os.path.basename(d).lower() and 'free' not in os.path.basename(d).lower() for d in dirs)",
+        "    if has_paid_proton:",
+        "        dirs = [d for d in dirs if 'proton-free' not in os.path.basename(d).lower() and 'proton_free' not in os.path.basename(d).lower()]",
         "    return dirs or ['/root/ufasvpn']",
         "if 'ExecStart=' in raw and 'server.py' in raw:",
         "    lines = []",
@@ -523,13 +548,13 @@ def _render_gateway_setup_script(
         "        lines.append(ln)",
         "    out = '\\n'.join(lines) + '\\n'",
         "else:",
-        "    ovpns = ' '.join(f'--ovpn-dir {shlex.quote(d)}' for d in _discover_ovpn_dirs())",
+        "    ovpns = '--ovpn-dir ' + ' '.join(shlex.quote(d) for d in _discover_ovpn_dirs())",
         "    out = (",
         "        '[Unit]\\nDescription=ufasproxy VPN Gateway\\nAfter=network-online.target\\nWants=network-online.target\\n\\n'",
         "        '[Service]\\nType=simple\\nWorkingDirectory=/root/ufasproxy\\n'",
         "        'EnvironmentFile=/root/ufasproxy/token.env\\n'",
-        "        f'ExecStart=/usr/bin/python3 /root/ufasproxy/server.py {ovpns} --max-slots {max_slots} --port {api_port} --public-ip {shlex.quote(host)}\\n'",
-        "        'Restart=always\\nRestartSec=3\\n\\n[Install]\\nWantedBy=multi-user.target\\n'",
+        "        f'ExecStart=/usr/bin/python3 /root/ufasproxy/server.py {ovpns} --udp-only --host 0.0.0.0 --port {api_port} --base-proxy-port 20001 --max-slots {max_slots} --public-ip {shlex.quote(host)} --ttl-s 420 --no-tg\\n'",
+        "        'LimitNOFILE=65536\\nRestart=always\\nRestartSec=3\\n\\n[Install]\\nWantedBy=multi-user.target\\n'",
         "    )",
         "open(svc, 'w', encoding='utf-8').write(out)",
         "PYSVC",

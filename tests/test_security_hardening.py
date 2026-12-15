@@ -450,10 +450,12 @@ def test_audit_hardening_cross_tenant_bulk_args_and_provisioner(tmp_path: Path):
             headers={"Authorization": f"Bearer {t_vip}"},
         ).status_code == 401
 
-    # Provisioner exports GW_HOST/API_PORT/MAX_SLOTS and uses quoted 'PYSVC' heredoc
+    # Provisioner exports GW_HOST/API_PORT/MAX_SLOTS, uses quoted 'PYSVC' heredoc, APT lock retry, and single --ovpn-dir
     sc = _render_gateway_setup_script("203.0.113.55", 22, "43.128.98.125", 8080, 80, "", "https://github.com/lilvoda/ufasproxy.git")
     assert "export GW_HOST=" in sc and "export API_PORT=8080" in sc and "export MAX_SLOTS=80" in sc
     assert "python3 - <<'PYSVC'" in sc and 'git clone --depth 1 -- "$REPO_URL"' in sc
+    assert "for _ in $(seq 1 36)" in sc and "--ovpn-dir ' + ' '.join" in sc
+    assert "--udp-only" in sc and "LimitNOFILE=65536" in sc
 
 
 def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, monkeypatch):
