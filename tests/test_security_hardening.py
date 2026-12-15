@@ -619,3 +619,23 @@ def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, m
         gw_srv.server_close()
         t_gw.join(timeout=2.0)
     assert "http://u:p@127.0.0.1:20001" in seen_px_calls and seen_px_calls[-1] == ""
+
+    # 7. GatewayServer deduplicates and cools down configs sharing the same remote IP
+    ip_dir = tmp_path / "vpns-proton-ip"
+    ip_dir.mkdir()
+    (ip_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    sg1 = ip_dir / "sg-01.protonvpn.udp.ovpn"
+    sg2 = ip_dir / "sg-02.protonvpn.udp.ovpn"
+    us1 = ip_dir / "us-01.protonvpn.udp.ovpn"
+    sg1.write_text("client\nremote 1.2.3.4 1194\n", encoding="utf-8")
+    sg2.write_text("client\nremote 1.2.3.4 1194\n", encoding="utf-8")
+    us1.write_text("client\nremote 5.6.7.8 1194\n", encoding="utf-8")
+    gw_ip = _srv.GatewayServer(
+        ovpn_dir=str(ip_dir), host="127.0.0.1", port=18080, token="t",
+        max_slots=3, public_ip="127.0.0.1", tg_token="", tg_chat_id="",
+    )
+    gw_ip._reserved_cfgs[1] = str(sg1)
+    nxt = gw_ip._pick_next_config(exclude=set(), allow_cooldown_fallback=False)
+    assert nxt == str(us1)
+    gw_ip._mark_cooldown(str(sg1), 600.0)
+    assert gw_ip._cooldowns.get(str(sg2), 0.0) > 0.0

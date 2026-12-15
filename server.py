@@ -87,6 +87,17 @@ def _ovpn_region_tier(path: str) -> int:
     return 4
 
 
+def _extract_ovpn_remote_ip(path: str) -> str:
+    """Read the first OpenVPN `remote <host>` entry so configs sharing an exit IP can be deduplicated."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return ""
+    m = re.search(r"^\s*remote\s+([^\s#;]+)", head, re.M | re.I)
+    return m.group(1).strip().lower() if m else ""
+
+
 def discover_ovpn_configs(ovpn_dir: str, shuffle: bool = False) -> tuple[list[str], str]:
     """Scan ovpn_dir case-insensitively for *.ovpn (UDP-first, region-tiered) and credentials file."""
     if not os.path.isdir(ovpn_dir):
@@ -1772,14 +1783,18 @@ class GatewayServer:
         self._fail_streaks: dict[str, int] = {}
         self._auth_cooldowns: dict[str, float] = {}
         self._auth_fail_streaks: dict[str, int] = {}
-        self._cfg_meta: dict[str, tuple[str, int, str, int, str]] = {}
+        self._cfg_meta: dict[str, tuple[str, int, str, int, str, str]] = {}
+        self._prov_by_ip: dict[tuple[str, str], list[str]] = {}
         for c in self._configs:
             prov = _provider_label(c)
             tier = _ovpn_region_tier(c)
             ak = self._cfg_auth.get(c, self._auth_file) or os.path.dirname(os.path.abspath(c))
             cap = self._auth_cap_for(ak, c)
             bname = os.path.basename(c).lower()
-            self._cfg_meta[c] = (prov, tier, ak, cap, bname)
+            rip = _extract_ovpn_remote_ip(c)
+            self._cfg_meta[c] = (prov, tier, ak, cap, bname, rip)
+            if rip:
+                self._prov_by_ip.setdefault((prov, rip), []).append(c)
         self._rr_idx = 0
         self._server: asyncio.AbstractServer | None = None
         self._reaper_task: asyncio.Task[None] | None = None
@@ -1881,7 +1896,12 @@ class GatewayServer:
             dur = self.COOLDOWN_S if duration_s is None else duration_s
             exp = max(self._cooldowns.get(cfg, 0.0), time.monotonic() + dur)
             meta = self._cfg_meta.get(cfg)
-            targets = self._prov_unique_cfgs.get(meta[0], {}).get(meta[4], [cfg]) if meta is not None else [cfg]
+            if meta is not None:
+                targets = set(self._prov_unique_cfgs.get(meta[0], {}).get(meta[4], (cfg,)))
+                if meta[5]:
+                    targets.update(self._prov_by_ip.get((meta[0], meta[5]), ()))
+            else:
+                targets = {cfg}
             for sib in targets:
                 self._cooldowns[sib] = max(self._cooldowns.get(sib, 0.0), exp)
 
@@ -1946,7 +1966,7 @@ class GatewayServer:
                 ak = self._cfg_auth.get(rc_cfg, self._auth_file) or os.path.dirname(os.path.abspath(rc_cfg))
                 pr = _provider_label(rc_cfg)
             else:
-                pr, _, ak, _, _ = meta
+                pr, _, ak, _, _, _ = meta
             active_by_auth[ak] = active_by_auth.get(ak, 0) + 1
             active_by_prov[pr] = active_by_prov.get(pr, 0) + 1
 
@@ -1964,13 +1984,15 @@ class GatewayServer:
             return min(9, max(1, (rtt_i - 600) // 300))
 
         used_bnames = {self._cfg_meta[c][4] for c in used if c in self._cfg_meta}
+        used_ips = {self._cfg_meta[c][5] for c in used if c in self._cfg_meta and self._cfg_meta[c][5]}
 
-        def _pick_from(cands: list[tuple[int, str, int, str, str]], balance_auth: bool = False, use_cooldown: bool = False) -> str | None:
-            fresh = [(idx, c, tier, ak, bn) for idx, c, tier, ak, bn in cands if self._cooldowns.get(c, 0.0) <= now]
+        def _pick_from(cands: list[tuple[int, str, int, str, str, str]], balance_auth: bool = False, use_cooldown: bool = False) -> str | None:
+            fresh = [(idx, c, tier, ak, bn, rip) for idx, c, tier, ak, bn, rip in cands if self._cooldowns.get(c, 0.0) <= now]
             if fresh:
-                chosen_i, chosen_c, _, _, _ = min(
+                chosen_i, chosen_c, _, _, _, _ = min(
                     fresh,
                     key=lambda ic: (
+                        1 if (ic[5] and ic[5] in used_ips) else 0,
                         1 if ic[4] in used_bnames else 0,
                         ic[2],
                         _rtt_bucket(ic[1]),
@@ -1978,9 +2000,10 @@ class GatewayServer:
                     ),
                 )
             elif use_cooldown:
-                chosen_i, chosen_c, _, _, _ = min(
+                chosen_i, chosen_c, _, _, _, _ = min(
                     cands,
                     key=lambda ic: (
+                        1 if (ic[5] and ic[5] in used_ips) else 0,
                         1 if ic[4] in used_bnames else 0,
                         self._fail_streaks.get(ic[1], 0),
                         int(max(0.0, self._cooldowns.get(ic[1], 0.0) - now) // 60),
@@ -1999,16 +2022,16 @@ class GatewayServer:
         for skip_bad_auth in (True, False):
             for enforce_cap in (True, False):
                 for use_cooldown in ((False, True) if allow_cooldown_fallback else (False,)):
-                    by_prov: dict[str, list[tuple[int, str, int, str, str]]] = {}
+                    by_prov: dict[str, list[tuple[int, str, int, str, str, str]]] = {}
                     for idx, c in rotated:
                         if c in used:
                             continue
-                        pr, tier, ak, cap, bn = self._cfg_meta[c]
+                        pr, tier, ak, cap, bn, rip = self._cfg_meta[c]
                         if skip_bad_auth and self._auth_cooldowns.get(ak, 0.0) > now:
                             continue
                         if enforce_cap and cap > 0 and active_by_auth.get(ak, 0) >= cap:
                             continue
-                        by_prov.setdefault(pr, []).append((idx, c, tier, ak, bn))
+                        by_prov.setdefault(pr, []).append((idx, c, tier, ak, bn, rip))
                     if not by_prov:
                         continue
                     if enforce_cap and "proton" in by_prov:
