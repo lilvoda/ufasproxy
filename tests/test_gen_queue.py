@@ -103,3 +103,8 @@ def test_gen_queue_parallel_dedup_naming_and_isolation(tmp_path):
         assert statuses[:2] == [202, 202]
         assert statuses[2] == 429
         _wait_gen_job(client, ahdr, last_jid, timeout_s=30.0)
+
+        # Gen count upper bound: 200000 allowed by schema, 200001 rejected with 422
+        from induk.app import GenRequestBody
+        assert GenRequestBody(vps_label="vps1", count=200000).count == 200000
+        assert client.post("/api/v1/gen", json={"vps_label": "vps1", "count": 200001}, headers=ahdr).status_code == 422

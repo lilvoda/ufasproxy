@@ -252,7 +252,7 @@ class OutputZipBody(BaseModel):
 
 class GenRequestBody(BaseModel):
     vps_label: str = Field(min_length=1, max_length=32)
-    count: int = Field(default=1000, ge=1, le=50000)
+    count: int = Field(default=1000, ge=1, le=200000)
     countries: list[str] | None = None
     gender: str = "all"
 

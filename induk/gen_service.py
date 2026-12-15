@@ -464,8 +464,8 @@ class GenQueueManager:
             self.start()
         safe_user = validate_gen_username(username)
         safe_label = validate_vps_label(vps_label)
-        if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > 50000:
-            raise ValueError("count must be an integer 1..50000")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > 200000:
+            raise ValueError("count must be an integer 1..200000")
         clean_gender = (gender or "all").strip().lower()
         if clean_gender not in ("all", "male", "female"):
             raise ValueError("gender must be 'all', 'male', or 'female'")
