@@ -1019,7 +1019,12 @@ def create_app(
             )
             proxies = d_l.get("proxies") if isinstance(d_l, dict) else None
             if 200 <= st_l < 300 and d_l.get("lease_id") and isinstance(proxies, list) and proxies:
-                new_px = str(proxies[0].get("proxy_url") or proxies[0].get("http_url") or "")
+                p0 = proxies[0]
+                new_px = (
+                    p0 if isinstance(p0, str)
+                    else (p0.get("proxy_url") or p0.get("http_url") or "") if isinstance(p0, dict)
+                    else ""
+                ).strip()
                 if new_px:
                     _lookup_proxy_state.update({
                         "gw_url": gw_url,
@@ -1070,6 +1075,11 @@ def create_app(
                     res_info = gfui(guid, sess, dm_inst, upas)
                 elif gpi is not None:
                     res_info = gpi(guid, sess, dm_inst, 5)
+            except (ConnectionError, TimeoutError, OSError) as exc:
+                LOG.warning("server lookup_valid transport err (guid=%s): %s", guid, exc)
+                if use_px:
+                    with _lookup_proxy_lock:
+                        _lookup_proxy_state["expires_at"] = 0.0
             except Exception as exc:
                 LOG.warning("server lookup_valid err (guid=%s): %s", guid, exc)
             # get_full_upas_info already checks account ban internally; run standalone ban check only when gfui wasn't available

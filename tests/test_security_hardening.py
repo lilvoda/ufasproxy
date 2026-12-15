@@ -578,3 +578,44 @@ def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, m
     ps_probe.close()
     ok_p, _rtt, reason_p = _asyncio.run(_srv.probe_socks_mt_api("127.0.0.1", dead_port, timeout_s=1.0))
     assert ok_p is False and "NameError" not in reason_p
+
+    # 6. lookup-valid handles Gateway /lease string proxy list ("proxies": ["http://..."]) without AttributeError
+    import json as _json
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class _MockGwHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(ln)
+            body = _json.dumps({"ok": True, "lease_id": "lk_test_1", "proxies": ["http://u:p@127.0.0.1:20001"], "expires_at": 9999999999.0}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    gw_srv = HTTPServer(("127.0.0.1", 0), _MockGwHandler)
+    gw_port = gw_srv.server_port
+    t_gw = threading.Thread(target=gw_srv.serve_forever, daemon=True)
+    t_gw.start()
+    seen_px_calls: list[str] = []
+    try:
+        monkeypatch.setenv("INDUK_GATEWAY_URL", f"http://127.0.0.1:{gw_port}")
+        monkeypatch.setenv("INDUK_GATEWAY_TOKEN", "gw-tok-test")
+        orig_set_px = _info_mod.set_lookup_proxy
+        monkeypatch.setattr(_info_mod, "set_lookup_proxy", lambda u: (seen_px_calls.append(u), orig_set_px(u))[1])
+        monkeypatch.setattr(_info_mod, "get_full_upas_info", lambda guid, sess, dm, upas: {"status": "success", "data": {"basic_info": {"skin_count": 77}}})
+        app_lk = create_app(db_path=str(tmp_path / "lk.db"), data_dir=str(tmp_path / "lk_data"), password="OwnerPass123!")
+        with TestClient(app_lk) as cl_lk:
+            hdr_lk = {"X-UI-Token": cl_lk.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+            tok_lk = cl_lk.post("/api/v1/vps", json={"vps_id": "lk-1"}, headers=hdr_lk).json()["agent_token"]
+            res_lk = cl_lk.post("/api/v1/agent/lookup-valid", json={"guid": 123, "session": "s1", "upas": "u:p"}, headers={"Authorization": f"Bearer {tok_lk}"})
+            assert res_lk.status_code == 200 and res_lk.json()["info_res"]["data"]["basic_info"]["skin_count"] == 77
+    finally:
+        gw_srv.shutdown()
+        gw_srv.server_close()
+        t_gw.join(timeout=2.0)
+    assert "http://u:p@127.0.0.1:20001" in seen_px_calls and seen_px_calls[-1] == ""

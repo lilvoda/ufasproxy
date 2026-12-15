@@ -18,21 +18,37 @@ from typing import Awaitable, Callable
 
 _SEEN_LOCK = threading.RLock()
 
-TAGS = ("gaming", "tzy", "gg", "pro", "gamer", "official", "yt")
-ACRONYM_TAGS = {"gg", "yt"}
+TAGS = ("gg", "yt", "tzy", "pro", "ml", "xd", "jr", "id", "gaming", "gamer")
+ACRONYM_TAGS = {"gg", "yt", "ml", "xd", "jr", "id"}
 NUMS_2D = tuple(f"{i:02d}" for i in range(100))
 NUMS_1D = tuple(str(i) for i in range(10))
+NUMS_3D = tuple(f"{i:03d}" for i in range(1000))
 HOT_NUMS = (
     "18", "99", "88", "12", "10", "19", "21", "04", "93", "16",
     "23", "01", "94", "77", "69", "07", "13", "20", "22", "24",
 )
+HOT_3D = tuple(dict.fromkeys(
+    [f"{i:03d}" for i in range(1, 200)]
+    + [
+        "202", "303", "404", "505", "606", "707", "808", "909",
+        "111", "222", "333", "444", "555", "666", "777", "888", "999", "000",
+        "123", "321", "515", "520", "420", "007",
+        "100", "200", "300", "400", "500", "600", "700", "800", "900",
+    ]
+))
 SPECIAL_NUMS = (
-    "123", "1234", "321", "100", "777", "888", "999", "007", "6969",
-    "515", "520", "420", "000", "111", "222", "333", "444", "555", "666", "12345",
+    "123", "1234", "0123", "321", "4321", "100", "777", "888", "999", "007", "6969",
+    "515", "520", "420", "000", "111", "222", "333", "444", "555", "666",
+    "1122", "2233", "1212", "1010", "2323", "0000", "1111", "2222", "1000", "2000", "12345",
 )
-HOT_YEARS = tuple(str(y) for y in range(1995, 2025))
-ALL_YEARS = tuple(str(y) for y in range(1990, 2026))
-SUFFIXES = tuple(dict.fromkeys(HOT_NUMS + NUMS_2D + ALL_YEARS + NUMS_1D + SPECIAL_NUMS))
+BIRTHDAY_DDMM = tuple(
+    f"{d:02d}{m:02d}"
+    for m, dim in enumerate((31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31), 1)
+    for d in range(1, dim + 1)
+)
+HOT_YEARS = tuple(str(y) for y in range(1995, 2027))
+ALL_YEARS = tuple(str(y) for y in range(1985, 2027))
+SUFFIXES = tuple(dict.fromkeys(HOT_NUMS + NUMS_2D + ALL_YEARS + HOT_3D + NUMS_1D + SPECIAL_NUMS))
 VALID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{5,19}$")
 PASS_VALID_RE = re.compile(r"^(?=.*[A-Z])(?=.*[a-z])[A-Za-z0-9]{6,20}$")
 SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}\Z")
@@ -165,16 +181,15 @@ def _pick_suffix(base: str, options: tuple[str, ...] = SUFFIXES) -> str:
     return random.choice(valid) if valid else ""
 
 
-def _pick_pair(pool: list[str]) -> tuple[str, str]:
-    n1 = random.choice(pool)
+def _pick_pair(pool: list[str], max_alpha_len: int = 9) -> tuple[str, str]:
+    tiny = [x for x in pool if len(x) <= 5] or pool
+    n1 = random.choice(tiny)
     a = n1.lower()
-    for _ in range(8):
-        n2 = random.choice(pool)
-        b = n2.lower()
-        if a != b and a not in b and b not in a:
-            return n1, n2
-    others = [x for x in pool if x.lower() != a and a not in x.lower() and x.lower() not in a]
-    return (n1, random.choice(others)) if others else (n1, "")
+    rem = max(2, max_alpha_len - len(n1))
+    cands = [x for x in pool if len(x) <= rem and x.lower() != a and a not in x.lower() and x.lower() not in a]
+    if cands:
+        return n1, random.choice(cands)
+    return n1, ""
 
 
 def make_username(
@@ -189,43 +204,61 @@ def make_username(
     r = random.random()
     allow_all_upper = False
 
-    if r < (0.32 if wide else 0.38):
-        base = random.choice(spool if random.random() < (0.45 if wide else 0.72) else pool)
-        opts = HOT_YEARS if random.random() < 0.85 else ALL_YEARS
+    # wide mode shifts into deeper fresh 1-word numeric spaces (3D, DDMM) instead of dumping into long 2-word names
+    p_2d = 0.12 if wide else 0.24
+    p_yr = p_2d + (0.14 if wide else 0.20)
+    p_3d = p_yr + (0.36 if wide else 0.24)
+    p_bday = p_3d + (0.26 if wide else 0.16)
+    p_spec = p_bday + (0.09 if wide else 0.105)
+    p_pair = p_spec + (0.02 if wide else 0.025)
+
+    if r < p_2d:
+        base = random.choice(spool if random.random() < 0.78 else pool)
+        opts = HOT_NUMS if (not wide and random.random() < 0.40) else NUMS_2D
         sfx = _pick_suffix(base, opts)
         user = base + sfx if sfx else ""
         allow_all_upper = True
-    elif r < (0.64 if wide else 0.76):
-        base = random.choice(spool if random.random() < (0.45 if wide else 0.75) else pool)
-        opts = HOT_NUMS if (not wide and random.random() < 0.45) else NUMS_2D
+    elif r < p_yr:
+        base = random.choice(spool if random.random() < 0.75 else pool)
+        opts = HOT_YEARS if random.random() < 0.80 else ALL_YEARS
         sfx = _pick_suffix(base, opts)
         user = base + sfx if sfx else ""
         allow_all_upper = True
-    elif r < (0.80 if wide else 0.89):
-        base = random.choice(spool if random.random() < (0.45 if wide else 0.68) else pool)
-        opts = NUMS_1D if (len(base) >= 5 and random.random() < 0.32) else SPECIAL_NUMS
+    elif r < p_3d:
+        base = random.choice(spool if random.random() < 0.85 else pool)
+        opts = HOT_3D if random.random() < 0.45 else NUMS_3D
+        sfx = _pick_suffix(base, opts)
+        user = (base + sfx) if (sfx and len(base) + len(sfx) <= 11) else ""
+        allow_all_upper = True
+    elif r < p_bday:
+        base = random.choice(spool if random.random() < 0.88 else pool)
+        sfx = _pick_suffix(base, BIRTHDAY_DDMM)
+        user = (base + sfx) if (sfx and len(base) + len(sfx) <= 11) else ""
+        allow_all_upper = True
+    elif r < p_spec:
+        base = random.choice(spool if random.random() < 0.75 else pool)
+        opts = NUMS_1D if (len(base) >= 5 and random.random() < 0.42) else SPECIAL_NUMS
         sfx = _pick_suffix(base, opts)
         user = base + sfx if sfx else ""
         allow_all_upper = True
-    elif r < 0.97 and len(spool) >= 2:
-        n1, n2 = _pick_pair(spool)
+    elif r < p_pair and len(spool) >= 2:
+        n1, n2 = _pick_pair(spool, max_alpha_len=9)
         base = (n1 + n2) if n2 else n1
-        num_opts = (
-            NUMS_2D if random.random() < 0.60
-            else (HOT_YEARS if random.random() < 0.65 else SPECIAL_NUMS[:8] + NUMS_1D)
-        )
+        num_opts = NUMS_2D if random.random() < 0.75 else NUMS_1D
         sfx = _pick_suffix(base, num_opts)
-        user = base + sfx if sfx else (base if len(base) >= 6 else "")
+        user = (base + sfx) if (sfx and 6 <= len(base) + len(sfx) <= 11) else (base if 6 <= len(base) <= 11 else "")
     else:
         tag = random.choice(TAGS)
-        if random.random() < 0.70:
+        if random.random() < 0.75:
             tag = tag.upper() if tag in ACRONYM_TAGS else (tag[0].upper() + tag[1:])
-        base = random.choice(spool if random.random() < 0.70 else pool)
+        base = random.choice(spool if random.random() < 0.85 else pool)
         user = base + tag
-        if len(user) < 6 or random.random() < 0.65:
+        if len(user) < 6 or random.random() < 0.75:
             sfx = _pick_suffix(user, NUMS_2D + NUMS_1D + ("123",))
             if sfx:
                 user += sfx
+        if len(user) > 12:
+            user = ""
 
     if not user or len(user) < 6 or len(user) > 20:
         return ""
