@@ -108,3 +108,22 @@ def test_gen_queue_parallel_dedup_naming_and_isolation(tmp_path):
         from induk.app import GenRequestBody
         assert GenRequestBody(vps_label="vps1", count=200000).count == 200000
         assert client.post("/api/v1/gen", json={"vps_label": "vps1", "count": 200001}, headers=ahdr).status_code == 422
+
+
+def test_real_names_db_pure_name_plus_digits(tmp_path):
+    import os
+    import re
+    from induk.gen_service import generate_combos, load_names_db
+
+    db_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "induk", "names_db.json")
+    codes, pools, _ = load_names_db(db_path, split_gender=True)
+    assert len(codes) >= 14 and all(len(p) >= 50 for p in pools)
+
+    combos = generate_combos(400, db_path=db_path, seen_db=str(tmp_path / "seen.db"))
+    assert len(combos) == 400
+    banned = {"bank", "mouse", "beer", "phoenix", "king", "star", "golf", "team", "kocak", "gaming", "gamer"}
+    for row in combos:
+        user, _ = row.split(":", 1)
+        m = re.fullmatch(r"([A-Za-z]{3,10})([0-9]{1,5})", user)
+        assert m is not None, f"Unexpected format: {user}"
+        assert m.group(1).lower() not in banned, f"Non-person stem leaked: {user}"

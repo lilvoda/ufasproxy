@@ -18,8 +18,6 @@ from typing import Awaitable, Callable
 
 _SEEN_LOCK = threading.RLock()
 
-TAGS = ("gg", "yt", "tzy", "pro", "ml", "xd", "jr", "id", "gaming", "gamer")
-ACRONYM_TAGS = {"gg", "yt", "ml", "xd", "jr", "id"}
 NUMS_2D = tuple(f"{i:02d}" for i in range(100))
 NUMS_1D = tuple(str(i) for i in range(10))
 NUMS_3D = tuple(f"{i:03d}" for i in range(1000))
@@ -62,7 +60,7 @@ class GenQueueLimitError(PermissionError):
 def clean_ascii_name(raw: str) -> str:
     s = unicodedata.normalize("NFKD", raw or "").encode("ascii", "ignore").decode("ascii")
     s = re.sub(r"[^A-Za-z]", "", s)
-    return (s[0].upper() + s[1:].lower()) if len(s) >= 2 else ""
+    return (s[0].upper() + s[1:].lower()) if len(s) >= 3 else ""
 
 
 def validate_vps_label(label: str) -> str:
@@ -181,15 +179,13 @@ def _pick_suffix(base: str, options: tuple[str, ...] = SUFFIXES) -> str:
     return random.choice(valid) if valid else ""
 
 
-def _pick_pair(pool: list[str], max_alpha_len: int = 9) -> tuple[str, str]:
-    tiny = [x for x in pool if len(x) <= 5] or pool
-    n1 = random.choice(tiny)
-    a = n1.lower()
-    rem = max(2, max_alpha_len - len(n1))
-    cands = [x for x in pool if len(x) <= rem and x.lower() != a and a not in x.lower() and x.lower() not in a]
-    if cands:
-        return n1, random.choice(cands)
-    return n1, ""
+def _pick_name(pool: list[str], wide: bool) -> str:
+    """Favor front-loaded popular real names in normal mode; sample full pool in wide mode."""
+    if not pool:
+        return ""
+    if wide or len(pool) <= 1:
+        return random.choice(pool)
+    return pool[min(len(pool) - 1, int(len(pool) * (random.random() ** 1.6)))]
 
 
 def make_username(
@@ -202,68 +198,41 @@ def make_username(
     pool = pools[idx]
     spool = short_pools[idx] if short_pools else pool
     r = random.random()
-    allow_all_upper = False
 
-    # wide mode shifts into deeper fresh 1-word numeric spaces (3D, DDMM) instead of dumping into long 2-word names
-    p_2d = 0.12 if wide else 0.24
-    p_yr = p_2d + (0.14 if wide else 0.20)
-    p_3d = p_yr + (0.36 if wide else 0.24)
-    p_bday = p_3d + (0.26 if wide else 0.16)
-    p_spec = p_bday + (0.09 if wide else 0.105)
-    p_pair = p_spec + (0.02 if wide else 0.025)
+    p_2d = 0.07 if wide else 0.26
+    p_yr = p_2d + (0.11 if wide else 0.22)
+    p_3d = p_yr + (0.45 if wide else 0.28)
+    p_bday = p_3d + (0.30 if wide else 0.14)
+
+    base_pool = spool if random.random() < (0.85 if r >= p_yr else 0.78) else pool
+    base = _pick_name(base_pool, wide)
+    if not base:
+        return ""
 
     if r < p_2d:
-        base = random.choice(spool if random.random() < 0.78 else pool)
         opts = HOT_NUMS if (not wide and random.random() < 0.40) else NUMS_2D
         sfx = _pick_suffix(base, opts)
         user = base + sfx if sfx else ""
-        allow_all_upper = True
     elif r < p_yr:
-        base = random.choice(spool if random.random() < 0.75 else pool)
         opts = HOT_YEARS if random.random() < 0.80 else ALL_YEARS
         sfx = _pick_suffix(base, opts)
         user = base + sfx if sfx else ""
-        allow_all_upper = True
     elif r < p_3d:
-        base = random.choice(spool if random.random() < 0.85 else pool)
         opts = HOT_3D if random.random() < 0.45 else NUMS_3D
         sfx = _pick_suffix(base, opts)
-        user = (base + sfx) if (sfx and len(base) + len(sfx) <= 11) else ""
-        allow_all_upper = True
+        user = (base + sfx) if (sfx and len(base) + len(sfx) <= 12) else ""
     elif r < p_bday:
-        base = random.choice(spool if random.random() < 0.88 else pool)
         sfx = _pick_suffix(base, BIRTHDAY_DDMM)
-        user = (base + sfx) if (sfx and len(base) + len(sfx) <= 11) else ""
-        allow_all_upper = True
-    elif r < p_spec:
-        base = random.choice(spool if random.random() < 0.75 else pool)
-        opts = NUMS_1D if (len(base) >= 5 and random.random() < 0.42) else SPECIAL_NUMS
+        user = (base + sfx) if (sfx and len(base) + len(sfx) <= 12) else ""
+    else:
+        opts = NUMS_1D if (len(base) >= 5 and random.random() < 0.45) else SPECIAL_NUMS
         sfx = _pick_suffix(base, opts)
         user = base + sfx if sfx else ""
-        allow_all_upper = True
-    elif r < p_pair and len(spool) >= 2:
-        n1, n2 = _pick_pair(spool, max_alpha_len=9)
-        base = (n1 + n2) if n2 else n1
-        num_opts = NUMS_2D if random.random() < 0.75 else NUMS_1D
-        sfx = _pick_suffix(base, num_opts)
-        user = (base + sfx) if (sfx and 6 <= len(base) + len(sfx) <= 11) else (base if 6 <= len(base) <= 11 else "")
-    else:
-        tag = random.choice(TAGS)
-        if random.random() < 0.75:
-            tag = tag.upper() if tag in ACRONYM_TAGS else (tag[0].upper() + tag[1:])
-        base = random.choice(spool if random.random() < 0.85 else pool)
-        user = base + tag
-        if len(user) < 6 or random.random() < 0.75:
-            sfx = _pick_suffix(user, NUMS_2D + NUMS_1D + ("123",))
-            if sfx:
-                user += sfx
-        if len(user) > 12:
-            user = ""
 
     if not user or len(user) < 6 or len(user) > 20:
         return ""
     rc = random.random()
-    if allow_all_upper and rc < 0.02:
+    if rc < 0.02:
         return user.upper()
     if rc < 0.08:
         return user.lower()
@@ -279,10 +248,10 @@ def generate_combos(
     gender: str = "all",
 ) -> list[str]:
     _, pools, weights = load_names_db(db_path, countries=countries, gender=gender, split_gender=True)
-    short_pools = [[x for x in p if 2 <= len(x) <= 7] or p for p in pools]
+    short_pools = [[x for x in p if 3 <= len(x) <= 7] or p for p in pools]
     new_keys: list[str] = []
     out: list[str] = []
-    max_attempts = max(count * 15, 2000)
+    max_attempts = max(count * 20, 4000)
     attempts = 0
     with _SEEN_LOCK:
         con = _open_seen_db(seen_db)
