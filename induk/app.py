@@ -328,6 +328,12 @@ class SwitchGatewayBody(BaseModel):
     verify: bool = True
 
 
+class GatewayProviderExpiryBody(BaseModel):
+    provider: str
+    expires_at: float | None = None
+    days: float | None = Field(default=None, ge=0, le=3650)
+
+
 class ProvisionGatewayBody(BaseModel):
     host: str
     port: int = Field(default=22, ge=1, le=65535)
@@ -915,6 +921,45 @@ def create_app(
     broker_lock = asyncio.Lock()
     broker_reconcile_lock = asyncio.Lock()
     broker_reconcile_state: dict[str, float] = {"last_t": 0.0}
+    _PROVIDER_NAME_PAT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+    _vpn_expiry_path = os.path.join(base_data, "vpn_expiry.json")
+
+    def _load_vpn_expiry() -> dict[str, float]:
+        if not os.path.isfile(_vpn_expiry_path):
+            return {}
+        try:
+            with open(_vpn_expiry_path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, float] = {}
+        for k, v in raw.items():
+            pk = str(k or "").strip().lower()
+            if not _PROVIDER_NAME_PAT.match(pk):
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if fv > 0:
+                out[pk] = round(fv, 1)
+        return out
+
+    def _save_vpn_expiry_locked() -> None:
+        with contextlib.suppress(OSError):
+            os.makedirs(base_data, exist_ok=True)
+            tmp_p = f"{_vpn_expiry_path}.tmp.{secrets.token_hex(4)}"
+            with open(tmp_p, "w", encoding="utf-8") as fh:
+                json.dump(vpn_provider_expiry, fh, separators=(",", ":"))
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_p, 0o600)
+            os.replace(tmp_p, _vpn_expiry_path)
+
+    vpn_provider_expiry: dict[str, float] = _load_vpn_expiry()
+    vpn_expiry_lock = asyncio.Lock()
     gw_override: dict[str, str] = {"url": "", "tok": ""}
     _lookup_state: dict[str, object] = {"exec": None, "dm": None, "dm_mtime": -1.0, "closing": False}
     _lookup_proxy_state: dict[str, object] = {"gw_url": "", "lease_id": "", "proxy_url": "", "expires_at": 0.0, "last_hb": 0.0}
@@ -3346,9 +3391,42 @@ def create_app(
             data = await asyncio.to_thread(_fetch)
             data["configured"] = True
             data["gateway_url"] = gw_url
+            now_w = time.time()
+            async with vpn_expiry_lock:
+                exp_snap = dict(vpn_provider_expiry)
+            for prov_row in data.get("providers") or []:
+                if not isinstance(prov_row, dict):
+                    continue
+                pname = str(prov_row.get("provider") or "").strip().lower()
+                exp_v = exp_snap.get(pname)
+                if exp_v and exp_v > 0:
+                    prov_row["expires_at"] = exp_v
+                    prov_row["rem_expire_s"] = round(exp_v - now_w, 1)
+            data["provider_expiry"] = exp_snap
             return data
         except Exception as exc:
             return {"ok": False, "configured": True, "gateway_url": gw_url, "error": str(exc)[:120]}
+
+    @app.post("/api/v1/vpn/gateway/expiry", dependencies=[Depends(require_owner_auth)])
+    async def set_vpn_provider_expiry(body: GatewayProviderExpiryBody):
+        prov = (body.provider or "").strip().lower()
+        if not _PROVIDER_NAME_PAT.match(prov):
+            raise HTTPException(status_code=400, detail="Invalid provider name")
+        exp_val: float | None
+        if body.days is not None:
+            exp_val = None if body.days <= 0 else round(time.time() + float(body.days) * 86400.0, 1)
+        elif body.expires_at is None or body.expires_at <= 0:
+            exp_val = None
+        else:
+            exp_val = round(float(body.expires_at), 1)
+        async with vpn_expiry_lock:
+            if exp_val is None:
+                vpn_provider_expiry.pop(prov, None)
+            else:
+                vpn_provider_expiry[prov] = exp_val
+            _save_vpn_expiry_locked()
+            snap = dict(vpn_provider_expiry)
+        return {"ok": True, "provider": prov, "expires_at": exp_val, "provider_expiry": snap}
 
     async def _probe_gw_status(gw_url: str, gw_tok: str) -> None:
         custom_fn = getattr(app.state, "gw_http_call", None)

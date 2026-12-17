@@ -973,6 +973,7 @@ async function loadCollectors() {
 
 function _fmtSec(sec) {
   const s = Math.max(0, Math.round(num(sec)));
+  if (s >= 86400) return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
   if (s >= 3600) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
   if (s >= 60) return `${Math.floor(s / 60)}m`;
   return `${s}s`;
@@ -1004,25 +1005,72 @@ function renderGateway() {
     const cap = num(p.cap);
     const pa = num(p.active);
     const w = cap > 0 ? Math.min(100, (pa / cap) * 100) : 0;
+    const provKey = String(p.provider || "").trim().toLowerCase();
     const sub = num(p.ready) > 0
       ? `fresh ${num(p.ready).toLocaleString()}/${num(p.total).toLocaleString()}`
       : (num(p.next_cd_s) > 0 ? `cd ${num(p.total).toLocaleString()} (${_fmtSec(p.next_cd_s)})` : `cd ${num(p.total).toLocaleString()}`);
+    let expHtml = `<span class="muted">exp —</span>`;
+    if (num(p.expires_at) > 0) {
+      const rem = num(p.rem_expire_s);
+      const dt = new Date(num(p.expires_at) * 1000).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
+      if (rem <= 0) {
+        expHtml = `<span style="color:#f87171;font-weight:600">EXPIRED (${esc(dt)})</span>`;
+      } else if (rem <= 86400) {
+        expHtml = `<span style="color:#fbbf24">exp ${esc(_fmtSec(rem))} (${esc(dt)})</span>`;
+      } else {
+        expHtml = `<span class="muted">exp ${esc(_fmtSec(rem))} (${esc(dt)})</span>`;
+      }
+    }
     return `<div class="kpi">
       <span class="k-lbl">${esc(String(p.provider || "").toUpperCase())}</span>
       <strong>${pa}${cap > 0 ? "/" + cap : ""}</strong>
       <div class="pbar" style="width:100%;margin:2px 0"><span style="width:${w.toFixed(0)}%"></span></div>
       <span class="muted">${esc(sub)}</span>
+      <div style="margin-top:2px;font-size:11px">${expHtml}<button type="button" class="gw-exp-btn" data-prov="${esc(provKey)}" style="padding:0 5px;font-size:10px;margin-left:5px">Set</button></div>
     </div>`;
   }).join("");
+  document.querySelectorAll(".gw-exp-btn").forEach((b) => {
+    b.onclick = () => window.setGwProviderExpiry(b.dataset.prov);
+  });
   const ls = d.leases || [];
   if (relAllBtn) relAllBtn.classList.toggle("hidden", !ls.length);
   $("gw-leases").innerHTML = ls.length
-    ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · slot ${x.slots && x.slots.length ? `${num(x.slots[0])}-${num(x.slots[x.slots.length - 1])}` : "-"} · ${num(x.rem_ttl_s)}s <button type="button" class="gw-rel-btn" data-lease-id="${esc(x.lease_id)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Release</button>`).join("<br>")
+    ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · slot ${x.slots && x.slots.length ? `${num(x.slots[0])}-${num(x.slots[x.slots.length - 1])}` : "-"} · exp ${_fmtSec(x.rem_ttl_s)} <button type="button" class="gw-rel-btn" data-lease-id="${esc(x.lease_id)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Release</button>`).join("<br>")
     : "Leases: empty";
   document.querySelectorAll(".gw-rel-btn").forEach((b) => {
     b.onclick = () => window.releaseGwLease(b.dataset.leaseId);
   });
 }
+
+window.setGwProviderExpiry = async (prov) => {
+  if (!prov) return;
+  const raw = prompt(`Set expire untuk ${prov.toUpperCase()}:\n• Jumlah hari (contoh: 3, 7, 30)\n• Atau tanggal (YYYY-MM-DD / YYYY-MM-DD HH:MM)\n• 0 atau kosong untuk hapus`, "");
+  if (raw === null) return;
+  const s = raw.trim();
+  const payload = { provider: prov };
+  if (!s || s === "0") {
+    payload.days = 0;
+  } else if (/^\d+(?:\.\d+)?$/.test(s)) {
+    const d = Number(s);
+    if (!Number.isFinite(d) || d < 0 || d > 3650) { alert("Hari harus 0..3650"); return; }
+    payload.days = d;
+  } else if (/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$/.test(s)) {
+    const ms = Date.parse(s.includes("T") || s.includes(" ") ? s.replace(" ", "T") : `${s}T23:59:59`);
+    if (!Number.isFinite(ms)) { alert("Format tanggal tidak valid"); return; }
+    payload.expires_at = Math.round(ms / 1000);
+  } else {
+    alert("Input tidak valid. Masukkan angka hari (contoh 7) atau YYYY-MM-DD.");
+    return;
+  }
+  try {
+    await api("/api/v1/vpn/gateway/expiry", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    await loadGateway();
+  } catch (e) { alert(e.message); }
+};
 
 window.releaseGwLease = async (leaseId) => {
   if (!leaseId || !confirm(`Release VPN lease ${leaseId.slice(0, 8)}..?`)) return;

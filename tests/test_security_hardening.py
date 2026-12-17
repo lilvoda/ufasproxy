@@ -320,7 +320,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=50"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=51"):
             assert eid in html_txt
 
 
@@ -386,7 +386,7 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=21", "app.js?v=50"):
+    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=21", "app.js?v=51"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
     t3d_js = (static_dir / "traffic3d.js").read_text(encoding="utf-8")
@@ -675,3 +675,55 @@ def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, m
         picked_opt2.append(c)
     assert {_srv._provider_label(c) for c in picked_opt2[:2]} == {"proton", "surfshark"}, picked_opt2
     assert set(picked_opt2) == {str(p_sg1), str(p_sg2), str(s_sg1)}, picked_opt2
+
+    # 9. Gateway provider expiry endpoint: owner-only, sets days, merges into GET /api/v1/vpn/gateway, clears with days=0
+    class _MockGwStatusHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            body = _json.dumps({
+                "ok": True,
+                "active_slots": 9,
+                "max_slots": 80,
+                "providers": [{"provider": "purevpn", "active": 3, "cap": 9, "ready": 80, "total": 83, "next_cd_s": 0.0}],
+                "leases": [],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    exp_srv = HTTPServer(("127.0.0.1", 0), _MockGwStatusHandler)
+    exp_port = exp_srv.server_port
+    t_exp = threading.Thread(target=exp_srv.serve_forever, daemon=True)
+    t_exp.start()
+    try:
+        monkeypatch.setenv("INDUK_GATEWAY_URL", f"http://127.0.0.1:{exp_port}")
+        monkeypatch.setenv("INDUK_GATEWAY_TOKEN", "gw-exp-tok")
+        exp_dir = tmp_path / "exp_data"
+        app_exp = create_app(db_path=str(exp_dir / "induk.db"), data_dir=str(exp_dir), password="OwnerPass123!")
+        with TestClient(app_exp) as cl_exp:
+            oh = {"X-UI-Token": cl_exp.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+            assert cl_exp.post("/api/v1/users", json={"username": "vip_exp", "password": "VipExpPass123!", "tier": "vip20"}, headers=oh).status_code == 201
+            vh = {"X-UI-Token": cl_exp.post("/api/v1/auth/login", json={"username": "vip_exp", "password": "VipExpPass123!"}).json()["token"]}
+
+            assert cl_exp.post("/api/v1/vpn/gateway/expiry", json={"provider": "purevpn", "days": 7}, headers=vh).status_code == 403
+            assert cl_exp.post("/api/v1/vpn/gateway/expiry", json={"provider": "../bad", "days": 7}, headers=oh).status_code == 400
+            r_set = cl_exp.post("/api/v1/vpn/gateway/expiry", json={"provider": "purevpn", "days": 7}, headers=oh)
+            assert r_set.status_code == 200 and float(r_set.json()["expires_at"]) > 0
+
+            r_gw = cl_exp.get("/api/v1/vpn/gateway", headers=oh)
+            assert r_gw.status_code == 200
+            pr0 = r_gw.json()["providers"][0]
+            assert pr0["provider"] == "purevpn" and float(pr0["expires_at"]) > 0 and float(pr0["rem_expire_s"]) > 6 * 86400
+
+            r_clr = cl_exp.post("/api/v1/vpn/gateway/expiry", json={"provider": "purevpn", "days": 0}, headers=oh)
+            assert r_clr.status_code == 200 and r_clr.json()["expires_at"] is None
+            r_gw2 = cl_exp.get("/api/v1/vpn/gateway", headers=oh)
+            assert "expires_at" not in r_gw2.json()["providers"][0]
+    finally:
+        exp_srv.shutdown()
+        exp_srv.server_close()
+        t_exp.join(timeout=2.0)

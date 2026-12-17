@@ -1497,7 +1497,7 @@ def _provider_label(cfg_path: str) -> str:
     if low.startswith(("vpns-", "vpns_")) and len(parent) > 5:
         parent = parent[5:]
         low = parent.lower()
-    for base in ("proton", "surfshark", "nord", "pia", "express"):
+    for base in ("proton", "surfshark", "nord", "purevpn", "pia", "express"):
         if low == base or low.startswith((f"{base}-", f"{base}_")):
             return base
     return parent
@@ -1933,16 +1933,17 @@ class GatewayServer:
         ("proton-free", 1),
         ("proton_free", 1),
         ("proton", 9),
-        ("surfshark", 20),
+        ("surfshark", 15),
         ("nord", 9),
+        ("purevpn", 9),
         ("pia", 20),
         ("express", 10),
     )
-    _PROVIDER_ORDER = {"proton": 0, "surfshark": 1, "nord": 2, "pia": 3, "express": 4}
+    _PROVIDER_ORDER = {"proton": 0, "surfshark": 1, "nord": 2, "purevpn": 3, "pia": 4, "express": 5}
 
     @staticmethod
     def _auth_cap_for(auth_path: str, cfg_path: str = "") -> int:
-        """Concurrent tunnel caps per auth account/provider (surfshark=20, pia=20, express=10, proton=9, nord=9, free=1)."""
+        """Concurrent tunnel caps per auth account/provider (surfshark=15, pia=20, express=10, proton=9, nord=9, purevpn=9, free=1)."""
         low = f"{auth_path or ''} {cfg_path or ''}".lower()
         for pat, cap in GatewayServer._PROVIDER_CAPS:
             if pat in low:
@@ -4064,10 +4065,11 @@ async def _selftest_gateway_async() -> None:
                             pf_cnt = sum(1 for v in gw_c2._reserved_cfgs.values() if "vpns-proton-free" + os.sep in v)
                             s_cnt = sum(1 for v in gw_c2._reserved_cfgs.values() if "vpns-surfshark" + os.sep in v)
                             assert p_cnt == 9 and pf_cnt == 1 and s_cnt == 6, (p_cnt, pf_cnt, s_cnt)
-                            assert gw_c2._auth_cap_for("/vpns-surfshark/auth.txt") == 20
+                            assert gw_c2._auth_cap_for("/vpns-surfshark/auth.txt") == 15
                             assert gw_c2._auth_cap_for("/vpns-proton/auth.txt") == 9
                             assert gw_c2._auth_cap_for("/vpns-proton-free/auth.txt") == 1
                             assert gw_c2._auth_cap_for("/vpns-nord/auth.txt") == 9
+                            assert gw_c2._auth_cap_for("/vpns-purevpn/auth.txt") == 9
                             assert gw_c2._auth_cap_for("/vpns-pia/auth.txt") == 20
                             assert gw_c2._auth_cap_for("/vpns-express/auth.txt") == 10
 
@@ -4208,6 +4210,7 @@ async def _selftest_gateway_async() -> None:
                 assert _provider_label("/x/vpns-proton-2/us.ovpn") == "proton"
                 assert _provider_label("/x/vpns-proton-free/us.ovpn") == "proton"
                 assert _provider_label("/x/vpns-nord-2/sg123.nordvpn.com.udp.ovpn") == "nord"
+                assert _provider_label("/x/vpns-purevpn-2/sg2-auto-udp-qr.ovpn") == "purevpn"
 
                 # message is not modified -> no fallback sendMessage
                 gw_tg._tg_last_text = ""
