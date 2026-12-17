@@ -350,7 +350,7 @@ class ProvisionGatewayBody(BaseModel):
     password: str = ""
     private_key: str = ""
     api_port: int = Field(default=8080, ge=1025, le=65535)
-    max_slots: int = Field(default=80, ge=1, le=120)
+    max_slots: int = Field(default=160, ge=1, le=200)
     gateway_token: str = ""
     auto_switch: bool = True
 
@@ -1235,7 +1235,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         io_exec = ThreadPoolExecutor(max_workers=64, thread_name_prefix="induk_io")
-        gw_exec = ThreadPoolExecutor(max_workers=96, thread_name_prefix="induk_gw")
+        gw_exec = ThreadPoolExecutor(max_workers=160, thread_name_prefix="induk_gw")
         gw_exec_ref[0] = gw_exec
         asyncio.get_running_loop().set_default_executor(io_exec)
         os.makedirs(base_data, exist_ok=True)
