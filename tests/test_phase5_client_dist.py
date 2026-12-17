@@ -213,4 +213,4 @@ def test_updates_check_and_vip_rbac_multi_repo(tmp_path):
     html_txt = (root / "index.html").read_text(encoding="utf-8")
     upd_tag = re.search(r'<section[^>]*id="update-card"[^>]*>', html_txt)
     assert upd_tag and 'data-owner-only="1"' not in upd_tag.group(0)
-    assert 'id="update-check-btn"' in html_txt and "app.js?v=57" in html_txt
+    assert 'id="update-check-btn"' in html_txt and "app.js?v=58" in html_txt

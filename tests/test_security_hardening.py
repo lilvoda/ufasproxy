@@ -320,7 +320,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=57"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=58"):
             assert eid in html_txt
 
 
@@ -355,6 +355,9 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
         r_cfg = c_on.get("/api/v1/auth/config")
         assert r_cfg.status_code == 200
         assert r_cfg.json() == {"turnstile_enabled": True, "turnstile_site_key": "0xTESTSITE"}
+        r_home = c_on.get("/")
+        assert r_home.headers.get("referrer-policy") == "strict-origin-when-cross-origin"
+        assert "child-src https://challenges.cloudflare.com" in r_home.headers.get("content-security-policy", "")
         assert "0xTESTSECRET" not in r_cfg.text
         csp_on = r_cfg.headers.get("content-security-policy", "")
         assert "https://challenges.cloudflare.com" in csp_on
@@ -386,7 +389,7 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=21", "app.js?v=57"):
+    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=21", "app.js?v=58"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
     t3d_js = (static_dir / "traffic3d.js").read_text(encoding="utf-8")

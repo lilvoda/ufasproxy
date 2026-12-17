@@ -657,7 +657,8 @@ _UI_CSP_TURNSTILE = (
     "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; "
     "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
     "connect-src 'self' ws: wss: https://challenges.cloudflare.com; "
-    "frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; "
+    "frame-src https://challenges.cloudflare.com; child-src https://challenges.cloudflare.com; "
+    "frame-ancestors 'none'; "
     "base-uri 'self'; form-action 'self'"
 )
 
@@ -1347,7 +1348,7 @@ def create_app(
             return JSONResponse({"detail": "Payload Too Large"}, status_code=413)
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("X-Frame-Options", "DENY")
-        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin" if ts_enabled else "no-referrer")
         resp.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
         resp.headers.setdefault("Content-Security-Policy", _UI_CSP_TURNSTILE if ts_enabled else _UI_CSP)
         if _is_https_request(request.headers, request.url.scheme, request.client.host if request.client else ""):

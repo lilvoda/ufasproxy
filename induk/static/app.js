@@ -1576,29 +1576,60 @@ async function connectWs() {
 function resetTurnstile() {
   state.turnstileToken = "";
   if (window.turnstile && state.turnstileWidgetId !== null) {
-    try { window.turnstile.reset(state.turnstileWidgetId); } catch (_) {}
+    try {
+      window.turnstile.reset(state.turnstileWidgetId);
+      return true;
+    } catch (_) {
+      state.turnstileWidgetId = null;
+    }
   }
+  return false;
 }
 
 function renderTurnstileWidget() {
-  if (!window.turnstile || !$("turnstile-box") || !state.turnstileSiteKey) return;
-  if (state.turnstileWidgetId !== null) {
-    resetTurnstile();
+  const wrap = $("turnstile-wrap");
+  const box = $("turnstile-box");
+  if (!state.turnstileEnabled || !state.turnstileSiteKey) {
+    if (wrap) wrap.classList.add("hidden");
     return;
   }
-  state.turnstileWidgetId = window.turnstile.render("#turnstile-box", {
-    sitekey: state.turnstileSiteKey,
-    theme: "dark",
-    callback: (t) => { state.turnstileToken = t || ""; },
-    "expired-callback": () => { state.turnstileToken = ""; },
-    "error-callback": () => { state.turnstileToken = ""; },
-  });
+  if (wrap) wrap.classList.remove("hidden");
+  if (!window.turnstile || !box) return;
+  if (state.turnstileWidgetId !== null && box.childElementCount > 0) {
+    if (resetTurnstile()) return;
+  }
+  state.turnstileWidgetId = null;
+  box.innerHTML = "";
+  try {
+    state.turnstileWidgetId = window.turnstile.render("#turnstile-box", {
+      sitekey: state.turnstileSiteKey,
+      theme: "dark",
+      callback: (t) => {
+        state.turnstileToken = t || "";
+        if ($("auth-msg") && $("auth-msg").textContent.toLowerCase().includes("captcha")) {
+          $("auth-msg").textContent = "";
+        }
+      },
+      "expired-callback": () => { state.turnstileToken = ""; },
+      "error-callback": (code) => {
+        state.turnstileToken = "";
+        if ($("auth-msg")) $("auth-msg").textContent = `Cloudflare captcha error (${code || "load"}). Reload or retry.`;
+      },
+    });
+  } catch (err) {
+    state.turnstileWidgetId = null;
+    if ($("auth-msg")) $("auth-msg").textContent = `Cloudflare captcha render failed: ${err.message || err}`;
+  }
 }
 
-async function initTurnstile() {
+window.__cfTurnstileReady = () => {
+  if (!state.authed && state.turnstileEnabled) renderTurnstileWidget();
+};
+
+async function initTurnstile(forceReloadConfig = false) {
   try {
-    if (!state.turnstileConfigLoaded) {
-      const res = await fetch("/api/v1/auth/config", { credentials: "same-origin" });
+    if (!state.turnstileConfigLoaded || forceReloadConfig) {
+      const res = await fetch("/api/v1/auth/config", { credentials: "same-origin", cache: "no-store" });
       if (res.ok) {
         const cfg = await res.json();
         state.turnstileConfigLoaded = true;
@@ -1617,15 +1648,25 @@ async function initTurnstile() {
     renderTurnstileWidget();
     return;
   }
-  if (!document.getElementById("cf-turnstile-js")) {
-    const s = document.createElement("script");
-    s.id = "cf-turnstile-js";
-    s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-    s.async = true;
-    s.defer = true;
-    s.onload = () => renderTurnstileWidget();
-    document.head.appendChild(s);
+  const existing = document.getElementById("cf-turnstile-js");
+  if (existing) {
+    const startedAt = Number(existing.dataset.startedAt || 0);
+    if (startedAt && (Date.now() - startedAt) < 8000) return;
+    existing.remove();
   }
+  const s = document.createElement("script");
+  s.id = "cf-turnstile-js";
+  s.dataset.startedAt = String(Date.now());
+  s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=__cfTurnstileReady";
+  s.referrerPolicy = "strict-origin-when-cross-origin";
+  s.async = true;
+  s.defer = true;
+  s.onload = () => { if (!state.authed) renderTurnstileWidget(); };
+  s.onerror = () => {
+    s.remove();
+    if ($("auth-msg")) $("auth-msg").textContent = "Failed to load Cloudflare captcha (check network/adblock). Click Sign In to retry.";
+  };
+  document.head.appendChild(s);
 }
 
 $("auth-form").onsubmit = async (e) => {
@@ -1634,6 +1675,9 @@ $("auth-form").onsubmit = async (e) => {
   btn.disabled = true;
   if ($("auth-msg")) $("auth-msg").textContent = "";
   try {
+    if (!state.turnstileConfigLoaded || (state.turnstileEnabled && state.turnstileWidgetId === null)) {
+      await initTurnstile(!state.turnstileConfigLoaded);
+    }
     if (state.turnstileEnabled && !state.turnstileToken) {
       if ($("auth-msg")) $("auth-msg").textContent = "Please complete the Cloudflare captcha";
       return;
@@ -1670,7 +1714,12 @@ $("auth-form").onsubmit = async (e) => {
     }
     await connectWs();
   } catch (err) {
-    resetTurnstile();
+    const needInit = !state.turnstileConfigLoaded || state.turnstileWidgetId === null || String(err.message || "").toLowerCase().includes("captcha");
+    if (needInit) {
+      initTurnstile(!state.turnstileConfigLoaded);
+    } else {
+      resetTurnstile();
+    }
     if ($("auth-msg")) $("auth-msg").textContent = `Login failed: ${err.message}`;
   } finally {
     btn.disabled = false;
@@ -3668,8 +3717,18 @@ if ($("users-tbody")) {
     sessionStorage.removeItem("muse_ui_user");
   } catch (_) {}
   setAuthUi(false);
+  const cfgPromise = fetch("/api/v1/auth/config", { credentials: "same-origin", cache: "no-store" })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((cfg) => {
+      if (cfg) {
+        state.turnstileConfigLoaded = true;
+        state.turnstileEnabled = Boolean(cfg.turnstile_enabled && cfg.turnstile_site_key);
+        state.turnstileSiteKey = cfg.turnstile_site_key || "";
+      }
+    })
+    .catch(() => {});
   try {
-    const res = await fetch("/api/v1/auth/me", { credentials: "same-origin" });
+    const res = await fetch("/api/v1/auth/me", { credentials: "same-origin", cache: "no-store" });
     if (res.ok) {
       const me = await res.json();
       state.csrfToken = me.csrf_token || "";
@@ -3684,9 +3743,11 @@ if ($("users-tbody")) {
       }
       await connectWs();
     } else {
+      await cfgPromise;
       await initTurnstile();
     }
   } catch (_) {
+    await cfgPromise;
     await initTurnstile();
   }
 })();
