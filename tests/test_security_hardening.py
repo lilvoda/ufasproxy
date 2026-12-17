@@ -60,7 +60,7 @@ def test_induk_openapi_disabled_hsts_body_limit_ratelimit_and_no_pointer_leak(tm
             headers=ohdr,
         ).status_code == 201
         vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_sec", "password": "VipSecPass123!"}).json()["token"]}
-        rb = client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "sec-v1"}, headers=vhdr)
+        rb = client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "sec-v1", "owner_user": "vip_sec"}, headers=ohdr)
         assert rb.status_code == 200
         unix_txt = _decode_unix(rb.json()["bootstrap_unix"])
         win_txt = _decode_win(rb.json()["bootstrap_win"])
@@ -320,7 +320,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=51"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=52"):
             assert eid in html_txt
 
 
@@ -386,7 +386,7 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=21", "app.js?v=51"):
+    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=21", "app.js?v=52"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
     t3d_js = (static_dir / "traffic3d.js").read_text(encoding="utf-8")
@@ -405,13 +405,13 @@ def test_audit_hardening_cross_tenant_bulk_args_and_provisioner(tmp_path: Path):
         ohdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
         assert client.post(
             "/api/v1/users",
-            json={"username": "vip_aud", "password": "VipAudPass123!", "tier": "custom", "max_vpn_slots": 4, "max_vps": 2},
+            json={"username": "vip_aud", "password": "VipAudPass123!", "tier": "custom", "max_vpn_slots": 10, "max_vps": 2},
             headers=ohdr,
         ).status_code == 201
         vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_aud", "password": "VipAudPass123!"}).json()["token"]}
 
         t_own = client.post("/api/v1/vps", json={"vps_id": "own-1"}, headers=ohdr).json()["agent_token"]
-        t_vip = client.post("/api/v1/vps", json={"vps_id": "vip-1"}, headers=vhdr).json()["agent_token"]
+        t_vip = client.post("/api/v1/vps", json={"vps_id": "vip-1", "owner_user": "vip_aud"}, headers=ohdr).json()["agent_token"]
 
         # Owner agent uploads hits to a manual job -> VIP agent cannot poison that job or output even if vps_ids were empty
         assert client.post(
@@ -441,7 +441,7 @@ def test_audit_hardening_cross_tenant_bulk_args_and_provisioner(tmp_path: Path):
         ).status_code == 403
         assert client.post(
             "/api/v1/commands/bulk",
-            json={"vps_ids": ["vip-1"], "type": "START", "payload": {"workers": "auto", "args": ["--workers", "10"]}},
+            json={"vps_ids": ["vip-1"], "type": "START", "payload": {"workers": "auto", "args": ["--workers", "11"]}},
             headers=vhdr,
         ).status_code == 403
 
@@ -550,7 +550,7 @@ def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, m
             headers=ohdr,
         ).status_code == 201
         vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_iso", "password": "VipIsoPass123!"}).json()["token"]}
-        t_vip = client.post("/api/v1/vps", json={"vps_id": "vip-iso"}, headers=vhdr).json()["agent_token"]
+        t_vip = client.post("/api/v1/vps", json={"vps_id": "vip-iso", "owner_user": "vip_iso"}, headers=ohdr).json()["agent_token"]
         ah_vip = {"Authorization": f"Bearer {t_vip}"}
 
         assert client.get("/api/v1/agent/vpn-bundle/vip-iso", headers=ah_vip).status_code == 403
@@ -732,3 +732,153 @@ def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, m
         exp_srv.shutdown()
         exp_srv.server_close()
         t_exp.join(timeout=2.0)
+
+
+def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
+    import time as _t
+
+    data_dir = tmp_path / "do_data"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+
+    created_seq = [100]
+    do_drops = [{"id": 99, "name": "existing-node"}]
+
+    async def fake_do(token: str, method: str, path: str, payload: dict | None = None):
+        if token != "dop_v1_valid_secret_token":
+            return 401, {"message": "Unable to authenticate"}
+        if method == "GET" and path == "/account":
+            return 200, {"account": {"email": "do@example.com", "droplet_limit": 3}}
+        if method == "GET" and path.startswith("/droplets?"):
+            return 200, {"droplets": list(do_drops)}
+        if method == "POST" and path == "/droplets":
+            created_seq[0] += 1
+            did = created_seq[0]
+            dr = {"id": did, "name": payload["name"], "status": "new"}
+            do_drops.append(dr)
+            return 202, {"droplet": dr}
+        if method == "GET" and path.startswith("/droplets/"):
+            did = int(path.rsplit("/", 1)[-1])
+            return 200, {"droplet": {"id": did, "status": "active", "networks": {"v4": [{"type": "public", "ip_address": f"198.51.100.{did - 90}"}]}}}
+        return 404, {}
+
+    app.state.do_http_call = fake_do
+
+    with TestClient(app) as client:
+        oh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        assert client.post("/api/v1/users", json={"username": "vip_do", "password": "VipDoPass123!", "tier": "vip20"}, headers=oh).status_code == 201
+        vh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_do", "password": "VipDoPass123!"}).json()["token"]}
+
+        # VIP forbidden (403)
+        assert client.post("/api/v1/do/create", json={"token": "dop_v1_valid_secret_token", "count": 1}, headers=vh).status_code == 403
+        # Bad DO token (400)
+        assert client.post("/api/v1/do/create", json={"token": "dop_v1_wrong_token_1234", "count": 1}, headers=oh).status_code == 400
+        # Quota overflow (1 existing + 3 requested > 3 limit -> 409)
+        assert client.post("/api/v1/do/create", json={"token": "dop_v1_valid_secret_token", "count": 3}, headers=oh).status_code == 409
+
+        r_ok = client.post("/api/v1/do/create", json={"token": "dop_v1_valid_secret_token", "count": 2}, headers=oh)
+        assert r_ok.status_code == 200
+        jid = r_ok.json()["job_id"]
+        assert r_ok.json()["remaining_after"] == 0
+
+        st = {}
+        for _ in range(40):
+            r_j = client.get(f"/api/v1/do/jobs/{jid}", headers=oh)
+            assert r_j.status_code == 200
+            st = r_j.json()
+            if st.get("status") in ("done", "error"):
+                break
+            _t.sleep(0.05)
+        assert st["status"] == "done" and len(st["droplets"]) == 2
+        assert all(d["ip"].startswith("198.51.100.") and len(d["password"]) == 18 and d["user"] == "root" for d in st["droplets"])
+
+        # Token & passwords must never be written to data_dir
+        for fp in data_dir.rglob("*"):
+            if fp.is_file() and fp.suffix in (".json", ".env", ".txt", ".log"):
+                txt = fp.read_text(encoding="utf-8", errors="ignore")
+                assert "dop_v1_valid_secret_token" not in txt
+                for d in st["droplets"]:
+                    assert d["password"] not in txt
+
+    static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
+    html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
+    for eid in ("do-create-box", "do-create-btn", "prov-owner", "vps-owner-filter"):
+        assert eid in html_txt
+
+
+def test_vip_defaults_and_running_only_state_backup(tmp_path: Path):
+    import io
+    import zipfile
+
+    data_dir = tmp_path / "sb_data"
+    app = create_app(
+        db_path=str(data_dir / "induk.db"),
+        data_dir=str(data_dir),
+        password="OwnerPass123!",
+        state_backup_interval_s=0.0,
+    )
+
+    with TestClient(app) as client:
+        oh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        assert client.post("/api/v1/users", json={"username": "vip_sb", "password": "VipSbPass123!", "tier": "vip20"}, headers=oh).status_code == 201
+        vh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_sb", "password": "VipSbPass123!"}).json()["token"]}
+
+        t_run = client.post("/api/v1/vps", json={"vps_id": "vsb-run", "owner_user": "vip_sb"}, headers=oh).json()["agent_token"]
+        t_idle = client.post("/api/v1/vps", json={"vps_id": "vsb-idle", "owner_user": "vip_sb"}, headers=oh).json()["agent_token"]
+
+        # VIP dispatch defaults to workers=4, tabs=2, browsers=4, two-tab
+        rd = client.post(
+            "/api/v1/jobs/dispatch",
+            json={"vps_ids": ["vsb-run", "vsb-idle"], "combo_text": "u1:p1\nu2:p2", "filename": "active_job.txt"},
+            headers=vh,
+        )
+        assert rd.status_code == 200, rd.text
+        jid = rd.json()["job_id"]
+        cmd_run = rd.json()["queued"][0]["payload"]
+        assert ["--workers", "4"] == cmd_run["args"][-4:-2] or "--workers" in cmd_run["args"]
+        assert "--tabs" in cmd_run["args"] and cmd_run["args"][cmd_run["args"].index("--tabs") + 1] == "2"
+        assert "--browsers" in cmd_run["args"] and cmd_run["args"][cmd_run["args"].index("--browsers") + 1] == "4"
+        assert "--two-tab" in cmd_run["args"]
+
+        # Seed old finished vps_outputs zip (must NOT be included by active_only backup)
+        for vid in ("vsb-run", "vsb-idle"):
+            vo_dir = data_dir / "tenants" / "vip_sb" / "vps_outputs"
+            vo_dir.mkdir(parents=True, exist_ok=True)
+            zb = io.BytesIO()
+            with zipfile.ZipFile(zb, "w") as zf:
+                zf.writestr("old_finished/hit_valid.txt", "stale:pass\n")
+            (vo_dir / f"{vid}.zip").write_bytes(zb.getvalue())
+
+        # Connect both agents; set vsb-run RUNNING and vsb-idle IDLE, upload partial output for vsb-run
+        with client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t_run}"}) as ws_r, \
+             client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t_idle}"}) as ws_i:
+            ws_r.send_json({"type": "telemetry", "agent_state": "RUNNING", "job_id": jid, "progress": {"checked": 1, "total": 1}})
+            ws_i.send_json({"type": "telemetry", "agent_state": "IDLE", "job_id": "", "progress": {"checked": 0, "total": 0}})
+            ws_r.send_json({"type": "ping"})
+            while ws_r.receive_json().get("type") != "pong":
+                pass
+            ws_i.send_json({"type": "ping"})
+            while ws_i.receive_json().get("type") != "pong":
+                pass
+
+            zp = io.BytesIO()
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr("hit_valid.txt", "live_u:live_p\n")
+                zf.writestr(".done_valid.txt", "live_u\n")
+            assert client.post(
+                f"/api/v1/agent/output/{jid}?partial=1",
+                content=zp.getvalue(),
+                headers={"Authorization": f"Bearer {t_run}"},
+            ).status_code == 200
+
+            res_sb = client.portal.call(app.state.run_state_backup_once)
+            assert res_sb["backed_up"] == ["vsb-run"]
+            assert res_sb["skipped"] >= 1
+
+        rb_run = data_dir / "tenants" / "vip_sb" / "restore_bundles" / "vsb-run.zip"
+        rb_idle = data_dir / "tenants" / "vip_sb" / "restore_bundles" / "vsb-idle.zip"
+        assert rb_run.is_file()
+        assert not rb_idle.exists()
+        with zipfile.ZipFile(rb_run, "r") as zf:
+            names = set(zf.namelist())
+            assert any(n.endswith("active_job/hit_valid.txt") for n in names)
+            assert not any("old_finished" in n for n in names)

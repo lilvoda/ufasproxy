@@ -34,15 +34,17 @@ def test_multitenant_isolation_nodes_bank_files_ws_and_backup(tmp_path):
         ahdr = {"X-UI-Token": a_tok}
         bhdr = {"X-UI-Token": b_tok}
 
-        # Register nodes per tenant and verify collision/ownership guards
-        na = client.post("/api/v1/vps", json={"vps_id": "node-a1", "name": "A1"}, headers=ahdr)
-        nb = client.post("/api/v1/vps", json={"vps_id": "node-b1", "name": "B1"}, headers=bhdr)
+        # VIPs cannot self-register VPS; Owner registers nodes per tenant and collision/ownership guards hold
+        assert client.post("/api/v1/vps", json={"vps_id": "node-a1", "name": "A1"}, headers=ahdr).status_code == 403
+        assert client.post("/api/v1/vps", json={"vps_id": "node-a1"}, headers=bhdr).status_code == 403
+        na = client.post("/api/v1/vps", json={"vps_id": "node-a1", "name": "A1", "owner_user": "vip_a"}, headers=ohdr)
+        nb = client.post("/api/v1/vps", json={"vps_id": "node-b1", "name": "B1", "owner_user": "vip_b"}, headers=ohdr)
         assert na.status_code == 201 and nb.status_code == 201
         ag_a = {"Authorization": f"Bearer {na.json()['agent_token']}"}
         ag_b = {"Authorization": f"Bearer {nb.json()['agent_token']}"}
 
         # Cross-tenant vps_id collision & mutation denied
-        assert client.post("/api/v1/vps", json={"vps_id": "node-a1"}, headers=bhdr).status_code == 409
+        assert client.post("/api/v1/vps", json={"vps_id": "node-a1", "owner_user": "vip_b"}, headers=ohdr).status_code == 409
         assert client.delete("/api/v1/vps/node-a1", headers=bhdr).status_code == 403
         assert client.post("/api/v1/vps/node-a1/rotate-token", headers=bhdr).status_code == 403
         assert client.post(

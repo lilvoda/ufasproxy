@@ -65,22 +65,23 @@ def test_vip_quota_and_induk_vpn_broker(tmp_path):
         uhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip20_u", "password": "VipUserPass1!"}).json()["token"]}
         uhdr2 = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip40_u", "password": "VipUserPass2!"}).json()["token"]}
 
-        # Max 5 VPS enforced for vip20
+        # VIP cannot self-register VPS; Owner assigns up to max_vps=4 for vip20
+        assert client.post("/api/v1/vps", json={"vps_id": "v20-self"}, headers=uhdr).status_code == 403
         tokens: dict[str, str] = {}
-        for idx in range(1, 6):
-            r = client.post("/api/v1/vps", json={"vps_id": f"v20-{idx}", "name": f"V{idx}"}, headers=uhdr)
+        for idx in range(1, 5):
+            r = client.post("/api/v1/vps", json={"vps_id": f"v20-{idx}", "name": f"V{idx}", "owner_user": "vip20_u"}, headers=ohdr)
             assert r.status_code == 201, r.text
             tokens[f"v20-{idx}"] = r.json()["agent_token"]
         # Re-registering existing owned VPS succeeds (doesn't consume an extra slot)
-        re_reg = client.post("/api/v1/vps", json={"vps_id": "v20-1", "name": "V1-upd"}, headers=uhdr)
+        re_reg = client.post("/api/v1/vps", json={"vps_id": "v20-1", "name": "V1-upd", "owner_user": "vip20_u"}, headers=ohdr)
         assert re_reg.status_code == 201
         tokens["v20-1"] = re_reg.json()["agent_token"]
-        # 6th new VPS rejected
-        r6 = client.post("/api/v1/vps", json={"vps_id": "v20-6"}, headers=uhdr)
-        assert r6.status_code == 403
+        # 5th new VPS rejected (vip20 max_vps = 4)
+        r5 = client.post("/api/v1/vps", json={"vps_id": "v20-5", "owner_user": "vip20_u"}, headers=ohdr)
+        assert r5.status_code == 403
 
-        # Other tenant can create VPS + acquire agent token
-        nb = client.post("/api/v1/vps", json={"vps_id": "v40-1"}, headers=uhdr2)
+        # Other tenant gets VPS + agent token assigned by Owner
+        nb = client.post("/api/v1/vps", json={"vps_id": "v40-1", "owner_user": "vip40_u"}, headers=ohdr)
         assert nb.status_code == 201
         tok_b = nb.json()["agent_token"]
 

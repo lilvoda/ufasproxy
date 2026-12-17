@@ -20,9 +20,9 @@ from induk.combo_split import extract_done_key_from_line
 
 TIER_PRESETS: dict[str, dict[str, object]] = {
     "owner": {"role": "owner", "max_vpn_slots": 0, "max_vps": 0},
-    "vip20": {"role": "vip", "max_vpn_slots": 20, "max_vps": 5},
-    "vip40": {"role": "vip", "max_vpn_slots": 40, "max_vps": 10},
-    "custom": {"role": "vip", "max_vpn_slots": 20, "max_vps": 5},
+    "vip20": {"role": "vip", "max_vpn_slots": 20, "max_vps": 4},
+    "vip40": {"role": "vip", "max_vpn_slots": 40, "max_vps": 8},
+    "custom": {"role": "vip", "max_vpn_slots": 5, "max_vps": 1},
 }
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}\Z")
 _SCRYPT_N = 16384
@@ -1943,8 +1943,8 @@ class IndukDB:
         preset = TIER_PRESETS[tkey]
         slots = int(preset["max_vpn_slots"]) if max_vpn_slots is None else int(max_vpn_slots)
         vps_lim = int(preset["max_vps"]) if max_vps is None else int(max_vps)
-        if slots < 0 or vps_lim < 0:
-            raise ValueError("Quotas must be non-negative")
+        if vps_lim < 1 or slots < vps_lim * 5:
+            raise ValueError(f"VIP requires at least 5 VPN slots per VPS (min {max(1, vps_lim) * 5} VPN slots for {vps_lim} VPS)")
         exp_val = max(0.0, float(expires_at or 0.0))
         tg_chat = (telegram_chat_id or "").strip()[:64]
 
@@ -1999,6 +1999,9 @@ class IndukDB:
             if row is None:
                 return None
             is_owner = str(row["role"]) == "owner"
+            eff_slots = int(row["max_vpn_slots"] or 0)
+            eff_vps = int(row["max_vps"] or 0)
+            quota_changed = False
             sets: list[str] = []
             vals: list[object] = []
             need_bump = bool(bump_token_version)
@@ -2019,17 +2022,27 @@ class IndukDB:
                     vals.append(tkey)
                     if tkey != "custom":
                         if max_vpn_slots is None:
+                            eff_slots = int(TIER_PRESETS[tkey]["max_vpn_slots"])
                             sets.append("max_vpn_slots = ?")
-                            vals.append(int(TIER_PRESETS[tkey]["max_vpn_slots"]))
+                            vals.append(eff_slots)
+                            quota_changed = True
                         if max_vps is None:
+                            eff_vps = int(TIER_PRESETS[tkey]["max_vps"])
                             sets.append("max_vps = ?")
-                            vals.append(int(TIER_PRESETS[tkey]["max_vps"]))
+                            vals.append(eff_vps)
+                            quota_changed = True
             if max_vpn_slots is not None:
+                eff_slots = int(max_vpn_slots)
                 sets.append("max_vpn_slots = ?")
-                vals.append(int(max_vpn_slots))
+                vals.append(eff_slots)
+                quota_changed = True
             if max_vps is not None:
+                eff_vps = int(max_vps)
                 sets.append("max_vps = ?")
-                vals.append(int(max_vps))
+                vals.append(eff_vps)
+                quota_changed = True
+            if not is_owner and quota_changed and (eff_vps < 1 or eff_slots < eff_vps * 5):
+                raise ValueError(f"VIP requires at least 5 VPN slots per VPS (min {max(1, eff_vps) * 5} VPN slots for {eff_vps} VPS)")
             if status is not None:
                 st = status.strip().lower()
                 if st not in ("active", "suspended"):

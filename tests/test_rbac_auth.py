@@ -50,7 +50,7 @@ def test_owner_user_crud_rbac_and_token_revocation(tmp_path):
         assert r20.status_code == 201
         u20 = r20.json()["user"]
         assert u20["role"] == "vip" and u20["tier"] == "vip20"
-        assert u20["max_vpn_slots"] == 20 and u20["max_vps"] == 5
+        assert u20["max_vpn_slots"] == 20 and u20["max_vps"] == 4
         assert "password_hash" not in u20
 
         r40 = client.post(
@@ -60,17 +60,29 @@ def test_owner_user_crud_rbac_and_token_revocation(tmp_path):
         )
         assert r40.status_code == 201
         u40 = r40.json()["user"]
-        assert u40["max_vpn_slots"] == 40 and u40["max_vps"] == 10
+        assert u40["max_vpn_slots"] == 40 and u40["max_vps"] == 8
+
+        # Custom VIP requires >= 5 VPN slots per VPS (12 VPN / 3 VPS rejected with 400)
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "vip_bad", "password": "CustomPass123!", "tier": "custom", "max_vpn_slots": 12, "max_vps": 3},
+            headers=ohdr,
+        ).status_code == 400
 
         # Custom VIP creation & slot editing
         rcust = client.post(
             "/api/v1/users",
-            json={"username": "vip_custom", "password": "CustomPass123!", "tier": "custom", "max_vpn_slots": 12, "max_vps": 3},
+            json={"username": "vip_custom", "password": "CustomPass123!", "tier": "custom", "max_vpn_slots": 15, "max_vps": 3},
             headers=ohdr,
         )
         assert rcust.status_code == 201
         uc = rcust.json()["user"]
-        assert uc["tier"] == "custom" and uc["max_vpn_slots"] == 12 and uc["max_vps"] == 3
+        assert uc["tier"] == "custom" and uc["max_vpn_slots"] == 15 and uc["max_vps"] == 3
+        assert client.patch(
+            "/api/v1/users/vip_custom",
+            json={"tier": "custom", "max_vpn_slots": 30, "max_vps": 7},
+            headers=ohdr,
+        ).status_code == 400
         r_upd_c = client.patch(
             "/api/v1/users/vip_custom",
             json={"tier": "custom", "max_vpn_slots": 35, "max_vps": 7},
@@ -93,13 +105,16 @@ def test_owner_user_crud_rbac_and_token_revocation(tmp_path):
         assert v_login.status_code == 200
         v_data = v_login.json()
         assert v_data["role"] == "vip" and v_data["tier"] == "vip20"
-        assert v_data["max_vpn_slots"] == 20 and v_data["max_vps"] == 5
+        assert v_data["max_vpn_slots"] == 20 and v_data["max_vps"] == 4
         vhdr = {"X-UI-Token": v_data["token"]}
 
         # Allowed UI read endpoint for VIP
         assert client.get("/api/v1/vps", headers=vhdr).status_code == 200
 
-        # Owner-only endpoints return 403 for VIP
+        # Owner-only endpoints return 403 for VIP (including VPS creation/bootstrap/delete)
+        assert client.post("/api/v1/vps", json={"vps_id": "v-vip-no"}, headers=vhdr).status_code == 403
+        assert client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "v-vip-no"}, headers=vhdr).status_code == 403
+        assert client.delete("/api/v1/vps/v-vip-no", headers=vhdr).status_code == 403
         assert client.get("/api/v1/users", headers=vhdr).status_code == 403
         assert client.post("/api/v1/users", json={"username": "x1", "password": "Password123!"}, headers=vhdr).status_code == 403
         assert client.get("/api/v1/vpn/gateway", headers=vhdr).status_code == 403
@@ -190,7 +205,7 @@ def test_per_username_rate_limit_across_forwarded_ips_and_ui_contracts(tmp_path)
     html_txt = (root / "index.html").read_text(encoding="utf-8")
     js_txt = (root / "app.js").read_text(encoding="utf-8")
     assert 'data-owner-only="1"' in html_txt
-    assert "users-card" in html_txt and "users-tbody" in html_txt and "app.js?v=51" in html_txt
+    assert "users-card" in html_txt and "users-tbody" in html_txt and "app.js?v=52" in html_txt
     assert "user-new-slots" in html_txt and "user-new-vps" in html_txt and 'value="custom"' in html_txt
     assert 'data-user-act="slots"' in js_txt
     assert "onclick=" not in html_txt

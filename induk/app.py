@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import shutil
+import string
 import subprocess
 import tempfile
 import time
@@ -206,6 +207,7 @@ class RegisterNodeBody(BaseModel):
     name: str = ""
     default_workers: int = Field(default=4, ge=1, le=30)
     os_info: str = ""
+    owner_user: str = ""
 
 
 class BulkCommandBody(BaseModel):
@@ -446,6 +448,7 @@ class VipBootstrapBody(BaseModel):
     vps_id: str = Field(min_length=1, max_length=64, pattern=_VPS_ID_RE)
     name: str = ""
     default_workers: int = Field(default=4, ge=1, le=30)
+    owner_user: str = ""
 
 
 class ProvisionBody(BaseModel):
@@ -464,6 +467,16 @@ class ProvisionBody(BaseModel):
     ufasproxy_token: str = ""
     replace_state: bool = False
     auto_resume: bool = True
+    owner_user: str = ""
+
+
+class DoCreateDropletsBody(BaseModel):
+    token: str = Field(min_length=10, max_length=256)
+    count: int = Field(default=1, ge=1, le=10)
+    region: str = "sgp1"
+    size: str = "s-4vcpu-8gb-intel"
+    image: str = "ubuntu-22-04-x64"
+    name_prefix: str = "sgp-4c8g-intel"
 
 
 class ReplaceVpsBody(BaseModel):
@@ -803,6 +816,7 @@ def create_app(
     tg_chat_id: str | None = None,
     turnstile_site_key: str | None = None,
     turnstile_secret_key: str | None = None,
+    state_backup_interval_s: float = 300.0,
 ) -> FastAPI:
     base_data = os.path.abspath(data_dir or os.environ.get("INDUK_DATA_DIR", "induk_data"))
     ts_site = (turnstile_site_key if turnstile_site_key is not None else os.environ.get("TURNSTILE_SITE_KEY", "")).strip()
@@ -960,6 +974,8 @@ def create_app(
 
     vpn_provider_expiry: dict[str, float] = _load_vpn_expiry()
     vpn_expiry_lock = asyncio.Lock()
+    do_jobs: dict[str, dict] = {}
+    state_backup_ts: dict[str, float] = {}
     gw_override: dict[str, str] = {"url": "", "tok": ""}
     _lookup_state: dict[str, object] = {"exec": None, "dm": None, "dm_mtime": -1.0, "closing": False}
     _lookup_proxy_state: dict[str, object] = {"gw_url": "", "lease_id": "", "proxy_url": "", "expires_at": 0.0, "last_hb": 0.0}
@@ -1173,9 +1189,26 @@ def create_app(
         with contextlib.suppress(Exception):
             await db.prune_old_commands()
         gen_mgr.start()
+        sb_task: asyncio.Task[None] | None = None
+        if state_backup_interval_s > 0:
+            async def _state_backup_loop() -> None:
+                while True:
+                    await asyncio.sleep(float(state_backup_interval_s))
+                    try:
+                        await _backup_running_states_once()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        LOG.warning("Periodic running-state backup failed: %s", exc)
+
+            sb_task = asyncio.create_task(_state_backup_loop())
         try:
             yield
         finally:
+            if sb_task is not None:
+                sb_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await sb_task
             await gen_mgr.stop()
             t_bcast = bcast_state.get("timer")
             if t_bcast is not None:
@@ -2012,16 +2045,21 @@ def create_app(
             return {"ok": True, "latest_version": client_ver}
         return {"ok": True, "latest_version": owner_ver, "latest_client_version": client_ver}
 
-    @app.post("/api/v1/vps", status_code=201)
-    async def register_vps(body: RegisterNodeBody, user: dict = Depends(require_ui_auth)):
+    @app.post("/api/v1/vps", status_code=201, dependencies=[Depends(require_owner_auth)])
+    async def register_vps(body: RegisterNodeBody):
         vid = _validate_safe_id(body.vps_id, "vps_id")
-        eff_owner = _tenant_of(user)
+        target_owner = (body.owner_user or "").strip() or resolved_user
+        target_user_rec: dict | None = None
+        if target_owner != resolved_user:
+            target_user_rec = await db.get_user(target_owner)
+            if target_user_rec is None:
+                raise HTTPException(status_code=404, detail=f"Owner user not found: {target_owner!r}")
         existing_owner = await db.get_node_owner(vid)
-        if existing_owner is not None and existing_owner != eff_owner:
+        if existing_owner is not None and existing_owner != target_owner:
             raise HTTPException(status_code=409, detail=f"VPS ID {vid!r} is already owned by another user")
-        if existing_owner is None and not _is_owner(user):
-            cur_vps = await db.count_nodes(eff_owner)
-            max_vps = int(user.get("max_vps") or 0)
+        if existing_owner is None and target_owner != resolved_user:
+            cur_vps = await db.count_nodes(target_owner)
+            max_vps = int((target_user_rec or {}).get("max_vps") or 0)
             if cur_vps >= max_vps:
                 raise HTTPException(status_code=403, detail=f"VPS quota exceeded ({cur_vps}/{max_vps})")
         old_ws = hub.agent_sockets.pop(vid, None)
@@ -2031,15 +2069,16 @@ def create_app(
         _invalidate_token_cache(vid)
         live_nodes.pop(vid, None)
         raw_token = secrets.token_urlsafe(32)
+        eff_def_workers = 4 if target_owner != resolved_user else body.default_workers
         try:
             node = await db.register_node(
                 vid,
                 body.name.strip() or vid,
-                body.default_workers,
+                eff_def_workers,
                 raw_token,
                 os_info=body.os_info,
-                owner_user=eff_owner,
-                max_vps=(None if _is_owner(user) else int(user.get("max_vps") or 0)),
+                owner_user=target_owner,
+                max_vps=(None if target_owner == resolved_user else int((target_user_rec or {}).get("max_vps") or 0)),
             )
         except ValueError as ve:
             msg = str(ve)
@@ -2047,10 +2086,9 @@ def create_app(
         await _broadcast_snapshot()
         return {**node, "agent_token": raw_token}
 
-    @app.post("/api/v1/vps/{vps_id}/rotate-token")
-    async def rotate_token(vps_id: str, user: dict = Depends(require_ui_auth)):
+    @app.post("/api/v1/vps/{vps_id}/rotate-token", dependencies=[Depends(require_owner_auth)])
+    async def rotate_token(vps_id: str):
         vid = _validate_safe_id(vps_id, "vps_id")
-        await _assert_vps_access(user, [vid])
         raw_token = secrets.token_urlsafe(32)
         if not await db.rotate_node_token(vid, raw_token):
             raise HTTPException(status_code=404, detail="VPS not found")
@@ -2061,11 +2099,10 @@ def create_app(
                 await old_ws.close(code=4001)
         return {"vps_id": vid, "agent_token": raw_token}
 
-    @app.delete("/api/v1/vps/{vps_id}")
-    async def remove_vps(vps_id: str, user: dict = Depends(require_ui_auth)):
+    @app.delete("/api/v1/vps/{vps_id}", dependencies=[Depends(require_owner_auth)])
+    async def remove_vps(vps_id: str):
         vid = _validate_safe_id(vps_id, "vps_id")
-        matched = await _assert_vps_access(user, [vid])
-        node_owner = str(matched[0].get("owner_user") or _tenant_of(user))
+        node_owner = await db.get_node_owner(vid) or resolved_user
         _invalidate_token_cache(vid)
         live_nodes.pop(vid, None)
         bcast_state["last_inputs"].pop(vid, None)  # type: ignore[union-attr]
@@ -3834,19 +3871,36 @@ def create_app(
                 raise HTTPException(status_code=403, detail="Owner access required to distribute OpenVPN bundles")
             await _distribute_vpn_shards(dedup_ids, body.vpn_folders, sync_now=False)
 
+        is_vip_caller = user is not None and not _is_owner(user)
+        has_w_arg = any(a in ("--workers", "-w") or a.startswith(("--workers=", "-w=")) for a in validated_args)
+        has_t_arg = any(a == "--tabs" or a.startswith("--tabs=") for a in validated_args)
+        has_b_arg = any(a == "--browsers" or a.startswith("--browsers=") for a in validated_args)
+        eff_two_tab = body.two_tab
+
         w_raw = str(body.workers or "auto").strip().lower()
         eff_w_chk = 0
         if w_raw in ("0", "auto", ""):
-            w_val = "auto"
+            if is_vip_caller and not has_w_arg:
+                w_val = "4"
+                eff_w_chk = 4
+            else:
+                w_val = "auto"
         else:
             if not w_raw.isdigit() or not (1 <= int(w_raw) <= 30):
                 raise HTTPException(status_code=400, detail="workers must be 'auto' or 1..30")
             w_val = str(int(w_raw))
             eff_w_chk = int(w_val)
+        if is_vip_caller:
+            if not has_t_arg:
+                validated_args = [*validated_args, "--tabs", "2"]
+                if eff_two_tab is None:
+                    eff_two_tab = True
+            if not has_b_arg:
+                validated_args = [*validated_args, "--browsers", "4"]
         arg_w_chk = _extract_workers_from_args(validated_args)
         if arg_w_chk is not None:
             eff_w_chk = max(eff_w_chk, arg_w_chk)
-        if eff_w_chk > 0 and user is not None and not _is_owner(user):
+        if eff_w_chk > 0 and is_vip_caller:
             max_vpn_slots = int(user.get("max_vpn_slots") or 0)
             req_w = eff_w_chk * max(1, len(dedup_ids))
             if req_w > max_vpn_slots:
@@ -3873,7 +3927,7 @@ def create_app(
                 "vps_ids": assigned_vps,
                 "args": validated_args,
                 "workers": w_val,
-                "two_tab": body.two_tab,
+                "two_tab": eff_two_tab,
                 "filename": stem,
                 "per_vps_filenames": dict(body.per_vps_filenames) if body.per_vps_filenames else {},
                 "local_combo_path": local_path,
@@ -3893,8 +3947,8 @@ def create_app(
             args_list = list(validated_args)
             if not has_w_arg:
                 args_list.extend(["--workers", w_val])
-            if not has_tt_arg and body.two_tab is not None:
-                args_list.append("--two-tab" if body.two_tab else "--no-two-tab")
+            if not has_tt_arg and eff_two_tab is not None:
+                args_list.append("--two-tab" if eff_two_tab else "--no-two-tab")
             if local_path:
                 start_payload = {
                     "job_id": job_id,
@@ -5746,17 +5800,25 @@ def create_app(
             return {"vps_id": vid, "status": "idle", "lines": []}
         return {"vps_id": vid, "status": st["status"], "lines": list(st["lines"])}
 
-    async def _prepare_restore_bundle(vid: str, start_payload: dict | None, owner_user: str = "lilvoda") -> bool:
+    async def _prepare_restore_bundle(
+        vid: str,
+        start_payload: dict | None,
+        owner_user: str = "lilvoda",
+        *,
+        active_only: bool = False,
+    ) -> bool:
         last_jid = str((start_payload or {}).get("job_id") or "").strip()
         if last_jid and (not _VPS_ID_PAT.match(last_jid) or ".." in last_jid):
             last_jid = ""
-        if not last_jid:
-            for j in await db.list_jobs(limit=50):
+        if not last_jid and not active_only:
+            for j in await db.list_jobs(limit=50, owner_user=owner_user):
                 if vid in (j.get("vps_ids") or []):
                     cand = str(j.get("job_id") or "").strip()
                     if cand and _VPS_ID_PAT.match(cand) and ".." not in cand:
                         last_jid = cand
                         break
+        if active_only and not last_jid:
+            return False
         folder_hint = str((start_payload or {}).get("output_name") or "").strip()
         if not folder_hint or not _VPS_ID_PAT.match(folder_hint) or ".." in folder_hint:
             folder_hint = last_jid
@@ -5769,8 +5831,8 @@ def create_app(
         def _build_zip_sync() -> bool:
             merged: dict[str, str] = {}
             vps_zip = os.path.join(_tenant_subdir(owner_user, "vps_outputs"), f"{vid}.zip")
-            vps_mtime = os.path.getmtime(vps_zip) if os.path.isfile(vps_zip) else 0.0
-            if os.path.isfile(vps_zip):
+            vps_mtime = os.path.getmtime(vps_zip) if (not active_only and os.path.isfile(vps_zip)) else 0.0
+            if not active_only and os.path.isfile(vps_zip):
                 with contextlib.suppress(Exception):
                     with open(vps_zip, "rb") as fh:
                         merged.update(_validate_and_read_output_zip(fh.read(), entry_checker=_is_allowed_archive_entry))
@@ -5806,6 +5868,36 @@ def create_app(
 
         return await asyncio.to_thread(_build_zip_sync)
 
+    async def _backup_running_states_once() -> dict:
+        nodes, _ = await _list_nodes_live()
+        running = [
+            n for n in nodes
+            if str(n.get("effective_state") or "").upper() in ("RUNNING", "ROTATING", "STARTING")
+        ]
+        backed_up: list[str] = []
+        for n in running:
+            vid = str(n.get("vps_id") or "")
+            if not vid:
+                continue
+            n_owner = str(n.get("owner_user") or resolved_user)
+            last_start = await db.get_last_start_payload(vid) or {}
+            start_hint = dict(last_start)
+            tel_jid = str((n.get("telemetry") or {}).get("job_id") or n.get("job_id") or "").strip()
+            if tel_jid:
+                if str(start_hint.get("job_id") or "") != tel_jid:
+                    start_hint["job_id"] = tel_jid
+                    jrow = await db.get_job(tel_jid)
+                    jcfg = (jrow or {}).get("config") or {}
+                    pvf = (jcfg.get("per_vps_filenames") or {}).get(vid) or ""
+                    out_hint = str(pvf or jcfg.get("output_name_override") or jcfg.get("filename") or tel_jid)
+                    start_hint["output_name"] = os.path.splitext(os.path.basename(out_hint))[0] or tel_jid
+            if await _prepare_restore_bundle(vid, start_hint, owner_user=n_owner, active_only=True):
+                state_backup_ts[vid] = time.time()
+                backed_up.append(vid)
+        return {"backed_up": backed_up, "skipped": max(0, len(nodes) - len(running))}
+
+    app.state.run_state_backup_once = _backup_running_states_once
+
     async def _launch_ssh_provision(
         vid: str,
         body: ProvisionBody | ReplaceVpsBody,
@@ -5820,6 +5912,23 @@ def create_app(
         prev_snap = await db.snapshot_node(vid)
         if replace_state and prev_snap is None:
             raise HTTPException(status_code=404, detail=f"Unknown VPS: {vid}")
+        target_owner = (
+            str((prev_snap or {}).get("owner_user") or resolved_user)
+            if replace_state
+            else ((getattr(body, "owner_user", "") or "").strip() or resolved_user)
+        )
+        target_user_rec: dict | None = None
+        if target_owner != resolved_user:
+            target_user_rec = await db.get_user(target_owner)
+            if target_user_rec is None:
+                raise HTTPException(status_code=404, detail=f"Owner user not found: {target_owner!r}")
+            if not replace_state and prev_snap is not None and str(prev_snap.get("owner_user") or resolved_user) != target_owner:
+                raise HTTPException(status_code=409, detail=f"VPS ID {vid!r} is already owned by another user")
+            if prev_snap is None:
+                cur_vps = await db.count_nodes(target_owner)
+                max_vps_t = int(target_user_rec.get("max_vps") or 0)
+                if cur_vps >= max_vps_t:
+                    raise HTTPException(status_code=403, detail=f"VPS quota exceeded ({cur_vps}/{max_vps_t})")
         if (prov_jobs.get(vid) or {}).get("status") == "running":
             raise HTTPException(status_code=409, detail=f"Provision/replace already running for {vid}")
 
@@ -5834,26 +5943,41 @@ def create_app(
             if ipr.hostname in ("127.0.0.1", "localhost", "::1") and gpr.hostname and gpr.hostname not in ("127.0.0.1", "localhost", "::1"):
                 port_s = f":{ipr.port}" if ipr.port else ""
                 induk_url = f"{ipr.scheme}://{gpr.hostname}{port_s}"
-        if (body.ufasproxy_url or "").strip():
-            eff_gw_url = body.ufasproxy_url.strip()
-            eff_gw_tok = (body.ufasproxy_token or gw_pub_tok).strip()
-        else:
+        if target_owner != resolved_user:
+            eff_repo_url = (os.environ.get("UFASPROXY_CLIENT_REPO_URL") or "https://github.com/lilvoda/ufas-client.git").strip()
+            eff_ptr_url = ""
             eff_gw_url = f"{induk_url}/api/v1/agent/vpn"
             eff_gw_tok = raw_token
+        else:
+            eff_repo_url = body.repo_url
+            eff_ptr_url = (body.pointer_url or default_pointer_url).strip()
+            if (body.ufasproxy_url or "").strip():
+                eff_gw_url = body.ufasproxy_url.strip()
+                eff_gw_tok = (body.ufasproxy_token or gw_pub_tok).strip()
+            else:
+                eff_gw_url = f"{induk_url}/api/v1/agent/vpn"
+                eff_gw_tok = raw_token
         eff_name = body.name.strip() or ((prev_snap or {}).get("name") or "") or vid
-        eff_ptr_url = (body.pointer_url or default_pointer_url).strip()
+        target_max_vps = (
+            int((target_user_rec or {}).get("max_vps") or 0)
+            if (prev_snap is None and target_owner != resolved_user)
+            else None
+        )
         if mode == "bootstrap":
             try:
                 script = render_bootstrap_script(
-                    induk_url, vid, raw_token, body.repo_url, eff_ptr_url, eff_gw_url, eff_gw_tok,
+                    induk_url, vid, raw_token, eff_repo_url, eff_ptr_url, eff_gw_url, eff_gw_tok,
                     tg_token="", tg_chat_id="",
                 )
                 win_script = render_bootstrap_windows(
-                    induk_url, vid, raw_token, body.repo_url, eff_ptr_url, eff_gw_url, eff_gw_tok,
+                    induk_url, vid, raw_token, eff_repo_url, eff_ptr_url, eff_gw_url, eff_gw_tok,
                 )
             except ValueError as ve:
                 raise HTTPException(status_code=400, detail=str(ve))
-            await db.register_node(vid, eff_name, 4, raw_token)
+            await db.register_node(
+                vid, eff_name, 4, raw_token, owner_user=target_owner, max_vps=target_max_vps
+            )
+            await _broadcast_snapshot()
             return {
                 "ok": True,
                 "vps_id": vid,
@@ -5884,13 +6008,16 @@ def create_app(
                 if prev_snap is None:
                     pre_created[0] = True
                 _invalidate_token_cache(vid)
+                def_w = 4 if target_owner != resolved_user else int((bench or {}).get("recommended_workers") or 4)
                 await db.register_node(
                     vid,
                     eff_name,
-                    int((bench or {}).get("recommended_workers") or 4),
+                    def_w,
                     raw_token,
                     os_info=os_tag,
                     benchmark=bench or None,
+                    owner_user=target_owner,
+                    max_vps=target_max_vps,
                 )
 
             try:
@@ -5903,7 +6030,7 @@ def create_app(
                     vps_id=vid,
                     token=raw_token,
                     induk_url=induk_url,
-                    repo_url=body.repo_url,
+                    repo_url=eff_repo_url,
                     pointer_url=eff_ptr_url,
                     ufasproxy_url=eff_gw_url,
                     ufasproxy_token=eff_gw_tok,
@@ -5975,16 +6102,21 @@ def create_app(
             vid, body, request, replace_state=True, auto_resume=bool(body.auto_resume)
         )
 
-    @app.post("/api/v1/vip/vps/bootstrap")
-    async def vip_vps_bootstrap(body: VipBootstrapBody, request: Request, user: dict = Depends(require_ui_auth)):
+    @app.post("/api/v1/vip/vps/bootstrap", dependencies=[Depends(require_owner_auth)])
+    async def vip_vps_bootstrap(body: VipBootstrapBody, request: Request):
         vid = _validate_safe_id(body.vps_id, "vps_id")
-        eff_owner = _tenant_of(user)
+        target_owner = (body.owner_user or "").strip() or resolved_user
+        target_user_rec: dict | None = None
+        if target_owner != resolved_user:
+            target_user_rec = await db.get_user(target_owner)
+            if target_user_rec is None:
+                raise HTTPException(status_code=404, detail=f"Owner user not found: {target_owner!r}")
         existing_owner = await db.get_node_owner(vid)
-        if existing_owner is not None and existing_owner != eff_owner:
+        if existing_owner is not None and existing_owner != target_owner:
             raise HTTPException(status_code=409, detail=f"VPS ID {vid!r} is already owned by another user")
-        if existing_owner is None and not _is_owner(user):
-            cur_vps = await db.count_nodes(eff_owner)
-            max_vps = int(user.get("max_vps") or 0)
+        if existing_owner is None and target_owner != resolved_user:
+            cur_vps = await db.count_nodes(target_owner)
+            max_vps = int((target_user_rec or {}).get("max_vps") or 0)
             if cur_vps >= max_vps:
                 raise HTTPException(status_code=403, detail=f"VPS quota exceeded ({cur_vps}/{max_vps})")
 
@@ -6024,14 +6156,15 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(ve)) from ve
 
         eff_name = body.name.strip() or vid
+        eff_def_workers = 4 if target_owner != resolved_user else body.default_workers
         try:
             await db.register_node(
                 vid,
                 eff_name,
-                body.default_workers,
+                eff_def_workers,
                 raw_token,
-                owner_user=eff_owner,
-                max_vps=(None if _is_owner(user) else int(user.get("max_vps") or 0)),
+                owner_user=target_owner,
+                max_vps=(None if target_owner == resolved_user else int((target_user_rec or {}).get("max_vps") or 0)),
             )
         except ValueError as ve:
             msg = str(ve)
@@ -6044,6 +6177,192 @@ def create_app(
             "bootstrap_win": script_win,
             "mode": "vip_self_service",
         }
+
+    _DO_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}\Z")
+
+    async def _do_api_call(token: str, method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+        custom_fn = getattr(app.state, "do_http_call", None)
+        if custom_fn is not None:
+            return await custom_fn(token, method, path, payload)
+
+        def _req_sync() -> tuple[int, dict]:
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            hdrs = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+            req = urllib.request.Request(
+                f"https://api.digitalocean.com/v2{path}",
+                data=data,
+                headers=hdrs,
+                method=method,
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=25.0) as resp:
+                    raw = resp.read().decode("utf-8", "replace")
+                    return int(getattr(resp, "status", 200)), (json.loads(raw) if raw else {})
+            except urllib.error.HTTPError as he:
+                raw = he.read().decode("utf-8", "replace")
+                try:
+                    return int(he.code), json.loads(raw)
+                except Exception:
+                    return int(he.code), {"message": raw[:200]}
+
+        return await asyncio.to_thread(_req_sync)
+
+    @app.post("/api/v1/do/create", dependencies=[Depends(require_owner_auth)])
+    async def do_create_droplets(body: DoCreateDropletsBody):
+        tok = (body.token or "").strip()
+        if not tok or any(ch.isspace() or ord(ch) < 32 for ch in tok):
+            raise HTTPException(status_code=400, detail="Invalid DigitalOcean token")
+        region = (body.region or "").strip().lower()
+        size = (body.size or "").strip().lower()
+        image = (body.image or "").strip().lower()
+        prefix = (body.name_prefix or "").strip().lower()
+        for lbl, val in (("region", region), ("size", size), ("image", image), ("name_prefix", prefix)):
+            if not _DO_SLUG_RE.match(val):
+                raise HTTPException(status_code=400, detail=f"Invalid {lbl}: {val!r}")
+
+        st_acc, d_acc = await _do_api_call(tok, "GET", "/account")
+        if st_acc in (401, 403):
+            raise HTTPException(status_code=400, detail="Invalid or unauthorized DigitalOcean token")
+        if not (200 <= st_acc < 300):
+            raise HTTPException(status_code=502, detail=f"DigitalOcean account check failed ({st_acc})")
+        acc = (d_acc or {}).get("account") or {}
+        st_dr, d_dr = await _do_api_call(tok, "GET", "/droplets?per_page=100")
+        if not (200 <= st_dr < 300):
+            raise HTTPException(status_code=502, detail=f"DigitalOcean droplet list failed ({st_dr})")
+        existing_drops = (d_dr or {}).get("droplets") or []
+        existing_names = {str(d.get("name") or "").strip().lower() for d in existing_drops if isinstance(d, dict)}
+        droplet_limit = int(acc.get("droplet_limit") or 0)
+        existing_cnt = len(existing_drops)
+        if droplet_limit > 0 and existing_cnt + body.count > droplet_limit:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Droplet quota exceeded ({existing_cnt} existing + {body.count} requested > {droplet_limit} limit)",
+            )
+
+        if len(do_jobs) >= 16:
+            for k in [k for k, v in list(do_jobs.items()) if v.get("status") != "running"][:8]:
+                do_jobs.pop(k, None)
+        job_id = f"do_{secrets.token_hex(4)}"
+        job_rec: dict = {
+            "job_id": job_id,
+            "status": "running",
+            "account_email": str(acc.get("email") or ""),
+            "droplet_limit": droplet_limit,
+            "existing_before": existing_cnt,
+            "droplets": [],
+            "error": "",
+            "created_at": time.time(),
+        }
+        do_jobs[job_id] = job_rec
+
+        def _gen_pw() -> str:
+            alpha = string.ascii_letters + string.digits
+            while True:
+                cand = "".join(secrets.choice(alpha) for _ in range(18))
+                if any(c.islower() for c in cand) and any(c.isupper() for c in cand) and any(c.isdigit() for c in cand):
+                    return cand
+
+        async def _run_do_job() -> None:
+            try:
+                for i in range(1, body.count + 1):
+                    d_name = f"{prefix}-{i}"
+                    if d_name in existing_names:
+                        d_name = f"{prefix}-{i}-{secrets.token_hex(2)}"[:63]
+                    existing_names.add(d_name)
+                    pw = _gen_pw()
+                    user_data = (
+                        "#cloud-config\n"
+                        "chpasswd:\n"
+                        "  list: |\n"
+                        f"    root:{pw}\n"
+                        "  expire: false\n"
+                        "ssh_pwauth: true\n"
+                        "runcmd:\n"
+                        "  - sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config\n"
+                        "  - sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config\n"
+                        "  - rm -f /etc/ssh/sshd_config.d/50-cloud-init.conf\n"
+                        "  - systemctl restart ssh || systemctl restart sshd\n"
+                    )
+                    st_c, d_c = await _do_api_call(
+                        tok,
+                        "POST",
+                        "/droplets",
+                        {
+                            "name": d_name,
+                            "region": region,
+                            "size": size,
+                            "image": image,
+                            "ipv6": True,
+                            "backups": False,
+                            "user_data": user_data,
+                        },
+                    )
+                    if not (200 <= st_c < 300) or not isinstance((d_c or {}).get("droplet"), dict):
+                        msg = str((d_c or {}).get("message") or f"HTTP {st_c}")
+                        raise RuntimeError(f"Create {d_name} failed: {msg}")
+                    dr = d_c["droplet"]
+                    job_rec["droplets"].append({
+                        "id": dr.get("id"),
+                        "name": d_name,
+                        "region": region,
+                        "size": size,
+                        "image": image,
+                        "user": "root",
+                        "password": pw,
+                        "ip": "",
+                        "status": str(dr.get("status") or "new"),
+                    })
+
+                deadline = time.monotonic() + 120.0
+                while time.monotonic() < deadline:
+                    pending = 0
+                    for rec in job_rec["droplets"]:
+                        if rec["status"] == "active" and rec["ip"]:
+                            continue
+                        st_g, d_g = await _do_api_call(tok, "GET", f"/droplets/{rec['id']}")
+                        if 200 <= st_g < 300 and isinstance((d_g or {}).get("droplet"), dict):
+                            info = d_g["droplet"]
+                            rec["status"] = str(info.get("status") or rec["status"])
+                            for v4 in (info.get("networks") or {}).get("v4") or []:
+                                if isinstance(v4, dict) and v4.get("type") == "public" and v4.get("ip_address"):
+                                    rec["ip"] = str(v4["ip_address"])
+                                    break
+                        if not (rec["status"] == "active" and rec["ip"]):
+                            pending += 1
+                    if pending == 0:
+                        break
+                    await asyncio.sleep(4.0)
+                if any(not (r["status"] == "active" and r["ip"]) for r in job_rec["droplets"]):
+                    job_rec["error"] = "Timed out waiting for all droplet IPs"
+                    job_rec["status"] = "error"
+                else:
+                    job_rec["status"] = "done"
+            except asyncio.CancelledError:
+                job_rec["status"] = "error"
+                job_rec["error"] = "Cancelled"
+                raise
+            except Exception as exc:
+                job_rec["status"] = "error"
+                job_rec["error"] = str(exc)[:200]
+
+        t_do = asyncio.create_task(_run_do_job())
+        ssh_tasks.add(t_do)
+        t_do.add_done_callback(ssh_tasks.discard)
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "account_email": job_rec["account_email"],
+            "droplet_limit": droplet_limit,
+            "remaining_after": max(0, droplet_limit - existing_cnt - body.count) if droplet_limit > 0 else None,
+        }
+
+    @app.get("/api/v1/do/jobs/{job_id}", dependencies=[Depends(require_owner_auth)])
+    async def get_do_job_status(job_id: str):
+        jid = _validate_safe_id(job_id, "job_id")
+        rec = do_jobs.get(jid)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="DO job not found")
+        return rec
 
     @app.get("/api/v1/system/backup", dependencies=[Depends(require_owner_auth)])
     async def download_backup():

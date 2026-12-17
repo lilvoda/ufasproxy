@@ -50,22 +50,25 @@ def test_vip_bootstrap_zero_owner_secrets_and_quota(tmp_path, monkeypatch):
         vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_self", "password": "VipSelfPass1!"}).json()["token"]}
         ohdr2 = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_other", "password": "VipOtherPass1!"}).json()["token"]}
 
-        # Other user owns occupied-1
-        assert client.post("/api/v1/vps", json={"vps_id": "occupied-1"}, headers=ohdr2).status_code == 201
-        assert client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "occupied-1"}, headers=vhdr).status_code == 409
+        # VIP cannot bootstrap/register VPS themselves -> 403
+        assert client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "vip-denied"}, headers=vhdr).status_code == 403
 
-        # Register 5 VPS via self-service bootstrap, 6th hits max_vps=5 -> 403
+        # Other user owns occupied-1 (assigned by Owner)
+        assert client.post("/api/v1/vps", json={"vps_id": "occupied-1", "owner_user": "vip_other"}, headers=ohdr).status_code == 201
+        assert client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "occupied-1", "owner_user": "vip_self"}, headers=ohdr).status_code == 409
+
+        # Owner registers 4 VPS for vip_self via bootstrap (1 VPS >= 5 VPN -> max_vps=4 for vip20), 5th hits quota -> 403
         boot_resp = None
-        for idx in range(1, 6):
+        for idx in range(1, 5):
             r = client.post(
                 "/api/v1/vip/vps/bootstrap",
-                json={"vps_id": f"vs-{idx}", "name": f"My VPS {idx}"},
-                headers=vhdr,
+                json={"vps_id": f"vs-{idx}", "name": f"My VPS {idx}", "owner_user": "vip_self"},
+                headers=ohdr,
             )
             assert r.status_code == 200, r.text
             if idx == 1:
                 boot_resp = r.json()
-        assert client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "vs-6"}, headers=vhdr).status_code == 403
+        assert client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "vs-5", "owner_user": "vip_self"}, headers=ohdr).status_code == 403
 
         assert boot_resp is not None and boot_resp["mode"] == "vip_self_service"
         unix_body = _decode_unix_b64(boot_resp["bootstrap_unix"])
@@ -125,7 +128,7 @@ def test_agent_login_alert_relay_and_ratelimit(tmp_path):
             headers=ohdr,
         ).status_code == 201
         vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_log", "password": "VipLogPass123!"}).json()["token"]}
-        reg = client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "v-alert-1"}, headers=vhdr)
+        reg = client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "v-alert-1", "owner_user": "vip_log"}, headers=ohdr)
         assert reg.status_code == 200
         unix_body = _decode_unix_b64(reg.json()["bootstrap_unix"])
         m_tok = re.search(r"AGENT_TOKEN=([^\s'\";\r\n]+)", unix_body)
@@ -182,7 +185,7 @@ def test_updates_check_and_vip_rbac_multi_repo(tmp_path):
             headers=ohdr,
         ).status_code == 201
         vhdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_u", "password": "VipUpdPass123!"}).json()["token"]}
-        assert client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "vip-n1"}, headers=vhdr).status_code == 200
+        assert client.post("/api/v1/vip/vps/bootstrap", json={"vps_id": "vip-n1", "owner_user": "vip_u"}, headers=ohdr).status_code == 200
 
         # Owner gets both owner and client latest versions
         rv_o = client.get("/api/v1/vps", headers=ohdr).json()
@@ -210,4 +213,4 @@ def test_updates_check_and_vip_rbac_multi_repo(tmp_path):
     html_txt = (root / "index.html").read_text(encoding="utf-8")
     upd_tag = re.search(r'<section[^>]*id="update-card"[^>]*>', html_txt)
     assert upd_tag and 'data-owner-only="1"' not in upd_tag.group(0)
-    assert 'id="update-check-btn"' in html_txt and "app.js?v=51" in html_txt
+    assert 'id="update-check-btn"' in html_txt and "app.js?v=52" in html_txt

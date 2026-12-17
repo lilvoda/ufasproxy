@@ -244,6 +244,9 @@
           <button type="button" data-bulk-cmd="STOP">Stop Checked</button>
           <button type="button" data-bulk-cmd="RESTART">Restart Checked</button>
           <button type="button" data-bulk-cmd="UPDATE_CODE">Git Pull</button>
+          <select id="vps-owner-filter" data-owner-only="1" aria-label="Filter VPS by Owner" style="margin-left:auto">
+            <option value="all">All Owners</option>
+          </select>
         </div>
         <div class="table-wrap" role="region" aria-label="VPS Progress List" tabindex="0">
           <table>
@@ -645,7 +648,7 @@
         <div id="gw-leases" class="muted"></div>
       </section>
 
-      <section class="card dash-card" id="sec-setup" data-card-id="setup" data-default-span="1">
+      <section class="card dash-card" id="sec-setup" data-card-id="setup" data-default-span="1" data-owner-only="1">
         <div class="win-bar" draggable="true">
           <div class="win-title">
             <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
@@ -657,11 +660,57 @@
             <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
           </div>
         </div>
+        <details id="do-create-box" style="margin-bottom:10px">
+          <summary>Auto Create DigitalOcean Droplets</summary>
+          <div class="row" style="margin-top:6px">
+            <label class="sr-only" for="do-token">DO API Token</label>
+            <input type="password" id="do-token" placeholder="DO API Token (dop_v1_...)" autocomplete="off" />
+            <label class="sr-only" for="do-count">Count</label>
+            <input type="number" id="do-count" min="1" max="10" value="1" title="Droplet Count (1-10)" style="width:72px" />
+          </div>
+          <div class="row">
+            <label class="sr-only" for="do-region">Region</label>
+            <select id="do-region" title="Region">
+              <option value="sgp1" selected>sgp1 (Singapore)</option>
+              <option value="nyc1">nyc1 (New York)</option>
+              <option value="sfo3">sfo3 (San Francisco)</option>
+              <option value="lon1">lon1 (London)</option>
+              <option value="fra1">fra1 (Frankfurt)</option>
+              <option value="ams3">ams3 (Amsterdam)</option>
+            </select>
+            <label class="sr-only" for="do-size">Droplet Spec</label>
+            <select id="do-size" title="CPU / RAM Spec">
+              <option value="s-4vcpu-8gb-intel" selected>Intel Premium 4c/8G</option>
+              <option value="s-4vcpu-8gb">Regular 4c/8G</option>
+              <option value="s-2vcpu-4gb-intel">Intel Premium 2c/4G</option>
+              <option value="s-8vcpu-16gb-intel">Intel Premium 8c/16G</option>
+            </select>
+          </div>
+          <div class="row">
+            <label class="sr-only" for="do-image">OS Image</label>
+            <select id="do-image" title="OS Image">
+              <option value="ubuntu-22-04-x64" selected>Ubuntu 22.04 x64</option>
+              <option value="ubuntu-24-04-x64">Ubuntu 24.04 x64</option>
+            </select>
+            <label class="sr-only" for="do-prefix">Hostname Prefix</label>
+            <input type="text" id="do-prefix" value="sgp-4c8g-intel" placeholder="Hostname prefix" maxlength="40" />
+          </div>
+          <div class="row">
+            <button type="button" id="do-create-btn" class="primary">Create DO Droplets</button>
+            <button type="button" id="do-copy-all-btn" class="hidden">Copy All</button>
+          </div>
+          <div id="do-msg" class="muted" aria-live="polite"></div>
+          <div id="do-result" style="margin-top:6px"></div>
+        </details>
         <div class="row">
           <label class="sr-only" for="prov-mode">Provision mode</label>
           <select id="prov-mode">
             <option value="ssh" data-owner-only="1">Auto-SSH Install</option>
             <option value="bootstrap">One-Line Bootstrap</option>
+          </select>
+          <label class="sr-only" for="prov-owner">Assign VPS Owner</label>
+          <select id="prov-owner" title="Assign VPS Owner">
+            <option value="">Owner (self)</option>
           </select>
         </div>
         <div id="replace-bar" class="row hidden" style="align-items:center;justify-content:space-between;padding:8px 10px;border:1px solid var(--warn);border-radius:6px;background:rgba(251,191,36,0.08)">
@@ -721,14 +770,14 @@
         <div class="row">
           <label class="sr-only" for="user-new-tier">VIP Tier</label>
           <select id="user-new-tier">
-            <option value="vip20">VIP 20 (20 VPN / 5 VPS)</option>
-            <option value="vip40">VIP 40 (40 VPN / 10 VPS)</option>
+            <option value="vip20">VIP 20 (20 VPN / 4 VPS)</option>
+            <option value="vip40">VIP 40 (40 VPN / 8 VPS)</option>
             <option value="custom">Custom Slots</option>
           </select>
           <label class="sr-only" for="user-new-slots">VPN Slots</label>
           <input type="number" id="user-new-slots" min="1" max="500" value="20" placeholder="VPN Slots" title="Max VPN Slots" style="width:105px" />
           <label class="sr-only" for="user-new-vps">Max VPS</label>
-          <input type="number" id="user-new-vps" min="1" max="500" value="5" placeholder="Max VPS" title="Max VPS Nodes" style="width:95px" />
+          <input type="number" id="user-new-vps" min="1" max="500" value="4" placeholder="Max VPS" title="Max VPS Nodes" style="width:95px" />
           <label class="sr-only" for="user-new-days">Expiry days (0 = never)</label>
           <input type="number" id="user-new-days" min="0" max="3650" value="30" placeholder="Days (0=never)" style="width:120px" />
           <button type="button" class="primary" id="user-create-btn">Create VIP</button>
@@ -795,6 +844,6 @@
   </footer>
 
   <script src="/static/traffic3d.js?v=3"></script>
-  <script src="/static/app.js?v=51"></script>
+  <script src="/static/app.js?v=52"></script>
 </body>
 </html>

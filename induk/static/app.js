@@ -12,6 +12,9 @@ const state = {
   maxVpnSlots: 0,
   maxVps: 0,
   users: [],
+  vpsOwnerFilter: "all",
+  doPollTimer: null,
+  doLastDroplets: [],
   nodes: [],
   latestVersion: null,
   latestClientVersion: null,
@@ -201,6 +204,11 @@ function setAuthUi(loggedIn) {
       $("ssh-fields").classList.toggle("hidden", $("prov-mode").value !== "ssh");
     }
   }
+  if (state.authed && !isOwner) {
+    if ($("run-workers")) $("run-workers").value = "4";
+    if ($("run-two-tab")) $("run-two-tab").value = "2";
+    if ($("run-browsers")) $("run-browsers").value = "4";
+  }
   if (state.authed) {
     if ($("auth-msg")) $("auth-msg").textContent = "";
     applyCardLayout();
@@ -242,7 +250,10 @@ function clearAuth(label = "Login required") {
   if (state.fmRefreshTimer) { clearTimeout(state.fmRefreshTimer); state.fmRefreshTimer = null; }
   if (state.bankFilterTimer) { clearTimeout(state.bankFilterTimer); state.bankFilterTimer = null; }
   if (state.genPollTimer) { clearTimeout(state.genPollTimer); state.genPollTimer = null; }
+  if (state.doPollTimer) { clearTimeout(state.doPollTimer); state.doPollTimer = null; }
   state.genJobs = [];
+  state.doLastDroplets = [];
+  state.vpsOwnerFilter = "all";
   stopProvPoll();
   if (state.ws) { state.ws.close(); state.ws = null; }
   state.nodes = [];
@@ -278,14 +289,15 @@ function clearAuth(label = "Login required") {
   _lastLogRenderKey = "";
   if (typeof fmCloseViewer === "function") fmCloseViewer();
   if (typeof setReplaceMode === "function") setReplaceMode("");
-  for (const id of ["prov-log", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note"]) {
+  for (const id of ["prov-log", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-result"]) {
     const el = $(id);
     if (el) el.innerHTML = "";
   }
-  for (const id of ["prov-pass", "prov-key", "combo-text", "bank-rc-file", "user-new-name", "user-new-pass"]) {
+  for (const id of ["prov-pass", "prov-key", "combo-text", "bank-rc-file", "user-new-name", "user-new-pass", "do-token"]) {
     const el = $(id);
     if (el) el.value = "";
   }
+  if ($("do-copy-all-btn")) $("do-copy-all-btn").classList.add("hidden");
   if ($("bank-rc-pick-btn")) $("bank-rc-pick-btn").textContent = "Upload .txt";
   if ($("live-logs")) delete $("live-logs").dataset.pinned;
   $("ws-dot").classList.remove("on");
@@ -678,14 +690,40 @@ function renderAll() {
   $("k-vps").textContent = `${num(s.online_nodes)} / ${num(s.total_nodes)}`;
   $("k-wrk").textContent = `${num(s.workers_live)} / ${num(s.workers_total)}`;
 
+  const isOwnerUi = state.role === "owner";
+  const ownerSet = new Set();
+  (state.users || []).forEach((u) => { if (u && u.username && u.role !== "owner") ownerSet.add(u.username); });
+  state.nodes.forEach((n) => { if (n && n.owner_user && n.owner_user !== state.username) ownerSet.add(n.owner_user); });
+  const vipNames = [...ownerSet].sort((a, b) => a.localeCompare(b));
+  if (isOwnerUi && $("prov-owner")) {
+    const po = $("prov-owner");
+    const curPo = po.value || "";
+    po.innerHTML = `<option value="">Owner (${esc(state.username || "self")})</option>` +
+      vipNames.map((u) => `<option value="${esc(u)}">VIP: ${esc(u)}</option>`).join("");
+    po.value = vipNames.includes(curPo) ? curPo : "";
+  }
+  if (isOwnerUi && $("vps-owner-filter")) {
+    const vf = $("vps-owner-filter");
+    const curVf = state.vpsOwnerFilter || "all";
+    vf.innerHTML = `<option value="all">All Owners (${state.nodes.length})</option>` +
+      `<option value="${esc(state.username || "lilvoda")}">Owner (${esc(state.username || "self")})</option>` +
+      vipNames.map((u) => `<option value="${esc(u)}">VIP: ${esc(u)}</option>`).join("");
+    vf.value = (curVf === "all" || curVf === state.username || vipNames.includes(curVf)) ? curVf : "all";
+    state.vpsOwnerFilter = vf.value || "all";
+  }
+
+  const visNodes = (isOwnerUi && state.vpsOwnerFilter && state.vpsOwnerFilter !== "all")
+    ? state.nodes.filter((n) => String(n.owner_user || state.username) === state.vpsOwnerFilter)
+    : state.nodes;
+
   const tb = $("vps-tbody");
-  const vpsKey = state.nodes.map((n) => {
+  const vpsKey = `${state.role}|${state.vpsOwnerFilter}|` + visNodes.map((n) => {
     const p = (n.telemetry && n.telemetry.progress) || {};
     const vpn = (n.telemetry && n.telemetry.vpn) || {};
     const host = (n.telemetry && n.telemetry.host) || {};
     const bench = n.benchmark || {};
     return [
-      n.vps_id, n.name || "", n.os_info || "", n.effective_state || "", n.default_workers || 4,
+      n.vps_id, n.name || "", n.owner_user || "", n.os_info || "", n.effective_state || "", n.default_workers || 4,
       bench.cpu_cores || 0, bench.ram_mb || 0, host.cpu_pct || 0, host.ram_pct || 0,
       p.checked || 0, p.total || 0, p.rate_per_sec || 0, p.eta_sec || 0,
       p.valid || 0, p.otp || 0, p.waf_solved || 0, p.waf || 0,
@@ -698,15 +736,15 @@ function renderAll() {
   const syncChkAll = () => {
     const chkAll = $("chk-all");
     if (!chkAll) return;
-    const total = state.nodes.length;
-    const sel = state.nodes.filter((n) => state.selected.has(n.vps_id)).length;
+    const total = visNodes.length;
+    const sel = visNodes.filter((n) => state.selected.has(n.vps_id)).length;
     chkAll.checked = total > 0 && sel === total;
     chkAll.indeterminate = sel > 0 && sel < total;
   };
 
   if (vpsKey !== state.lastVpsRenderKey) {
     state.lastVpsRenderKey = vpsKey;
-    tb.innerHTML = state.nodes.map((n) => {
+    tb.innerHTML = visNodes.map((n) => {
       const p = (n.telemetry && n.telemetry.progress) || {};
       const vpn = (n.telemetry && n.telemetry.vpn) || {};
       const host = (n.telemetry && n.telemetry.host) || {};
@@ -717,15 +755,21 @@ function renderAll() {
       const chk = state.selected.has(n.vps_id) ? "checked" : "";
       const defW = num(n.default_workers, 4);
       const benchTxt = bench.cpu_cores ? `${num(bench.cpu_cores)}c/${Math.round(num(bench.ram_mb) / 1024)}G` : `w${defW}`;
+      const ownerBadge = (isOwnerUi && n.owner_user && n.owner_user !== state.username)
+        ? ` <span class="badge" style="font-size:10px;padding:1px 5px;margin-left:4px">${esc(n.owner_user)}</span>`
+        : "";
       let vpnTxt = "-";
       if (vpn.mode === "ufasproxy") {
         vpnTxt = `ufasproxy (${num(vpn.proxy_live)} live)`;
       } else if (vpn.ovpn) {
         vpnTxt = `${esc(vpn.provider)}/${esc(vpn.ovpn)} (${esc(vpn.exit_ip || "-")})`;
       }
+      const actBtns = isOwnerUi
+        ? `<button class="rep-vps-btn" data-id="${esc(n.vps_id)}" title="Replace with a new VPS while restoring saved state, output/, &amp; last job">Replace</button> <button class="del-vps-btn" data-id="${esc(n.vps_id)}">Delete</button>`
+        : '<span class="muted">—</span>';
       return `<tr>
       <td><input type="checkbox" class="row-chk" data-id="${esc(n.vps_id)}" ${chk} /></td>
-      <td><strong>${esc(n.vps_id)}</strong>${n.name && n.name !== n.vps_id ? ` <span class="muted">(${esc(n.name)})</span>` : ""}<div class="muted">${esc(n.os_info || "linux")} · ${esc(benchTxt)}</div></td>
+      <td><strong>${esc(n.vps_id)}</strong>${ownerBadge}${n.name && n.name !== n.vps_id ? ` <span class="muted">(${esc(n.name)})</span>` : ""}<div class="muted">${esc(n.os_info || "linux")} · ${esc(benchTxt)}</div></td>
       <td><span class="badge ${esc(n.effective_state)}">${esc(n.effective_state)}</span><div class="muted">CPU ${num(host.cpu_pct)}% · RAM ${num(host.ram_pct)}%</div></td>
       <td><div class="pbar"><span style="width:${pct.toFixed(1)}%"></span></div>${pChecked}/${pTotal} (${pct.toFixed(1)}%)</td>
       <td>${num(p.rate_per_sec).toFixed(1)}/s<div class="muted">ETA ${num(p.eta_sec)}s</div></td>
@@ -733,7 +777,7 @@ function renderAll() {
       <td>${num(p.waf_solved)}/${num(p.waf)}</td>
       <td>${num(p.workers_live)}/${num(p.workers_total, defW)}</td>
       <td>${vpnTxt}</td>
-      <td><button class="rep-vps-btn" data-id="${esc(n.vps_id)}" title="Replace with a new VPS while restoring saved state, output/, &amp; last job">Replace</button> <button class="del-vps-btn" data-id="${esc(n.vps_id)}">Delete</button></td>
+      <td>${actBtns}</td>
     </tr>`;
     }).join("");
 
@@ -765,6 +809,7 @@ function renderAll() {
   renderUpdateBoard();
   syncChkAll();
   syncTraffic3D();
+  if (isOwnerUi && (state.users || []).length) renderUsers();
 }
 
 function updateOutNote() {
@@ -1226,7 +1271,8 @@ function renderUsers() {
   }
   tb.innerHTML = rows.map((u) => {
     const isOwner = u.role === "owner";
-    const quotas = isOwner ? "Unlimited" : `${num(u.max_vpn_slots, 0)} VPN / ${num(u.max_vps, 0)} VPS`;
+    const usedVps = (state.nodes || []).filter((n) => String(n.owner_user || "") === u.username).length;
+    const quotas = isOwner ? `Unlimited (${usedVps} VPS)` : `${num(u.max_vpn_slots, 0)} VPN / ${usedVps}/${num(u.max_vps, 0)} VPS`;
     const expTxt = u.expires_at ? new Date(num(u.expires_at) * 1000).toLocaleDateString() : "Never";
     const stCls = u.status === "active" ? "UP_TO_DATE" : "ERROR";
     const stLbl = u.status === "active" ? "Active" : "Suspended";
@@ -1256,6 +1302,7 @@ async function loadUsers() {
     const data = await api("/api/v1/users");
     state.users = data.users || [];
     renderUsers();
+    renderAll();
   } catch (_) {}
 }
 
@@ -1658,7 +1705,9 @@ if ($("dash-grid")) {
 }
 
 $("chk-all").onchange = (e) => {
-  state.nodes.forEach((n) => (e.target.checked ? state.selected.add(n.vps_id) : state.selected.delete(n.vps_id)));
+  const f = (state.role === "owner" && state.vpsOwnerFilter && state.vpsOwnerFilter !== "all") ? state.vpsOwnerFilter : "";
+  const list = f ? state.nodes.filter((n) => String(n.owner_user || state.username) === f) : state.nodes;
+  list.forEach((n) => (e.target.checked ? state.selected.add(n.vps_id) : state.selected.delete(n.vps_id)));
   renderAll();
   loadCollectors();
 };
@@ -2000,6 +2049,7 @@ $("prov-btn").onclick = async () => {
       username: $("prov-user").value.trim() || "root",
       password: $("prov-pass").value,
       private_key: $("prov-key").value,
+      owner_user: ($("prov-owner") && $("prov-owner").value) || "",
     });
     const res = await api(url, {
       method: "POST",
@@ -2921,15 +2971,127 @@ async function _execSrvMerge(mode) {
 if ($("fm-srv-merge-btn")) $("fm-srv-merge-btn").onclick = () => _execSrvMerge("merge").catch((e) => alert(e.message));
 if ($("fm-srv-sub-btn")) $("fm-srv-sub-btn").onclick = () => _execSrvMerge("subtract").catch((e) => alert(e.message));
 
+if ($("vps-owner-filter")) {
+  $("vps-owner-filter").onchange = () => {
+    state.vpsOwnerFilter = $("vps-owner-filter").value || "all";
+    state.lastVpsRenderKey = "";
+    renderAll();
+  };
+}
+
+function _renderDoDroplets(job) {
+  const resEl = $("do-result");
+  const msgEl = $("do-msg");
+  const copyAllBtn = $("do-copy-all-btn");
+  if (!resEl) return;
+  const drops = (job && job.droplets) || [];
+  state.doLastDroplets = drops;
+  if (msgEl) {
+    const stTxt = job ? String(job.status || "").toUpperCase() : "";
+    const errTxt = job && job.error ? ` · ${job.error}` : "";
+    msgEl.textContent = `${job && job.account_email ? job.account_email + " · " : ""}${stTxt} (${drops.length} droplet)${errTxt}`;
+  }
+  if (!drops.length) {
+    resEl.innerHTML = "";
+    if (copyAllBtn) copyAllBtn.classList.add("hidden");
+    return;
+  }
+  if (copyAllBtn) copyAllBtn.classList.toggle("hidden", !drops.some((d) => d.ip));
+  resEl.innerHTML = drops.map((d, idx) => {
+    const ipTxt = d.ip || "creating...";
+    return `<div class="row" style="align-items:center;justify-content:space-between;padding:4px 6px;border:1px solid var(--border);border-radius:6px;margin-bottom:4px;font-size:12px">` +
+      `<div><strong>${esc(d.name)}</strong> · <code>${esc(ipTxt)}</code> · <code>root</code> / <code>${esc(d.password)}</code> <span class="muted">(${esc(d.status)})</span></div>` +
+      `<div class="bulk-bar">` +
+      `<button type="button" class="btn-sm do-copy-one" data-idx="${idx}">Copy</button>` +
+      `<button type="button" class="btn-sm do-use-one" data-idx="${idx}" ${d.ip ? "" : "disabled"}>Use</button>` +
+      `</div></div>`;
+  }).join("");
+}
+
+if ($("do-result")) {
+  $("do-result").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button[data-idx]");
+    if (!btn) return;
+    const d = (state.doLastDroplets || [])[Number(btn.dataset.idx)];
+    if (!d) return;
+    if (btn.classList.contains("do-copy-one")) {
+      const txt = `${d.ip || "-"} | root | ${d.password}`;
+      try { await navigator.clipboard.writeText(txt); btn.textContent = "Copied ✓"; } catch (_) { btn.textContent = "Fail"; }
+      setTimeout(() => { btn.textContent = "Copy"; }, 1500);
+    } else if (btn.classList.contains("do-use-one") && d.ip) {
+      if ($("prov-mode")) { $("prov-mode").value = "ssh"; state.provMode = "ssh"; }
+      if ($("ssh-fields")) $("ssh-fields").classList.remove("hidden");
+      if ($("prov-host")) $("prov-host").value = d.ip;
+      if ($("prov-user")) $("prov-user").value = "root";
+      if ($("prov-pass")) $("prov-pass").value = d.password;
+      if ($("prov-id")) { $("prov-id").focus(); }
+    }
+  });
+}
+
+if ($("do-copy-all-btn")) {
+  $("do-copy-all-btn").onclick = async () => {
+    const lines = (state.doLastDroplets || []).map((d) => `${d.ip || "-"} | root | ${d.password}`).join("\n");
+    if (!lines) return;
+    try { await navigator.clipboard.writeText(lines); $("do-copy-all-btn").textContent = "Copied All ✓"; } catch (_) {}
+    setTimeout(() => { if ($("do-copy-all-btn")) $("do-copy-all-btn").textContent = "Copy All"; }, 1500);
+  };
+}
+
+if ($("do-create-btn")) {
+  $("do-create-btn").onclick = async () => {
+    const token = ($("do-token") && $("do-token").value.trim()) || "";
+    const count = Math.floor(num($("do-count") && $("do-count").value, 1));
+    const region = ($("do-region") && $("do-region").value) || "sgp1";
+    const size = ($("do-size") && $("do-size").value) || "s-4vcpu-8gb-intel";
+    const image = ($("do-image") && $("do-image").value) || "ubuntu-22-04-x64";
+    const prefix = ($("do-prefix") && $("do-prefix").value.trim()) || "sgp-4c8g-intel";
+    if (!token) return alert("Enter DigitalOcean API Token.");
+    if (count < 1 || count > 10) return alert("Count must be 1..10.");
+    const btn = $("do-create-btn");
+    btn.disabled = true;
+    if (state.doPollTimer) { clearTimeout(state.doPollTimer); state.doPollTimer = null; }
+    if ($("do-msg")) $("do-msg").textContent = `Creating ${count} droplet(s) (${size} in ${region})...`;
+    if ($("do-result")) $("do-result").innerHTML = "";
+    try {
+      const res = await api("/api/v1/do/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token, count, region, size, image, name_prefix: prefix }),
+      });
+      const jid = res.job_id;
+      const pollDo = async () => {
+        if (!state.authed) { btn.disabled = false; return; }
+        try {
+          const st = await api(`/api/v1/do/jobs/${encodeURIComponent(jid)}`);
+          _renderDoDroplets(st);
+          if (st.status === "running") {
+            state.doPollTimer = setTimeout(pollDo, 3000);
+          } else {
+            btn.disabled = false;
+          }
+        } catch (err) {
+          if ($("do-msg")) $("do-msg").textContent = `DO poll error: ${err.message}`;
+          btn.disabled = false;
+        }
+      };
+      await pollDo();
+    } catch (e) {
+      if ($("do-msg")) $("do-msg").textContent = `ERROR: ${e.message}`;
+      btn.disabled = false;
+    }
+  };
+}
+
 if ($("user-new-tier")) {
   $("user-new-tier").onchange = () => {
     const t = $("user-new-tier").value;
     if (t === "vip20") {
       if ($("user-new-slots")) $("user-new-slots").value = "20";
-      if ($("user-new-vps")) $("user-new-vps").value = "5";
+      if ($("user-new-vps")) $("user-new-vps").value = "4";
     } else if (t === "vip40") {
       if ($("user-new-slots")) $("user-new-slots").value = "40";
-      if ($("user-new-vps")) $("user-new-vps").value = "10";
+      if ($("user-new-vps")) $("user-new-vps").value = "8";
     } else if (t === "custom" && $("user-new-slots")) {
       $("user-new-slots").focus();
     }
@@ -2939,8 +3101,8 @@ const _syncTierFromSlots = () => {
   if (!$("user-new-tier") || !$("user-new-slots") || !$("user-new-vps")) return;
   const s = num($("user-new-slots").value, 0);
   const v = num($("user-new-vps").value, 0);
-  if (s === 20 && v === 5) $("user-new-tier").value = "vip20";
-  else if (s === 40 && v === 10) $("user-new-tier").value = "vip40";
+  if (s === 20 && v === 4) $("user-new-tier").value = "vip20";
+  else if (s === 40 && v === 8) $("user-new-tier").value = "vip40";
   else $("user-new-tier").value = "custom";
 };
 if ($("user-new-slots")) $("user-new-slots").addEventListener("input", _syncTierFromSlots);
@@ -2952,10 +3114,11 @@ if ($("user-create-btn")) {
     const pw = ($("user-new-pass") && $("user-new-pass").value) || "";
     const tier = ($("user-new-tier") && $("user-new-tier").value) || "vip20";
     const slots = Math.floor(num($("user-new-slots") && $("user-new-slots").value, tier === "vip40" ? 40 : 20));
-    const vpsLim = Math.floor(num($("user-new-vps") && $("user-new-vps").value, tier === "vip40" ? 10 : 5));
+    const vpsLim = Math.floor(num($("user-new-vps") && $("user-new-vps").value, tier === "vip40" ? 8 : 4));
     const days = Number(($("user-new-days") && $("user-new-days").value) || 0);
     if (!uname || pw.length < 8) return alert("Enter a valid username and password (min 8 chars).");
     if (slots < 1 || slots > 500 || vpsLim < 1 || vpsLim > 500) return alert("VPN Slots and Max VPS must be 1..500.");
+    if (slots < vpsLim * 5) return alert(`Minimal 5 slot VPN per VPS (${vpsLim} VPS butuh minimal ${vpsLim * 5} slot VPN).`);
     const btn = $("user-create-btn");
     btn.disabled = true;
     try {
@@ -3011,6 +3174,9 @@ if ($("users-tbody")) {
         const vpsVal = Math.floor(Number(nv));
         if (!Number.isFinite(slotsVal) || slotsVal < 1 || slotsVal > 500 || !Number.isFinite(vpsVal) || vpsVal < 1 || vpsVal > 500) {
           return alert("VPN Slots and Max VPS must be numbers between 1 and 500.");
+        }
+        if (slotsVal < vpsVal * 5) {
+          return alert(`Minimal 5 slot VPN per VPS (${vpsVal} VPS butuh minimal ${vpsVal * 5} slot VPN).`);
         }
         await api(`/api/v1/users/${encodeURIComponent(uname)}`, {
           method: "PATCH",
