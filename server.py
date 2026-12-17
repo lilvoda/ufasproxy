@@ -1497,7 +1497,7 @@ def _provider_label(cfg_path: str) -> str:
     if low.startswith(("vpns-", "vpns_")) and len(parent) > 5:
         parent = parent[5:]
         low = parent.lower()
-    for base in ("proton", "surfshark", "pia", "express"):
+    for base in ("proton", "surfshark", "nord", "pia", "express"):
         if low == base or low.startswith((f"{base}-", f"{base}_")):
             return base
     return parent
@@ -1934,14 +1934,15 @@ class GatewayServer:
         ("proton_free", 1),
         ("proton", 9),
         ("surfshark", 20),
+        ("nord", 9),
         ("pia", 20),
         ("express", 10),
     )
-    _PROVIDER_ORDER = {"proton": 0, "surfshark": 1, "pia": 2, "express": 3}
+    _PROVIDER_ORDER = {"proton": 0, "surfshark": 1, "nord": 2, "pia": 3, "express": 4}
 
     @staticmethod
     def _auth_cap_for(auth_path: str, cfg_path: str = "") -> int:
-        """Concurrent tunnel caps per auth account/provider (surfshark=20, pia=20, express=10, proton=9, free=1)."""
+        """Concurrent tunnel caps per auth account/provider (surfshark=20, pia=20, express=10, proton=9, nord=9, free=1)."""
         low = f"{auth_path or ''} {cfg_path or ''}".lower()
         for pat, cap in GatewayServer._PROVIDER_CAPS:
             if pat in low:
@@ -4066,6 +4067,7 @@ async def _selftest_gateway_async() -> None:
                             assert gw_c2._auth_cap_for("/vpns-surfshark/auth.txt") == 20
                             assert gw_c2._auth_cap_for("/vpns-proton/auth.txt") == 9
                             assert gw_c2._auth_cap_for("/vpns-proton-free/auth.txt") == 1
+                            assert gw_c2._auth_cap_for("/vpns-nord/auth.txt") == 9
                             assert gw_c2._auth_cap_for("/vpns-pia/auth.txt") == 20
                             assert gw_c2._auth_cap_for("/vpns-express/auth.txt") == 10
 
@@ -4205,6 +4207,7 @@ async def _selftest_gateway_async() -> None:
                 assert "&lt;bad&amp;client&gt;" in txt_edit and "<b>1/2</b>" in txt_edit and "pia" in txt_edit and "1/20" in txt_edit and "fresh 1/1" in txt_edit, txt_edit
                 assert _provider_label("/x/vpns-proton-2/us.ovpn") == "proton"
                 assert _provider_label("/x/vpns-proton-free/us.ovpn") == "proton"
+                assert _provider_label("/x/vpns-nord-2/sg123.nordvpn.com.udp.ovpn") == "nord"
 
                 # message is not modified -> no fallback sendMessage
                 gw_tg._tg_last_text = ""
