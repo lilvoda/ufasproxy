@@ -1672,7 +1672,7 @@ class GatewayServer:
     MAX_FAIL_COOLDOWN_S = 7200.0
     MAX_BODY_BYTES = 65536
     REQUEST_TIMEOUT_S = 10.0
-    LEASE_CONCURRENCY = 6
+    LEASE_CONCURRENCY = 16
     MAX_LEASE_ATTEMPTS_PER_SLOT = 8
     MAX_ROTATE_ATTEMPTS = 12
     MAX_API_CONNS = 256
@@ -1967,8 +1967,8 @@ class GatewayServer:
                 return cap
         return 0
 
-    def _pick_next_config(self, exclude: set[str], allow_cooldown_fallback: bool) -> str | None:
-        """Pick pre-indexed healthy configs respecting provider/auth caps and auth circuit-breakers."""
+    def _pick_next_config(self, exclude: set[str], allow_cooldown_fallback: bool, avoid_auth: str = "") -> str | None:
+        """Pick pre-indexed healthy configs respecting provider/auth caps, auth circuit-breakers, and optional avoid_auth."""
         now = time.monotonic()
         used = set(self._reserved_cfgs.values()) | exclude
         n = len(self._configs)
@@ -2017,6 +2017,7 @@ class GatewayServer:
                     key=lambda ic: (
                         1 if (ic[6] and ic[6] in used_ips) else 0,
                         1 if ic[5] in used_bnames else 0,
+                        1 if (avoid_auth and ic[4] == avoid_auth) else 0,
                         _prov_util(ic[2]),
                         active_by_auth.get(ic[4], 0) if balance_auth else 0,
                         ic[3],
@@ -2030,6 +2031,7 @@ class GatewayServer:
                     key=lambda ic: (
                         1 if (ic[6] and ic[6] in used_ips) else 0,
                         1 if ic[5] in used_bnames else 0,
+                        1 if (avoid_auth and ic[4] == avoid_auth) else 0,
                         self._fail_streaks.get(ic[1], 0),
                         _prov_util(ic[2]),
                         active_by_auth.get(ic[4], 0) if balance_auth else 0,
@@ -2698,6 +2700,7 @@ class GatewayServer:
                     return 404, {"ok": False, "error": "lease closed"}
                 old_bridge = entry.bridge
                 old_cfg = entry.cfg
+                old_ak = self._cfg_meta[old_cfg][2] if old_cfg in self._cfg_meta else ""
                 entry.bridge = None
                 entry.alive = False
                 entry.cfg = ""
@@ -2733,7 +2736,7 @@ class GatewayServer:
                     if lease is None or lease.released:
                         stop_err = (404, {"ok": False, "error": "lease closed"})
                         break
-                    new_cfg = self._pick_next_config(attempted, allow_cooldown_fallback=True)
+                    new_cfg = self._pick_next_config(attempted, allow_cooldown_fallback=True, avoid_auth=old_ak)
                     if new_cfg is None:
                         stop_err = (503, {"ok": False, "error": "no unused .ovpn configs available"})
                         break
@@ -4136,6 +4139,10 @@ async def _selftest_gateway_async() -> None:
                                     assert sum(1 for v in gw_b._reserved_cfgs.values() if "vpns-proton-free" + os.sep in v) <= 1, dict(dist)
                                     for pdir in ("vpns-proton", "vpns-proton-2", "vpns-proton-3"):
                                         assert sum(1 for v in gw_b._reserved_cfgs.values() if pdir + os.sep in v) <= 9, dict(dist)
+                                    gw_b._reserved_cfgs.clear()
+                                    avoid_p1 = os.path.join(d_bal, "vpns-proton", "auth.txt")
+                                    picked_av = gw_b._pick_next_config(set(), allow_cooldown_fallback=False, avoid_auth=avoid_p1)
+                                    assert picked_av is not None and gw_b._cfg_meta[picked_av][2] != avoid_p1, picked_av
                                 finally:
                                     await gw_b.stop()
                         finally:
