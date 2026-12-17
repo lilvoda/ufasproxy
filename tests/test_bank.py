@@ -401,7 +401,7 @@ def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch)
         root = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (root / "index.html").read_text(encoding="utf-8")
         js_txt = (root / "app.js").read_text(encoding="utf-8")
-        assert "app.js?v=56" in html_txt and "sec-traffic3d" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
+        assert "app.js?v=57" in html_txt and "sec-traffic3d" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
         assert "const { combos, names, viaMap } = paired;" in js_txt
         for removed in ("bank-sync-tg-btn", "bank-sync-send-tg", "bank-take-tg-btn", "Send Telegram", "Telegram ZIP", "fm-panel-vps", 'data-fm-tab="vps"', "VPS input/", "check-input-btn", "input-num", "srv-push", "srv-split"):
             assert removed not in html_txt and removed not in js_txt

@@ -478,6 +478,10 @@ class ProvisionBody(BaseModel):
     use_induk_ssh_key: bool = False
 
 
+class DoCheckBody(BaseModel):
+    token: str = Field(min_length=10, max_length=256)
+
+
 class DoCreateDropletsBody(BaseModel):
     token: str = Field(min_length=10, max_length=256)
     count: int = Field(default=1, ge=1, le=10)
@@ -6222,7 +6226,7 @@ def create_app(
 
             eff_priv_key = body.private_key or ""
             eff_password = body.password or ""
-            if not eff_priv_key.strip() and getattr(body, "use_induk_ssh_key", False):
+            if not eff_priv_key.strip() and (getattr(body, "use_induk_ssh_key", False) or not eff_password):
                 eff_priv_key, _ = _load_or_create_do_ssh_key()
                 eff_password = ""
 
@@ -6428,6 +6432,57 @@ def create_app(
         _, pub_s = _load_or_create_do_ssh_key()
         return {"ok": True, "public_key": pub_s}
 
+    async def _do_check_quota(tok: str) -> dict:
+        tok = (tok or "").strip()
+        if not tok or any(ch.isspace() or ord(ch) < 32 for ch in tok):
+            raise HTTPException(status_code=400, detail="Invalid DigitalOcean token")
+        st_acc, d_acc = await _do_api_call(tok, "GET", "/account")
+        if st_acc in (401, 403):
+            raise HTTPException(status_code=400, detail="Invalid or unauthorized DigitalOcean token")
+        if not (200 <= st_acc < 300):
+            raise HTTPException(status_code=502, detail=f"DigitalOcean account check failed ({st_acc})")
+        acc = (d_acc or {}).get("account") or {}
+        existing_drops: list[dict] = []
+        for pg in range(1, 11):
+            st_dr, d_dr = await _do_api_call(tok, "GET", f"/droplets?per_page=200&page={pg}")
+            if not (200 <= st_dr < 300):
+                raise HTTPException(status_code=502, detail=f"DigitalOcean droplet list failed ({st_dr})")
+            batch_dr = [d for d in ((d_dr or {}).get("droplets") or []) if isinstance(d, dict)]
+            existing_drops.extend(batch_dr)
+            next_pg = ((d_dr or {}).get("links") or {}).get("pages", {}).get("next")
+            if not next_pg or len(batch_dr) < 200:
+                break
+        tok_fp = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16]
+        droplet_limit = int(acc.get("droplet_limit") or 0)
+        existing_cnt = len(existing_drops)
+        reserved_in_flight = sum(
+            max(0, int(j.get("requested_count") or 0) - len(j.get("droplets") or []))
+            for j in do_jobs.values()
+            if j.get("status") == "running" and j.get("tok_fp") == tok_fp
+        )
+        remaining = max(0, droplet_limit - existing_cnt - reserved_in_flight) if droplet_limit > 0 else None
+        return {
+            "account_email": str(acc.get("email") or ""),
+            "droplet_limit": droplet_limit,
+            "existing_count": existing_cnt,
+            "reserved_in_flight": reserved_in_flight,
+            "remaining": remaining,
+            "existing_names": {str(d.get("name") or "").strip().lower() for d in existing_drops},
+            "tok_fp": tok_fp,
+        }
+
+    @app.post("/api/v1/do/check", dependencies=[Depends(require_owner_auth)])
+    async def do_check_quota(body: DoCheckBody):
+        q = await _do_check_quota(body.token)
+        return {
+            "ok": True,
+            "account_email": q["account_email"],
+            "droplet_limit": q["droplet_limit"],
+            "existing_count": q["existing_count"],
+            "reserved_in_flight": q["reserved_in_flight"],
+            "remaining": q["remaining"],
+        }
+
     @app.post("/api/v1/do/create", dependencies=[Depends(require_owner_auth)])
     async def do_create_droplets(body: DoCreateDropletsBody):
         tok = (body.token or "").strip()
@@ -6442,30 +6497,11 @@ def create_app(
                 raise HTTPException(status_code=400, detail=f"Invalid {lbl}: {val!r}")
 
         async with do_create_lock:
-            st_acc, d_acc = await _do_api_call(tok, "GET", "/account")
-            if st_acc in (401, 403):
-                raise HTTPException(status_code=400, detail="Invalid or unauthorized DigitalOcean token")
-            if not (200 <= st_acc < 300):
-                raise HTTPException(status_code=502, detail=f"DigitalOcean account check failed ({st_acc})")
-            acc = (d_acc or {}).get("account") or {}
-            existing_drops: list[dict] = []
-            for pg in range(1, 11):
-                st_dr, d_dr = await _do_api_call(tok, "GET", f"/droplets?per_page=200&page={pg}")
-                if not (200 <= st_dr < 300):
-                    raise HTTPException(status_code=502, detail=f"DigitalOcean droplet list failed ({st_dr})")
-                batch_dr = [d for d in ((d_dr or {}).get("droplets") or []) if isinstance(d, dict)]
-                existing_drops.extend(batch_dr)
-                next_pg = ((d_dr or {}).get("links") or {}).get("pages", {}).get("next")
-                if not next_pg or len(batch_dr) < 200:
-                    break
-            existing_names = {str(d.get("name") or "").strip().lower() for d in existing_drops}
-            droplet_limit = int(acc.get("droplet_limit") or 0)
-            existing_cnt = len(existing_drops)
-            reserved_in_flight = sum(
-                max(0, int(j.get("requested_count") or 0) - len(j.get("droplets") or []))
-                for j in do_jobs.values()
-                if j.get("status") == "running" and j.get("tok_fp") == hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16]
-            )
+            q = await _do_check_quota(tok)
+            existing_names = q["existing_names"]
+            droplet_limit = q["droplet_limit"]
+            existing_cnt = q["existing_count"]
+            reserved_in_flight = q["reserved_in_flight"]
             if droplet_limit > 0 and existing_cnt + reserved_in_flight + body.count > droplet_limit:
                 raise HTTPException(
                     status_code=409,
@@ -6479,11 +6515,11 @@ def create_app(
             job_rec: dict = {
                 "job_id": job_id,
                 "status": "running",
-                "account_email": str(acc.get("email") or ""),
+                "account_email": q["account_email"],
                 "droplet_limit": droplet_limit,
                 "existing_before": existing_cnt,
                 "requested_count": body.count,
-                "tok_fp": hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16],
+                "tok_fp": q["tok_fp"],
                 "droplets": [],
                 "logs": [],
                 "error": "",
@@ -6801,7 +6837,10 @@ def create_app(
 
         @app.get("/", include_in_schema=False)
         async def serve_index():
-            return FileResponse(os.path.join(static_dir, "index.html"))
+            return FileResponse(
+                os.path.join(static_dir, "index.html"),
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+            )
 
     @app.websocket("/ws/agent")
     async def ws_agent(ws: WebSocket):

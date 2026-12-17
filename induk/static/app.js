@@ -15,6 +15,7 @@ const state = {
   vpsOwnerFilter: "all",
   doPollTimer: null,
   doLastDroplets: [],
+  doChecked: null,
   nodes: [],
   latestVersion: null,
   latestClientVersion: null,
@@ -258,6 +259,8 @@ function clearAuth(label = "Login required") {
   state.genJobs = [];
   state.doLastDroplets = [];
   state.doActiveJobId = "";
+  state.doChecked = null;
+  if (typeof _syncDoBtn === "function") _syncDoBtn();
   state.vpsOwnerFilter = "all";
   state.provMode = "ssh";
   stopProvPoll();
@@ -3378,28 +3381,68 @@ if ($("do-copy-all-btn")) {
   };
 }
 
-function _startDoPoll(jid) {
+function _syncDoBtn() {
+  const btn = $("do-create-btn");
+  const cntEl = $("do-count");
+  if (!btn) return;
+  const chk = state.doChecked;
+  if (!chk) {
+    btn.textContent = "Check Quota";
+    btn.disabled = false;
+    if (cntEl) cntEl.max = "10";
+    return;
+  }
+  if (chk.remaining !== null && chk.remaining <= 0) {
+    btn.textContent = "Quota Penuh (0 Sisa)";
+    btn.disabled = true;
+    if (cntEl) cntEl.max = "1";
+    return;
+  }
+  const rem = chk.remaining;
+  btn.textContent = rem !== null ? `Create DO Droplets (Sisa ${rem})` : "Create DO Droplets";
+  btn.disabled = false;
+  if (cntEl && rem !== null) {
+    const cap = Math.min(10, rem);
+    cntEl.max = String(cap);
+    if (num(cntEl.value, 1) > cap) cntEl.value = String(cap);
+  }
+}
+
+if ($("do-token")) {
+  $("do-token").addEventListener("input", () => {
+    state.doChecked = null;
+    _syncDoBtn();
+  });
+}
+
+function _startDoPoll(jid, remainingAfter = undefined) {
   if (!jid || !state.authed) return;
   if (state.doPollTimer) { clearTimeout(state.doPollTimer); state.doPollTimer = null; }
   state.doActiveJobId = jid;
   const btn = $("do-create-btn");
   if (btn) btn.disabled = true;
   const pollDo = async () => {
-    if (!state.authed) { if (btn) btn.disabled = false; return; }
+    if (!state.authed) { _syncDoBtn(); return; }
     try {
       const st = await api(`/api/v1/do/jobs/${encodeURIComponent(jid)}`);
-      if (!state.authed) { if (btn) btn.disabled = false; return; }
+      if (!state.authed) { _syncDoBtn(); return; }
       _renderDoDroplets(st);
       if (st.status === "running") {
         state.doPollTimer = setTimeout(pollDo, 2000);
       } else {
         state.doPollTimer = null;
-        if (btn) btn.disabled = false;
+        if (st.status === "done" && state.doChecked && remainingAfter !== undefined) {
+          state.doChecked.remaining = remainingAfter;
+        } else if (st.status !== "done") {
+          state.doChecked = null;
+        }
+        _syncDoBtn();
       }
     } catch (err) {
       if ($("do-msg")) $("do-msg").textContent = `DO poll error: ${err.message}`;
       state.doPollTimer = null;
-      if (btn) btn.disabled = false;
+      state.doChecked = null;
+      _syncDoBtn();
     }
   };
   pollDo();
@@ -3421,14 +3464,53 @@ async function loadDoJobs() {
 if ($("do-create-btn")) {
   $("do-create-btn").onclick = async () => {
     const token = ($("do-token") && $("do-token").value.trim()) || "";
+    if (!token) return alert("Enter DigitalOcean API Token.");
+    const btn = $("do-create-btn");
+    if (!state.doChecked || state.doChecked.token !== token) {
+      btn.disabled = true;
+      btn.textContent = "Checking...";
+      if ($("do-msg")) $("do-msg").textContent = "Checking DigitalOcean droplet quota...";
+      try {
+        const res = await api("/api/v1/do/check", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+        });
+        state.doChecked = {
+          token,
+          remaining: res.remaining === undefined ? null : res.remaining,
+          limit: res.droplet_limit || 0,
+          existing: res.existing_count || 0,
+          reserved: res.reserved_in_flight || 0,
+          email: res.account_email || "",
+        };
+        const limTxt = res.droplet_limit ? `${res.existing_count}/${res.droplet_limit}` : `${res.existing_count}/∞`;
+        const pendTxt = res.reserved_in_flight ? ` (+${res.reserved_in_flight} pending)` : "";
+        const remTxt = res.remaining === null || res.remaining === undefined ? "∞" : String(res.remaining);
+        if ($("do-msg")) {
+          $("do-msg").textContent = `${res.account_email || "-"} · ${limTxt} droplet${pendTxt} · Sisa ${remTxt}`;
+        }
+      } catch (e) {
+        state.doChecked = null;
+        if ($("do-msg")) $("do-msg").textContent = `ERROR: ${e.message}`;
+      } finally {
+        _syncDoBtn();
+      }
+      return;
+    }
+    if (state.doChecked.remaining !== null && state.doChecked.remaining <= 0) {
+      _syncDoBtn();
+      return;
+    }
     const count = Math.floor(num($("do-count") && $("do-count").value, 1));
     const region = ($("do-region") && $("do-region").value) || "sgp1";
     const size = ($("do-size") && $("do-size").value) || "s-4vcpu-8gb-intel";
     const image = ($("do-image") && $("do-image").value) || "ubuntu-22-04-x64";
     const prefix = ($("do-prefix") && $("do-prefix").value.trim()) || "sgp-4c8g-intel";
-    if (!token) return alert("Enter DigitalOcean API Token.");
     if (count < 1 || count > 10) return alert("Count must be 1..10.");
-    const btn = $("do-create-btn");
+    if (state.doChecked.remaining !== null && count > state.doChecked.remaining) {
+      return alert(`Sisa quota hanya ${state.doChecked.remaining} droplet.`);
+    }
     btn.disabled = true;
     state.doActiveJobId = "";
     if (state.doPollTimer) { clearTimeout(state.doPollTimer); state.doPollTimer = null; }
@@ -3444,14 +3526,15 @@ if ($("do-create-btn")) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token, count, region, size, image, name_prefix: prefix }),
       });
-      _startDoPoll(res.job_id);
+      _startDoPoll(res.job_id, res.remaining_after);
     } catch (e) {
       if ($("do-msg")) $("do-msg").textContent = `ERROR: ${e.message}`;
       if ($("do-log")) {
         $("do-log").classList.remove("hidden");
         $("do-log").textContent += `ERROR: ${e.message}\n`;
       }
-      btn.disabled = false;
+      state.doChecked = null;
+      _syncDoBtn();
     }
   };
 }

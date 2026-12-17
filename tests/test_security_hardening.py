@@ -320,7 +320,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=56"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=57"):
             assert eid in html_txt
 
 
@@ -386,7 +386,7 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=21", "app.js?v=56"):
+    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=21", "app.js?v=57"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
     t3d_js = (static_dir / "traffic3d.js").read_text(encoding="utf-8")
@@ -785,6 +785,14 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
         assert rk.status_code == 200 and rk.json()["public_key"].startswith("ssh-ed25519 ")
         assert "PRIVATE KEY" not in rk.text
 
+        # DO quota check: VIP forbidden (403), bad token (400), valid token returns remaining=2
+        assert client.post("/api/v1/do/check", json={"token": "dop_v1_valid_secret_token"}, headers=vh).status_code == 403
+        assert client.post("/api/v1/do/check", json={"token": "dop_v1_wrong_token_1234"}, headers=oh).status_code == 400
+        rc = client.post("/api/v1/do/check", json={"token": "dop_v1_valid_secret_token"}, headers=oh)
+        assert rc.status_code == 200
+        rcj = rc.json()
+        assert rcj["account_email"] == "do@example.com" and rcj["droplet_limit"] == 3 and rcj["existing_count"] == 1 and rcj["remaining"] == 2
+
         # VIP forbidden (403)
         assert client.post("/api/v1/do/create", json={"token": "dop_v1_valid_secret_token", "count": 1}, headers=vh).status_code == 403
         # Bad DO token (400)
@@ -814,6 +822,13 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
         assert all("ssh_pwauth: false" in u and "ssh_authorized_keys:" in u and "chpasswd" not in u for u in captured_ud)
         assert all(ks == [777] for ks in captured_keys)
         assert all(d["ip"].startswith("198.51.100.") and d["auth"] == "ssh_key" and "password" not in d and d["user"] == "root" for d in st["droplets"])
+        # Re-check after filling limit -> remaining == 0
+        rc2 = client.post("/api/v1/do/check", json={"token": "dop_v1_valid_secret_token"}, headers=oh)
+        assert rc2.status_code == 200 and rc2.json()["remaining"] == 0 and rc2.json()["existing_count"] == 3
+
+        # Index HTML must send Cache-Control: no-store to prevent stale app.js caches
+        r_idx = client.get("/")
+        assert r_idx.status_code == 200 and "no-store" in r_idx.headers.get("cache-control", "")
 
         # Token must never be written to data_dir
         for fp in data_dir.rglob("*"):
@@ -843,6 +858,22 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
                     break
                 _t.sleep(0.02)
             assert lst["status"] == "ok"
+            assert "PRIVATE KEY" in str(seen_ssh.get("private_key") or "")
+            assert seen_ssh.get("password") is None
+            # Empty password + empty private_key without flag also auto-falls back to Induk SSH key
+            seen_ssh.clear()
+            rp2 = client.post(
+                "/api/v1/vps/provision",
+                json={"vps_id": "do-k2", "host": "198.51.100.12", "username": "root"},
+                headers=oh,
+            )
+            assert rp2.status_code == 200
+            for _ in range(30):
+                lst2 = client.get("/api/v1/vps/provision/do-k2/logs", headers=oh).json()
+                if lst2["status"] != "running":
+                    break
+                _t.sleep(0.02)
+            assert lst2["status"] == "ok"
             assert "PRIVATE KEY" in str(seen_ssh.get("private_key") or "")
             assert seen_ssh.get("password") is None
         finally:
