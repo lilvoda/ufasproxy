@@ -60,6 +60,7 @@ const state = {
   bankFilterTimer: null,
   genJobs: [],
   genPollTimer: null,
+  doActiveJobId: "",
   lastVpsRenderKey: "",
   bankSelCols: new Set(),
   bankSelRanks: new Set(),
@@ -256,6 +257,7 @@ function clearAuth(label = "Login required") {
   if (state.doPollTimer) { clearTimeout(state.doPollTimer); state.doPollTimer = null; }
   state.genJobs = [];
   state.doLastDroplets = [];
+  state.doActiveJobId = "";
   state.vpsOwnerFilter = "all";
   state.provMode = "ssh";
   stopProvPoll();
@@ -297,7 +299,7 @@ function clearAuth(label = "Login required") {
   _lastLogRenderKey = "";
   if (typeof fmCloseViewer === "function") fmCloseViewer();
   if (typeof setReplaceMode === "function") setReplaceMode("");
-  for (const id of ["prov-log", "prov-queue-box", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "gw-msg", "gw-prov-log", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-result"]) {
+  for (const id of ["prov-log", "prov-queue-box", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "gw-msg", "gw-prov-log", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-log", "do-result"]) {
     const el = $(id);
     if (el) el.innerHTML = "";
   }
@@ -325,7 +327,7 @@ function clearAuth(label = "Login required") {
   if ($("bank-rc-preset")) $("bank-rc-preset").value = "amateur_to_world";
   if (typeof _syncBankRcMode === "function") _syncBankRcMode();
   if ($("combo-fname")) $("combo-fname").textContent = "";
-  for (const hid of ["dl-combo-btn", "do-copy-all-btn", "do-use-all-btn", "prov-queue-box", "prov-copy-btn", "prov-os-unix", "prov-os-win"]) {
+  for (const hid of ["dl-combo-btn", "do-log", "do-copy-all-btn", "do-use-all-btn", "prov-queue-box", "prov-copy-btn", "prov-os-unix", "prov-os-win"]) {
     if ($(hid)) $(hid).classList.add("hidden");
   }
   if ($("prov-btn")) $("prov-btn").textContent = "Setup VPS";
@@ -1422,7 +1424,7 @@ async function loadVps() {
   state.latestClientVersion = data.latest_client_version || null;
   _syncBatchFromSnapshot();
   renderAll();
-  await Promise.all([loadJobs(), loadCollectors(), loadGateway(), loadUsers(), loadFileManager(true), loadGenJobs()]);
+  await Promise.all([loadJobs(), loadCollectors(), loadGateway(), loadUsers(), loadFileManager(true), loadGenJobs(), loadDoJobs()]);
 }
 
 function scheduleFmRefresh(delayMs = 350) {
@@ -1537,6 +1539,15 @@ async function connectWs() {
       rec.lines.push(msg.line);
       if (rec.lines.length > 250) rec.lines.splice(0, rec.lines.length - 250);
       _renderProvLog();
+    }
+    else if (msg.type === "do_log") {
+      if (msg.job_id && state.doActiveJobId && msg.job_id !== state.doActiveJobId) return;
+      const dlog = $("do-log");
+      if (dlog && msg.line) {
+        dlog.classList.remove("hidden");
+        dlog.textContent += msg.line + "\n";
+        dlog.scrollTop = dlog.scrollHeight;
+      }
     }
     else if (msg.type === "cmd_ack" && (msg.cmd_type === "PUT_FILE" || msg.cmd_type === "DELETE_FILE" || msg.cmd_type === "RENAME_FILE")) {
       if ($("fm-msg")) $("fm-msg").textContent = `${msg.vps_id}: ${msg.cmd_type} ${msg.ok ? "OK" : "FAILED"} (${msg.message || ""})`;
@@ -3290,15 +3301,22 @@ if ($("vps-owner-filter")) {
 function _renderDoDroplets(job) {
   const resEl = $("do-result");
   const msgEl = $("do-msg");
+  const logEl = $("do-log");
   const copyAllBtn = $("do-copy-all-btn");
   const useAllBtn = $("do-use-all-btn");
   if (!resEl) return;
+  if (job && job.job_id) state.doActiveJobId = job.job_id;
   const drops = (job && job.droplets) || [];
   state.doLastDroplets = drops;
   if (msgEl) {
     const stTxt = job ? String(job.status || "").toUpperCase() : "";
     const errTxt = job && job.error ? ` · ${job.error}` : "";
     msgEl.textContent = `${job && job.account_email ? job.account_email + " · " : ""}${stTxt} (${drops.length} droplet)${errTxt}`;
+  }
+  if (logEl && job && Array.isArray(job.logs) && job.logs.length) {
+    logEl.classList.remove("hidden");
+    logEl.textContent = job.logs.join("\n") + "\n";
+    logEl.scrollTop = logEl.scrollHeight;
   }
   if (!drops.length) {
     resEl.innerHTML = "";
@@ -3360,6 +3378,46 @@ if ($("do-copy-all-btn")) {
   };
 }
 
+function _startDoPoll(jid) {
+  if (!jid || !state.authed) return;
+  if (state.doPollTimer) { clearTimeout(state.doPollTimer); state.doPollTimer = null; }
+  state.doActiveJobId = jid;
+  const btn = $("do-create-btn");
+  if (btn) btn.disabled = true;
+  const pollDo = async () => {
+    if (!state.authed) { if (btn) btn.disabled = false; return; }
+    try {
+      const st = await api(`/api/v1/do/jobs/${encodeURIComponent(jid)}`);
+      if (!state.authed) { if (btn) btn.disabled = false; return; }
+      _renderDoDroplets(st);
+      if (st.status === "running") {
+        state.doPollTimer = setTimeout(pollDo, 2000);
+      } else {
+        state.doPollTimer = null;
+        if (btn) btn.disabled = false;
+      }
+    } catch (err) {
+      if ($("do-msg")) $("do-msg").textContent = `DO poll error: ${err.message}`;
+      state.doPollTimer = null;
+      if (btn) btn.disabled = false;
+    }
+  };
+  pollDo();
+}
+
+async function loadDoJobs() {
+  if (!state.authed || state.role !== "owner") return;
+  if (state.doPollTimer || (state.doLastDroplets && state.doLastDroplets.length)) return;
+  try {
+    const res = await api("/api/v1/do/jobs");
+    const jobs = res.jobs || [];
+    if (!jobs.length) return;
+    const latest = jobs[0];
+    _renderDoDroplets(latest);
+    if (latest.status === "running") _startDoPoll(latest.job_id);
+  } catch (_) {}
+}
+
 if ($("do-create-btn")) {
   $("do-create-btn").onclick = async () => {
     const token = ($("do-token") && $("do-token").value.trim()) || "";
@@ -3372,8 +3430,13 @@ if ($("do-create-btn")) {
     if (count < 1 || count > 10) return alert("Count must be 1..10.");
     const btn = $("do-create-btn");
     btn.disabled = true;
+    state.doActiveJobId = "";
     if (state.doPollTimer) { clearTimeout(state.doPollTimer); state.doPollTimer = null; }
     if ($("do-msg")) $("do-msg").textContent = `Creating ${count} droplet(s) (${size} in ${region})...`;
+    if ($("do-log")) {
+      $("do-log").classList.remove("hidden");
+      $("do-log").textContent = `Starting ${count} droplet(s) (${size} in ${region})...\n`;
+    }
     if ($("do-result")) $("do-result").innerHTML = "";
     try {
       const res = await api("/api/v1/do/create", {
@@ -3381,26 +3444,13 @@ if ($("do-create-btn")) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token, count, region, size, image, name_prefix: prefix }),
       });
-      const jid = res.job_id;
-      const pollDo = async () => {
-        if (!state.authed) { btn.disabled = false; return; }
-        try {
-          const st = await api(`/api/v1/do/jobs/${encodeURIComponent(jid)}`);
-          if (!state.authed) { btn.disabled = false; return; }
-          _renderDoDroplets(st);
-          if (st.status === "running") {
-            state.doPollTimer = setTimeout(pollDo, 3000);
-          } else {
-            btn.disabled = false;
-          }
-        } catch (err) {
-          if ($("do-msg")) $("do-msg").textContent = `DO poll error: ${err.message}`;
-          btn.disabled = false;
-        }
-      };
-      await pollDo();
+      _startDoPoll(res.job_id);
     } catch (e) {
       if ($("do-msg")) $("do-msg").textContent = `ERROR: ${e.message}`;
+      if ($("do-log")) {
+        $("do-log").classList.remove("hidden");
+        $("do-log").textContent += `ERROR: ${e.message}\n`;
+      }
       btn.disabled = false;
     }
   };

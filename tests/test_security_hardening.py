@@ -320,7 +320,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=55"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=56"):
             assert eid in html_txt
 
 
@@ -386,7 +386,7 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=21", "app.js?v=55"):
+    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=21", "app.js?v=56"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
     t3d_js = (static_dir / "traffic3d.js").read_text(encoding="utf-8")
@@ -807,6 +807,10 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
             _t.sleep(0.05)
         assert st["status"] == "done" and len(st["droplets"]) == 2
         assert "tok_fp" not in st
+        assert len(st.get("logs") or []) >= 3
+        rj_list = client.get("/api/v1/do/jobs", headers=oh)
+        assert rj_list.status_code == 200 and rj_list.json()["jobs"][0]["job_id"] == jid
+        assert "tok_fp" not in rj_list.json()["jobs"][0]
         assert all("ssh_pwauth: false" in u and "ssh_authorized_keys:" in u and "chpasswd" not in u for u in captured_ud)
         assert all(ks == [777] for ks in captured_keys)
         assert all(d["ip"].startswith("198.51.100.") and d["auth"] == "ssh_key" and "password" not in d and d["user"] == "root" for d in st["droplets"])
@@ -846,7 +850,7 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
 
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-    for eid in ("do-create-box", "do-create-btn", "do-use-all-btn", "prov-queue-box", "prov-owner", "vps-owner-filter"):
+    for eid in ("do-create-box", "do-create-btn", "do-log", "do-use-all-btn", "prov-queue-box", "prov-owner", "vps-owner-filter"):
         assert eid in html_txt
 
 

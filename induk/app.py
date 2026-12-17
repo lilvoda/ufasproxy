@@ -6485,10 +6485,22 @@ def create_app(
                 "requested_count": body.count,
                 "tok_fp": hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16],
                 "droplets": [],
+                "logs": [],
                 "error": "",
                 "created_at": time.time(),
             }
             do_jobs[job_id] = job_rec
+
+        async def _do_log(msg: str) -> None:
+            ts_s = time.strftime("%H:%M:%S")
+            line = f"[{ts_s}] {msg}"
+            logs = job_rec["logs"]
+            logs.append(line)
+            if len(logs) > 120:
+                del logs[:-120]
+            await hub.broadcast_ui({"type": "do_log", "job_id": job_id, "line": line}, owner_user=resolved_user, include_owner=True)
+
+        await _do_log(f"Account {job_rec['account_email'] or '-'}: {existing_cnt}/{droplet_limit or '?'} droplets, syncing SSH key...")
 
         _, induk_pub = _load_or_create_do_ssh_key()
         all_pubs = [induk_pub] + [k for k in _load_extra_do_pubkeys() if k != induk_pub]
@@ -6505,6 +6517,7 @@ def create_app(
             st_ak, d_ak = await _do_api_call(tok, "POST", "/account/keys", {"name": "ufasproxy-induk", "public_key": induk_pub})
             if 200 <= st_ak < 300 and isinstance((d_ak or {}).get("ssh_key"), dict) and d_ak["ssh_key"].get("id") is not None:
                 ssh_key_ids = [d_ak["ssh_key"]["id"]]
+        await _do_log(f"SSH key ready (DO key_id={ssh_key_ids[0] if ssh_key_ids else 'cloud-init'}, total_keys={len(all_pubs)})")
 
         async def _run_do_job() -> None:
             create_err = ""
@@ -6521,6 +6534,7 @@ def create_app(
                     if d_name in existing_names:
                         d_name = f"{prefix}-{i}-{secrets.token_hex(2)}"[:63].strip("-")
                     existing_names.add(d_name)
+                    await _do_log(f"Creating ({i}/{body.count}) {d_name} ({size} @ {region})...")
                     create_payload: dict[str, object] = {
                         "name": d_name,
                         "region": region,
@@ -6541,8 +6555,10 @@ def create_app(
                     if not (200 <= st_c < 300) or not isinstance((d_c or {}).get("droplet"), dict):
                         msg = str((d_c or {}).get("message") or f"HTTP {st_c}")
                         create_err = f"Create {d_name} failed: {msg}"
+                        await _do_log(f"ERROR: {create_err}")
                         break
                     dr = d_c["droplet"]
+                    await _do_log(f"Created {d_name} (id={dr.get('id')}, status={dr.get('status') or 'new'})")
                     job_rec["droplets"].append({
                         "id": dr.get("id"),
                         "name": d_name,
@@ -6556,33 +6572,52 @@ def create_app(
                     })
 
                 if job_rec["droplets"]:
+                    await _do_log(f"Waiting for IPv4 assignment ({len(job_rec['droplets'])} droplet)...")
                     deadline = time.monotonic() + 120.0
+                    last_ready = -1
+                    last_wait_log = time.monotonic()
                     while time.monotonic() < deadline:
-                        pending = 0
-                        for rec in job_rec["droplets"]:
-                            if rec["status"] == "active" and rec["ip"]:
+                        pend_recs = [r for r in job_rec["droplets"] if not (r["status"] == "active" and r["ip"])]
+                        if not pend_recs:
+                            break
+                        res_list = await asyncio.gather(
+                            *(_do_api_call(tok, "GET", f"/droplets/{r['id']}") for r in pend_recs),
+                            return_exceptions=True,
+                        )
+                        for rec, res_i in zip(pend_recs, res_list):
+                            if isinstance(res_i, Exception):
                                 continue
-                            st_g, d_g = await _do_api_call(tok, "GET", f"/droplets/{rec['id']}")
+                            st_g, d_g = res_i
                             if 200 <= st_g < 300 and isinstance((d_g or {}).get("droplet"), dict):
                                 info = d_g["droplet"]
+                                prev_ready = bool(rec["status"] == "active" and rec["ip"])
                                 rec["status"] = str(info.get("status") or rec["status"])
                                 for v4 in (info.get("networks") or {}).get("v4") or []:
                                     if isinstance(v4, dict) and v4.get("type") == "public" and v4.get("ip_address"):
                                         rec["ip"] = str(v4["ip_address"])
                                         break
-                            if not (rec["status"] == "active" and rec["ip"]):
-                                pending += 1
-                        if pending == 0:
+                                if rec["status"] == "active" and rec["ip"] and not prev_ready:
+                                    await _do_log(f"Ready {rec['name']}: {rec['ip']}")
+                        ready_cnt = sum(1 for r in job_rec["droplets"] if r["status"] == "active" and r["ip"])
+                        if ready_cnt == len(job_rec["droplets"]):
                             break
-                        await asyncio.sleep(4.0)
+                        now_m = time.monotonic()
+                        if ready_cnt != last_ready or (now_m - last_wait_log) >= 10.0:
+                            last_ready = ready_cnt
+                            last_wait_log = now_m
+                            await _do_log(f"Waiting for IPv4 ({ready_cnt}/{len(job_rec['droplets'])} active)...")
+                        await asyncio.sleep(2.5)
                 if create_err:
                     job_rec["error"] = create_err[:200]
                     job_rec["status"] = "error"
+                    await _do_log(f"FAILED: {job_rec['error']}")
                 elif any(not (r["status"] == "active" and r["ip"]) for r in job_rec["droplets"]):
                     job_rec["error"] = "Timed out waiting for all droplet IPs"
                     job_rec["status"] = "error"
+                    await _do_log(f"FAILED: {job_rec['error']}")
                 else:
                     job_rec["status"] = "done"
+                    await _do_log(f"Done: {len(job_rec['droplets'])}/{len(job_rec['droplets'])} droplets active (SSH key ready)")
             except asyncio.CancelledError:
                 job_rec["status"] = "error"
                 job_rec["error"] = "Cancelled"
@@ -6590,6 +6625,8 @@ def create_app(
             except Exception as exc:
                 job_rec["status"] = "error"
                 job_rec["error"] = str(exc)[:200]
+                with contextlib.suppress(Exception):
+                    await _do_log(f"ERROR: {job_rec['error']}")
 
         t_do = asyncio.create_task(_run_do_job())
         ssh_tasks.add(t_do)
@@ -6601,6 +6638,11 @@ def create_app(
             "droplet_limit": droplet_limit,
             "remaining_after": max(0, droplet_limit - existing_cnt - reserved_in_flight - body.count) if droplet_limit > 0 else None,
         }
+
+    @app.get("/api/v1/do/jobs", dependencies=[Depends(require_owner_auth)])
+    async def list_do_jobs():
+        jobs_sorted = sorted(do_jobs.values(), key=lambda r: float(r.get("created_at") or 0.0), reverse=True)
+        return {"jobs": [{k: v for k, v in r.items() if k != "tok_fp"} for r in jobs_sorted]}
 
     @app.get("/api/v1/do/jobs/{job_id}", dependencies=[Depends(require_owner_auth)])
     async def get_do_job_status(job_id: str):
