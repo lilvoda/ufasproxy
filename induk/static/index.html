@@ -698,6 +698,7 @@
           <div class="row">
             <button type="button" id="do-create-btn" class="primary">Create DO Droplets</button>
             <button type="button" id="do-copy-all-btn" class="hidden">Copy All</button>
+            <button type="button" id="do-use-all-btn" class="hidden">Use All</button>
           </div>
           <div id="do-msg" class="muted" aria-live="polite"></div>
           <div id="do-result" style="margin-top:6px"></div>
@@ -740,6 +741,7 @@
           <label class="sr-only" for="prov-key">SSH Private Key</label>
           <textarea id="prov-key" rows="2" placeholder="SSH Private Key"></textarea>
         </div>
+        <div id="prov-queue-box" class="hidden" style="margin:6px 0"></div>
         <div class="row">
           <button type="button" class="primary" id="prov-btn">Setup VPS</button>
           <button type="button" id="prov-os-unix" class="hidden">Linux / Android</button>
@@ -844,6 +846,6 @@
   </footer>
 
   <script src="/static/traffic3d.js?v=3"></script>
-  <script src="/static/app.js?v=53"></script>
+  <script src="/static/app.js?v=54"></script>
 </body>
 </html>

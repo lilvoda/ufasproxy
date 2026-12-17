@@ -36,6 +36,8 @@ const state = {
   wsReconnectTimer: null,
   wsPingTimer: null,
   provTarget: "",
+  provQueue: [],
+  provActive: new Map(),
   provBootUnix: "",
   provBootWin: "",
   provMode: "ssh",
@@ -272,6 +274,8 @@ function clearAuth(label = "Login required") {
   state.lastUpdRenderKey = "";
   state.lastVpsRenderKey = "";
   state.provTarget = "";
+  state.provQueue = [];
+  if (state.provActive) state.provActive.clear();
   state.provBootUnix = "";
   state.provBootWin = "";
   state.replaceTarget = "";
@@ -291,7 +295,7 @@ function clearAuth(label = "Login required") {
   _lastLogRenderKey = "";
   if (typeof fmCloseViewer === "function") fmCloseViewer();
   if (typeof setReplaceMode === "function") setReplaceMode("");
-  for (const id of ["prov-log", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "gw-msg", "gw-prov-log", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-result"]) {
+  for (const id of ["prov-log", "prov-queue-box", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "gw-msg", "gw-prov-log", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-result"]) {
     const el = $(id);
     if (el) el.innerHTML = "";
   }
@@ -319,9 +323,10 @@ function clearAuth(label = "Login required") {
   if ($("bank-rc-preset")) $("bank-rc-preset").value = "amateur_to_world";
   if (typeof _syncBankRcMode === "function") _syncBankRcMode();
   if ($("combo-fname")) $("combo-fname").textContent = "";
-  for (const hid of ["dl-combo-btn", "do-copy-all-btn", "prov-copy-btn", "prov-os-unix", "prov-os-win"]) {
+  for (const hid of ["dl-combo-btn", "do-copy-all-btn", "do-use-all-btn", "prov-queue-box", "prov-copy-btn", "prov-os-unix", "prov-os-win"]) {
     if ($(hid)) $(hid).classList.add("hidden");
   }
+  if ($("prov-btn")) $("prov-btn").textContent = "Setup VPS";
   if ($("bank-rc-pick-btn")) $("bank-rc-pick-btn").textContent = "Upload .txt";
   if ($("live-logs")) delete $("live-logs").dataset.pinned;
   $("ws-dot").classList.remove("on");
@@ -1521,9 +1526,15 @@ async function connectWs() {
         }
         return;
       }
-      if (msg.vps_id && state.provTarget && msg.vps_id !== state.provTarget) return;
-      $("prov-log").textContent += msg.line + "\n";
-      $("prov-log").scrollTop = $("prov-log").scrollHeight;
+      const pvid = msg.vps_id || state.provTarget || "setup";
+      let rec = state.provActive.get(pvid);
+      if (!rec) {
+        rec = { status: "running", lines: [] };
+        state.provActive.set(pvid, rec);
+      }
+      rec.lines.push(msg.line);
+      if (rec.lines.length > 250) rec.lines.splice(0, rec.lines.length - 250);
+      _renderProvLog();
     }
     else if (msg.type === "cmd_ack" && (msg.cmd_type === "PUT_FILE" || msg.cmd_type === "DELETE_FILE" || msg.cmd_type === "RENAME_FILE")) {
       if ($("fm-msg")) $("fm-msg").textContent = `${msg.vps_id}: ${msg.cmd_type} ${msg.ok ? "OK" : "FAILED"} (${msg.message || ""})`;
@@ -1979,27 +1990,172 @@ let provPollInitTimer = null;
 function stopProvPoll() {
   if (provPollTimer) { clearInterval(provPollTimer); provPollTimer = null; }
   if (provPollInitTimer) { clearTimeout(provPollInitTimer); provPollInitTimer = null; }
-  if (typeof stopGwProvPoll === "function") stopGwProvPoll();
 }
-function startProvPoll(vid) {
+function _renderProvLog() {
+  const box = $("prov-log");
+  if (!box) return;
+  const entries = [...state.provActive.entries()];
+  if (!entries.length) return;
+  if (entries.length === 1) {
+    const [vid, rec] = entries[0];
+    const body = (rec.lines && rec.lines.length) ? rec.lines.join("\n") : `Auto-setup ${vid} (${rec.status})...`;
+    box.textContent = `=== ${vid} [${String(rec.status || "running").toUpperCase()}] ===\n${body}\n`;
+  } else {
+    box.textContent = entries.map(([vid, rec]) => {
+      const tail = (rec.lines || []).slice(-12);
+      const body = tail.length ? tail.join("\n") : `starting ${vid}...`;
+      return `=== ${vid} [${String(rec.status || "running").toUpperCase()}] ===\n${body}`;
+    }).join("\n\n") + "\n";
+  }
+  box.scrollTop = box.scrollHeight;
+}
+function startProvPoll(vids) {
+  const list = Array.isArray(vids) ? vids : [vids];
+  if (state.provActive.size > 16) {
+    for (const [k, v] of state.provActive.entries()) {
+      if (v.status !== "running") state.provActive.delete(k);
+      if (state.provActive.size <= 16) break;
+    }
+  }
+  for (const rawV of list) {
+    const vid = String(rawV || "").trim();
+    if (!vid) continue;
+    state.provTarget = vid;
+    state.provActive.set(vid, { status: "running", lines: [] });
+  }
+  _renderProvLog();
   stopProvPoll();
-  state.provTarget = vid || "";
   const poll = async () => {
-    try {
+    const activeIds = [...state.provActive.entries()]
+      .filter(([, rec]) => rec.status === "running")
+      .map(([vid]) => vid);
+    if (!activeIds.length || !state.authed) {
+      stopProvPoll();
+      return;
+    }
+    let newlyOk = false;
+    await Promise.allSettled(activeIds.map(async (vid) => {
       const st = await api(`/api/v1/vps/provision/${encodeURIComponent(vid)}/logs`);
-      if (st.lines && st.lines.length) {
-        $("prov-log").textContent = `Auto-setup client ${vid}...\n` + st.lines.join("\n") + "\n";
-        $("prov-log").scrollTop = $("prov-log").scrollHeight;
+      const rec = state.provActive.get(vid);
+      if (!rec) return;
+      if (st.lines && st.lines.length) rec.lines = st.lines;
+      if (st.status && st.status !== "running") {
+        if (st.status === "ok" && rec.status === "running") newlyOk = true;
+        rec.status = st.status;
       }
-      if (st.status === "ok" || st.status === "error" || st.status === "idle") {
-        stopProvPoll();
-        $("prov-btn").disabled = false;
-        if (st.status === "ok") await loadVps();
-      }
-    } catch (_) {}
+    }));
+    _renderProvLog();
+    if (newlyOk) loadVps().catch(() => {});
+    const stillRunning = [...state.provActive.values()].some((r) => r.status === "running");
+    if (!stillRunning) stopProvPoll();
   };
-  provPollTimer = setInterval(poll, 1500);
-  provPollInitTimer = setTimeout(() => { provPollInitTimer = null; poll(); }, 350);
+  provPollTimer = setInterval(poll, 1800);
+  provPollInitTimer = setTimeout(() => { provPollInitTimer = null; poll(); }, 400);
+}
+
+function _syncProvBtnLabel() {
+  const btn = $("prov-btn");
+  if (!btn) return;
+  if (state.replaceTarget) {
+    btn.textContent = `Replace VPS (${state.replaceTarget})`;
+  } else if (state.provQueue.length > 0) {
+    btn.textContent = `Setup ${state.provQueue.length} VPS`;
+  } else {
+    btn.textContent = "Setup VPS";
+  }
+}
+
+function _nextVpsId() {
+  let maxN = 0;
+  const scan = (id) => {
+    const m = /^vps-(\d+)$/i.exec(String(id || "").trim());
+    if (m) maxN = Math.max(maxN, Number(m[1]));
+  };
+  (state.nodes || []).forEach((n) => scan(n.vps_id));
+  (state.provQueue || []).forEach((q) => scan(q.vps_id));
+  for (const vid of state.provActive.keys()) scan(vid);
+  return `vps-${maxN + 1}`;
+}
+
+function _renderProvQueue() {
+  const box = $("prov-queue-box");
+  if (!box) return;
+  if (!state.provQueue.length || state.replaceTarget) {
+    box.innerHTML = "";
+    box.classList.add("hidden");
+    _syncProvBtnLabel();
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML =
+    `<div class="row" style="align-items:center;justify-content:space-between;margin-bottom:4px;font-size:12px">` +
+    `<strong>Queued Setup (${state.provQueue.length})</strong>` +
+    `<button type="button" id="prov-queue-clear-btn" class="btn-sm">Clear</button>` +
+    `</div>` +
+    state.provQueue.map((it, idx) =>
+      `<div class="row" style="align-items:center;gap:6px;padding:4px 6px;border:1px solid var(--border);border-radius:6px;margin-bottom:4px;font-size:12px">` +
+      `<input type="text" class="pq-id" data-idx="${idx}" value="${esc(it.vps_id)}" placeholder="VPS ID" style="width:92px" />` +
+      `<input type="text" class="pq-name" data-idx="${idx}" value="${esc(it.name)}" placeholder="Label" style="width:82px" />` +
+      `<code style="flex:1;overflow:hidden;text-overflow:ellipsis">${esc(it.host)}</code>` +
+      `<button type="button" class="btn-sm pq-rm" data-idx="${idx}" title="Remove">&times;</button>` +
+      `</div>`
+    ).join("");
+  _syncProvBtnLabel();
+}
+
+function _queueDropletForSetup(d) {
+  if (!d || !d.ip) return;
+  if (state.replaceTarget) {
+    if ($("prov-mode")) { $("prov-mode").value = "ssh"; state.provMode = "ssh"; }
+    if ($("ssh-fields")) $("ssh-fields").classList.remove("hidden");
+    if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
+    if ($("prov-os-unix")) $("prov-os-unix").classList.add("hidden");
+    if ($("prov-os-win")) $("prov-os-win").classList.add("hidden");
+    if ($("prov-host")) $("prov-host").value = d.ip;
+    if ($("prov-user")) $("prov-user").value = "root";
+    if ($("prov-pass")) $("prov-pass").value = d.password;
+    return;
+  }
+  if (!state.provQueue.some((q) => q.host === d.ip)) {
+    const vid = _nextVpsId();
+    state.provQueue.push({
+      vps_id: vid,
+      name: vid.replace("-", ""),
+      host: d.ip,
+      port: 22,
+      username: "root",
+      password: d.password || "",
+    });
+  }
+  if ($("prov-mode")) { $("prov-mode").value = "ssh"; state.provMode = "ssh"; }
+  if ($("ssh-fields")) $("ssh-fields").classList.remove("hidden");
+  if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
+  if ($("prov-os-unix")) $("prov-os-unix").classList.add("hidden");
+  if ($("prov-os-win")) $("prov-os-win").classList.add("hidden");
+  _renderProvQueue();
+}
+
+if ($("prov-queue-box")) {
+  $("prov-queue-box").addEventListener("input", (ev) => {
+    const inp = ev.target.closest("input[data-idx]");
+    if (!inp) return;
+    const item = state.provQueue[Number(inp.dataset.idx)];
+    if (!item) return;
+    if (inp.classList.contains("pq-id")) item.vps_id = inp.value.trim();
+    else if (inp.classList.contains("pq-name")) item.name = inp.value.trim();
+  });
+  $("prov-queue-box").addEventListener("click", (ev) => {
+    const rm = ev.target.closest(".pq-rm");
+    if (rm) {
+      state.provQueue.splice(Number(rm.dataset.idx), 1);
+      _renderProvQueue();
+      return;
+    }
+    if (ev.target.closest("#prov-queue-clear-btn")) {
+      state.provQueue = [];
+      _renderProvQueue();
+    }
+  });
 }
 
 function setReplaceMode(vid) {
@@ -2033,7 +2189,7 @@ function setReplaceMode(vid) {
     modeEl.value = state.provMode || "ssh";
     $("ssh-fields").classList.toggle("hidden", modeEl.value !== "ssh");
     if (bar) bar.classList.add("hidden");
-    $("prov-btn").textContent = "Setup Client VPS";
+    _renderProvQueue();
   }
 }
 window.startReplaceVps = (vid) => setReplaceMode(vid);
@@ -2072,19 +2228,89 @@ if ($("prov-copy-btn")) $("prov-copy-btn").onclick = async () => {
 $("prov-btn").onclick = async () => {
   const isOwner = state.role === "owner";
   const repVid = isOwner ? (state.replaceTarget || "") : "";
-  const vid = repVid || $("prov-id").value.trim();
   const mode = !isOwner ? "bootstrap" : (repVid ? "ssh" : $("prov-mode").value);
+  const btn = $("prov-btn");
+
+  if (isOwner && mode === "ssh" && !repVid && state.provQueue.length > 0) {
+    const manualVid = $("prov-id").value.trim();
+    const manualHost = $("prov-host") ? $("prov-host").value.trim() : "";
+    if (manualVid && manualHost && !state.provQueue.some((q) => q.host === manualHost)) {
+      state.provQueue.push({
+        vps_id: manualVid,
+        name: $("prov-name").value.trim() || manualVid,
+        host: manualHost,
+        port: Number($("prov-port").value || 22),
+        username: $("prov-user").value.trim() || "root",
+        password: $("prov-pass").value,
+        private_key: $("prov-key").value,
+      });
+    }
+    const seenIds = new Set();
+    for (const q of state.provQueue) {
+      const qid = (q.vps_id || "").trim();
+      if (!qid) return alert("All queued VPS items must have a VPS ID.");
+      if (seenIds.has(qid)) return alert(`Duplicate VPS ID in queue: ${qid}`);
+      seenIds.add(qid);
+    }
+    btn.disabled = true;
+    if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
+    if ($("prov-os-unix")) $("prov-os-unix").classList.add("hidden");
+    if ($("prov-os-win")) $("prov-os-win").classList.add("hidden");
+    const ownerUser = ($("prov-owner") && $("prov-owner").value) || "";
+    const batch = [...state.provQueue];
+    try {
+      const settled = await Promise.allSettled(batch.map((q) =>
+        api("/api/v1/vps/provision", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            vps_id: q.vps_id.trim(),
+            name: (q.name || "").trim() || q.vps_id.trim(),
+            mode: "ssh",
+            host: q.host,
+            port: Number(q.port || 22),
+            username: q.username || "root",
+            password: q.password || "",
+            private_key: q.private_key || "",
+            owner_user: ownerUser,
+          }),
+        })
+      ));
+      const launched = [];
+      const remaining = [];
+      settled.forEach((r, idx) => {
+        const q = batch[idx];
+        const qid = q.vps_id.trim();
+        if (r.status === "fulfilled") {
+          launched.push((r.value && r.value.vps_id) || qid);
+        } else {
+          remaining.push(q);
+          state.provActive.set(qid, { status: "error", lines: [`ERROR: ${r.reason && r.reason.message ? r.reason.message : r.reason}`] });
+        }
+      });
+      state.provQueue = remaining;
+      _renderProvQueue();
+      if (launched.length) startProvPoll(launched);
+      else _renderProvLog();
+      $("prov-id").value = "";
+      $("prov-name").value = "";
+      $("prov-host").value = "";
+      $("prov-pass").value = "";
+      $("prov-key").value = "";
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+
+  const vid = repVid || $("prov-id").value.trim();
   const host = $("prov-host") ? $("prov-host").value.trim() : "";
   if (!vid) { $("prov-log").textContent = "ERROR: VPS ID is required (e.g. vps-4)."; return; }
   if (mode === "ssh" && !host) { $("prov-log").textContent = "ERROR: VPS IP / Host is required."; return; }
-  const btn = $("prov-btn");
   btn.disabled = true;
   if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
   if ($("prov-os-unix")) $("prov-os-unix").classList.add("hidden");
   if ($("prov-os-win")) $("prov-os-win").classList.add("hidden");
-  stopProvPoll();
-  state.provTarget = mode === "ssh" ? vid : "";
-  $("prov-log").textContent = mode === "ssh" ? `${repVid ? "Replacing" : "Auto-setup client"} ${vid} running...\n` : "";
   try {
     const url = !isOwner
       ? "/api/v1/vip/vps/bootstrap"
@@ -2125,9 +2351,8 @@ $("prov-btn").onclick = async () => {
       if ($("prov-os-win")) $("prov-os-win").classList.toggle("hidden", !state.provBootWin);
       showProvBootstrapOs("unix");
       if ($("prov-copy-btn")) $("prov-copy-btn").classList.remove("hidden");
-      btn.disabled = false;
     } else {
-      startProvPoll(res.vps_id || vid);
+      startProvPoll([res.vps_id || vid]);
     }
     if (repVid) setReplaceMode("");
     $("prov-id").value = "";
@@ -2136,7 +2361,13 @@ $("prov-btn").onclick = async () => {
     $("prov-pass").value = "";
     $("prov-key").value = "";
   } catch (e) {
-    $("prov-log").textContent = `ERROR: ${e.message}`;
+    if (mode === "ssh") {
+      state.provActive.set(vid, { status: "error", lines: [`ERROR: ${e.message}`] });
+      _renderProvLog();
+    } else {
+      $("prov-log").textContent = `ERROR: ${e.message}`;
+    }
+  } finally {
     btn.disabled = false;
   }
 };
@@ -3049,6 +3280,7 @@ function _renderDoDroplets(job) {
   const resEl = $("do-result");
   const msgEl = $("do-msg");
   const copyAllBtn = $("do-copy-all-btn");
+  const useAllBtn = $("do-use-all-btn");
   if (!resEl) return;
   const drops = (job && job.droplets) || [];
   state.doLastDroplets = drops;
@@ -3060,9 +3292,12 @@ function _renderDoDroplets(job) {
   if (!drops.length) {
     resEl.innerHTML = "";
     if (copyAllBtn) copyAllBtn.classList.add("hidden");
+    if (useAllBtn) useAllBtn.classList.add("hidden");
     return;
   }
-  if (copyAllBtn) copyAllBtn.classList.toggle("hidden", !drops.some((d) => d.ip));
+  const hasIps = drops.some((d) => d.ip);
+  if (copyAllBtn) copyAllBtn.classList.toggle("hidden", !hasIps);
+  if (useAllBtn) useAllBtn.classList.toggle("hidden", !hasIps);
   resEl.innerHTML = drops.map((d, idx) => {
     const ipTxt = d.ip || "creating...";
     return `<div class="row" style="align-items:center;justify-content:space-between;padding:4px 6px;border:1px solid var(--border);border-radius:6px;margin-bottom:4px;font-size:12px">` +
@@ -3086,17 +3321,21 @@ if ($("do-result")) {
       btn.textContent = ok ? "Copied ✓" : "Fail";
       setTimeout(() => { btn.textContent = "Copy"; }, 1500);
     } else if (btn.classList.contains("do-use-one") && d.ip) {
-      if ($("prov-mode")) { $("prov-mode").value = "ssh"; state.provMode = "ssh"; }
-      if ($("ssh-fields")) $("ssh-fields").classList.remove("hidden");
-      if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
-      if ($("prov-os-unix")) $("prov-os-unix").classList.add("hidden");
-      if ($("prov-os-win")) $("prov-os-win").classList.add("hidden");
-      if ($("prov-host")) $("prov-host").value = d.ip;
-      if ($("prov-user")) $("prov-user").value = "root";
-      if ($("prov-pass")) $("prov-pass").value = d.password;
-      if ($("prov-id")) { $("prov-id").focus(); }
+      _queueDropletForSetup(d);
+      btn.textContent = state.replaceTarget ? "Filled ✓" : "Queued ✓";
+      setTimeout(() => { btn.textContent = "Use"; }, 1200);
     }
   });
+}
+
+if ($("do-use-all-btn")) {
+  $("do-use-all-btn").onclick = () => {
+    const ready = (state.doLastDroplets || []).filter((d) => d.ip);
+    if (!ready.length) return;
+    ready.forEach((d) => _queueDropletForSetup(d));
+    $("do-use-all-btn").textContent = `Queued ${ready.length} ✓`;
+    setTimeout(() => { if ($("do-use-all-btn")) $("do-use-all-btn").textContent = "Use All"; }, 1500);
+  };
 }
 
 if ($("do-copy-all-btn")) {
