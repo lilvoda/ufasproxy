@@ -431,13 +431,16 @@ body.authed .dash-card:nth-child(n+2) { animation-delay: 20ms; }
 .table-wrap {
   width: 100%;
   max-width: 100%;
+  max-height: 400px;
   overflow-x: auto;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
   -webkit-overflow-scrolling: touch;
   border: 1px solid var(--border);
   border-radius: 11px;
   background: rgba(6, 10, 16, 0.56);
 }
-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 thead th {
   position: sticky;
   top: 0;
@@ -449,11 +452,47 @@ thead th {
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
-th, td { text-align: left; padding: 8px 11px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); white-space: nowrap; }
+th, td { text-align: left; padding: 6px 9px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); white-space: nowrap; }
 tbody tr { transition: background-color 140ms ease; }
 tbody tr:hover { background: rgba(255, 255, 255, 0.04); }
 tbody tr:last-child td { border-bottom: none; }
 td code { font-size: 12.5px; color: var(--text); }
+
+#sec-vps .table-wrap { max-height: 460px; }
+#file-mgr-card .table-wrap { max-height: 420px; }
+#update-card .table-wrap { max-height: 360px; }
+#gen-card .table-wrap, #users-card .table-wrap { max-height: 280px; }
+#gw-leases {
+  max-height: 230px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(6, 10, 16, 0.52);
+  line-height: 1.75;
+}
+#gw-leases:empty { display: none; }
+#do-result, #prov-queue-box {
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+#gw-prov-log {
+  max-height: 200px;
+  overflow: auto;
+}
+.table-wrap, #gw-leases, #do-result, #prov-queue-box, .log-box, .sk-feed {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}
+.table-wrap::-webkit-scrollbar, #gw-leases::-webkit-scrollbar, #do-result::-webkit-scrollbar, #prov-queue-box::-webkit-scrollbar, .log-box::-webkit-scrollbar, .sk-feed::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.table-wrap::-webkit-scrollbar-thumb, #gw-leases::-webkit-scrollbar-thumb, #do-result::-webkit-scrollbar-thumb, #prov-queue-box::-webkit-scrollbar-thumb, .log-box::-webkit-scrollbar-thumb, .sk-feed::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 9999px;
+}
 
 /* Controls & Focus */
 input, select, textarea, button {
