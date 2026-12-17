@@ -330,22 +330,6 @@ body.authed .dash-card:nth-child(n+2) { animation-delay: 20ms; }
 }
 #sec-run #combo-text:focus { border-style: solid; border-color: var(--accent-bright); }
 
-#sec-tiers {
-  --card-accent: rgba(251, 191, 36, 0.12);
-  border-radius: 18px;
-  padding: 12px 14px;
-  gap: 10px;
-}
-#sec-tiers .win-bar { border-bottom-color: rgba(251, 191, 36, 0.2); padding-bottom: 7px; }
-#sec-tiers .tier-kpis .kpi {
-  flex-direction: row;
-  justify-content: space-between;
-  align-items: center;
-  border-radius: 9999px;
-  padding: 7px 12px;
-  background: rgba(255, 255, 255, 0.045);
-}
-
 #file-mgr-card {
   --card-accent: rgba(139, 92, 246, 0.12);
   border-radius: 20px;

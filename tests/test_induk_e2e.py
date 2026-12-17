@@ -16,7 +16,7 @@ def test_static_ui_and_full_dispatch_hit_flow(tmp_path):
         assert "run-workers" in html and "run-two-tab" in html
         assert "backup-btn" in html and "restore-btn" in html and "restore-file" in html
         assert "download-zip-btn" not in html and "send-tg-btn" not in html
-        assert "tier-kpis" in html and "tier-total-note" in html and "col-tbody" not in html
+        assert "sec-tiers" not in html and "tier-total-note" not in html and "col-tbody" not in html
         assert "gw-providers" in html and "gw-leases" in html
         assert "prov-induk-url" not in html and "prov-ptr-url" not in html
         assert "smart-panel" not in html and "Rotate VPN" not in html

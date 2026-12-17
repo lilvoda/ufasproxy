@@ -31,7 +31,6 @@ const state = {
   logSeen: new Map(),
   bwSample: { key: "", t: 0, bytes: 0, kbps: 0, rateT: 0 },
   lastJobProbeAt: 0,
-  tierData: { tiers: [], total_cards: 0 },
   gwData: null,
   ws: null,
   wsReconnectTimer: null,
@@ -91,7 +90,7 @@ function headers(extra = {}) {
 }
 
 const LAYOUT_KEY = "ufas_layout_v1";
-const DEFAULT_CARD_ORDER = ["kpi", "traffic3d", "live", "vps", "run", "tiers", "files", "gen", "outputs", "gw", "setup", "users", "updates"];
+const DEFAULT_CARD_ORDER = ["kpi", "traffic3d", "live", "vps", "run", "files", "gen", "outputs", "gw", "setup", "users", "updates"];
 const DEFAULT_CARD_SPANS = { kpi: 2, traffic3d: 2, files: 2 };
 let dragCardId = "";
 let _masonryRaf = 0;
@@ -272,7 +271,6 @@ function clearAuth(label = "Login required") {
   state.selected.clear();
   state.comboFilename = "";
   state.batchPerVps = null;
-  state.tierData = { tiers: [], total_cards: 0 };
   state.gwData = null;
   state.latestVersion = null;
   state.latestClientVersion = null;
@@ -855,7 +853,6 @@ function renderAll() {
         renderLiveLogs(scope);
         syncChkAll();
         updateOutNote();
-        loadCollectors();
       };
     });
     document.querySelectorAll(".rep-vps-btn").forEach((el) => {
@@ -1053,31 +1050,6 @@ if ($("upd-tbody")) {
     const btn = ev.target && ev.target.closest ? ev.target.closest(".upd-one-btn") : null;
     if (btn && !btn.disabled && btn.dataset.id) triggerAgentUpdate([btn.dataset.id]);
   };
-}
-
-function renderTierCounts() {
-  const d = state.tierData || {};
-  const tiers = d.tiers || [];
-  const rjobs = d.running_jobs || [];
-  $("tier-total-note").textContent = rjobs.length
-    ? `${num(d.total_cards).toLocaleString()} cards · ${rjobs.length} jobs`
-    : `${num(d.total_cards).toLocaleString()} cards`;
-  $("tier-kpis").innerHTML = tiers.map((t) =>
-    `<div class="kpi"><span class="k-lbl">${esc(t.label)}</span><strong>${num(t.count).toLocaleString()}</strong></div>`
-  ).join("");
-}
-
-async function loadCollectors() {
-  if (!state.authed) return;
-  try {
-    const res = await api("/api/v1/results/collectors", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ vps_ids: checkedIds() }),
-    });
-    state.tierData = res;
-    renderTierCounts();
-  } catch (_) {}
 }
 
 function _fmtSec(sec) {
@@ -1427,7 +1399,7 @@ async function loadVps() {
   state.latestClientVersion = data.latest_client_version || null;
   _syncBatchFromSnapshot();
   renderAll();
-  await Promise.all([loadJobs(), loadCollectors(), loadGateway(), loadUsers(), loadFileManager(true), loadGenJobs(), loadDoJobs()]);
+  await Promise.all([loadJobs(), loadGateway(), loadUsers(), loadFileManager(true), loadGenJobs(), loadDoJobs()]);
 }
 
 function scheduleFmRefresh(delayMs = 350) {
@@ -1520,7 +1492,6 @@ async function connectWs() {
     }
     else if (msg.type === "job_output_ready") {
       if (msg.job_id === "output.zip" && msg.vps_id) $("sys-msg").textContent = `Archive output/ for VPS ${msg.vps_id} synced ✓`;
-      loadCollectors();
       if (state.fmTab === "outputs" || state.fmTab === "bank") scheduleFmRefresh(350);
       if (window.Traffic3D) window.Traffic3D.pushEvent({ kind: "job_output_ready", vpsId: msg.vps_id || "", label: msg.job_id || "Output synced" });
     }
@@ -1839,7 +1810,6 @@ $("chk-all").onchange = (e) => {
   const list = f ? state.nodes.filter((n) => String(n.owner_user || state.username) === f) : state.nodes;
   list.forEach((n) => (e.target.checked ? state.selected.add(n.vps_id) : state.selected.delete(n.vps_id)));
   renderAll();
-  loadCollectors();
 };
 
 function _pairBatchFiles(filesList, targets, allNodes = state.nodes) {
@@ -2045,7 +2015,7 @@ $("dispatch-btn").onclick = async () => {
     state.comboFilename = "";
     state.batchPerVps = null;
     if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
-    await Promise.all([loadJobs(), loadCollectors()]);
+    await Promise.all([loadJobs()]);
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
@@ -2472,7 +2442,7 @@ async function runFileManagerRecheck(url, payload, label) {
       }),
     });
     $("sys-msg").textContent = `Recheck job ${jobRes.job_id} started on ${jobRes.queued.length} VPS (${res.count} combos ✓).`;
-    await Promise.all([loadJobs(), loadCollectors()]);
+    await Promise.all([loadJobs()]);
   }
 }
 
@@ -2499,7 +2469,7 @@ $("restore-btn").onclick = async () => {
     const res = await api("/api/v1/system/restore", { method: "POST", body: fd });
     $("restore-file").value = "";
     $("sys-msg").textContent = `Full Restore OK ✓ (${res.restored_nodes} VPS, ${res.restored_jobs || 0} jobs | Valid: ${res.bank_valid || 0}, 2FA: ${res.bank_2fa || 0})`;
-    await Promise.all([loadVps(), loadCollectors(), loadJobs(), loadFileManager(true)]);
+    await Promise.all([loadVps(), loadJobs(), loadFileManager(true)]);
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
@@ -2990,7 +2960,7 @@ if ($("file-mgr-card")) $("file-mgr-card").addEventListener("click", async (ev) 
         body: JSON.stringify({ filename: fn, vps_ids: targets, workers: opts.workers, two_tab: opts.two_tab, args: opts.args }),
       });
       $("fm-msg").textContent = `Dispatched ${fn} -> job ${res.job_id} (${res.queued.length} VPS)`;
-      await Promise.all([loadJobs(), loadCollectors()]);
+      await Promise.all([loadJobs()]);
     } else if (act === "srv-ren") {
       const nn = prompt(`Rename ${fn} to:`, fn);
       if (!nn || nn.trim() === fn) return;
@@ -3026,12 +2996,12 @@ if ($("file-mgr-card")) $("file-mgr-card").addEventListener("click", async (ev) 
       if (!confirm(`Delete ${fd}/${fn} from Server & VPS?`)) return;
       const res = await api(`/api/v1/files/outputs?folder=${encodeURIComponent(fd)}&filename=${encodeURIComponent(fn)}`, { method: "DELETE" });
       $("fm-msg").textContent = `Deleted ${fd}/${fn} (zips updated: ${res.modified_zips}, db hits deleted: ${res.deleted_hits})`;
-      await Promise.all([loadFileManager(true), loadCollectors(), loadJobs()]);
+      await Promise.all([loadFileManager(true), loadJobs()]);
     } else if (act === "out-del-folder") {
       if (!confirm(`Delete ENTIRE output folder ${fd}/ from Server & VPS?`)) return;
       const res = await api(`/api/v1/files/outputs?folder=${encodeURIComponent(fd)}`, { method: "DELETE" });
       $("fm-msg").textContent = `Deleted folder ${fd}/ (zips updated: ${res.modified_zips}, db hits deleted: ${res.deleted_hits})`;
-      await Promise.all([loadFileManager(true), loadCollectors(), loadJobs()]);
+      await Promise.all([loadFileManager(true), loadJobs()]);
     } else if (act === "bank-card") {
       const nkey = btn.dataset.normKey || "";
       const item = (nkey && (state.bankItems || []).find((x) => x.norm_key === nkey)) || (state.bankItems || [])[Number(btn.dataset.idx)];
@@ -3077,7 +3047,7 @@ if ($("bank-sync-btn")) $("bank-sync-btn").onclick = async () => {
       body: JSON.stringify({ vps_ids: checkedIds() }),
     });
     $("fm-msg").textContent = `Sync OK ✓ ${res.queued_vps.length} VPS | +${res.ingest.inserted} new, ${res.ingest.updated} updated | Valid: ${res.summary.total} · 2FA: ${res.summary.twofa_count || 0}`;
-    await Promise.all([loadFileManager(true), loadCollectors()]);
+    await Promise.all([loadFileManager(true)]);
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
@@ -3183,7 +3153,7 @@ async function _execBankWithdraw(format) {
     const taken = dlRes.headers.get("x-bank-withdrawn-count") || String(pre.count);
     const fullCnt = dlRes.headers.get("x-bank-full-count") || String(pre.with_full_info);
     $("fm-msg").textContent = `Bank Take -> ZIP ✓ (${taken} upas, ${fullCnt} full info removed)`;
-    await Promise.all([loadFileManager(true), loadCollectors(), loadJobs()]);
+    await Promise.all([loadFileManager(true), loadJobs()]);
   } finally {
     btns.forEach((b) => { b.disabled = false; });
   }
@@ -3273,7 +3243,7 @@ if ($("bank-rc-run-btn")) $("bank-rc-run-btn").onclick = async () => {
     $("fm-msg").textContent = preset === "upload"
       ? `Upload recheck ${res.job.job_id} started on ${res.job.queued.length} VPS (${res.count} accounts, cleared ${res.removed_bank || 0} bank / ${res.removed_withdrawn || 0} withdrawn -> ${res.output_name})`
       : `Recheck job ${res.job.job_id} started on ${res.job.queued.length} VPS (${res.count} accounts -> ${res.output_name})`;
-    await Promise.all([loadJobs(), loadCollectors(), loadFileManager(true)]);
+    await Promise.all([loadJobs(), loadFileManager(true)]);
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 };
@@ -3752,9 +3722,7 @@ if ($("users-tbody")) {
   }
 })();
 setInterval(() => {
-  if (!state.authed || document.hidden || state.pollInFlight) return;
+  if (!state.authed || document.hidden || state.pollInFlight || state.role !== "owner") return;
   state.pollInFlight = true;
-  const tasks = [loadCollectors()];
-  if (state.role === "owner") tasks.push(loadGateway());
-  Promise.allSettled(tasks).finally(() => { state.pollInFlight = false; });
+  loadGateway().finally(() => { state.pollInFlight = false; });
 }, 5000);
