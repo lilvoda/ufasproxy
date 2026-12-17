@@ -197,7 +197,7 @@ function setAuthUi(loggedIn) {
   $("logout-btn").classList.toggle("hidden", !state.authed);
   $("logout-btn").textContent = state.username ? `Logout (${state.username})` : "Logout";
   if ($("prov-mode")) {
-    if (!isOwner) {
+    if (state.authed && !isOwner) {
       $("prov-mode").value = "bootstrap";
       state.provMode = "bootstrap";
     } else if ($("ssh-fields")) {
@@ -254,7 +254,9 @@ function clearAuth(label = "Login required") {
   state.genJobs = [];
   state.doLastDroplets = [];
   state.vpsOwnerFilter = "all";
+  state.provMode = "ssh";
   stopProvPoll();
+  if (typeof stopGwProvPoll === "function") stopGwProvPoll();
   if (state.ws) { state.ws.close(); state.ws = null; }
   state.nodes = [];
   state.jobs = [];
@@ -289,15 +291,37 @@ function clearAuth(label = "Login required") {
   _lastLogRenderKey = "";
   if (typeof fmCloseViewer === "function") fmCloseViewer();
   if (typeof setReplaceMode === "function") setReplaceMode("");
-  for (const id of ["prov-log", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-result"]) {
+  for (const id of ["prov-log", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "gw-msg", "gw-prov-log", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-result"]) {
     const el = $(id);
     if (el) el.innerHTML = "";
   }
-  for (const id of ["prov-pass", "prov-key", "combo-text", "bank-rc-file", "user-new-name", "user-new-pass", "do-token"]) {
+  for (const id of ["prov-pass", "prov-key", "combo-text", "combo-file", "bank-rc-file", "bank-search", "bank-min-skins", "user-new-name", "user-new-pass", "do-token", "gw-tok-in", "gw-url-in", "gw-prov-pass", "gw-prov-key"]) {
     const el = $(id);
     if (el) el.value = "";
   }
-  if ($("do-copy-all-btn")) $("do-copy-all-btn").classList.add("hidden");
+  for (const bid of ["do-create-btn", "prov-btn", "gw-prov-btn"]) {
+    if ($(bid)) $(bid).disabled = false;
+  }
+  if ($("prov-mode")) $("prov-mode").value = "ssh";
+  if ($("prov-owner")) {
+    $("prov-owner").innerHTML = '<option value="">Owner (self)</option>';
+    $("prov-owner").value = "";
+    $("prov-owner").disabled = false;
+  }
+  if ($("vps-owner-filter")) {
+    $("vps-owner-filter").innerHTML = '<option value="all">All Owners (0)</option>';
+    $("vps-owner-filter").value = "all";
+  }
+  if ($("run-workers")) $("run-workers").value = "auto";
+  if ($("run-two-tab")) $("run-two-tab").value = "auto";
+  if ($("run-browsers")) $("run-browsers").value = "0";
+  if ($("bank-full-only")) $("bank-full-only").checked = false;
+  if ($("bank-rc-preset")) $("bank-rc-preset").value = "amateur_to_world";
+  if (typeof _syncBankRcMode === "function") _syncBankRcMode();
+  if ($("combo-fname")) $("combo-fname").textContent = "";
+  for (const hid of ["dl-combo-btn", "do-copy-all-btn", "prov-copy-btn", "prov-os-unix", "prov-os-win"]) {
+    if ($(hid)) $(hid).classList.add("hidden");
+  }
   if ($("bank-rc-pick-btn")) $("bank-rc-pick-btn").textContent = "Upload .txt";
   if ($("live-logs")) delete $("live-logs").dataset.pinned;
   $("ws-dot").classList.remove("on");
@@ -324,7 +348,35 @@ async function api(path, opts = {}) {
 }
 
 function checkedIds() {
-  return [...state.selected].filter((id) => state.nodes.some((n) => n.vps_id === id));
+  const isOwnerF = state.role === "owner" && state.vpsOwnerFilter && state.vpsOwnerFilter !== "all";
+  return [...state.selected].filter((id) => state.nodes.some((n) => {
+    if (n.vps_id !== id) return false;
+    return !isOwnerF || String(n.owner_user || state.username) === state.vpsOwnerFilter;
+  }));
+}
+
+async function _copyText(txt) {
+  if (!txt) return false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(txt);
+      return true;
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = Boolean(document.execCommand("copy"));
+    document.body.removeChild(ta);
+    return ok;
+  } catch (_) {
+    return false;
+  }
 }
 
 function _fmtBytes(b) {
@@ -846,7 +898,7 @@ function scheduleVpsRefresh(delayMs = 2500) {
   if (state.vpsRefreshTimer) clearTimeout(state.vpsRefreshTimer);
   state.vpsRefreshTimer = setTimeout(() => {
     state.vpsRefreshTimer = null;
-    if (state.authed) loadVps();
+    if (state.authed) loadVps().catch(() => {});
   }, delayMs);
 }
 
@@ -1586,7 +1638,9 @@ $("auth-form").onsubmit = async (e) => {
     state.maxVps = num(data.max_vps, 0);
     if ($("sys-msg")) $("sys-msg").textContent = "";
     setAuthUi(true);
-    await loadVps();
+    try { await loadVps(); } catch (le) {
+      if ($("sys-msg")) $("sys-msg").textContent = `Load error: ${le.message}`;
+    }
     await connectWs();
   } catch (err) {
     resetTurnstile();
@@ -1961,6 +2015,11 @@ function setReplaceMode(vid) {
     $("prov-name").value = (node && node.name) || "";
     modeEl.value = "ssh";
     modeEl.disabled = true;
+    if ($("prov-owner")) {
+      const own = node && node.owner_user && node.owner_user !== state.username ? node.owner_user : "";
+      $("prov-owner").value = own;
+      $("prov-owner").disabled = true;
+    }
     $("ssh-fields").classList.remove("hidden");
     if ($("replace-label")) $("replace-label").textContent = `Replace ${state.replaceTarget}: restores saved state, output/, & last job to new VPS`;
     if (bar) bar.classList.remove("hidden");
@@ -1970,6 +2029,7 @@ function setReplaceMode(vid) {
   } else {
     pidEl.readOnly = false;
     modeEl.disabled = false;
+    if ($("prov-owner")) $("prov-owner").disabled = false;
     modeEl.value = state.provMode || "ssh";
     $("ssh-fields").classList.toggle("hidden", modeEl.value !== "ssh");
     if (bar) bar.classList.add("hidden");
@@ -2193,7 +2253,7 @@ function renderGenJobs(seenTotal) {
     </tr>`;
   }).join("");
   tb.querySelectorAll(".gen-dl-btn").forEach((el) => {
-    el.onclick = () => _downloadBlob(`/api/v1/files/server/${encodeURIComponent(el.dataset.fn)}/download`, {}, el.dataset.fn);
+    el.onclick = () => _downloadBlob(`/api/v1/files/server/${encodeURIComponent(el.dataset.fn)}/download`, {}, el.dataset.fn).catch((e) => alert(e.message));
   });
 }
 
@@ -2975,6 +3035,12 @@ if ($("vps-owner-filter")) {
   $("vps-owner-filter").onchange = () => {
     state.vpsOwnerFilter = $("vps-owner-filter").value || "all";
     state.lastVpsRenderKey = "";
+    if (state.vpsOwnerFilter !== "all") {
+      const visSet = new Set(state.nodes.filter((n) => String(n.owner_user || state.username) === state.vpsOwnerFilter).map((n) => n.vps_id));
+      for (const id of [...state.selected]) {
+        if (!visSet.has(id)) state.selected.delete(id);
+      }
+    }
     renderAll();
   };
 }
@@ -3016,11 +3082,15 @@ if ($("do-result")) {
     if (!d) return;
     if (btn.classList.contains("do-copy-one")) {
       const txt = `${d.ip || "-"} | root | ${d.password}`;
-      try { await navigator.clipboard.writeText(txt); btn.textContent = "Copied ✓"; } catch (_) { btn.textContent = "Fail"; }
+      const ok = await _copyText(txt);
+      btn.textContent = ok ? "Copied ✓" : "Fail";
       setTimeout(() => { btn.textContent = "Copy"; }, 1500);
     } else if (btn.classList.contains("do-use-one") && d.ip) {
       if ($("prov-mode")) { $("prov-mode").value = "ssh"; state.provMode = "ssh"; }
       if ($("ssh-fields")) $("ssh-fields").classList.remove("hidden");
+      if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
+      if ($("prov-os-unix")) $("prov-os-unix").classList.add("hidden");
+      if ($("prov-os-win")) $("prov-os-win").classList.add("hidden");
       if ($("prov-host")) $("prov-host").value = d.ip;
       if ($("prov-user")) $("prov-user").value = "root";
       if ($("prov-pass")) $("prov-pass").value = d.password;
@@ -3033,7 +3103,8 @@ if ($("do-copy-all-btn")) {
   $("do-copy-all-btn").onclick = async () => {
     const lines = (state.doLastDroplets || []).map((d) => `${d.ip || "-"} | root | ${d.password}`).join("\n");
     if (!lines) return;
-    try { await navigator.clipboard.writeText(lines); $("do-copy-all-btn").textContent = "Copied All ✓"; } catch (_) {}
+    const ok = await _copyText(lines);
+    $("do-copy-all-btn").textContent = ok ? "Copied All ✓" : "Fail";
     setTimeout(() => { if ($("do-copy-all-btn")) $("do-copy-all-btn").textContent = "Copy All"; }, 1500);
   };
 }
@@ -3064,6 +3135,7 @@ if ($("do-create-btn")) {
         if (!state.authed) { btn.disabled = false; return; }
         try {
           const st = await api(`/api/v1/do/jobs/${encodeURIComponent(jid)}`);
+          if (!state.authed) { btn.disabled = false; return; }
           _renderDoDroplets(st);
           if (st.status === "running") {
             state.doPollTimer = setTimeout(pollDo, 3000);
@@ -3198,7 +3270,7 @@ if ($("users-tbody")) {
         if (!confirm(`Delete VIP user "${uname}"?`)) return;
         await api(`/api/v1/users/${encodeURIComponent(uname)}`, { method: "DELETE" });
         if ($("user-msg")) $("user-msg").textContent = `Deleted ${uname}`;
-        await loadUsers();
+        await loadVps();
       }
     } catch (e) {
       alert(e.message);
@@ -3223,7 +3295,9 @@ if ($("users-tbody")) {
       state.maxVpnSlots = num(me.max_vpn_slots, 0);
       state.maxVps = num(me.max_vps, 0);
       setAuthUi(true);
-      await loadVps();
+      try { await loadVps(); } catch (le) {
+        if ($("sys-msg")) $("sys-msg").textContent = `Load error: ${le.message}`;
+      }
       await connectWs();
     } else {
       await initTurnstile();

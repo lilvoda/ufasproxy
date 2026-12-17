@@ -394,30 +394,41 @@ def test_single_output_zip_aggregation(tmp_path, monkeypatch):
         assert col_idle.status_code == 200 and col_idle.json()["total_cards"] == 0
         assert col_idle.json()["running_jobs"] == []
 
+        disp_run = client.post(
+            "/api/v1/jobs/dispatch",
+            json={"vps_ids": ["vps-1"], "combo_text": "d2:p2", "workers": "auto", "two_tab": True, "filename": "arch_running.txt"},
+            headers=hdr,
+        )
+        assert disp_run.status_code == 200
+        jid_run = disp_run.json()["job_id"]
         run_buf = io.BytesIO()
         with zipfile.ZipFile(run_buf, "w") as zf:
             zf.writestr("full_info_upas_valid.txt", card_a)
             zf.writestr("full_info_by_collector/08_amateur_collector.txt", card_a)
         assert client.post(
-            f"/api/v1/agent/output/{jid_live}?partial=1",
+            f"/api/v1/agent/output/{jid_run}?partial=1",
             content=run_buf.getvalue(),
             headers={"Authorization": f"Bearer {t1}", "Content-Type": "application/zip"},
         ).status_code == 200
 
         with client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t1}"}) as ws_run:
-            ws_run.receive_json()  # drain pending START command queued earlier for vps-1
-            ws_run.send_json({"type": "telemetry", "agent_state": "RUNNING", "job_id": jid_live, "progress": {"checked": 1, "total": 2}})
+            while True:
+                pkt = ws_run.receive_json()
+                if pkt.get("type") == "command" and pkt.get("command", {}).get("payload", {}).get("job_id") == jid_run:
+                    break
+            ws_run.send_json({"type": "telemetry", "agent_state": "RUNNING", "job_id": jid_run, "progress": {"checked": 1, "total": 2}})
             ws_run.send_json({"type": "ping"})
-            assert ws_run.receive_json()["type"] == "pong"
+            while ws_run.receive_json().get("type") != "pong":
+                pass
             col_run = client.post("/api/v1/results/collectors", json={"vps_ids": []}, headers=hdr)
             assert col_run.status_code == 200
             cdata = col_run.json()
             assert cdata["total_cards"] == 1 and len(cdata["tiers"]) == 10
-            assert cdata["running_jobs"] == [jid_live]
+            assert cdata["running_jobs"] == [jid_run]
             by_key = {t["key"]: t["count"] for t in cdata["tiers"]}
             assert by_key["08_amateur_collector.txt"] == 1 and by_key["01_world_collector.txt"] == 0
 
-            ws_run.send_json({"type": "telemetry", "agent_state": "IDLE", "job_id": jid_live, "progress": {"checked": 2, "total": 2}})
+            ws_run.send_json({"type": "telemetry", "agent_state": "IDLE", "job_id": jid_run, "progress": {"checked": 2, "total": 2}})
             ws_run.send_json({"type": "ping"})
             assert ws_run.receive_json()["type"] == "pong"
             col_done = client.post("/api/v1/results/collectors", json={"vps_ids": []}, headers=hdr)

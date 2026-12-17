@@ -2476,7 +2476,7 @@ class GatewayServer:
 
         sem = self._start_sem
         attempted: set[str] = set()
-        lease_budget_s = min(120.0, max(45.0, count * 6.5))
+        lease_budget_s = min(165.0, max(75.0, count * 8.0))
 
         async def _start_one(entry: _SlotEntry) -> bool:
             async with sem:

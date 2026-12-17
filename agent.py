@@ -236,7 +236,8 @@ class MuseAgent:
         self._last_archive_sig: tuple[tuple[str, int, int], ...] | None = None
         self._fetch_tasks: set[asyncio.Task] = set()
         self._cmd_tasks: set[asyncio.Task] = set()
-        self._inflight_cmds: set[str] = set()
+        self._inflight_cmds: dict[str, dict] = {}
+        self._stop_requested = False
         self._dead_crash_logs: list[str] = []
 
     def _resolve_checker_python(self) -> str:
@@ -858,7 +859,7 @@ class MuseAgent:
                 with contextlib.suppress(Exception):
                     os.kill(pid, signal.SIGTERM)
         if pid and _is_checker_pid_alive(pid, cmd_marker):
-            deadline = time.monotonic() + 3.5
+            deadline = time.monotonic() + 8.5
             while time.monotonic() < deadline and _is_checker_pid_alive(pid, cmd_marker):
                 time.sleep(0.2)
             if _is_checker_pid_alive(pid, cmd_marker):
@@ -1189,7 +1190,9 @@ class MuseAgent:
                             self.save_active_job(self.active_job)
                     self._stop_checker_proc()
                     self._safe_flush_hits()
-                    self._safe_upload_finished_output(force=True)
+                    up_ok = self._safe_upload_finished_output(force=True)
+                    if not up_ok:
+                        return False, "stopped process; output upload failed (will retry)"
                     with self._job_lock:
                         self.save_active_job(None)
                 return True, "stopped"
@@ -1230,69 +1233,70 @@ class MuseAgent:
                     self._sync_vpn_bundle()
                     return True, "vpn synced"
             if ctype == "UPDATE_CODE":
-                git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-                head_before = subprocess.run(
-                    ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "rev-parse", "HEAD"],
-                    capture_output=True, text=True, env=git_env, timeout=10.0,
-                ).stdout.strip()
-                rc = subprocess.run(
-                    ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "pull", "--ff-only"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=git_env,
-                    timeout=30.0,
-                )
-                if rc.returncode != 0:
-                    rc_f = subprocess.run(
-                        ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "fetch", "--prune", "origin"],
+                with self._lifecycle_lock:
+                    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+                    head_before = subprocess.run(
+                        ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "rev-parse", "HEAD"],
+                        capture_output=True, text=True, env=git_env, timeout=10.0,
+                    ).stdout.strip()
+                    rc = subprocess.run(
+                        ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "pull", "--ff-only"],
                         capture_output=True,
                         text=True,
                         encoding="utf-8",
                         errors="replace",
                         env=git_env,
-                        timeout=20.0,
+                        timeout=30.0,
                     )
-                    if rc_f.returncode == 0:
-                        up_ref = subprocess.run(
-                            ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-                            capture_output=True, text=True, env=git_env, timeout=10.0,
-                        ).stdout.strip()
-                        if not up_ref or up_ref == "@{u}":
-                            up_ref = "origin/main"
-                        rc = subprocess.run(
-                            ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "reset", "--hard", up_ref],
+                    if rc.returncode != 0:
+                        rc_f = subprocess.run(
+                            ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "fetch", "--prune", "origin"],
                             capture_output=True,
                             text=True,
                             encoding="utf-8",
                             errors="replace",
                             env=git_env,
-                            timeout=15.0,
+                            timeout=20.0,
                         )
-                if rc.returncode == 0:
-                    head_after = subprocess.run(
-                        ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "rev-parse", "HEAD"],
-                        capture_output=True, text=True, env=git_env, timeout=10.0,
-                    ).stdout.strip()
-                    out = (rc.stdout or rc.stderr).strip()[:200]
-                    loaded_commit = str((self.agent_version or {}).get("commit") or "").strip()
-                    stale_loaded = bool(
-                        head_after
-                        and loaded_commit
-                        and loaded_commit != "unknown"
-                        and len(loaded_commit) >= 6
-                        and not head_after.startswith(loaded_commit)
-                    )
-                    changed = bool(head_before and head_after and head_after != head_before) or (
-                        not head_before and "already up" not in out.lower() and "up-to-date" not in out.lower()
-                    ) or stale_loaded
-                    if changed:
-                        self._reload_pending = True
-                        return True, f"{out or 'Already up to date.'} (reloading)"
-                    return True, out or "Already up to date."
-                err_out = "\n".join(p for p in ((rc.stderr or "").strip(), (rc.stdout or "").strip()) if p).strip()[:200]
-                return False, err_out or f"git pull failed (rc={rc.returncode})"
+                        if rc_f.returncode == 0:
+                            up_ref = subprocess.run(
+                                ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+                                capture_output=True, text=True, env=git_env, timeout=10.0,
+                            ).stdout.strip()
+                            if not up_ref or up_ref == "@{u}":
+                                up_ref = "origin/main"
+                            rc = subprocess.run(
+                                ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "reset", "--hard", up_ref],
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                env=git_env,
+                                timeout=15.0,
+                            )
+                    if rc.returncode == 0:
+                        head_after = subprocess.run(
+                            ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "rev-parse", "HEAD"],
+                            capture_output=True, text=True, env=git_env, timeout=10.0,
+                        ).stdout.strip()
+                        out = (rc.stdout or rc.stderr).strip()[:200]
+                        loaded_commit = str((self.agent_version or {}).get("commit") or "").strip()
+                        stale_loaded = bool(
+                            head_after
+                            and loaded_commit
+                            and loaded_commit != "unknown"
+                            and len(loaded_commit) >= 6
+                            and not head_after.startswith(loaded_commit)
+                        )
+                        changed = bool(head_before and head_after and head_after != head_before) or (
+                            not head_before and "already up" not in out.lower() and "up-to-date" not in out.lower()
+                        ) or stale_loaded
+                        if changed:
+                            self._reload_pending = True
+                            return True, f"{out or 'Already up to date.'} (reloading)"
+                        return True, out or "Already up to date."
+                    err_out = "\n".join(p for p in ((rc.stderr or "").strip(), (rc.stdout or "").strip()) if p).strip()[:200]
+                    return False, err_out or f"git pull failed (rc={rc.returncode})"
             if ctype == "BENCHMARK":
                 b = self.run_benchmark()
                 return True, f"workers={b['recommended_workers']}"
@@ -1716,9 +1720,16 @@ class MuseAgent:
             self.run_benchmark()
         self.load_or_reattach_job()
 
+        with contextlib.suppress(Exception):
+            def _on_sigterm(_signum, _frame):
+                self._stop_requested = True
+                self._reconnect_needed = True
+
+            signal.signal(signal.SIGTERM, _on_sigterm)
+
         backoff = 2.0
         disconnected_since: float | None = None
-        while True:
+        while not self._stop_requested:
             self._reconnect_needed = False
             ws_url = _ws_url_from_http(self.induk_url)
             try:
@@ -1763,16 +1774,26 @@ class MuseAgent:
 
                     async def _run_cmd(cmd: dict) -> None:
                         cmd_id = str(cmd.get("cmd_id") or "")
-                        if cmd_id and (cmd_id in self.seen_cmds or cmd_id in self._inflight_cmds):
+                        if cmd_id and cmd_id in self.seen_cmds:
                             ok, detail = True, "duplicate ignored"
+                        elif cmd_id and cmd_id in self._inflight_cmds:
+                            rec = self._inflight_cmds[cmd_id]
+                            await asyncio.to_thread(rec["ev"].wait, 120.0)
+                            ok, detail = bool(rec["ok"]), str(rec["detail"])
                         else:
+                            rec = None
                             if cmd_id:
-                                self._inflight_cmds.add(cmd_id)
+                                rec = {"ev": threading.Event(), "ok": False, "detail": "interrupted"}
+                                self._inflight_cmds[cmd_id] = rec
                             try:
                                 ok, detail = await asyncio.to_thread(self.execute_command, cmd)
+                                if rec is not None:
+                                    rec["ok"] = ok
+                                    rec["detail"] = detail
                             finally:
-                                if cmd_id:
-                                    self._inflight_cmds.discard(cmd_id)
+                                if rec is not None:
+                                    rec["ev"].set()
+                                    self._inflight_cmds.pop(cmd_id, None)
                             if ok and cmd_id:
                                 self.mark_cmd_seen(cmd_id)
                         with contextlib.suppress(Exception):
@@ -2000,7 +2021,7 @@ class MuseAgent:
                 f"/api/v1/agent/output/{job['job_id']}",
                 data=self._build_output_zip_bytes(out_dir),
                 content_type="application/zip",
-                timeout=12.0 if force else 30.0,
+                timeout=20.0 if force else 30.0,
             )
             with self._job_lock:
                 if self.active_job and self.active_job.get("job_id") == job.get("job_id"):
@@ -2016,11 +2037,12 @@ class MuseAgent:
             if not force:
                 self._lifecycle_lock.release()
 
-    def _safe_upload_finished_output(self, force: bool = False) -> None:
+    def _safe_upload_finished_output(self, force: bool = False) -> bool:
         try:
             self.upload_finished_output_sync(force=force)
+            return True
         except Exception:
-            pass
+            return False
 
 
 def load_agent_env_defaults(work_dir: str, environ: dict[str, str] | None = None) -> dict[str, str]:

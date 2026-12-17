@@ -257,9 +257,15 @@ _norm_url() {
   local u="${1//[[:space:]]/}"
   local def_port="${2:-8080}"
   [[ -n "$u" ]] || return 0
-  [[ "$u" =~ ^https?:// ]] || u="http://$u"
+  local had_scheme=0
+  if [[ "$u" =~ ^https?:// ]]; then
+    had_scheme=1
+  else
+    u="http://$u"
+  fi
   u="${u%/}"
-  if [[ "$u" == http://* ]]; then
+  # Only add default port when user omitted scheme (bare host/IP); explicit http://host keeps standard port 80.
+  if [[ "$had_scheme" -eq 0 && "$u" == http://* ]]; then
     local hostport="${u#http://}"
     hostport="${hostport%%/*}"
     if [[ "$hostport" != *:* ]]; then
@@ -678,7 +684,7 @@ Type=simple
 KillMode=process
 WorkingDirectory=$SCRIPT_DIR
 EnvironmentFile=$env_file
-ExecStart="$SCRIPT_DIR/.venv_induk/bin/uvicorn" induk.app:app --host 0.0.0.0 --port $INDUK_PORT
+ExecStart="$SCRIPT_DIR/.venv_induk/bin/uvicorn" induk.app:app --host 0.0.0.0 --port $INDUK_PORT --timeout-graceful-shutdown 10
 Restart=always
 RestartSec=5
 

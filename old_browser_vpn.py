@@ -1681,7 +1681,7 @@ def _extract_done_norm_key(line: str, fn: str) -> str:
     if not line or line.startswith('#'):
         return ''
     if fn == '.done_valid.txt':
-        up = line
+        up = line.split('|', 1)[0].strip()
     else:
         m_ts = re.search(r'\|\d{4}-\d{2}-\d{2}[T ]', line)
         if m_ts:
