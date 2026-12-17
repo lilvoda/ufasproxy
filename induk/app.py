@@ -475,6 +475,7 @@ class ProvisionBody(BaseModel):
     replace_state: bool = False
     auto_resume: bool = True
     owner_user: str = ""
+    use_induk_ssh_key: bool = False
 
 
 class DoCreateDropletsBody(BaseModel):
@@ -499,6 +500,7 @@ class ReplaceVpsBody(BaseModel):
     ufasproxy_url: str = ""
     ufasproxy_token: str = ""
     auto_resume: bool = True
+    use_induk_ssh_key: bool = False
 
 
 _BOOL_CHECKER_FLAGS = {
@@ -1037,6 +1039,51 @@ def create_app(
         tenant_files_dir_fn=lambda u: _tenant_subdir(u, "files"),
         on_job_done=_on_gen_job_done,
     )
+
+    _do_ssh_key_lock = __import__("threading").Lock()
+
+    def _load_or_create_do_ssh_key() -> tuple[str, str]:
+        with _do_ssh_key_lock:
+            os.makedirs(base_data, exist_ok=True)
+            priv_p = os.path.join(base_data, "do_ssh_ed25519")
+            pub_p = os.path.join(base_data, "do_ssh_ed25519.pub")
+            if os.path.isfile(priv_p) and os.path.isfile(pub_p):
+                priv_s = open(priv_p, "r", encoding="utf-8").read().strip()
+                pub_s = open(pub_p, "r", encoding="utf-8").read().strip()
+                if priv_s and pub_s:
+                    return priv_s + "\n", pub_s
+            import asyncssh as _ash
+            k = _ash.generate_private_key("ssh-ed25519", comment="induk-do")
+            priv_s = k.export_private_key().decode("ascii").strip() + "\n"
+            pub_s = k.export_public_key("openssh").decode("ascii").strip()
+            tmp_pk = f"{priv_p}.tmp.{secrets.token_hex(4)}"
+            tmp_pb = f"{pub_p}.tmp.{secrets.token_hex(4)}"
+            with open(tmp_pk, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(priv_s)
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_pk, 0o600)
+            os.replace(tmp_pk, priv_p)
+            with open(tmp_pb, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(pub_s + "\n")
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_pb, 0o644)
+            os.replace(tmp_pb, pub_p)
+            return priv_s, pub_s
+
+    def _load_extra_do_pubkeys() -> list[str]:
+        p = os.path.join(base_data, "extra_ssh_keys.pub")
+        if not os.path.isfile(p):
+            return []
+        keys: list[str] = []
+        with contextlib.suppress(OSError):
+            with open(p, "r", encoding="utf-8", errors="ignore") as fh:
+                for raw_ln in fh:
+                    s = raw_ln.strip()
+                    if s and not s.startswith("#") and s.startswith(("ssh-", "ecdsa-", "sk-")) and len(s.split()) >= 2:
+                        keys.append(s)
+        return keys
 
     def _invalidate_token_cache(vid: str | None = None) -> None:
         if vid is None:
@@ -6173,13 +6220,19 @@ def create_app(
                 _invalidate_token_cache(vid)
                 live_nodes.pop(vid, None)
 
+            eff_priv_key = body.private_key or ""
+            eff_password = body.password or ""
+            if not eff_priv_key.strip() and getattr(body, "use_induk_ssh_key", False):
+                eff_priv_key, _ = _load_or_create_do_ssh_key()
+                eff_password = ""
+
             try:
                 await provision_via_ssh(
                     host=body.host.strip(),
                     port=body.port,
                     username=body.username.strip() or "root",
-                    password=body.password or None,
-                    private_key=body.private_key or None,
+                    password=eff_password or None,
+                    private_key=eff_priv_key or None,
                     vps_id=vid,
                     token=raw_token,
                     induk_url=induk_url,
@@ -6370,6 +6423,11 @@ def create_app(
 
         return await asyncio.to_thread(_req_sync)
 
+    @app.get("/api/v1/do/ssh-key", dependencies=[Depends(require_owner_auth)])
+    async def get_do_ssh_key():
+        _, pub_s = _load_or_create_do_ssh_key()
+        return {"ok": True, "public_key": pub_s}
+
     @app.post("/api/v1/do/create", dependencies=[Depends(require_owner_auth)])
     async def do_create_droplets(body: DoCreateDropletsBody):
         tok = (body.token or "").strip()
@@ -6432,57 +6490,53 @@ def create_app(
             }
             do_jobs[job_id] = job_rec
 
-        def _gen_pw() -> str:
-            alpha = string.ascii_letters + string.digits
-            while True:
-                cand = "".join(secrets.choice(alpha) for _ in range(18))
-                if any(c.islower() for c in cand) and any(c.isupper() for c in cand) and any(c.isdigit() for c in cand):
-                    return cand
+        _, induk_pub = _load_or_create_do_ssh_key()
+        all_pubs = [induk_pub] + [k for k in _load_extra_do_pubkeys() if k != induk_pub]
+        ssh_key_ids: list[object] = []
+        induk_key_sig = induk_pub.strip().split()[:2]
+        st_k, d_k = await _do_api_call(tok, "GET", "/account/keys?per_page=200")
+        if 200 <= st_k < 300:
+            for item in (d_k or {}).get("ssh_keys") or []:
+                if isinstance(item, dict) and str(item.get("public_key") or "").strip().split()[:2] == induk_key_sig:
+                    if item.get("id") is not None:
+                        ssh_key_ids = [item["id"]]
+                    break
+        if not ssh_key_ids:
+            st_ak, d_ak = await _do_api_call(tok, "POST", "/account/keys", {"name": "ufasproxy-induk", "public_key": induk_pub})
+            if 200 <= st_ak < 300 and isinstance((d_ak or {}).get("ssh_key"), dict) and d_ak["ssh_key"].get("id") is not None:
+                ssh_key_ids = [d_ak["ssh_key"]["id"]]
 
         async def _run_do_job() -> None:
             create_err = ""
             try:
+                auth_keys_yaml = "\n".join(f"  - {pk}" for pk in all_pubs)
+                user_data = (
+                    "#cloud-config\n"
+                    "ssh_pwauth: false\n"
+                    "ssh_authorized_keys:\n"
+                    f"{auth_keys_yaml}\n"
+                )
                 for i in range(1, body.count + 1):
                     d_name = f"{prefix}-{i}".strip("-")
                     if d_name in existing_names:
                         d_name = f"{prefix}-{i}-{secrets.token_hex(2)}"[:63].strip("-")
                     existing_names.add(d_name)
-                    pw = _gen_pw()
-                    # Ubuntu 22.04+ ships 60-cloudimg-settings.conf with PasswordAuthentication no;
-                    # 00-pwauth.conf ensures first-match precedence across cloud-init/reboots.
-                    user_data = (
-                        "#cloud-config\n"
-                        "chpasswd:\n"
-                        "  list: |\n"
-                        f"    root:{pw}\n"
-                        "  expire: false\n"
-                        "ssh_pwauth: true\n"
-                        "write_files:\n"
-                        "  - path: /etc/ssh/sshd_config.d/00-pwauth.conf\n"
-                        "    permissions: '0644'\n"
-                        "    content: |\n"
-                        "      PermitRootLogin yes\n"
-                        "      PasswordAuthentication yes\n"
-                        "      KbdInteractiveAuthentication yes\n"
-                        "runcmd:\n"
-                        "  - sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config\n"
-                        "  - sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config\n"
-                        "  - sed -i 's/^PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true\n"
-                        "  - systemctl restart ssh || systemctl restart sshd\n"
-                    )
+                    create_payload: dict[str, object] = {
+                        "name": d_name,
+                        "region": region,
+                        "size": size,
+                        "image": image,
+                        "ipv6": True,
+                        "backups": False,
+                        "user_data": user_data,
+                    }
+                    if ssh_key_ids:
+                        create_payload["ssh_keys"] = ssh_key_ids
                     st_c, d_c = await _do_api_call(
                         tok,
                         "POST",
                         "/droplets",
-                        {
-                            "name": d_name,
-                            "region": region,
-                            "size": size,
-                            "image": image,
-                            "ipv6": True,
-                            "backups": False,
-                            "user_data": user_data,
-                        },
+                        create_payload,
                     )
                     if not (200 <= st_c < 300) or not isinstance((d_c or {}).get("droplet"), dict):
                         msg = str((d_c or {}).get("message") or f"HTTP {st_c}")
@@ -6496,7 +6550,7 @@ def create_app(
                         "size": size,
                         "image": image,
                         "user": "root",
-                        "password": pw,
+                        "auth": "ssh_key",
                         "ip": "",
                         "status": str(dr.get("status") or "new"),
                     })

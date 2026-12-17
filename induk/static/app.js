@@ -38,6 +38,7 @@ const state = {
   provTarget: "",
   provQueue: [],
   provActive: new Map(),
+  provUseIndukKey: false,
   provBootUnix: "",
   provBootWin: "",
   provMode: "ssh",
@@ -276,6 +277,7 @@ function clearAuth(label = "Login required") {
   state.provTarget = "";
   state.provQueue = [];
   if (state.provActive) state.provActive.clear();
+  state.provUseIndukKey = false;
   state.provBootUnix = "";
   state.provBootWin = "";
   state.replaceTarget = "";
@@ -2105,7 +2107,9 @@ function _renderProvQueue() {
 
 function _queueDropletForSetup(d) {
   if (!d || !d.ip) return;
+  const useKey = !d.password || d.auth === "ssh_key";
   if (state.replaceTarget) {
+    state.provUseIndukKey = useKey;
     if ($("prov-mode")) { $("prov-mode").value = "ssh"; state.provMode = "ssh"; }
     if ($("ssh-fields")) $("ssh-fields").classList.remove("hidden");
     if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
@@ -2113,7 +2117,8 @@ function _queueDropletForSetup(d) {
     if ($("prov-os-win")) $("prov-os-win").classList.add("hidden");
     if ($("prov-host")) $("prov-host").value = d.ip;
     if ($("prov-user")) $("prov-user").value = "root";
-    if ($("prov-pass")) $("prov-pass").value = d.password;
+    if ($("prov-pass")) $("prov-pass").value = useKey ? "" : d.password;
+    if ($("prov-key")) $("prov-key").placeholder = useKey ? "Using Induk SSH Key (auto)" : "SSH Private Key";
     return;
   }
   if (!state.provQueue.some((q) => q.host === d.ip)) {
@@ -2125,6 +2130,7 @@ function _queueDropletForSetup(d) {
       port: 22,
       username: "root",
       password: d.password || "",
+      use_induk_ssh_key: useKey,
     });
   }
   if ($("prov-mode")) { $("prov-mode").value = "ssh"; state.provMode = "ssh"; }
@@ -2185,6 +2191,8 @@ function setReplaceMode(vid) {
   } else {
     pidEl.readOnly = false;
     modeEl.disabled = false;
+    state.provUseIndukKey = false;
+    if ($("prov-key")) $("prov-key").placeholder = "SSH Private Key";
     if ($("prov-owner")) $("prov-owner").disabled = false;
     modeEl.value = state.provMode || "ssh";
     $("ssh-fields").classList.toggle("hidden", modeEl.value !== "ssh");
@@ -2272,6 +2280,7 @@ $("prov-btn").onclick = async () => {
             username: q.username || "root",
             password: q.password || "",
             private_key: q.private_key || "",
+            use_induk_ssh_key: Boolean(q.use_induk_ssh_key),
             owner_user: ownerUser,
           }),
         })
@@ -2325,6 +2334,7 @@ $("prov-btn").onclick = async () => {
       username: $("prov-user").value.trim() || "root",
       password: $("prov-pass").value,
       private_key: $("prov-key").value,
+      use_induk_ssh_key: Boolean(state.provUseIndukKey && !$("prov-key").value.trim() && !$("prov-pass").value),
       auto_resume: $("prov-auto-resume") ? $("prov-auto-resume").checked : true,
     } : {
       vps_id: vid,
@@ -2335,6 +2345,7 @@ $("prov-btn").onclick = async () => {
       username: $("prov-user").value.trim() || "root",
       password: $("prov-pass").value,
       private_key: $("prov-key").value,
+      use_induk_ssh_key: Boolean(state.provUseIndukKey && !$("prov-key").value.trim() && !$("prov-pass").value),
       owner_user: ($("prov-owner") && $("prov-owner").value) || "",
     });
     const res = await api(url, {
@@ -3300,8 +3311,9 @@ function _renderDoDroplets(job) {
   if (useAllBtn) useAllBtn.classList.toggle("hidden", !hasIps);
   resEl.innerHTML = drops.map((d, idx) => {
     const ipTxt = d.ip || "creating...";
+    const authBadge = d.password ? `<code>root</code> / <code>${esc(d.password)}</code>` : `<code>root</code> (SSH Key)`;
     return `<div class="row" style="align-items:center;justify-content:space-between;padding:4px 6px;border:1px solid var(--border);border-radius:6px;margin-bottom:4px;font-size:12px">` +
-      `<div><strong>${esc(d.name)}</strong> · <code>${esc(ipTxt)}</code> · <code>root</code> / <code>${esc(d.password)}</code> <span class="muted">(${esc(d.status)})</span></div>` +
+      `<div><strong>${esc(d.name)}</strong> · <code>${esc(ipTxt)}</code> · ${authBadge} <span class="muted">(${esc(d.status)})</span></div>` +
       `<div class="bulk-bar">` +
       `<button type="button" class="btn-sm do-copy-one" data-idx="${idx}">Copy</button>` +
       `<button type="button" class="btn-sm do-use-one" data-idx="${idx}" ${d.ip ? "" : "disabled"}>Use</button>` +
@@ -3316,7 +3328,7 @@ if ($("do-result")) {
     const d = (state.doLastDroplets || [])[Number(btn.dataset.idx)];
     if (!d) return;
     if (btn.classList.contains("do-copy-one")) {
-      const txt = `${d.ip || "-"} | root | ${d.password}`;
+      const txt = d.password ? `${d.ip || "-"} | root | ${d.password}` : `ssh root@${d.ip || "-"}`;
       const ok = await _copyText(txt);
       btn.textContent = ok ? "Copied ✓" : "Fail";
       setTimeout(() => { btn.textContent = "Copy"; }, 1500);
@@ -3340,7 +3352,7 @@ if ($("do-use-all-btn")) {
 
 if ($("do-copy-all-btn")) {
   $("do-copy-all-btn").onclick = async () => {
-    const lines = (state.doLastDroplets || []).map((d) => `${d.ip || "-"} | root | ${d.password}`).join("\n");
+    const lines = (state.doLastDroplets || []).map((d) => d.password ? `${d.ip || "-"} | root | ${d.password}` : `ssh root@${d.ip || "-"}`).join("\n");
     if (!lines) return;
     const ok = await _copyText(lines);
     $("do-copy-all-btn").textContent = ok ? "Copied All ✓" : "Fail";

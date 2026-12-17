@@ -320,7 +320,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=54"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=55"):
             assert eid in html_txt
 
 
@@ -386,7 +386,7 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=21", "app.js?v=54"):
+    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=21", "app.js?v=55"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
     t3d_js = (static_dir / "traffic3d.js").read_text(encoding="utf-8")
@@ -742,17 +742,26 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
 
     created_seq = [100]
     do_drops = [{"id": 99, "name": "existing-node"}]
+    do_keys: list[dict] = []
     captured_ud: list[str] = []
+    captured_keys: list[list] = []
 
     async def fake_do(token: str, method: str, path: str, payload: dict | None = None):
         if token != "dop_v1_valid_secret_token":
             return 401, {"message": "Unable to authenticate"}
         if method == "GET" and path == "/account":
             return 200, {"account": {"email": "do@example.com", "droplet_limit": 3}}
+        if method == "GET" and path.startswith("/account/keys"):
+            return 200, {"ssh_keys": list(do_keys)}
+        if method == "POST" and path == "/account/keys":
+            kobj = {"id": 777 + len(do_keys), "name": payload["name"], "public_key": payload["public_key"]}
+            do_keys.append(kobj)
+            return 201, {"ssh_key": kobj}
         if method == "GET" and path.startswith("/droplets?"):
             return 200, {"droplets": list(do_drops)}
         if method == "POST" and path == "/droplets":
             captured_ud.append(str((payload or {}).get("user_data") or ""))
+            captured_keys.append(list((payload or {}).get("ssh_keys") or []))
             created_seq[0] += 1
             did = created_seq[0]
             dr = {"id": did, "name": payload["name"], "status": "new"}
@@ -769,6 +778,12 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
         oh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
         assert client.post("/api/v1/users", json={"username": "vip_do", "password": "VipDoPass123!", "tier": "vip20"}, headers=oh).status_code == 201
         vh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_do", "password": "VipDoPass123!"}).json()["token"]}
+
+        # VIP forbidden (403); Owner gets managed public key (never private key)
+        assert client.get("/api/v1/do/ssh-key", headers=vh).status_code == 403
+        rk = client.get("/api/v1/do/ssh-key", headers=oh)
+        assert rk.status_code == 200 and rk.json()["public_key"].startswith("ssh-ed25519 ")
+        assert "PRIVATE KEY" not in rk.text
 
         # VIP forbidden (403)
         assert client.post("/api/v1/do/create", json={"token": "dop_v1_valid_secret_token", "count": 1}, headers=vh).status_code == 403
@@ -792,16 +807,42 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
             _t.sleep(0.05)
         assert st["status"] == "done" and len(st["droplets"]) == 2
         assert "tok_fp" not in st
-        assert all("00-pwauth.conf" in u and "rm -f /etc/ssh/sshd_config.d/50-cloud-init.conf" not in u for u in captured_ud)
-        assert all(d["ip"].startswith("198.51.100.") and len(d["password"]) == 18 and d["user"] == "root" for d in st["droplets"])
+        assert all("ssh_pwauth: false" in u and "ssh_authorized_keys:" in u and "chpasswd" not in u for u in captured_ud)
+        assert all(ks == [777] for ks in captured_keys)
+        assert all(d["ip"].startswith("198.51.100.") and d["auth"] == "ssh_key" and "password" not in d and d["user"] == "root" for d in st["droplets"])
 
-        # Token & passwords must never be written to data_dir
+        # Token must never be written to data_dir
         for fp in data_dir.rglob("*"):
             if fp.is_file() and fp.suffix in (".json", ".env", ".txt", ".log"):
                 txt = fp.read_text(encoding="utf-8", errors="ignore")
                 assert "dop_v1_valid_secret_token" not in txt
-                for d in st["droplets"]:
-                    assert d["password"] not in txt
+
+        # Provision with use_induk_ssh_key=True passes Induk's private key to provision_via_ssh
+        import induk.app as _app_m
+        seen_ssh: dict = {}
+
+        async def _fake_prov(**kw):
+            seen_ssh.update(kw)
+
+        orig_prov = _app_m.provision_via_ssh
+        _app_m.provision_via_ssh = _fake_prov
+        try:
+            rp = client.post(
+                "/api/v1/vps/provision",
+                json={"vps_id": "do-k1", "host": "198.51.100.11", "username": "root", "use_induk_ssh_key": True},
+                headers=oh,
+            )
+            assert rp.status_code == 200
+            for _ in range(30):
+                lst = client.get("/api/v1/vps/provision/do-k1/logs", headers=oh).json()
+                if lst["status"] != "running":
+                    break
+                _t.sleep(0.02)
+            assert lst["status"] == "ok"
+            assert "PRIVATE KEY" in str(seen_ssh.get("private_key") or "")
+            assert seen_ssh.get("password") is None
+        finally:
+            _app_m.provision_via_ssh = orig_prov
 
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
