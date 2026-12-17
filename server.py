@@ -1722,6 +1722,7 @@ class GatewayServer:
         self._prov_unique_cfgs: dict[str, dict[str, list[str]]] = {}
         self._prov_caps: dict[str, int] = {}
         seen_ak_prov: set[tuple[str, str]] = set()
+        all_capped = bool(self._configs)
         for c in self._configs:
             prov = _provider_label(c)
             self._prov_unique_cfgs.setdefault(prov, {}).setdefault(os.path.basename(c).lower(), []).append(c)
@@ -1731,6 +1732,12 @@ class GatewayServer:
                 cap = self._auth_cap_for(ak, c)
                 if cap > 0:
                     self._prov_caps[prov] = self._prov_caps.get(prov, 0) + cap
+                else:
+                    all_capped = False
+        if all_capped:
+            prov_cap_sum = sum(self._prov_caps.values())
+            if prov_cap_sum > 0:
+                self.max_slots = min(self.max_slots, prov_cap_sum)
 
         self.tg_token = (tg_token or "").strip()
         self.tg_chat_id = str(tg_chat_id or "").strip()
@@ -1944,6 +1951,16 @@ class GatewayServer:
     @staticmethod
     def _auth_cap_for(auth_path: str, cfg_path: str = "") -> int:
         """Concurrent tunnel caps per auth account/provider (surfshark=15, pia=20, express=10, proton=9, nord=9, purevpn=9, free=1)."""
+        local_parts: list[str] = []
+        for p in (auth_path, cfg_path):
+            if not p:
+                continue
+            local_parts.append(os.path.basename(os.path.dirname(p)))
+            local_parts.append(os.path.basename(p))
+        local_low = " ".join(local_parts).lower()
+        for pat, cap in GatewayServer._PROVIDER_CAPS:
+            if pat in local_low:
+                return cap
         low = f"{auth_path or ''} {cfg_path or ''}".lower()
         for pat, cap in GatewayServer._PROVIDER_CAPS:
             if pat in low:
@@ -2000,10 +2017,10 @@ class GatewayServer:
                     key=lambda ic: (
                         1 if (ic[6] and ic[6] in used_ips) else 0,
                         1 if ic[5] in used_bnames else 0,
-                        ic[3],
-                        _rtt_bucket(ic[1]),
                         _prov_util(ic[2]),
                         active_by_auth.get(ic[4], 0) if balance_auth else 0,
+                        ic[3],
+                        _rtt_bucket(ic[1]),
                         self._PROVIDER_ORDER.get(ic[2], 99),
                     ),
                 )
@@ -2014,11 +2031,11 @@ class GatewayServer:
                         1 if (ic[6] and ic[6] in used_ips) else 0,
                         1 if ic[5] in used_bnames else 0,
                         self._fail_streaks.get(ic[1], 0),
+                        _prov_util(ic[2]),
+                        active_by_auth.get(ic[4], 0) if balance_auth else 0,
                         int(max(0.0, self._cooldowns.get(ic[1], 0.0) - now) // 60),
                         ic[3],
                         _rtt_bucket(ic[1]),
-                        _prov_util(ic[2]),
-                        active_by_auth.get(ic[4], 0) if balance_auth else 0,
                         self._PROVIDER_ORDER.get(ic[2], 99),
                     ),
                 )
