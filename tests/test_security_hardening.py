@@ -591,6 +591,8 @@ def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, m
     import json as _json
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
+    seen_leases: list[str] = []
+
     class _MockGwHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
@@ -598,7 +600,9 @@ def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, m
         def do_POST(self):
             ln = int(self.headers.get("Content-Length") or "0")
             _ = self.rfile.read(ln)
-            body = _json.dumps({"ok": True, "lease_id": "lk_test_1", "proxies": ["http://u:p@127.0.0.1:20001"], "expires_at": 9999999999.0}).encode("utf-8")
+            if self.path == "/lease":
+                seen_leases.append(self.path)
+            body = _json.dumps({"ok": True, "lease_id": f"lk_test_{len(seen_leases) or 1}", "proxies": ["http://u:p@127.0.0.1:20001"], "expires_at": 9999999999.0}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -622,6 +626,13 @@ def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, m
             tok_lk = cl_lk.post("/api/v1/vps", json={"vps_id": "lk-1"}, headers=hdr_lk).json()["agent_token"]
             res_lk = cl_lk.post("/api/v1/agent/lookup-valid", json={"guid": 123, "session": "s1", "upas": "u:p"}, headers={"Authorization": f"Bearer {tok_lk}"})
             assert res_lk.status_code == 200 and res_lk.json()["info_res"]["data"]["basic_info"]["skin_count"] == 77
+            assert len(seen_leases) == 1
+            # Two consecutive None lookup results invalidate cached proxy so the 3rd lookup leases a fresh slot
+            monkeypatch.setattr(_info_mod, "get_full_upas_info", lambda guid, sess, dm, upas: None)
+            for _ in range(3):
+                r_none = cl_lk.post("/api/v1/agent/lookup-valid", json={"guid": 123, "session": "s1", "upas": "u:p"}, headers={"Authorization": f"Bearer {tok_lk}"})
+                assert r_none.status_code == 200 and r_none.json()["info_res"] is None
+            assert len(seen_leases) == 2
     finally:
         gw_srv.shutdown()
         gw_srv.server_close()

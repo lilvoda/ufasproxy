@@ -1156,6 +1156,7 @@ def create_app(
                         "proxy_url": new_px,
                         "expires_at": float(d_l.get("expires_at") or (now + 420.0)),
                         "last_hb": now,
+                        "fail_streak": 0,
                     })
                     return True, new_px
         raise RuntimeError("VPN lookup proxy unavailable")
@@ -1216,6 +1217,25 @@ def create_app(
                             return {"status": "success", "full_data": {"ban_seen": True, "ban_info": bi_fb}}
                     except Exception:
                         pass
+            if res_info is not None:
+                with _lookup_proxy_lock:
+                    _lookup_proxy_state["fail_streak"] = 0
+            else:
+                with _lookup_proxy_lock:
+                    streak = int(_lookup_proxy_state.get("fail_streak") or 0) + 1
+                    _lookup_proxy_state["fail_streak"] = streak
+                    rotated = bool(use_px and streak >= 2)
+                    if rotated:
+                        _lookup_proxy_state["expires_at"] = 0.0
+                        _lookup_proxy_state["fail_streak"] = 0
+                px_host = px_url.rsplit("@", 1)[-1] if px_url else "direct"
+                LOG.warning(
+                    "server lookup_valid returned None (guid=%s, streak=%d, proxy=%s%s)",
+                    guid,
+                    streak,
+                    px_host,
+                    ", rotating proxy" if rotated else "",
+                )
         finally:
             if use_px and set_px is not None:
                 set_px("")

@@ -619,7 +619,7 @@ class GameConnection(BaseConnection):
         self.advertising_id = device_info[48:] if len(device_info) > 48 else ""
 
         self.channel = 'and_usa'
-        self.client_version = '2.1.95.1232.1'
+        self.client_version = '2.2.38.1258.1'
         self.game_version = self.client_version
         self.account_id = 0
         self.session_key = ''
