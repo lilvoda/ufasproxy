@@ -1667,9 +1667,9 @@ class _Lease:
 class GatewayServer:
     """HTTP Bearer-authenticated OpenVPN proxy lease gateway with TTL reaper."""
 
-    COOLDOWN_S = 21600.0
-    FAIL_COOLDOWN_S = 21600.0
-    MAX_FAIL_COOLDOWN_S = 86400.0
+    COOLDOWN_S = 1800.0
+    FAIL_COOLDOWN_S = 1800.0
+    MAX_FAIL_COOLDOWN_S = 7200.0
     MAX_BODY_BYTES = 65536
     REQUEST_TIMEOUT_S = 10.0
     LEASE_CONCURRENCY = 6
@@ -1940,8 +1940,8 @@ class GatewayServer:
         ("proton-free", 1),
         ("proton_free", 1),
         ("proton", 9),
-        ("surfshark", 15),
-        ("nord", 9),
+        ("surfshark", 18),
+        ("nord", 6),
         ("purevpn", 9),
         ("pia", 20),
         ("express", 10),
@@ -1950,7 +1950,7 @@ class GatewayServer:
 
     @staticmethod
     def _auth_cap_for(auth_path: str, cfg_path: str = "") -> int:
-        """Concurrent tunnel caps per auth account/provider (surfshark=15, pia=20, express=10, proton=9, nord=9, purevpn=9, free=1)."""
+        """Concurrent tunnel caps per auth account/provider (surfshark=18, pia=20, express=10, proton=9, nord=6, purevpn=9, free=1)."""
         local_parts: list[str] = []
         for p in (auth_path, cfg_path):
             if not p:
@@ -2045,9 +2045,9 @@ class GatewayServer:
             return chosen_c
 
         rotated = [((self._rr_idx + off) % n, self._configs[(self._rr_idx + off) % n]) for off in range(n)]
-        # Prefer healthy auths first, fallback to tripped auths only if every provider is exhausted.
-        for skip_bad_auth in (True, False):
-            for enforce_cap in (True, False):
+        # Always respect per-auth caps before breaching caps; within capped pass prefer healthy auths first.
+        for enforce_cap in (True, False):
+            for skip_bad_auth in (True, False):
                 for use_cooldown in ((False, True) if allow_cooldown_fallback else (False,)):
                     all_cands: list[tuple[int, str, str, int, str, str, str]] = []
                     for idx, c in rotated:
@@ -2705,10 +2705,10 @@ class GatewayServer:
                 if old_cfg:
                     prov_lbl = _provider_label(old_cfg)
                     unique_cnt = len(self._prov_unique_cfgs.get(prov_lbl, {}))
-                    tier_cd = min(3600.0, self.COOLDOWN_S) if unique_cnt >= 400 else min(1200.0, self.COOLDOWN_S)
+                    tier_cd = min(1800.0, self.COOLDOWN_S) if unique_cnt >= 400 else min(900.0, self.COOLDOWN_S)
                     rot_cd = (
                         tier_cd if _ovpn_region_tier(old_cfg) <= 2
-                        else min(self.COOLDOWN_S, max(900.0, self._pool_by_provider.get(prov_lbl, 0) * 35.0))
+                        else min(self.COOLDOWN_S, max(600.0, self._pool_by_provider.get(prov_lbl, 0) * 10.0))
                     )
                 else:
                     rot_cd = self.COOLDOWN_S
@@ -4008,7 +4008,7 @@ async def _selftest_gateway_async() -> None:
                     assert len(set(picks)) == len(gw_rr._configs), f"not round-robin: {picks}"
 
                     # 6h quarantine on flagged configs: untouched configs come first, then least remaining cooldown
-                    assert GatewayServer.COOLDOWN_S == 21600.0
+                    assert GatewayServer.COOLDOWN_S == 1800.0
                     now_q = time.monotonic()
                     gw_rr._cooldowns.clear()
                     gw_rr._rr_idx = 0
@@ -4082,13 +4082,20 @@ async def _selftest_gateway_async() -> None:
                             pf_cnt = sum(1 for v in gw_c2._reserved_cfgs.values() if "vpns-proton-free" + os.sep in v)
                             s_cnt = sum(1 for v in gw_c2._reserved_cfgs.values() if "vpns-surfshark" + os.sep in v)
                             assert p_cnt == 9 and pf_cnt == 1 and s_cnt == 6, (p_cnt, pf_cnt, s_cnt)
-                            assert gw_c2._auth_cap_for("/vpns-surfshark/auth.txt") == 15
+                            assert gw_c2._auth_cap_for("/vpns-surfshark/auth.txt") == 18
                             assert gw_c2._auth_cap_for("/vpns-proton/auth.txt") == 9
                             assert gw_c2._auth_cap_for("/vpns-proton-free/auth.txt") == 1
-                            assert gw_c2._auth_cap_for("/vpns-nord/auth.txt") == 9
+                            assert gw_c2._auth_cap_for("/vpns-nord/auth.txt") == 6
                             assert gw_c2._auth_cap_for("/vpns-purevpn/auth.txt") == 9
                             assert gw_c2._auth_cap_for("/vpns-pia/auth.txt") == 20
                             assert gw_c2._auth_cap_for("/vpns-express/auth.txt") == 10
+                            # Tripped auth must still be retried (within cap) before exceeding another provider's cap
+                            pop_s = next(k for k, v in gw_c2._reserved_cfgs.items() if "vpns-surfshark" + os.sep in v)
+                            gw_c2._reserved_cfgs.pop(pop_s)
+                            gw_c2._auth_cooldowns[os.path.join(d_s, "auth.txt")] = time.monotonic() + 300.0
+                            picked_cap = gw_c2._pick_next_config(set(), allow_cooldown_fallback=False)
+                            assert picked_cap is not None and ("vpns-surfshark" + os.sep) in picked_cap, f"expected surfshark before breaching proton cap, got {picked_cap}"
+                            gw_c2._auth_cooldowns.clear()
 
                             # 40-slot allocation: unified proportional utilization across all healthy providers & per-auth caps enforced
                             with tempfile.TemporaryDirectory() as d_bal:

@@ -675,7 +675,7 @@ def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, m
         ovpn_dir=[str(p_dir), str(s_dir)], host="127.0.0.1", port=18082, token="t",
         max_slots=80, public_ip="127.0.0.1", tg_token="", tg_chat_id="",
     )
-    assert gw_clamp.max_slots == 24
+    assert gw_clamp.max_slots == 27
     picked_opt2: list[str] = []
     for idx in range(1, 4):
         c = gw_opt2._pick_next_config(exclude=set(), allow_cooldown_fallback=False)

@@ -875,6 +875,7 @@ def create_app(
     revoked_ui_tokens: dict[str, float] = {}
     token_hash_cache: dict[str, str] = {}
     live_nodes: dict[str, dict] = {}
+    gw_exec_ref: list[ThreadPoolExecutor | None] = [None]
     job_start_cache: dict[str, float] = {}
     lookup_sem = asyncio.Semaphore(24)
     collector_tier_cache: dict[tuple[str, int, int], dict[str, list[str]]] = {}
@@ -1233,6 +1234,10 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        io_exec = ThreadPoolExecutor(max_workers=64, thread_name_prefix="induk_io")
+        gw_exec = ThreadPoolExecutor(max_workers=96, thread_name_prefix="induk_gw")
+        gw_exec_ref[0] = gw_exec
+        asyncio.get_running_loop().set_default_executor(io_exec)
         os.makedirs(base_data, exist_ok=True)
         await db.init()
         _, bootstrap_pw = await db.ensure_owner_user(resolved_user, resolved_pass or None)
@@ -1293,10 +1298,13 @@ def create_app(
                     await _gw_http_call("POST", "/release", {"lease_id": lk_lid}, timeout_s=2.0, retries=1)
             if isinstance(lexec, ThreadPoolExecutor):
                 lexec.shutdown(wait=False, cancel_futures=True)
+            gw_exec_ref[0] = None
+            gw_exec.shutdown(wait=False, cancel_futures=True)
             await hub.close_all()
             with contextlib.suppress(Exception):
                 await db.checkpoint_wal()
             await db.close()
+            io_exec.shutdown(wait=False, cancel_futures=True)
 
     _enable_docs = os.environ.get("INDUK_ENABLE_DOCS") == "1"
     app = FastAPI(
@@ -3507,6 +3515,9 @@ def create_app(
                 parsed = {"ok": 200 <= code < 300, "data": parsed}
             return code, parsed
 
+        ge = gw_exec_ref[0]
+        if ge is not None:
+            return await asyncio.get_running_loop().run_in_executor(ge, _do)
         return await asyncio.to_thread(_do)
 
     async def _release_broker_leases(*, owner_user: str | None = None, vps_id: str | None = None) -> int:
