@@ -1702,11 +1702,15 @@ class GatewayServer:
         tg_sender: Callable[[str, dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]] | None = None,
     ) -> None:
         validate_gateway_config(port, base_proxy_port, max_slots, ttl_s, tg_interval_s=tg_interval_s)
+        self._ovpn_dir_raw = ovpn_dir
+        self._shuffle_configs = shuffle_configs
+        self._udp_only = udp_only
+        self._configured_max_slots = max_slots
         self.ovpn_dir = ovpn_dir if isinstance(ovpn_dir, str) else ",".join(ovpn_dir)
-        self._configs, self._cfg_auth, self._auth_file = discover_multi_ovpn_configs(
+        init_configs, init_cfg_auth, init_auth_file = discover_multi_ovpn_configs(
             ovpn_dir, shuffle=shuffle_configs, udp_only=udp_only
         )
-        if not self._configs:
+        if not init_configs:
             raise ValueError(f"No .ovpn configs found in {ovpn_dir}")
 
         self.host = host
@@ -1718,26 +1722,7 @@ class GatewayServer:
         self.public_ip = public_ip or detect_public_ip()
         self.default_ttl_s = float(ttl_s)
         self.reap_interval_s = reap_interval_s
-        self._pool_by_provider = Counter(_provider_label(c) for c in self._configs)
-        self._prov_unique_cfgs: dict[str, dict[str, list[str]]] = {}
-        self._prov_caps: dict[str, int] = {}
-        seen_ak_prov: set[tuple[str, str]] = set()
-        all_capped = bool(self._configs)
-        for c in self._configs:
-            prov = _provider_label(c)
-            self._prov_unique_cfgs.setdefault(prov, {}).setdefault(os.path.basename(c).lower(), []).append(c)
-            ak = self._cfg_auth.get(c, self._auth_file) or os.path.dirname(os.path.abspath(c))
-            if (prov, ak) not in seen_ak_prov:
-                seen_ak_prov.add((prov, ak))
-                cap = self._auth_cap_for(ak, c)
-                if cap > 0:
-                    self._prov_caps[prov] = self._prov_caps.get(prov, 0) + cap
-                else:
-                    all_capped = False
-        if all_capped:
-            prov_cap_sum = sum(self._prov_caps.values())
-            if prov_cap_sum > 0:
-                self.max_slots = min(self.max_slots, prov_cap_sum)
+        self._apply_config_index(*self._build_config_index(init_configs, init_cfg_auth, init_auth_file))
 
         self.tg_token = (tg_token or "").strip()
         self.tg_chat_id = str(tg_chat_id or "").strip()
@@ -1790,18 +1775,6 @@ class GatewayServer:
         self._fail_streaks: dict[str, int] = {}
         self._auth_cooldowns: dict[str, float] = {}
         self._auth_fail_streaks: dict[str, int] = {}
-        self._cfg_meta: dict[str, tuple[str, int, str, int, str, str]] = {}
-        self._prov_by_ip: dict[tuple[str, str], list[str]] = {}
-        for c in self._configs:
-            prov = _provider_label(c)
-            tier = _ovpn_region_tier(c)
-            ak = self._cfg_auth.get(c, self._auth_file) or os.path.dirname(os.path.abspath(c))
-            cap = self._auth_cap_for(ak, c)
-            bname = os.path.basename(c).lower()
-            rip = _extract_ovpn_remote_ip(c)
-            self._cfg_meta[c] = (prov, tier, ak, cap, bname, rip)
-            if rip:
-                self._prov_by_ip.setdefault((prov, rip), []).append(c)
         self._rr_idx = 0
         self._server: asyncio.AbstractServer | None = None
         self._reaper_task: asyncio.Task[None] | None = None
@@ -1810,6 +1783,93 @@ class GatewayServer:
         self._auth_tracker = _AuthFailTracker(self.AUTH_FAIL_MAX, self.AUTH_FAIL_WINDOW_S, self.AUTH_FAIL_MAX_IPS)
         self._api_auth_fails = self._auth_tracker._fails
         self._stopping = False
+
+    def _build_config_index(
+        self, configs: list[str], cfg_auth: dict[str, str], auth_file: str
+    ) -> tuple[list[str], dict[str, str], str, Counter[str], dict[str, dict[str, list[str]]], dict[str, int], dict[str, tuple[str, int, str, int, str, str]], dict[tuple[str, str], list[str]], int]:
+        pool_by_provider = Counter(_provider_label(c) for c in configs)
+        prov_unique_cfgs: dict[str, dict[str, list[str]]] = {}
+        prov_caps: dict[str, int] = {}
+        cfg_meta: dict[str, tuple[str, int, str, int, str, str]] = {}
+        prov_by_ip: dict[tuple[str, str], list[str]] = {}
+        seen_ak_prov: set[tuple[str, str]] = set()
+        all_capped = bool(configs)
+        for c in configs:
+            prov = _provider_label(c)
+            tier = _ovpn_region_tier(c)
+            bname = os.path.basename(c).lower()
+            prov_unique_cfgs.setdefault(prov, {}).setdefault(bname, []).append(c)
+            ak = cfg_auth.get(c, auth_file) or os.path.dirname(os.path.abspath(c))
+            cap = self._auth_cap_for(ak, c)
+            if (prov, ak) not in seen_ak_prov:
+                seen_ak_prov.add((prov, ak))
+                if cap > 0:
+                    prov_caps[prov] = prov_caps.get(prov, 0) + cap
+                else:
+                    all_capped = False
+            rip = _extract_ovpn_remote_ip(c)
+            cfg_meta[c] = (prov, tier, ak, cap, bname, rip)
+            if rip:
+                prov_by_ip.setdefault((prov, rip), []).append(c)
+        eff_max_slots = self._configured_max_slots
+        if all_capped:
+            prov_cap_sum = sum(prov_caps.values())
+            if prov_cap_sum > 0:
+                eff_max_slots = min(eff_max_slots, prov_cap_sum)
+        return configs, cfg_auth, auth_file, pool_by_provider, prov_unique_cfgs, prov_caps, cfg_meta, prov_by_ip, eff_max_slots
+
+    def _apply_config_index(
+        self,
+        configs: list[str],
+        cfg_auth: dict[str, str],
+        auth_file: str,
+        pool_by_provider: Counter[str],
+        prov_unique_cfgs: dict[str, dict[str, list[str]]],
+        prov_caps: dict[str, int],
+        cfg_meta: dict[str, tuple[str, int, str, int, str, str]],
+        prov_by_ip: dict[tuple[str, str], list[str]],
+        eff_max_slots: int,
+    ) -> None:
+        self._configs = configs
+        self._cfg_auth = cfg_auth
+        self._auth_file = auth_file
+        self._pool_by_provider = pool_by_provider
+        self._prov_unique_cfgs = prov_unique_cfgs
+        self._prov_caps = prov_caps
+        self._cfg_meta = cfg_meta
+        self._prov_by_ip = prov_by_ip
+        self.max_slots = eff_max_slots
+
+    async def _api_reload(self) -> tuple[int, dict[str, Any]]:
+        """Hot-reload .ovpn pool from disk without dropping active leases or tunnels."""
+        def _scan_and_index():
+            cfgs, c_auth, a_file = discover_multi_ovpn_configs(
+                self._ovpn_dir_raw, shuffle=self._shuffle_configs, udp_only=self._udp_only
+            )
+            if not cfgs:
+                return None
+            return self._build_config_index(cfgs, c_auth, a_file)
+
+        built = await asyncio.to_thread(_scan_and_index)
+        if built is None:
+            return 400, {"ok": False, "error": "no .ovpn configs found"}
+        async with self._lock:
+            self._apply_config_index(*built)
+            if hasattr(self.slot_manager, "_cfg_auth"):
+                self.slot_manager._cfg_auth = dict(self._cfg_auth)
+            if hasattr(self.slot_manager, "auth_file"):
+                self.slot_manager.auth_file = self._auth_file
+            valid_set = set(self._configs) | set(self._reserved_cfgs.values())
+            for k in [k for k in self._cooldowns if k not in valid_set]:
+                self._cooldowns.pop(k, None)
+            for k in [k for k in self._fail_streaks if k not in valid_set]:
+                self._fail_streaks.pop(k, None)
+            self._rr_idx %= len(self._configs)
+            prov_counts = {p: len(v) for p, v in self._prov_unique_cfgs.items()}
+            total_cfgs = len(self._configs)
+            eff_max = self.max_slots
+        print(f"[ufasproxy] Hot-reloaded {total_cfgs} configs (max_slots={eff_max})", flush=True)
+        return 200, {"ok": True, "total_configs": total_cfgs, "max_slots": eff_max, "providers": prov_counts}
 
     async def start(self) -> None:
         if self._server is not None:
@@ -2216,6 +2276,11 @@ class GatewayServer:
                     await self._send_json(writer, 405, "Method Not Allowed", {"ok": False, "error": "use GET"})
                     return
                 status_code, payload = await self._api_status()
+            elif path == "/reload":
+                if method != "POST":
+                    await self._send_json(writer, 405, "Method Not Allowed", {"ok": False, "error": "use POST"})
+                    return
+                status_code, payload = await self._api_reload()
             elif path in ("/lease", "/rotate", "/heartbeat", "/release"):
                 if method != "POST":
                     await self._send_json(writer, 405, "Method Not Allowed", {"ok": False, "error": "use POST"})

@@ -63,3 +63,32 @@ def test_auth_fail_soft_backoff_when_account_has_active_slot(tmp_path):
     rem = gw._auth_cooldowns.get(str(auth_f), 0.0) - time.monotonic()
     assert 0.0 < rem <= 22.0
     assert gw._auth_fail_streaks.get(str(auth_f), 0) == 0
+
+
+def test_gateway_hot_reload_updates_configs_without_dropping_active_leases(tmp_path):
+    nord_dir = tmp_path / "vpns-nord"
+    nord_dir.mkdir()
+    (nord_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    cfg1 = nord_dir / "us1.nordvpn.com.udp.ovpn"
+    cfg1.write_text("client\nproto udp\nremote 198.51.100.1 1194\n", encoding="utf-8")
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(nord_dir), auth_file=str(nord_dir / "auth.txt"), state_dir=str(tmp_path / "st"))
+    gw = _srv.GatewayServer(ovpn_dir=str(nord_dir), max_slots=6, public_ip="127.0.0.1", slot_manager=mgr)
+    assert len(gw._configs) == 1
+
+    # Simulate an active reserved lease & cooldown
+    gw._reserved_cfgs[1] = str(cfg1)
+    gw._slot_owners[1] = "lease-1"
+    gw._leases["lease-1"] = object()  # type: ignore[assignment]
+    cd_val = time.monotonic() + 120.0
+    gw._cooldowns[str(cfg1)] = cd_val
+
+    cfg2 = nord_dir / "us2.nordvpn.com.udp.ovpn"
+    cfg2.write_text("client\nproto udp\nremote 198.51.100.2 1194\n", encoding="utf-8")
+
+    status, res = asyncio.run(gw._api_reload())
+    assert status == 200 and res["ok"] is True
+    assert res["total_configs"] == 2 and res["providers"]["nord"] == 2
+    assert gw._reserved_cfgs[1] == str(cfg1)
+    assert "lease-1" in gw._leases
+    assert gw._cooldowns[str(cfg1)] == cd_val
