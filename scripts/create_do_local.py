@@ -15,6 +15,7 @@ import random
 import re
 import secrets
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -24,6 +25,9 @@ from typing import Any, Callable
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_PUBKEY = _REPO_ROOT / "induk_data" / "do_ssh_ed25519.pub"
 _DEFAULT_OUT = _REPO_ROOT / "induk_data" / "created_droplets.txt"
+_DEFAULT_INDUK_URL = "https://veil-store.web.id"
+_DEFAULT_API_KEY_FILE = _REPO_ROOT / "induk_data" / "induk_api_key.txt"
+_DEFAULT_REPLACED = _REPO_ROOT / "induk_data" / "replaced_ips.txt"
 _SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?\Z")
 
 
@@ -268,6 +272,7 @@ def run_local_create(
                         break
             sleep_fn(3.0)
 
+        ready_ts = clock_fn()
         rec = {
             "id": did,
             "name": d_name,
@@ -277,15 +282,261 @@ def run_local_create(
             "account": acct["email"],
             "acct_idx": acct["idx"],
             "acct_cd_s": round(acct_cd, 1),
+            "ready_at": ready_ts,
         }
         created.append(rec)
         _log(f"READY {d_name} -> {ip or 'NO_IP'} (Key#{acct['idx']} next cooldown {_fmt_dur(acct_cd)})")
         if out_path is not None and ip:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             with open(out_path, "a", encoding="utf-8", newline="\n") as fh:
-                fh.write(f"{ip} | root | {rec['auth']} | {d_name} | {acct['email']}\n")
+                fh.write(f"{ip} | root | {rec['auth']} | {d_name} | {acct['email']} | {int(ready_ts)}\n")
 
     return created
+
+
+def parse_droplet_line(line: str) -> dict[str, Any] | None:
+    ln = (line or "").strip()
+    if not ln or ln.startswith("#"):
+        return None
+    parts = [p.strip() for p in ln.split("|")]
+    if not parts or not parts[0]:
+        return None
+    ip = parts[0]
+    created_at: float | None = None
+    if len(parts) >= 6 and parts[5]:
+        try:
+            created_at = float(parts[5])
+        except ValueError:
+            created_at = None
+    return {
+        "ip": ip,
+        "user": parts[1] if len(parts) >= 2 else "root",
+        "auth": parts[2] if len(parts) >= 3 else "",
+        "name": parts[3] if len(parts) >= 4 else "",
+        "email": parts[4] if len(parts) >= 5 else "",
+        "created_at": created_at,
+    }
+
+
+def induk_api_call(
+    base_url: str,
+    api_key: str,
+    method: str,
+    path: str,
+    payload: dict | None = None,
+) -> tuple[int, dict]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}{path}",
+        data=data,
+        headers={
+            "X-API-Key": api_key,
+            "User-Agent": "ufasproxy-local/1.0",
+            "Content-Type": "application/json",
+        },
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25.0) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            return int(getattr(resp, "status", 200)), (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as he:
+        raw = he.read().decode("utf-8", "replace")
+        try:
+            return int(he.code), json.loads(raw)
+        except Exception:
+            return int(he.code), {"detail": raw[:200]}
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        return 0, {"detail": str(exc)[:200]}
+
+
+def pick_next_offline_vps(
+    nodes: list[dict[str, Any]],
+    skip_vids: set[str] | None = None,
+) -> tuple[str, bool] | None:
+    skipped = skip_vids or set()
+    candidates: list[dict[str, Any]] = []
+    for n in nodes:
+        if not isinstance(n, dict):
+            continue
+        vid = str(n.get("vps_id") or "").strip()
+        if not vid or vid in skipped:
+            continue
+        if str(n.get("effective_state") or "").upper() != "OFFLINE":
+            continue
+        if "win" in str(n.get("os_info") or "").lower():
+            continue
+        candidates.append(n)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: str(item.get("vps_id") or ""))
+    chosen = candidates[0]
+    vid = str(chosen["vps_id"]).strip()
+    prog = (chosen.get("telemetry") or {}).get("progress") or {}
+    checked = int(prog.get("checked") or 0)
+    total = int(prog.get("total") or 0)
+    finished_idle = str(chosen.get("state") or "").upper() == "IDLE" and total > 0 and checked >= total
+    return vid, (not finished_idle)
+
+
+def replace_next_offline_vps(
+    ip: str,
+    *,
+    induk_url: str,
+    api_key: str,
+    induk_fn: Callable[[str, str, str, str, dict | None], tuple[int, dict]] = induk_api_call,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.time,
+    poll_interval_s: float = 5.0,
+    poll_timeout_s: float = 420.0,
+) -> tuple[str, str, str]:
+    st_v, d_v = induk_fn(induk_url, api_key, "GET", "/api/v1/vps", None)
+    if not (200 <= st_v < 300):
+        msg = str((d_v or {}).get("detail") or (d_v or {}).get("message") or f"HTTP {st_v}")
+        return "retry", "", f"list vps failed: {msg}"
+    nodes = (d_v or {}).get("nodes") or []
+    picked = pick_next_offline_vps(nodes)
+    if picked is None:
+        return "retry", "", "no offline Linux VPS remaining"
+    vid, auto_resume = picked
+    _log(f"Replacing offline VPS {vid} -> {ip} (auto_resume={auto_resume})...")
+    payload = {
+        "host": ip,
+        "port": 22,
+        "username": "root",
+        "use_induk_ssh_key": True,
+        "auto_resume": auto_resume,
+    }
+    st_r, d_r = induk_fn(induk_url, api_key, "POST", f"/api/v1/vps/{vid}/replace", payload)
+    if st_r == 0 or st_r >= 500:
+        msg = str((d_r or {}).get("detail") or (d_r or {}).get("message") or f"HTTP {st_r}")
+        return "retry", vid, f"replace call failed: {msg}"
+    if not (200 <= st_r < 300):
+        msg = str((d_r or {}).get("detail") or (d_r or {}).get("message") or f"HTTP {st_r}")
+        return "error", vid, f"replace rejected: {msg}"
+
+    deadline = clock_fn() + poll_timeout_s
+    while clock_fn() < deadline:
+        sleep_fn(poll_interval_s)
+        st_l, d_l = induk_fn(induk_url, api_key, "GET", f"/api/v1/vps/provision/{vid}/logs", None)
+        if not (200 <= st_l < 300):
+            continue
+        p_status = str((d_l or {}).get("status") or "").lower()
+        lines = (d_l or {}).get("lines") or []
+        last_line = str(lines[-1]).strip() if lines else ""
+        if p_status == "ok":
+            return "ok", vid, last_line or "Ready"
+        if p_status == "error":
+            return "error", vid, last_line or "provision failed"
+    return "error", vid, f"timeout after {int(poll_timeout_s)}s"
+
+
+def _load_handled_ips(replaced_path: Path) -> set[str]:
+    if not replaced_path.is_file():
+        return set()
+    handled: set[str] = set()
+    for ln in replaced_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        raw = ln.strip()
+        if not raw or raw.startswith("#"):
+            continue
+        ip = raw.split("|", 1)[0].strip()
+        if ip:
+            handled.add(ip)
+    return handled
+
+
+def run_watch_replace(
+    droplets_path: Path,
+    replaced_path: Path,
+    *,
+    replace_delay_s: float = 600.0,
+    induk_url: str = _DEFAULT_INDUK_URL,
+    api_key: str = "",
+    poll_s: float = 5.0,
+    max_cycles: int = 0,
+    stop_event: threading.Event | None = None,
+    drain_pending: bool = True,
+    induk_fn: Callable[[str, str, str, str, dict | None], tuple[int, dict]] = induk_api_call,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.time,
+) -> list[dict[str, Any]]:
+    handled = _load_handled_ips(replaced_path)
+    seen_at: dict[str, float] = {}
+    logged_wait: set[str] = set()
+    results: list[dict[str, Any]] = []
+    cycles = 0
+
+    while True:
+        now = clock_fn()
+        pending: list[dict[str, Any]] = []
+        if droplets_path.is_file():
+            try:
+                file_mtime = droplets_path.stat().st_mtime
+            except OSError:
+                file_mtime = now
+            for raw_ln in droplets_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                rec = parse_droplet_line(raw_ln)
+                if rec is None:
+                    continue
+                ip = rec["ip"]
+                if ip in handled:
+                    continue
+                created_at = rec["created_at"]
+                if created_at is None:
+                    if ip not in seen_at:
+                        seen_at[ip] = file_mtime if cycles == 0 else now
+                    created_at = seen_at[ip]
+                due_at = created_at + max(0.0, replace_delay_s)
+                rec["created_at"] = created_at
+                rec["due_at"] = due_at
+                pending.append(rec)
+
+        for rec in pending:
+            ip = rec["ip"]
+            now = clock_fn()
+            rem = rec["due_at"] - now
+            if rem > 0.0:
+                if ip not in logged_wait:
+                    eta = time.strftime("%H:%M:%S", time.localtime(rec["due_at"]))
+                    _log(f"Queued {ip} ({rec['name'] or '-'}) for auto-replace in {_fmt_dur(rem)} (at {eta})")
+                    logged_wait.add(ip)
+                continue
+            outcome, vid, detail = replace_next_offline_vps(
+                ip,
+                induk_url=induk_url,
+                api_key=api_key,
+                induk_fn=induk_fn,
+                sleep_fn=sleep_fn,
+                clock_fn=clock_fn,
+            )
+            if outcome in ("ok", "error"):
+                clean_detail = detail.replace("\r", " ").replace("\n", " ").strip()
+                replaced_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(replaced_path, "a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(f"{ip} | {vid or '-'} | {outcome} | {clean_detail}\n")
+                handled.add(ip)
+                _log(f"REPLACE {outcome.upper()} {ip} -> {vid or '-'} ({clean_detail})")
+                results.append({"ip": ip, "vps_id": vid, "outcome": outcome, "detail": clean_detail})
+            else:
+                _log(f"RETRY {ip} ({vid or '-'}): {detail}")
+
+        cycles += 1
+        if max_cycles > 0 and cycles >= max_cycles:
+            break
+        if stop_event is not None and stop_event.is_set() and (not drain_pending or not pending):
+            break
+        sleep_fn(poll_s)
+
+    return results
+
+
+def _load_induk_api_key(key_file: str) -> str:
+    env_key = os.environ.get("INDUK_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    if key_file and os.path.isfile(key_file):
+        return Path(key_file).read_text(encoding="utf-8").strip()
+    return ""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -302,7 +553,58 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pubkey-file", type=str, default=str(_DEFAULT_PUBKEY), help="SSH public key injected into droplets (default: Induk do_ssh_ed25519.pub).")
     ap.add_argument("--out", type=str, default=str(_DEFAULT_OUT), help="File to append active droplet IPs as they become ready.")
     ap.add_argument("--check-only", action="store_true", help="Only check account status and remaining quota.")
+    ap.add_argument("--auto-replace", action="store_true", help="Auto-replace next offline Linux VPS on Induk after each created droplet waits --replace-delay.")
+    ap.add_argument("--watch-replace", action="store_true", help="Watch --out file and auto-replace offline Linux VPSes without prompting for DO tokens.")
+    ap.add_argument("--replace-delay", type=float, default=600.0, help="Seconds to wait after droplet ready before replacing (default 600 = 10m).")
+    ap.add_argument("--induk-url", type=str, default=_DEFAULT_INDUK_URL, help="Induk base URL for auto-replace API calls.")
+    ap.add_argument("--induk-api-key-file", type=str, default=str(_DEFAULT_API_KEY_FILE), help="File containing INDUK_API_KEY (used if env var not set).")
+    ap.add_argument("--replaced-file", type=str, default=str(_DEFAULT_REPLACED), help="File tracking replaced droplet IPs.")
     args = ap.parse_args(argv)
+
+    out_p = Path(args.out) if args.out else _DEFAULT_OUT
+    replaced_p = Path(args.replaced_file) if args.replaced_file else _DEFAULT_REPLACED
+    replace_delay_s = max(0.0, float(args.replace_delay))
+
+    if args.watch_replace:
+        api_key = _load_induk_api_key(args.induk_api_key_file)
+        if not api_key:
+            print("ERROR: INDUK_API_KEY not found in env or --induk-api-key-file.", file=sys.stderr)
+            return 1
+        _log(f"Watching {out_p} (delay={_fmt_dur(replace_delay_s)}, induk={args.induk_url}, state={replaced_p})")
+        try:
+            run_watch_replace(
+                out_p,
+                replaced_p,
+                replace_delay_s=replace_delay_s,
+                induk_url=args.induk_url,
+                api_key=api_key,
+            )
+        except KeyboardInterrupt:
+            _log("Watcher stopped.")
+        return 0
+
+    watcher_stop: threading.Event | None = None
+    watcher_thread: threading.Thread | None = None
+    if args.auto_replace and not args.check_only:
+        api_key = _load_induk_api_key(args.induk_api_key_file)
+        if not api_key:
+            print("ERROR: INDUK_API_KEY not found in env or --induk-api-key-file.", file=sys.stderr)
+            return 1
+        watcher_stop = threading.Event()
+        watcher_thread = threading.Thread(
+            target=run_watch_replace,
+            args=(out_p, replaced_p),
+            kwargs={
+                "replace_delay_s": replace_delay_s,
+                "induk_url": args.induk_url,
+                "api_key": api_key,
+                "stop_event": watcher_stop,
+                "drain_pending": True,
+            },
+            daemon=True,
+        )
+        watcher_thread.start()
+        _log(f"Auto-replace watcher started (delay={_fmt_dur(replace_delay_s)}, induk={args.induk_url})")
 
     if args.tokens_file:
         raw_tok = Path(args.tokens_file).read_text(encoding="utf-8")
@@ -333,7 +635,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         _log(f"WARN: SSH public key file not found ({args.pubkey_file}); droplets will use DO default auth.")
 
-    out_p = Path(args.out) if args.out else None
     created = run_local_create(
         tokens,
         count=max(0, int(args.count)),
@@ -348,6 +649,10 @@ def main(argv: list[str] | None = None) -> int:
         out_path=out_p,
         check_only=bool(args.check_only),
     )
+    if watcher_stop is not None and watcher_thread is not None:
+        _log("Waiting for pending auto-replace tasks to finish...")
+        watcher_stop.set()
+        watcher_thread.join()
     if not args.check_only:
         _log(f"Finished: created {len(created)} droplet(s). Output saved to {out_p}")
     return 0
