@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import ipaddress
 import os
 import re
 import shlex
+import time
 from typing import Awaitable, Callable
 
 
@@ -307,6 +309,53 @@ def render_bootstrap_windows(
     return f"powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {b64}"
 
 
+SSH_BOOT_WAIT_S = 60.0
+SSH_RETRY_INTERVAL_S = 3.0
+
+
+def _has_known_host_entry(known_hosts_path: str, host_tag: str) -> bool:
+    if not os.path.isfile(known_hosts_path):
+        return False
+    try:
+        return any(
+            ln.strip() and not ln.lstrip().startswith("#") and host_tag in ln.split(None, 1)[0].split(",")
+            for ln in open(known_hosts_path, encoding="utf-8", errors="ignore")
+        )
+    except OSError:
+        return False
+
+
+async def _ssh_connect_with_retry(
+    conn_kw: dict,
+    log_fn: Callable[[str], Awaitable[None]],
+    log_prefix: str,
+):
+    import asyncssh
+
+    deadline = time.monotonic() + SSH_BOOT_WAIT_S
+    last_log = -999.0
+    perm_retries = 0
+    retryable = (ConnectionRefusedError, TimeoutError, asyncio.TimeoutError, OSError, asyncssh.DisconnectError, asyncssh.ConnectionLost)
+    while True:
+        try:
+            return await asyncssh.connect(**conn_kw)
+        except asyncssh.PermissionDenied:
+            if conn_kw.get("client_keys") and perm_retries < 3 and time.monotonic() < deadline:
+                perm_retries += 1
+                await log_fn(f"[{log_prefix}] SSH key not ready yet (cloud-init), retrying...")
+                await asyncio.sleep(SSH_RETRY_INTERVAL_S)
+                continue
+            raise
+        except retryable:
+            now = time.monotonic()
+            if now >= deadline:
+                raise
+            if now - last_log >= 12.0:
+                last_log = now
+                await log_fn(f"[{log_prefix}] Waiting for SSH on {conn_kw.get('host')}:{conn_kw.get('port')} (booting)...")
+            await asyncio.sleep(SSH_RETRY_INTERVAL_S)
+
+
 async def _prepare_ssh_conn_kw(
     host: str,
     port: int,
@@ -325,18 +374,23 @@ async def _prepare_ssh_conn_kw(
     kh_arg: object = None
     if known_hosts_path:
         host_tag = host if ssh_port == 22 else f"[{host}]:{ssh_port}"
-        has_entry = False
-        if os.path.isfile(known_hosts_path):
-            try:
-                has_entry = any(
-                    ln.strip() and not ln.lstrip().startswith("#") and host_tag in ln.split(None, 1)[0].split(",")
-                    for ln in open(known_hosts_path, encoding="utf-8", errors="ignore")
-                )
-            except OSError:
-                has_entry = False
-        if not has_entry:
-            srv_key = await asyncssh.get_server_host_key(host, port=ssh_port)
-            if srv_key is not None:
+        if not _has_known_host_entry(known_hosts_path, host_tag):
+            deadline = time.monotonic() + SSH_BOOT_WAIT_S
+            last_log = -999.0
+            retryable = (ConnectionRefusedError, TimeoutError, asyncio.TimeoutError, OSError, asyncssh.DisconnectError, asyncssh.ConnectionLost)
+            while True:
+                try:
+                    srv_key = await asyncio.wait_for(asyncssh.get_server_host_key(host, port=ssh_port), timeout=10.0)
+                    break
+                except retryable:
+                    now = time.monotonic()
+                    if now >= deadline:
+                        raise
+                    if now - last_log >= 12.0:
+                        last_log = now
+                        await log_fn(f"[{log_prefix}] Waiting for SSH on {host}:{ssh_port} (booting)...")
+                    await asyncio.sleep(SSH_RETRY_INTERVAL_S)
+            if srv_key is not None and not _has_known_host_entry(known_hosts_path, host_tag):
                 os.makedirs(os.path.dirname(os.path.abspath(known_hosts_path)), exist_ok=True)
                 with open(known_hosts_path, "a", encoding="utf-8", newline="\n") as khf:
                     khf.write(f"{host_tag} {srv_key.export_public_key('openssh').decode('ascii').strip()}\n")
@@ -405,7 +459,7 @@ async def provision_via_ssh(
         host, port, username, password, private_key, known_hosts_path, _log, vps_id,
     )
     await _log(f"[{vps_id}] Connecting SSH {username}@{host}:{port}...")
-    async with asyncssh.connect(**conn_kw) as conn:
+    async with await _ssh_connect_with_retry(conn_kw, _log, vps_id) as conn:
         os_tag, _ = await _verify_ssh_host(conn, username, _log, vps_id)
         if on_ready is not None:
             await on_ready(os_tag, {})
@@ -630,7 +684,7 @@ async def provision_gateway_via_ssh(
         clean_host, port, username, password, private_key, known_hosts_path, _log, "vpn-gateway",
     )
     await _log(f"[vpn-gateway] Connecting SSH {username}@{clean_host}:{ssh_port}...")
-    async with asyncssh.connect(**conn_kw) as conn:
+    async with await _ssh_connect_with_retry(conn_kw, _log, "vpn-gateway") as conn:
         os_tag, _ = await _verify_ssh_host(conn, username, _log, "vpn-gateway")
         await _log("[vpn-gateway] Uploading gateway backup tarball...")
         async with conn.start_sftp_client() as sftp:

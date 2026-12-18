@@ -124,3 +124,68 @@ def test_multidistro_os_validation_and_auto_benchmark():
     assert 'WorkingDirectory="' not in sh_txt and 'EnvironmentFile="$' not in sh_txt
     assert "WorkingDirectory=$SCRIPT_DIR" in sh_txt
     assert "EnvironmentFile=$ag_env" in sh_txt and "EnvironmentFile=$env_file" in sh_txt
+
+
+def test_ssh_retry_on_boot_connection_refused_and_cloud_init_key(tmp_path, monkeypatch):
+    import asyncio
+    import asyncssh
+    import pytest
+    import induk.provisioner as _prov
+
+    monkeypatch.setattr(_prov, "SSH_RETRY_INTERVAL_S", 0.01)
+    monkeypatch.setattr(_prov, "SSH_BOOT_WAIT_S", 1.0)
+
+    class _FakeKey:
+        def export_public_key(self, fmt="openssh"):
+            return b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest"
+
+    logs: list[str] = []
+
+    async def _log(msg: str) -> None:
+        logs.append(msg)
+
+    hk_calls = 0
+
+    async def _fake_host_key(host, port=22):
+        nonlocal hk_calls
+        hk_calls += 1
+        if hk_calls < 3:
+            raise ConnectionRefusedError(111, "Connection refused")
+        return _FakeKey()
+
+    monkeypatch.setattr(asyncssh, "get_server_host_key", _fake_host_key)
+    kh_path = tmp_path / "known_hosts"
+    kw, *_ = asyncio.run(_prov._prepare_ssh_conn_kw("203.0.113.10", 22, "root", "pw", None, str(kh_path), _log, "vps-2"))
+    assert hk_calls == 3 and kw["known_hosts"] == str(kh_path)
+    lines = [ln for ln in kh_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 1 and lines[0].startswith("203.0.113.10 ssh-ed25519 ")
+
+    conn_calls = 0
+    fake_conn = object()
+
+    async def _fake_connect(**kwargs):
+        nonlocal conn_calls
+        conn_calls += 1
+        if conn_calls == 1:
+            raise ConnectionRefusedError(111, "Connection refused")
+        if conn_calls == 2:
+            raise asyncssh.PermissionDenied("Permission denied")
+        return fake_conn
+
+    monkeypatch.setattr(asyncssh, "connect", _fake_connect)
+    res = asyncio.run(_prov._ssh_connect_with_retry({"host": "203.0.113.10", "port": 22, "client_keys": [object()]}, _log, "vps-2"))
+    assert res is fake_conn and conn_calls == 3
+    assert any("cloud-init" in ln for ln in logs)
+
+    # Password-only auth must fail immediately on PermissionDenied without retrying
+    pw_calls = 0
+
+    async def _fake_connect_pw(**kwargs):
+        nonlocal pw_calls
+        pw_calls += 1
+        raise asyncssh.PermissionDenied("Permission denied")
+
+    monkeypatch.setattr(asyncssh, "connect", _fake_connect_pw)
+    with pytest.raises(asyncssh.PermissionDenied):
+        asyncio.run(_prov._ssh_connect_with_retry({"host": "203.0.113.10", "port": 22, "password": "bad", "client_keys": []}, _log, "vps-4"))
+    assert pw_calls == 1
