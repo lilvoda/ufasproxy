@@ -1952,14 +1952,14 @@ class GatewayServer:
         ("surfshark", 18),
         ("nord", 6),
         ("purevpn", 9),
-        ("pia", 20),
+        ("pia", 15),
         ("express", 10),
     )
     _PROVIDER_ORDER = {"proton": 0, "surfshark": 1, "nord": 2, "purevpn": 3, "pia": 4, "express": 5}
 
     @staticmethod
     def _auth_cap_for(auth_path: str, cfg_path: str = "") -> int:
-        """Concurrent tunnel caps per auth account/provider (surfshark=18, pia=20, express=10, proton=9, nord=6, purevpn=9, free=1)."""
+        """Concurrent tunnel caps per auth account/provider (surfshark=18, pia=15, express=10, proton=9, nord=6, purevpn=9, free=1)."""
         local_parts: list[str] = []
         for p in (auth_path, cfg_path):
             if not p:
@@ -4099,7 +4099,7 @@ async def _selftest_gateway_async() -> None:
                             assert gw_c2._auth_cap_for("/vpns-proton-free/auth.txt") == 1
                             assert gw_c2._auth_cap_for("/vpns-nord/auth.txt") == 6
                             assert gw_c2._auth_cap_for("/vpns-purevpn/auth.txt") == 9
-                            assert gw_c2._auth_cap_for("/vpns-pia/auth.txt") == 20
+                            assert gw_c2._auth_cap_for("/vpns-pia/auth.txt") == 15
                             assert gw_c2._auth_cap_for("/vpns-express/auth.txt") == 10
                             # Tripped auth must still be retried (within cap) before exceeding another provider's cap
                             pop_s = next(k for k, v in gw_c2._reserved_cfgs.items() if "vpns-surfshark" + os.sep in v)
@@ -4242,11 +4242,11 @@ async def _selftest_gateway_async() -> None:
                 st_l, res_l = await gw_tg._api_lease({"count": 1, "client": "<bad&client>"})
                 assert st_l == 200, (st_l, res_l)
                 st_s, res_s = await gw_tg._api_status()
-                assert st_s == 200 and res_s["providers"] == [{"provider": "pia", "active": 1, "cap": 20, "ready": 1, "total": 1, "next_cd_s": 0.0}], res_s
+                assert st_s == 200 and res_s["providers"] == [{"provider": "pia", "active": 1, "cap": 15, "ready": 1, "total": 1, "next_cd_s": 0.0}], res_s
                 assert await gw_tg._push_tg_status() is True
                 assert tg_calls[-1][0] == "editMessageText", tg_calls[-1]
                 txt_edit = tg_calls[-1][1]["text"]
-                assert "&lt;bad&amp;client&gt;" in txt_edit and "<b>1/2</b>" in txt_edit and "pia" in txt_edit and "1/20" in txt_edit and "fresh 1/1" in txt_edit, txt_edit
+                assert "&lt;bad&amp;client&gt;" in txt_edit and "<b>1/2</b>" in txt_edit and "pia" in txt_edit and "1/15" in txt_edit and "fresh 1/1" in txt_edit, txt_edit
                 assert _provider_label("/x/vpns-proton-2/us.ovpn") == "proton"
                 assert _provider_label("/x/vpns-proton-free/us.ovpn") == "proton"
                 assert _provider_label("/x/vpns-nord-2/sg123.nordvpn.com.udp.ovpn") == "nord"
