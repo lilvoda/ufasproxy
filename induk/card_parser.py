@@ -59,6 +59,29 @@ def split_full_cards(text: str) -> list[str]:
     return out
 
 
+_MYTHIC_LABEL_RE = re.compile(
+    r"^(.*?\b)(Mythic|Mythical Honor|Mythical Glory|Mythical Immortal)\s+(\d+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _fix_mythic_boundary_label(rank_str: str) -> str:
+    s = (rank_str or "").strip()
+    m = _MYTHIC_LABEL_RE.match(s)
+    if not m:
+        return s
+    prefix, st = m.group(1), int(m.group(3))
+    if st >= 100:
+        tier = "Mythical Immortal"
+    elif st >= 50:
+        tier = "Mythical Glory"
+    elif st >= 25:
+        tier = "Mythical Honor"
+    else:
+        tier = "Mythic"
+    return f"{prefix}{tier} {st}"
+
+
 def normalize_rank_group(rank_str: str) -> str:
     s = (rank_str or "").strip().lower()
     if not s or s == "-":
@@ -175,8 +198,8 @@ def parse_full_card(card: str, *, fallback_bucket: str = "", source_folder: str 
     )
     advance_only = "[ADVANCE]" in role_id.upper()
 
-    rank_now_raw = "No Character" if no_char else fields.get("RANK.Now", fields.get("Now", ""))
-    rank_max_raw = "No Character" if no_char else fields.get("RANK.Max", fields.get("Max", ""))
+    rank_now_raw = "No Character" if no_char else _fix_mythic_boundary_label(fields.get("RANK.Now", fields.get("Now", "")))
+    rank_max_raw = "No Character" if no_char else _fix_mythic_boundary_label(fields.get("RANK.Max", fields.get("Max", "")))
     collector_raw = "No Character" if (no_char or advance_only) else fields.get("Collector", "")
     if no_char or advance_only:
         collector_bucket = "10_belum_buat_karakter.txt"
@@ -226,7 +249,7 @@ def parse_hit_valid_line(raw_line: str, *, source_folder: str = "") -> dict | No
     m_skin = _HIT_SKIN_RE.search(meta_tail)
     m_rank = _HIT_RANK_RE.search(meta_tail)
     m_id = _HIT_ID_RE.search(meta_tail)
-    rank_raw = m_rank.group(1).strip() if m_rank else ""
+    rank_raw = _fix_mythic_boundary_label(m_rank.group(1).strip()) if m_rank else ""
     return {
         "norm_key": norm_key,
         "upas": upas,

@@ -265,15 +265,92 @@ def map_rank(p: int) -> str:
     for lo, hi, name in _RANK_DEFINITIONS:
         if lo <= p <= hi:
             return name
-    if 137 <= p <= 161:
+    if 137 <= p <= 160:
         return f"Mythic {p - 136}"
-    if 162 <= p <= 186:
+    if 161 <= p <= 185:
         return f"Mythical Honor {p - 136}"
-    if 187 <= p <= 236:
+    if 186 <= p <= 235:
         return f"Mythical Glory {p - 136}"
-    if 237 <= p <= 9999:
+    if 236 <= p <= 9999:
         return f"Mythical Immortal {p - 136}"
     return "Unknown"
+
+
+_SEASON_LOCK = threading.Lock()
+_CURRENT_SEASON = int(os.environ.get("MLBB_CURRENT_SEASON", "43") or 43)
+# shortcut: default S43 reset ts (16 Dec 2026 15:00 WIB); override MLBB_SEASON_RESET_TS on future seasons for non-Epic accounts lacking ri[132]
+_SEASON_RESET_TS = int(os.environ.get("MLBB_SEASON_RESET_TS", "1797408000") or 1797408000)
+
+_SEASON_RESET_TABLE = (
+    (0, 3, 0),      # Warrior III
+    (4, 7, 4),      # Warrior II
+    (8, 11, 8),     # Warrior I
+    (12, 16, 12),   # Elite III
+    (17, 21, 17),   # Elite II
+    (22, 26, 22),   # Elite I
+    (27, 36, 23),   # Master IV-III -> Elite I
+    (37, 41, 28),   # Master II -> Master IV
+    (42, 46, 33),   # Master I -> Master III
+    (47, 52, 38),   # Grandmaster V -> Master II
+    (53, 58, 43),   # Grandmaster IV -> Master I
+    (59, 64, 48),   # Grandmaster III -> Grandmaster V
+    (65, 70, 54),   # Grandmaster II -> Grandmaster IV
+    (71, 76, 60),   # Grandmaster I -> Grandmaster III
+    (77, 82, 66),   # Epic V -> Grandmaster II
+    (83, 88, 72),   # Epic IV -> Grandmaster I
+    (89, 100, 78),  # Epic III-II -> Epic V
+    (101, 112, 84), # Epic I-Legend V -> Epic IV
+    (113, 136, 90), # Legend IV-I -> Epic III
+    (137, 160, 96), # Mythic 1-24 -> Epic II
+    (161, 235, 102),# Mythical Honor 25-49 & Glory 50-99 -> Epic I
+    (236, 9999, 108),# Mythical Immortal 100+ -> Legend V
+)
+
+
+def _int_or_0(val: Any) -> int:
+    if val is None or isinstance(val, (bool, dict, list, tuple, set)):
+        return 0
+    try:
+        return int(float(val)) if isinstance(val, str) and "." in val else int(val)
+    except Exception:
+        return 0
+
+
+def _observe_season(val: Any) -> int:
+    global _CURRENT_SEASON
+    s = _int_or_0(val)
+    if 43 <= s <= 200:
+        with _SEASON_LOCK:
+            if s > _CURRENT_SEASON:
+                _CURRENT_SEASON = s
+            return _CURRENT_SEASON
+    return _CURRENT_SEASON
+
+
+def _apply_season_reset_rank(p: int) -> int:
+    for lo, hi, target in _SEASON_RESET_TABLE:
+        if lo <= p <= hi:
+            return target
+    return p
+
+
+def adjust_rank_for_season(
+    rank_val: int,
+    *,
+    acct_season: Optional[int] = None,
+    server_season: Optional[int] = None,
+    last_on_ts: int = 0,
+) -> int:
+    _observe_season(acct_season)
+    _observe_season(server_season)
+    cur_s = max(_CURRENT_SEASON, _int_or_0(server_season))
+    a_s = _int_or_0(acct_season)
+    if a_s > 0:
+        return rank_val if a_s >= cur_s else _apply_season_reset_rank(rank_val)
+    lo_ts = _int_or_0(last_on_ts)
+    if 0 < lo_ts < _SEASON_RESET_TS:
+        return _apply_season_reset_rank(rank_val)
+    return rank_val
 
 
 def extract_player_data(result, role_info=None, creation_ts=0) -> Optional[Dict]:
@@ -283,8 +360,18 @@ def extract_player_data(result, role_info=None, creation_ts=0) -> Optional[Dict]
     try:
         player = result[0][0]
         ri = role_info if isinstance(role_info, dict) else {}
+        lvl = player.get(3, ri.get(3, 0))
         tag_8 = player.get(8) if player.get(8) is not None else ri.get(6)
         tag_95 = player.get(95) if player.get(95) is not None else ri.get(15)
+        if tag_8 is None and isinstance(lvl, int) and lvl >= 1:
+            tag_8 = 0
+        if tag_95 is None and tag_8 is not None:
+            tag_95 = tag_8
+        if isinstance(tag_8, int):
+            acct_s = ri.get(132) if ri.get(132) is not None else player.get(156)
+            srv_s = player.get(122)
+            lo_ts = player.get(5) or 0
+            tag_8 = adjust_rank_for_season(tag_8, acct_season=acct_s, server_season=srv_s, last_on_ts=lo_ts)
         skin = player.get(83)
         if skin is None:
             skin = ri.get(10, 0)
@@ -295,7 +382,7 @@ def extract_player_data(result, role_info=None, creation_ts=0) -> Optional[Dict]
                     'nickname': player.get(2, 'Unknown'),
                     'player_id': player.get(0, 'Unknown'),
                     'server': player.get(1, 'Unknown'),
-                    'level': player.get(3, ri.get(3, 0)),
+                    'level': lvl,
                     'skin_count': skin,
                 },
                 'game_info': {
@@ -1695,6 +1782,19 @@ def get_full_upas_info(
 
     r_now_v = ri.get(6) if ri.get(6) is not None else p.get(8)
     r_max_v = ri.get(15) if ri.get(15) is not None else p.get(95)
+    if r_now_v is None and (ri or p) and level >= 1:
+        r_now_v = 0
+    if r_max_v is None and r_now_v is not None:
+        r_max_v = r_now_v
+    acct_season = _si(ri.get(132), 0) or _si(p.get(156), 0) or None
+    srv_season = _si(p.get(122), 0) or None
+    if r_now_v is not None:
+        try:
+            r_now_v = adjust_rank_for_season(
+                int(r_now_v), acct_season=acct_season, server_season=srv_season, last_on_ts=last_on_ts
+            )
+        except Exception:
+            pass
     rank_now = _safe_rank(r_now_v)
     rank_max = _safe_rank(r_max_v)
 

@@ -214,6 +214,82 @@ def test_full_upas_info_accuracy_fixes(monkeypatch):
     assert _info.get_full_upas_info(99, "sess", _FakeDM(), upas="u:p", deadline_s=0.3) is None
 
 
+def test_rank_accuracy_mythic_boundaries_omitted_zero_and_season_reset(monkeypatch):
+    # Exact Mythic star thresholds (no off-by-one at 25 / 50 / 100)
+    assert _info.map_rank(136) == "Legend I"
+    assert _info.map_rank(137) == "Mythic 1"
+    assert _info.map_rank(160) == "Mythic 24"
+    assert _info.map_rank(161) == "Mythical Honor 25"
+    assert _info.map_rank(185) == "Mythical Honor 49"
+    assert _info.map_rank(186) == "Mythical Glory 50"
+    assert _info.map_rank(235) == "Mythical Glory 99"
+    assert _info.map_rank(236) == "Mythical Immortal 100"
+
+    monkeypatch.setattr(_info, "_CURRENT_SEASON", 43)
+    monkeypatch.setattr(_info, "_SEASON_RESET_TS", 1797408000)
+
+    # Un-reset S42 accounts with server_season=43
+    assert _info.adjust_rank_for_season(194, acct_season=42, server_season=43) == 102  # Glory 58 -> Epic I
+    assert _info.adjust_rank_for_season(150, acct_season=42, server_season=43) == 96   # Mythic 14 -> Epic II
+    assert _info.adjust_rank_for_season(125, acct_season=42, server_season=43) == 90   # Legend II -> Epic III
+    assert _info.adjust_rank_for_season(250, acct_season=42, server_season=43) == 108  # Immortal 114 -> Legend V
+
+    # Already-reset S43 account never double-drops even with old last_on_ts
+    assert _info.adjust_rank_for_season(104, acct_season=43, server_season=43, last_on_ts=1794000000) == 104
+
+    # Non-Epic accounts lacking ri[132] use last_on_ts vs _SEASON_RESET_TS
+    assert _info.adjust_rank_for_season(50, acct_season=None, last_on_ts=1794000000) == 38   # GM V -> Master II
+    assert _info.adjust_rank_for_season(91, acct_season=None, last_on_ts=1794000000) == 78   # Epic III -> Epic V
+    assert _info.adjust_rank_for_season(5, acct_season=None, last_on_ts=1794000000) == 4     # Warrior II -> Warrior II
+    assert _info.adjust_rank_for_season(50, acct_season=None, last_on_ts=1797600000) == 50   # Post-reset kept
+
+    # Auto-ratchet when server_season=44 appears
+    assert _info.adjust_rank_for_season(104, acct_season=43, server_season=44) == 84  # Epic I -> Epic IV
+    assert _info._CURRENT_SEASON == 44
+    monkeypatch.setattr(_info, "_CURRENT_SEASON", 43)
+
+    class _BaseDM:
+        devices = ["and_good"]
+        def get_next_device(self, exclude_device=None):
+            return "and_good"
+        def mark_device_failure(self, d):
+            pass
+
+    class _ZeroRankConn:
+        def __init__(self, device_id, device_manager=None):
+            pass
+        def connect(self): pass
+        def cleanup(self): pass
+        def login_to_login_server(self): return True
+        def get_game_server(self): return True
+        def connect_to_game_server(self, max_retries=1, deadline=None): return True
+        def send_data(self, cmd, data): pass
+        def recv_data(self):
+            return 10208, {1: [{0: "mt-and_1", 1: {"email": "n@m.com"}}], 2: [{0: 15044, 1: 1243642586, 2: "Newbie", 3: 4}], 13: 0}
+        def get_role_info(self, rid, zid, deadline=None):
+            return {2: "Newbie", 3: 4}
+        def get_role_detail(self, rid, deadline=None):
+            return {0: [{0: 1243642586, 1: 15044, 2: "Newbie", 3: 4}]}
+
+    monkeypatch.setattr(_info, "GameConnection", _ZeroRankConn)
+    res_zero = _info.get_full_upas_info(1, "sess", _BaseDM(), upas="n:p")
+    assert res_zero is not None
+    assert res_zero["full_data"]["rank_now"] == "Warrior III"
+    assert res_zero["full_data"]["rank_max"] == "Warrior III"
+
+    class _S42GloryConn(_ZeroRankConn):
+        def get_role_info(self, rid, zid, deadline=None):
+            return {2: "Pro", 3: 80, 6: 194, 15: 194, 132: 42}
+        def get_role_detail(self, rid, deadline=None):
+            return {0: [{0: 1, 1: 2000, 2: "Pro", 3: 80, 5: 1797170000, 8: 194, 95: 194, 122: 43, 156: 42}]}
+
+    monkeypatch.setattr(_info, "GameConnection", _S42GloryConn)
+    res_s42 = _info.get_full_upas_info(1, "sess", _BaseDM(), upas="p:p")
+    assert res_s42 is not None
+    assert res_s42["full_data"]["rank_now"] == "Epic I"
+    assert res_s42["full_data"]["rank_max"] == "Mythical Glory 58"
+
+
 def test_load_done_skips_cleared_valid_tracker(tmp_path, monkeypatch):
     monkeypatch.setattr(obv, "OUTPUT_DIR", str(tmp_path))
     (tmp_path / ".done_valid.txt").write_text("UserOne:Pass1\n", encoding="utf-8")

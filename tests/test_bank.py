@@ -781,3 +781,18 @@ def test_bank_upload_recheck_clears_temporarily_and_restores_valid_2fa_prunes_ba
         assert valid_upas == {"keep1:pw4", "wd1:pw1"}
         assert fa_upas == {"v2fa:pw2"}
         assert client.get("/api/v1/bank/items?search=ban1", headers=hdr).json()["total"] == 0
+
+
+def test_parse_full_card_fixes_mythic_boundary_labels():
+    card = _sample_card("b1:pw1", rank_now="Mythic 25", rank_max="Mythical Honor 50")
+    rec = parse_full_card(card)
+    assert rec is not None
+    assert rec["rank_now"] == "Mythical Honor 25"
+    assert rec["rank_now_group"] == "Mythical Honor"
+    assert rec["rank_max"] == "Mythical Glory 50"
+    assert rec["rank_max_group"] == "Mythical Glory"
+    card_adv = _sample_card("b2:pw2", rank_now="[ADVANCE]  Mythical Glory 100", rank_max="Mythical Glory 100")
+    rec_adv = parse_full_card(card_adv)
+    assert rec_adv is not None
+    assert rec_adv["rank_now"] == "[ADVANCE]  Mythical Immortal 100"
+    assert rec_adv["rank_max_group"] == "Mythical Immortal"
