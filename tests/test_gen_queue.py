@@ -128,3 +128,55 @@ def test_real_names_db_pure_name_plus_digits(tmp_path):
         m = re.fullmatch(r"([A-Za-z]{3,10})([0-9]{1,5})", user)
         assert m is not None, f"Unexpected format: {user}"
         assert m.group(1).lower() not in banned, f"Non-person stem leaked: {user}"
+
+
+def test_gen_bulk_labels_owner_100_queue_and_ui_elements(tmp_path):
+    from pathlib import Path
+    from induk.gen_service import GenQueueLimitError, GenQueueManager
+
+    data_dir = tmp_path / "bulk_data"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+    with TestClient(app) as client:
+        o_tok = client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]
+        ohdr = {"X-UI-Token": o_tok}
+
+        r_bulk = client.post("/api/v1/gen", json={"vps_labels": ["vps1", "vps2", "vps3", "vps4", "vps5"], "count": 20}, headers=ohdr)
+        assert r_bulk.status_code == 202, r_bulk.text
+        body = r_bulk.json()
+        assert body["queued"] == 5 and len(body["jobs"]) == 5
+        files = []
+        seen_users = set()
+        for j in body["jobs"]:
+            done = _wait_gen_job(client, ohdr, j["job_id"])
+            assert done["status"] == "done" and done["generated"] == 20
+            files.append(done["filename"])
+            txt = client.get(f"/api/v1/files/server/{done['filename']}/download", headers=ohdr).text.splitlines()
+            for ln in txt:
+                u = ln.split(":", 1)[0].lower()
+                assert u not in seen_users
+                seen_users.add(u)
+        assert len(set(files)) == 5 and len(seen_users) == 100
+
+        html_txt = client.get("/").text
+        assert 'id="gen-vps-list"' in html_txt and 'id="gen-vps-all"' in html_txt and 'id="gen-dl-all-btn"' in html_txt
+        assert 'id="gen-label"' not in html_txt
+
+    # Unit check owner 100-job active queue cap and full 100-job visibility in list_jobs()
+    mgr = GenQueueManager(
+        names_db_path=str(Path(__file__).resolve().parents[1] / "induk" / "names_db.json"),
+        seen_db_path=str(tmp_path / "seen100.db"),
+        tenant_files_dir_fn=lambda u: str(tmp_path / u),
+    )
+    assert mgr.MAX_ACTIVE_PER_OWNER == 100
+    import asyncio
+    mgr._queue = asyncio.Queue()  # hold jobs in queued state without starting background worker
+    class _DummyTask:
+        def done(self):
+            return False
+    mgr._worker_task = _DummyTask()  # type: ignore[assignment]
+    q100 = mgr.enqueue_batch("lilvoda", vps_labels=[f"v{i}" for i in range(1, 101)], count=10, is_owner=True)
+    assert len(q100) == 100
+    assert len(mgr.list_jobs(owner_user="lilvoda")) == 100
+    import pytest
+    with pytest.raises(GenQueueLimitError):
+        mgr.enqueue("lilvoda", vps_label="v101", count=10, is_owner=True)

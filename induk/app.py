@@ -260,7 +260,8 @@ class OutputZipBody(BaseModel):
 
 
 class GenRequestBody(BaseModel):
-    vps_label: str = Field(min_length=1, max_length=32)
+    vps_label: str = Field(default="", max_length=32)
+    vps_labels: list[str] | None = Field(default=None, max_length=100)
     count: int = Field(default=1000, ge=1, le=200000)
     countries: list[str] | None = None
     gender: str = "all"
@@ -4316,6 +4317,16 @@ def create_app(
     @app.post("/api/v1/gen", status_code=202)
     async def enqueue_gen_job(body: GenRequestBody, user: dict = Depends(require_ui_auth)):
         try:
+            if body.vps_labels is not None:
+                jobs = gen_mgr.enqueue_batch(
+                    _tenant_of(user),
+                    vps_labels=body.vps_labels,
+                    count=body.count,
+                    countries=body.countries,
+                    gender=body.gender,
+                    is_owner=_is_owner(user),
+                )
+                return {"ok": True, "jobs": jobs, "job": jobs[0], "queued": len(jobs)}
             job = gen_mgr.enqueue(
                 _tenant_of(user),
                 vps_label=body.vps_label,

@@ -330,6 +330,7 @@ class GenQueueManager:
 
     MAX_HISTORY = 200
     MAX_ACTIVE_PER_VIP = 2
+    MAX_ACTIVE_PER_OWNER = 100
 
     def __init__(
         self,
@@ -419,6 +420,65 @@ class GenQueueManager:
             with contextlib.suppress(ValueError):
                 self._order.remove(old_id)
 
+    def enqueue_batch(
+        self,
+        username: str,
+        *,
+        vps_labels: list[str],
+        count: int = 1000,
+        countries: list[str] | None = None,
+        gender: str = "all",
+        is_owner: bool = False,
+    ) -> list[dict]:
+        if self._queue is None or self._worker_task is None or self._worker_task.done():
+            self.start()
+        safe_user = validate_gen_username(username)
+        if not vps_labels or len(vps_labels) > self.MAX_ACTIVE_PER_OWNER:
+            raise ValueError(f"vps_labels must contain 1..{self.MAX_ACTIVE_PER_OWNER} items")
+        safe_labels = [validate_vps_label(lbl) for lbl in vps_labels]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > 200000:
+            raise ValueError("count must be an integer 1..200000")
+        clean_gender = (gender or "all").strip().lower()
+        if clean_gender not in ("all", "male", "female"):
+            raise ValueError("gender must be 'all', 'male', or 'female'")
+        clean_countries = [c.strip().upper() for c in (countries or []) if str(c).strip()]
+        limit = self.MAX_ACTIVE_PER_OWNER if is_owner else self.MAX_ACTIVE_PER_VIP
+        active_cnt = sum(
+            1
+            for j in self._jobs.values()
+            if j.get("owner_user") == safe_user and j.get("status") in ("queued", "running")
+        )
+        if active_cnt + len(safe_labels) > limit:
+            raise GenQueueLimitError(
+                f"Maximum {limit} active Gen jobs in queue (active={active_cnt}, requested={len(safe_labels)})"
+            )
+        self._prune_history()
+        assert self._queue is not None
+        created: list[dict] = []
+        now = time.time()
+        for safe_label in safe_labels:
+            jid = f"gen_{int(now)}_{secrets.token_hex(4)}"
+            job = {
+                "job_id": jid,
+                "owner_user": safe_user,
+                "vps_label": safe_label,
+                "count": count,
+                "countries": list(clean_countries),
+                "gender": clean_gender,
+                "status": "queued",
+                "filename": "",
+                "generated": 0,
+                "error": "",
+                "created_at": now,
+                "started_at": None,
+                "finished_at": None,
+            }
+            self._jobs[jid] = job
+            self._order.append(jid)
+            self._queue.put_nowait(jid)
+            created.append(job)
+        return [self._format_job(j) for j in created]
+
     def enqueue(
         self,
         username: str,
@@ -429,48 +489,14 @@ class GenQueueManager:
         gender: str = "all",
         is_owner: bool = False,
     ) -> dict:
-        if self._queue is None or self._worker_task is None or self._worker_task.done():
-            self.start()
-        safe_user = validate_gen_username(username)
-        safe_label = validate_vps_label(vps_label)
-        if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > 200000:
-            raise ValueError("count must be an integer 1..200000")
-        clean_gender = (gender or "all").strip().lower()
-        if clean_gender not in ("all", "male", "female"):
-            raise ValueError("gender must be 'all', 'male', or 'female'")
-        clean_countries = [c.strip().upper() for c in (countries or []) if str(c).strip()]
-        if not is_owner:
-            active_cnt = sum(
-                1
-                for j in self._jobs.values()
-                if j.get("owner_user") == safe_user and j.get("status") in ("queued", "running")
-            )
-            if active_cnt >= self.MAX_ACTIVE_PER_VIP:
-                raise GenQueueLimitError(
-                    f"Maximum {self.MAX_ACTIVE_PER_VIP} active Gen jobs in queue; wait for completion"
-                )
-        self._prune_history()
-        jid = f"gen_{int(time.time())}_{secrets.token_hex(4)}"
-        job = {
-            "job_id": jid,
-            "owner_user": safe_user,
-            "vps_label": safe_label,
-            "count": count,
-            "countries": clean_countries,
-            "gender": clean_gender,
-            "status": "queued",
-            "filename": "",
-            "generated": 0,
-            "error": "",
-            "created_at": time.time(),
-            "started_at": None,
-            "finished_at": None,
-        }
-        self._jobs[jid] = job
-        self._order.append(jid)
-        assert self._queue is not None
-        self._queue.put_nowait(jid)
-        return self._format_job(job)
+        return self.enqueue_batch(
+            username,
+            vps_labels=[vps_label],
+            count=count,
+            countries=countries,
+            gender=gender,
+            is_owner=is_owner,
+        )[0]
 
     def _format_job(self, job: dict) -> dict:
         out = dict(job)
@@ -485,7 +511,7 @@ class GenQueueManager:
         j = self._jobs.get(job_id)
         return self._format_job(j) if j is not None else None
 
-    def list_jobs(self, *, owner_user: str | None = None, limit: int = 50) -> list[dict]:
+    def list_jobs(self, *, owner_user: str | None = None, limit: int = 200) -> list[dict]:
         rows = [
             self._format_job(self._jobs[jid])
             for jid in reversed(self._order)

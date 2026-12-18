@@ -61,6 +61,8 @@ const state = {
   bankFilterTimer: null,
   genJobs: [],
   genPollTimer: null,
+  genSelected: new Set(),
+  lastGenVpsKey: "",
   doActiveJobId: "",
   lastVpsRenderKey: "",
   bankSelCols: new Set(),
@@ -257,6 +259,8 @@ function clearAuth(label = "Login required") {
   if (state.genPollTimer) { clearTimeout(state.genPollTimer); state.genPollTimer = null; }
   if (state.doPollTimer) { clearTimeout(state.doPollTimer); state.doPollTimer = null; }
   state.genJobs = [];
+  if (state.genSelected) state.genSelected.clear();
+  state.lastGenVpsKey = "";
   state.doLastDroplets = [];
   state.doActiveJobId = "";
   state.doChecked = null;
@@ -330,7 +334,7 @@ function clearAuth(label = "Login required") {
   if ($("bank-rc-preset")) $("bank-rc-preset").value = "amateur_to_world";
   if (typeof _syncBankRcMode === "function") _syncBankRcMode();
   if ($("combo-fname")) $("combo-fname").textContent = "";
-  for (const hid of ["dl-combo-btn", "do-log", "do-copy-all-btn", "do-use-all-btn", "do-replace-all-btn", "prov-queue-box", "prov-copy-btn", "prov-os-unix", "prov-os-win"]) {
+  for (const hid of ["dl-combo-btn", "do-log", "do-copy-all-btn", "do-use-all-btn", "do-replace-all-btn", "gen-dl-all-btn", "prov-queue-box", "prov-copy-btn", "prov-os-unix", "prov-os-win"]) {
     if ($(hid)) $(hid).classList.add("hidden");
   }
   if ($("prov-btn")) $("prov-btn").textContent = "Setup VPS";
@@ -871,6 +875,7 @@ function renderAll() {
   updateOutNote();
   renderUpdateBoard();
   syncChkAll();
+  renderGenVpsList();
   syncTraffic3D();
   if (isOwnerUi && (state.users || []).length) renderUsers();
 }
@@ -2558,6 +2563,71 @@ $("update-all-btn").onclick = () => {
   triggerAgentUpdate(ids);
 };
 
+function _genLabelForNode(n) {
+  const clean = (s) => String(s || "").trim().replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 32);
+  return clean(n && n.name) || clean(n && n.vps_id) || "vps";
+}
+
+function _syncGenSelectionUi() {
+  const list = state.nodes || [];
+  const total = list.length;
+  const sel = state.genSelected.size;
+  const box = $("gen-vps-list");
+  if (box) {
+    box.querySelectorAll(".gen-vps-chk").forEach((el) => {
+      el.checked = state.genSelected.has(el.dataset.id);
+    });
+  }
+  const allEl = $("gen-vps-all");
+  if (allEl) {
+    allEl.checked = total > 0 && sel === total;
+    allEl.indeterminate = sel > 0 && sel < total;
+  }
+  if ($("gen-sel-note")) $("gen-sel-note").textContent = `${sel} / ${total} selected`;
+  if ($("gen-btn") && !$("gen-btn").disabled) {
+    $("gen-btn").textContent = sel ? `Generate Combo (${sel})` : "Generate Combo";
+  }
+}
+
+function renderGenVpsList() {
+  const box = $("gen-vps-list");
+  if (!box) return;
+  const list = state.nodes || [];
+  const validIds = new Set(list.map((n) => n.vps_id));
+  for (const id of [...state.genSelected]) {
+    if (!validIds.has(id)) state.genSelected.delete(id);
+  }
+  const key = list.map((n) => `${n.vps_id}:${n.name || ""}`).join("|");
+  if (key !== state.lastGenVpsKey) {
+    state.lastGenVpsKey = key;
+    if (!list.length) {
+      box.innerHTML = '<span class="muted">No VPS registered yet</span>';
+    } else {
+      box.innerHTML = list.map((n) =>
+        `<label class="gen-vps-chip" title="${esc(n.vps_id)}"><input type="checkbox" class="gen-vps-chk" data-id="${esc(n.vps_id)}" ${state.genSelected.has(n.vps_id) ? "checked" : ""} /><span>${esc(_genLabelForNode(n))}</span></label>`
+      ).join("");
+    }
+  }
+  _syncGenSelectionUi();
+}
+
+if ($("gen-vps-list")) {
+  $("gen-vps-list").addEventListener("change", (ev) => {
+    const chk = ev.target && ev.target.closest ? ev.target.closest(".gen-vps-chk") : null;
+    if (!chk || !chk.dataset.id) return;
+    if (chk.checked) state.genSelected.add(chk.dataset.id);
+    else state.genSelected.delete(chk.dataset.id);
+    _syncGenSelectionUi();
+  });
+}
+if ($("gen-vps-all")) {
+  $("gen-vps-all").onchange = (ev) => {
+    state.genSelected.clear();
+    if (ev.target.checked) (state.nodes || []).forEach((n) => state.genSelected.add(n.vps_id));
+    _syncGenSelectionUi();
+  };
+}
+
 function renderGenJobs(seenTotal) {
   if ($("gen-seen-note") && typeof seenTotal === "number") {
     $("gen-seen-note").textContent = `Global Seen DB: ${_fmtNum(seenTotal)} usernames`;
@@ -2565,6 +2635,12 @@ function renderGenJobs(seenTotal) {
   const tb = $("gen-tbody");
   if (!tb) return;
   const rows = state.genJobs || [];
+  const doneFiles = [...new Set(rows.filter((j) => j.status === "done" && j.filename).map((j) => j.filename))];
+  const dlAllBtn = $("gen-dl-all-btn");
+  if (dlAllBtn) {
+    dlAllBtn.classList.toggle("hidden", !doneFiles.length);
+    if (!dlAllBtn.disabled) dlAllBtn.textContent = `Download All (${doneFiles.length} .txt)`;
+  }
   if (!rows.length) {
     tb.innerHTML = '<tr><td colspan="5" class="muted">No Gen jobs yet</td></tr>';
     return;
@@ -2588,6 +2664,37 @@ function renderGenJobs(seenTotal) {
   });
 }
 
+if ($("gen-dl-all-btn")) {
+  $("gen-dl-all-btn").onclick = async () => {
+    const doneFiles = [...new Set((state.genJobs || []).filter((j) => j.status === "done" && j.filename).map((j) => j.filename))];
+    if (!doneFiles.length) return;
+    const btn = $("gen-dl-all-btn");
+    btn.disabled = true;
+    let ok = 0;
+    let fail = 0;
+    try {
+      for (let i = 0; i < doneFiles.length; i++) {
+        const fn = doneFiles[i];
+        btn.textContent = `Downloading ${i + 1}/${doneFiles.length}...`;
+        if ($("gen-msg")) $("gen-msg").textContent = `Downloading ${i + 1}/${doneFiles.length}: ${fn}...`;
+        try {
+          await _downloadBlob(`/api/v1/files/server/${encodeURIComponent(fn)}/download`, {}, fn);
+          ok++;
+        } catch (_) {
+          fail++;
+        }
+        if (i + 1 < doneFiles.length) await new Promise((r) => setTimeout(r, 350));
+      }
+      if ($("gen-msg")) {
+        $("gen-msg").textContent = `Downloaded ${ok}/${doneFiles.length} .txt${fail ? ` (${fail} failed)` : " ✓"}`;
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = `Download All (${doneFiles.length} .txt)`;
+    }
+  };
+}
+
 async function loadGenJobs() {
   if (!state.authed || !$("gen-tbody")) return;
   try {
@@ -2609,13 +2716,17 @@ async function loadGenJobs() {
 
 if ($("gen-btn")) {
   $("gen-btn").onclick = async () => {
-    const label = ($("gen-label").value || "").trim();
+    const labels = (state.nodes || []).filter((n) => state.genSelected.has(n.vps_id)).map((n) => _genLabelForNode(n));
     const count = parseInt($("gen-count").value || "1000", 10);
     const gender = ($("gen-gender").value || "all").trim();
     const rawC = ($("gen-countries").value || "").trim();
     const countries = rawC ? rawC.split(",").map((x) => x.trim().toUpperCase()).filter(Boolean) : null;
-    if (!/^[A-Za-z0-9_-]{1,32}$/.test(label)) {
-      if ($("gen-msg")) $("gen-msg").textContent = "Invalid label: use 1..32 alphanumeric, _ or - characters";
+    if (!labels.length) {
+      if ($("gen-msg")) $("gen-msg").textContent = "Centang minimal 1 VPS label di atas.";
+      return;
+    }
+    if (!Number.isInteger(count) || count < 1 || count > 200000) {
+      if ($("gen-msg")) $("gen-msg").textContent = "Count harus 1..200000.";
       return;
     }
     const btn = $("gen-btn");
@@ -2624,17 +2735,18 @@ if ($("gen-btn")) {
       const res = await api("/api/v1/gen", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ vps_label: label, count, countries, gender }),
+        body: JSON.stringify({ vps_labels: labels, count, countries, gender }),
       });
-      if ($("gen-msg")) {
-        const qp = res.job && res.job.queue_pos ? ` (queue #${res.job.queue_pos})` : "";
-        $("gen-msg").textContent = `Queued ${res.job ? res.job.job_id : ""}${qp}`;
-      }
       await loadGenJobs();
+      if ($("gen-msg")) {
+        const activeNow = (state.genJobs || []).filter((j) => j.status === "queued" || j.status === "running").length;
+        $("gen-msg").textContent = `Queued ${res.queued || labels.length} job(s) (active queue: ${activeNow}/100)`;
+      }
     } catch (e) {
       if ($("gen-msg")) $("gen-msg").textContent = e.message;
     } finally {
       btn.disabled = false;
+      _syncGenSelectionUi();
     }
   };
 }

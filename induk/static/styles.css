@@ -446,6 +446,41 @@ td code { font-size: 12.5px; color: var(--text); }
 #file-mgr-card .table-wrap { max-height: 420px; }
 #update-card .table-wrap { max-height: 360px; }
 #gen-card .table-wrap, #users-card .table-wrap { max-height: 280px; }
+.gen-vps-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.gen-vps-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 120px;
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(6, 10, 16, 0.52);
+}
+.gen-vps-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+.gen-vps-chip input { margin: 0; }
+.gen-vps-chip:has(input:checked) {
+  border-color: var(--accent-bright);
+  background: rgba(45, 212, 191, 0.14);
+}
 #gw-leases {
   max-height: 230px;
   overflow-y: auto;
