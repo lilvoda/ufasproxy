@@ -1772,7 +1772,11 @@ class MuseAgent:
                         async with fetch_sem:
                             await asyncio.to_thread(self._upload_scoped_file_sync, fmsg)
 
-                    async def _run_cmd(cmd: dict) -> None:
+                    restore_tasks: set[asyncio.Task] = set()
+
+                    async def _run_cmd(cmd: dict, wait_tasks: list[asyncio.Task] | None = None) -> None:
+                        if wait_tasks:
+                            await asyncio.gather(*wait_tasks, return_exceptions=True)
                         cmd_id = str(cmd.get("cmd_id") or "")
                         if cmd_id and cmd_id in self.seen_cmds:
                             ok, detail = True, "duplicate ignored"
@@ -1816,9 +1820,14 @@ class MuseAgent:
                                 continue
                             if mtype == "command":
                                 cmd = msg.get("command") or {}
-                                task = asyncio.create_task(_run_cmd(cmd))
+                                ctype_u = str(cmd.get("type") or "").upper()
+                                wait_for = list(restore_tasks) if ctype_u in ("START", "RESTART") and restore_tasks else None
+                                task = asyncio.create_task(_run_cmd(cmd, wait_tasks=wait_for))
                                 self._cmd_tasks.add(task)
                                 task.add_done_callback(self._cmd_tasks.discard)
+                                if ctype_u == "RESTORE_OUTPUTS":
+                                    restore_tasks.add(task)
+                                    task.add_done_callback(restore_tasks.discard)
 
                     t_send = asyncio.create_task(_sender())
                     t_sync = asyncio.create_task(_syncer())

@@ -1608,9 +1608,26 @@ def create_app(
         cmd = await db.enqueue_command(vps_id, cmd_type, payload)
         if ack_event is not None:
             pending_cmd_acks[cmd["cmd_id"]] = (vps_id, ack_event)
-        if await hub.push_to_agent(vps_id, {"type": "command", "command": cmd}):
+        blocked_by_restore = (cmd_type != "RESTORE_OUTPUTS") and (await db.has_unacked_command(vps_id, "RESTORE_OUTPUTS"))
+        if not blocked_by_restore and await hub.push_to_agent(vps_id, {"type": "command", "command": cmd}):
             await db.mark_delivered([cmd["cmd_id"]])
         return cmd
+
+    async def _flush_ws_commands(vps_id: str, ws: WebSocket, *, only_pending: bool = False) -> None:
+        pending = await db.get_unacked_commands(vps_id)
+        delivered_ids: list[str] = []
+        for cmd in pending:
+            is_restore = str(cmd.get("type") or "").upper() == "RESTORE_OUTPUTS"
+            if only_pending and cmd.get("status") != "PENDING":
+                if is_restore:
+                    break
+                continue
+            await ws.send_json({"type": "command", "command": cmd})
+            delivered_ids.append(cmd["cmd_id"])
+            if is_restore:
+                break
+        if delivered_ids:
+            await db.mark_delivered(delivered_ids)
 
     app.state.push_command_to_node = _push_command_to_node
 
@@ -3030,6 +3047,45 @@ def create_app(
         return {"ok": True, "job_id": jid}
 
     @staticmethod
+    def _merge_output_maps(base: dict[str, str], incoming: dict[str, str]) -> dict[str, str]:
+        out = dict(base)
+        line_files = {"invalid.txt", "hit_2fa.txt", "err.txt", "hit_valid.txt", ".done_valid.txt"}
+        for k, txt in incoming.items():
+            if k not in out or not out[k]:
+                out[k] = txt
+                continue
+            if not txt:
+                continue
+            leaf = k.rsplit("/", 1)[-1]
+            if leaf in line_files:
+                seen: set[str] = set()
+                merged_lines: list[str] = []
+                for src in (out[k], txt):
+                    for raw_ln in src.splitlines():
+                        ln = raw_ln.strip()
+                        if not ln:
+                            continue
+                        dk = ln.split("|", 1)[0].strip().lower() if leaf == ".done_valid.txt" else ln
+                        if dk and dk not in seen:
+                            seen.add(dk)
+                            merged_lines.append(ln)
+                if merged_lines:
+                    out[k] = "\n".join(merged_lines) + "\n"
+            elif leaf == "full_info_upas_valid.txt" or "/full_info_by_collector/" in f"/{k}":
+                seen_c: set[str] = set()
+                merged_cards: list[str] = []
+                for src in (out[k], txt):
+                    for card in _split_full_cards(src):
+                        if card and card not in seen_c:
+                            seen_c.add(card)
+                            merged_cards.append(card)
+                if merged_cards:
+                    out[k] = f"\n\n{_CARD_SEP}\n\n".join(merged_cards) + f"\n\n{_CARD_SEP}\n"
+            else:
+                out[k] = txt
+        return out
+
+    @staticmethod
     def _filter_zip_parsed_by_withdrawn(
         parsed: dict[str, str],
         withdrawn: set[str],
@@ -3295,10 +3351,21 @@ def create_app(
                     zf.writestr(rel_k, content.encode("utf-8"))
             return buf.getvalue()
 
-        def _save_archive(arc_bytes: bytes) -> None:
+        def _merge_and_save_archive() -> None:
             vdir = _tenant_subdir(agent_owner, "vps_outputs")
             os.makedirs(vdir, exist_ok=True)
             dst = os.path.join(vdir, f"{vps_id}.zip")
+            existing_arc: dict[str, str] = {}
+            if os.path.isfile(dst):
+                with contextlib.suppress(Exception):
+                    with open(dst, "rb") as efh:
+                        existing_arc = _validate_and_read_output_zip(efh.read(), entry_checker=_is_allowed_archive_entry)
+            if existing_arc:
+                merged_arc = _merge_output_maps(existing_arc, parsed)
+                filtered_save, _ = _filter_zip_parsed_by_withdrawn(merged_arc, withdrawn, archive_mode=True)
+                arc_bytes = _pack_filtered_bytes(filtered_save)
+            else:
+                arc_bytes = _pack_filtered_bytes(filtered_incoming) if was_stripped else raw
             tmp = f"{dst}.tmp.{secrets.token_hex(4)}"
             with open(tmp, "wb") as f:
                 f.write(arc_bytes)
@@ -3307,15 +3374,14 @@ def create_app(
         async with _get_bank_lock(agent_owner):
             withdrawn = await db.list_withdrawn_keys(owner_user=agent_owner)
             async with _get_job_lock(f"arc_{vps_id}"):
-                filtered_parsed, was_stripped = await asyncio.to_thread(
+                filtered_incoming, was_stripped = await asyncio.to_thread(
                     _filter_zip_parsed_by_withdrawn, parsed, withdrawn, archive_mode=True
                 )
-                save_raw = (await asyncio.to_thread(_pack_filtered_bytes, filtered_parsed)) if was_stripped else raw
-                await asyncio.to_thread(_save_archive, save_raw)
-            await _ingest_parsed_zip_to_bank(filtered_parsed, owner_user=agent_owner)
+                await asyncio.to_thread(_merge_and_save_archive)
+            await _ingest_parsed_zip_to_bank(filtered_incoming, owner_user=agent_owner)
         await _touch_seen_throttled(vps_id)
         await hub.broadcast_ui({"type": "job_output_ready", "job_id": "output.zip", "vps_id": vps_id, "tg_sent": False}, owner_user=agent_owner, include_owner=True)
-        return {"ok": True, "vps_id": vps_id, "files": len(filtered_parsed)}
+        return {"ok": True, "vps_id": vps_id, "files": len(filtered_incoming)}
 
     @app.post("/api/v1/agent/output/{job_id}")
     async def upload_agent_output(
@@ -3381,9 +3447,19 @@ def create_app(
                         done = {fn[:-5] for fn in os.listdir(odir) if fn.endswith(".done")}
                         sent = os.path.isfile(os.path.join(jdir, ".tg_sent"))
                         return done, sent
+                    out_bytes = save_raw
+                    if os.path.isfile(zdst):
+                        ex_parsed: dict[str, str] = {}
+                        with contextlib.suppress(Exception):
+                            with open(zdst, "rb") as efh:
+                                ex_parsed = _validate_and_read_output_zip(efh.read(), entry_checker=_is_allowed_output_entry)
+                        if ex_parsed:
+                            merged_out = _merge_output_maps(ex_parsed, filtered_out)
+                            merged_out, _ = _filter_zip_parsed_by_withdrawn(merged_out, withdrawn, archive_mode=False)
+                            out_bytes = _pack_out_bytes(merged_out)
                     ztmp = f"{zdst}.tmp.{secrets.token_hex(4)}"
                     with open(ztmp, "wb") as f:
-                        f.write(save_raw)
+                        f.write(out_bytes)
                     os.replace(ztmp, zdst)
                     if not partial:
                         with open(done_marker, "w", encoding="utf-8") as fd:
@@ -6046,21 +6122,31 @@ def create_app(
             if await db.get_node_owner(vid) is None:
                 return False
 
-            def _build_zip_sync(job_zip_bytes: bytes | None, job_mtime: float) -> bool:
+            def _build_zip_sync(job_zip_bytes: bytes | None) -> bool:
                 merged: dict[str, str] = {}
+                rdir = _tenant_subdir(owner_user, "restore_bundles")
+                dst = os.path.join(rdir, f"{vid}.zip")
+                prefix = f"{folder_hint}/" if (active_only and folder_hint) else ""
+                if os.path.isfile(dst):
+                    with contextlib.suppress(Exception):
+                        with open(dst, "rb") as fh:
+                            ex_rb = _validate_and_read_output_zip(fh.read(), entry_checker=_is_allowed_archive_entry)
+                        if prefix:
+                            ex_rb = {k: v for k, v in ex_rb.items() if k.startswith(prefix)}
+                        merged = _merge_output_maps(merged, ex_rb)
                 vps_zip = os.path.join(_tenant_subdir(owner_user, "vps_outputs"), f"{vid}.zip")
-                vps_mtime = os.path.getmtime(vps_zip) if (not active_only and os.path.isfile(vps_zip)) else 0.0
-                if not active_only and os.path.isfile(vps_zip):
+                if os.path.isfile(vps_zip):
                     with contextlib.suppress(Exception):
                         with open(vps_zip, "rb") as fh:
-                            merged.update(_validate_and_read_output_zip(fh.read(), entry_checker=_is_allowed_archive_entry))
+                            vp = _validate_and_read_output_zip(fh.read(), entry_checker=_is_allowed_archive_entry)
+                        if prefix:
+                            vp = {k: v for k, v in vp.items() if k.startswith(prefix)}
+                        merged = _merge_output_maps(merged, vp)
                 if job_zip_bytes and folder_hint:
                     with contextlib.suppress(Exception):
                         jp = _validate_and_read_output_zip(job_zip_bytes, entry_checker=_is_allowed_output_entry)
-                        for rel, txt in jp.items():
-                            arc_k = f"{folder_hint}/{rel}"
-                            if arc_k not in merged or job_mtime >= vps_mtime:
-                                merged[arc_k] = txt
+                        remapped = {f"{folder_hint}/{rel}": txt for rel, txt in jp.items()}
+                        merged = _merge_output_maps(merged, remapped)
                 if folder_hint and valid_lines:
                     dk = f"{folder_hint}/.done_valid.txt"
                     ex = [ln.strip() for ln in merged.get(dk, "").splitlines() if ln.strip()]
@@ -6080,12 +6166,7 @@ def create_app(
                     add_o = [ln for ln in otp_lines if ln not in seen_o and not seen_o.add(ln)]
                     if ex_o or add_o:
                         merged[ok_fn] = "\n".join(ex_o + add_o) + "\n"
-                rdir = _tenant_subdir(owner_user, "restore_bundles")
-                dst = os.path.join(rdir, f"{vid}.zip")
                 if not merged:
-                    if active_only:
-                        with contextlib.suppress(OSError):
-                            os.remove(dst)
                     return False
                 os.makedirs(rdir, exist_ok=True)
                 tmp = f"{dst}.tmp.{secrets.token_hex(4)}"
@@ -6101,17 +6182,15 @@ def create_app(
                 return True
 
             job_zip_bytes: bytes | None = None
-            job_mtime = 0.0
             if last_jid and folder_hint:
                 job_zip = os.path.join(_tenant_subdir(owner_user, "jobs"), last_jid, "outputs", f"{vid}.zip")
                 async with _get_job_lock(last_jid):
                     if os.path.isfile(job_zip):
                         with contextlib.suppress(OSError):
-                            job_mtime = os.path.getmtime(job_zip)
                             with open(job_zip, "rb") as jfh:
                                 job_zip_bytes = jfh.read()
 
-            return await asyncio.to_thread(_build_zip_sync, job_zip_bytes, job_mtime)
+            return await asyncio.to_thread(_build_zip_sync, job_zip_bytes)
 
     async def _backup_running_states_once() -> dict:
         nodes, _ = await _list_nodes_live()
@@ -6295,8 +6374,8 @@ def create_app(
                 )
                 if replace_state:
                     n_owner = str((prev_snap or {}).get("owner_user") or resolved_user)
-                    await db.expire_unacked_commands(vid, reason="replaced")
                     last_start = await db.get_last_start_payload(vid)
+                    await db.expire_unacked_commands(vid, reason="replaced")
                     if await _prepare_restore_bundle(vid, last_start, owner_user=n_owner):
                         ev_r = asyncio.Event()
                         rcmd = await _push_command_to_node(
@@ -6918,12 +6997,7 @@ def create_app(
             hub.agent_sockets[vps_id] = ws
             await db.touch_seen(vps_id, state="ONLINE")
 
-            pending = await db.get_unacked_commands(vps_id)
-            delivered_ids: list[str] = []
-            for cmd in pending:
-                await ws.send_json({"type": "command", "command": cmd})
-                delivered_ids.append(cmd["cmd_id"])
-            await db.mark_delivered(delivered_ids)
+            await _flush_ws_commands(vps_id, ws, only_pending=False)
 
             await _broadcast_snapshot()
 
@@ -7008,6 +7082,8 @@ def create_app(
                     ack_entry = pending_cmd_acks.pop(cmd_id, None)
                     if ack_entry is not None:
                         ack_entry[1].set()
+                    if cmd_type == "RESTORE_OUTPUTS":
+                        await _flush_ws_commands(vps_id, ws, only_pending=True)
                     await _touch_seen_throttled(vps_id)
                     ack_owner = await db.get_node_owner(vps_id) or resolved_user
                     await hub.broadcast_ui(

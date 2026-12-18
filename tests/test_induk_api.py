@@ -542,3 +542,134 @@ def test_hardened_web_login_cookie_csrf_and_csp(tmp_path):
         assert lo.status_code == 200
         assert client.get("/api/v1/auth/me").status_code == 401
         assert client.get("/api/v1/vps").status_code == 401
+
+
+def test_replace_restore_barrier_monotonic_merge_and_skip_failed_start(tmp_path, monkeypatch):
+    import io
+    import time
+    import zipfile
+    import induk.app as _app
+
+    data_dir = tmp_path / "induk_barrier_data"
+    app = create_app(db_path=str(data_dir / "induk.db"), api_key="k", data_dir=str(data_dir))
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "k"}
+        t1 = client.post("/api/v1/vps", json={"vps_id": "vps-1", "name": "vps1"}, headers=hdr).json()["agent_token"]
+        ah1 = {"Authorization": f"Bearer {t1}"}
+
+        # Dispatch job1 and ACK its START
+        d1 = client.post(
+            "/api/v1/jobs/dispatch",
+            json={
+                "vps_ids": ["vps-1"],
+                "mode": "per_vps",
+                "per_vps_combos": {"vps-1": "old1:p1\nold2:p2\nmid1:p1\nnew1:p1\narc_new:p1"},
+                "per_vps_filenames": {"vps-1": "combo1.txt"},
+                "filename": "combo1.txt",
+            },
+            headers=hdr,
+        )
+        assert d1.status_code == 200
+        jid1 = d1.json()["job_id"]
+        cmds1 = client.get("/api/v1/agent/pending-commands", headers=ah1).json()["commands"]
+        assert cmds1[0]["type"] == "START" and cmds1[0]["payload"]["job_id"] == jid1
+        with client.websocket_connect("/ws/agent", headers=ah1) as ws:
+            ws.send_json({"type": "cmd_ack", "cmd_id": cmds1[0]["cmd_id"], "ok": True, "message": "started"})
+            ws.send_json({"type": "telemetry", "agent_state": "RUNNING", "job_id": jid1, "progress": {"checked": 2, "total": 5}})
+            ws.send_json({"type": "ping"})
+            while ws.receive_json().get("type") != "pong":
+                pass
+
+            # Upload initial outputs-archive with combo1 + other_old
+            zb_arc1 = io.BytesIO()
+            with zipfile.ZipFile(zb_arc1, "w") as zf:
+                zf.writestr("combo1/invalid.txt", "old1:p1\nold2:p2\n")
+                zf.writestr("other_old/invalid.txt", "x:y\n")
+            assert client.post("/api/v1/agent/outputs-archive", content=zb_arc1.getvalue(), headers=ah1).status_code == 200
+
+            # Upload partial job outputs twice where second is smaller -> monotonic union
+            zp1 = io.BytesIO()
+            with zipfile.ZipFile(zp1, "w") as zf:
+                zf.writestr("invalid.txt", "mid1:p1\n")
+            assert client.post(f"/api/v1/agent/output/{jid1}?partial=1", content=zp1.getvalue(), headers=ah1).status_code == 200
+            zp2 = io.BytesIO()
+            with zipfile.ZipFile(zp2, "w") as zf:
+                zf.writestr("invalid.txt", "new1:p1\n")
+            assert client.post(f"/api/v1/agent/output/{jid1}?partial=1", content=zp2.getvalue(), headers=ah1).status_code == 200
+            jzip = data_dir / "jobs" / jid1 / "outputs" / "vps-1.zip"
+            with zipfile.ZipFile(jzip, "r") as zf:
+                j_lines = set(zf.read("invalid.txt").decode().splitlines())
+            assert {"mid1:p1", "new1:p1"}.issubset(j_lines)
+
+            # Upload smaller outputs-archive -> must NOT clobber old1, old2, or other_old
+            zb_arc2 = io.BytesIO()
+            with zipfile.ZipFile(zb_arc2, "w") as zf:
+                zf.writestr("combo1/invalid.txt", "arc_new:p1\n")
+            assert client.post("/api/v1/agent/outputs-archive", content=zb_arc2.getvalue(), headers=ah1).status_code == 200
+            vzip = data_dir / "vps_outputs" / "vps-1.zip"
+            with zipfile.ZipFile(vzip, "r") as zf:
+                assert {"old1:p1", "old2:p2", "arc_new:p1"}.issubset(set(zf.read("combo1/invalid.txt").decode().splitlines()))
+                assert "x:y" in zf.read("other_old/invalid.txt").decode()
+
+            # active_only 5-min backup merges all combo1 lines and excludes other_old/
+            res_sb = client.portal.call(app.state.run_state_backup_once)
+            assert res_sb["backed_up"] == ["vps-1"]
+            rb_path = data_dir / "restore_bundles" / "vps-1.zip"
+            with zipfile.ZipFile(rb_path, "r") as zf:
+                names = set(zf.namelist())
+                assert not any(n.startswith("other_old/") for n in names)
+                rb_lines = set(zf.read("combo1/invalid.txt").decode().splitlines())
+            assert {"old1:p1", "old2:p2", "mid1:p1", "new1:p1", "arc_new:p1"}.issubset(rb_lines)
+
+            # Dispatch job2 and ACK it as FAILED -> replace must skip job2 and resume job1
+            d2 = client.post(
+                "/api/v1/jobs/dispatch",
+                json={"vps_ids": ["vps-1"], "mode": "per_vps", "per_vps_combos": {"vps-1": "bad:p"}, "filename": "bad.txt"},
+                headers=hdr,
+            )
+            assert d2.status_code == 200
+            jid2 = d2.json()["job_id"]
+            c2 = ws.receive_json()
+            assert c2["type"] == "command" and c2["command"]["payload"]["job_id"] == jid2
+            ws.send_json({"type": "cmd_ack", "cmd_id": c2["command"]["cmd_id"], "ok": False, "message": "failed"})
+            ws.send_json({"type": "ping"})
+            while ws.receive_json().get("type") != "pong":
+                pass
+
+        async def _ok_prov(**kw):
+            await kw["on_ready"]("ubuntu-24.04", {"recommended_workers": 4})
+
+        monkeypatch.setattr(_app, "provision_via_ssh", _ok_prov)
+        r_rep = client.post("/api/v1/vps/vps-1/replace", json={"host": "10.0.0.9", "password": "pw"}, headers=hdr)
+        assert r_rep.status_code == 200
+        new_tok = r_rep.json()["agent_token"]
+        new_ah = {"Authorization": f"Bearer {new_tok}"}
+        for _ in range(30):
+            if client.get("/api/v1/vps/provision/vps-1/logs", headers=hdr).json()["status"] != "running":
+                break
+            time.sleep(0.02)
+
+        # Connect new agent WS: RESTORE_OUTPUTS arrives first, START is HELD until RESTORE_OUTPUTS ACKs
+        with client.websocket_connect("/ws/agent", headers=new_ah) as ws_new:
+            m1 = ws_new.receive_json()
+            assert m1["type"] == "command" and m1["command"]["type"] == "RESTORE_OUTPUTS"
+            restore_cmd_id = m1["command"]["cmd_id"]
+
+            # ping/pong must complete without START sneaking ahead
+            ws_new.send_json({"type": "ping"})
+            m_pong = ws_new.receive_json()
+            assert m_pong["type"] == "pong", f"START bypassed RESTORE_OUTPUTS barrier: {m_pong}"
+
+            # restore-progress zip contains merged lines from ALL sources
+            rb_resp = client.get(m1["command"]["payload"]["restore_url"], headers=new_ah)
+            assert rb_resp.status_code == 200
+            with zipfile.ZipFile(io.BytesIO(rb_resp.content), "r") as zf:
+                full_lines = set(zf.read("combo1/invalid.txt").decode().splitlines())
+                assert "x:y" in zf.read("other_old/invalid.txt").decode()
+            assert {"old1:p1", "old2:p2", "mid1:p1", "new1:p1", "arc_new:p1"}.issubset(full_lines)
+
+            # ACKing RESTORE_OUTPUTS immediately releases START for job1 (NOT failed job2)
+            ws_new.send_json({"type": "cmd_ack", "cmd_id": restore_cmd_id, "ok": True, "message": "restored"})
+            m2 = ws_new.receive_json()
+            assert m2["type"] == "command" and m2["command"]["type"] == "START"
+            assert m2["command"]["payload"]["job_id"] == jid1

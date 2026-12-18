@@ -765,6 +765,98 @@ def test_ws_receiver_dispatches_stop_without_waiting_on_slow_command(tmp_path):
     assert ack_order == ["c_stop", "c_slow"], f"STOP blocked by SLOW_OP: {ack_order}"
 
 
+def test_ws_receiver_waits_for_restore_before_start(tmp_path):
+    import asyncio
+    import threading
+    import time
+    import types
+
+    env_file = tmp_path / "agent.env"
+    env_file.write_text("VPS_ID=vps-ord\nINDUK_URL=http://1.1.1.1:8000\nAGENT_TOKEN=t\n")
+    ag = MuseAgent(vps_id="vps-ord", induk_url="http://1.1.1.1:8000", token="t", work_dir=str(tmp_path), env_file=str(env_file))
+
+    events = []
+    done_ev = threading.Event()
+    ws_count = [0]
+
+    def _exec(cmd):
+        ctype = cmd["type"]
+        if ctype == "RESTORE_OUTPUTS":
+            events.append("restore_start")
+            time.sleep(0.08)
+            events.append("restore_end")
+            return True, "restored"
+        if ctype == "START":
+            events.append("start_begin")
+            return True, "started"
+        return True, "ok"
+
+    ag.execute_command = _exec
+    ag._http_request = lambda *a, **kw: b"[]"
+
+    class _FakeWS:
+        def __init__(self):
+            self._q = asyncio.Queue()
+            ws_count[0] += 1
+            if ws_count[0] == 1:
+                self._q.put_nowait(json.dumps({"type": "command", "command": {"cmd_id": "c_res", "type": "RESTORE_OUTPUTS", "payload": {}}}))
+                self._q.put_nowait(json.dumps({"type": "command", "command": {"cmd_id": "c_st", "type": "START", "payload": {}}}))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def send(self, raw):
+            msg = json.loads(raw)
+            if msg.get("type") == "cmd_ack":
+                events.append(f"ack_{msg['cmd_id']}")
+                if msg["cmd_id"] == "c_st":
+                    done_ev.set()
+                    await self._q.put(None)
+
+        async def close(self):
+            await self._q.put(None)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            item = await self._q.get()
+            if item is None:
+                raise StopAsyncIteration
+            return item
+
+    fake_ws_mod = types.SimpleNamespace(connect=lambda *a, **kw: _FakeWS())
+    prev_ws = sys.modules.get("websockets")
+    sys.modules["websockets"] = fake_ws_mod
+
+    async def _drive():
+        task = asyncio.create_task(ag.run_forever())
+        for _ in range(150):
+            if done_ev.is_set():
+                break
+            await asyncio.sleep(0.02)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    try:
+        asyncio.run(_drive())
+    finally:
+        if prev_ws is not None:
+            sys.modules["websockets"] = prev_ws
+        else:
+            sys.modules.pop("websockets", None)
+
+    assert done_ev.is_set()
+    assert events.index("restore_end") < events.index("start_begin"), f"START raced RESTORE_OUTPUTS: {events}"
+    assert events.index("ack_c_res") < events.index("start_begin"), f"START began before RESTORE ack: {events}"
+
+
 
 
 

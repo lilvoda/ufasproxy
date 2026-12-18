@@ -859,12 +859,23 @@ class IndukDB:
     async def get_last_start_payload(self, vps_id: str) -> dict | None:
         def _op() -> dict | None:
             row = self._ensure_conn().execute(
-                "SELECT payload_json FROM commands WHERE vps_id = ? AND type = 'START' ORDER BY created_at DESC LIMIT 1",
+                "SELECT payload_json FROM commands WHERE vps_id = ? AND type = 'START' AND status != 'FAILED' ORDER BY created_at DESC LIMIT 1",
                 (vps_id,),
             ).fetchone()
             if row is None:
                 return None
             return json.loads(row["payload_json"] or "{}")
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def has_unacked_command(self, vps_id: str, cmd_type: str) -> bool:
+        def _op() -> bool:
+            row = self._ensure_conn().execute(
+                "SELECT 1 FROM commands WHERE vps_id = ? AND type = ? AND status IN ('PENDING', 'DELIVERED') LIMIT 1",
+                (vps_id, cmd_type),
+            ).fetchone()
+            return row is not None
 
         async with self._lock:
             return await asyncio.to_thread(_op)
