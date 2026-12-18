@@ -320,7 +320,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=62"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=63"):
             assert eid in html_txt
 
 
@@ -389,7 +389,7 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=24", "app.js?v=62"):
+    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=24", "app.js?v=63"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
     t3d_js = (static_dir / "traffic3d.js").read_text(encoding="utf-8")
@@ -841,7 +841,7 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
         assert rc2.status_code == 200 and rc2.json()["remaining"] == 0 and rc2.json()["existing_count"] == 3
 
         # Validate delay_s bounds and verify inter-droplet wait log + real delay
-        assert client.post("/api/v1/do/create", json={"token": "dop_v1_valid_secret_token", "count": 1, "delay_s": 601}, headers=oh).status_code == 422
+        assert client.post("/api/v1/do/create", json={"token": "dop_v1_valid_secret_token", "count": 1, "delay_s": 1801}, headers=oh).status_code == 422
         do_drops[:] = [{"id": 99, "name": "existing-node"}]
         t_dl0 = _t.monotonic()
         r_dl = client.post("/api/v1/do/create", json={"token": "dop_v1_valid_secret_token", "count": 2, "delay_s": 1}, headers=oh)
@@ -857,6 +857,59 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
         assert st_dl["status"] == "done" and st_dl["delay_s"] == 1
         assert elapsed_dl >= 0.9
         assert any("Waiting 1s before creating droplet 2/2..." in ln for ln in (st_dl.get("logs") or []))
+
+        # Multi-token (3 API keys) check + balanced anti-adjacent randomized creation without token leaks
+        toks_3 = ["dop_v1_multi_acct_one_111", "dop_v1_multi_acct_two_222", "dop_v1_multi_acct_thr_333"]
+        acct_drops: dict[str, list[dict]] = {t: [] for t in toks_3}
+        acct_keys: dict[str, list[dict]] = {t: [] for t in toks_3}
+        create_seq: list[str] = []
+        seq_id = [500]
+
+        async def fake_do_multi(token: str, method: str, path: str, payload: dict | None = None):
+            if token not in acct_drops:
+                return 401, {"message": "Unable to authenticate"}
+            idx = toks_3.index(token) + 1
+            if method == "GET" and path == "/account":
+                return 200, {"account": {"email": f"acct{idx}@example.com", "droplet_limit": 2}}
+            if method == "GET" and path.startswith("/account/keys"):
+                return 200, {"ssh_keys": list(acct_keys[token])}
+            if method == "POST" and path == "/account/keys":
+                kobj = {"id": 900 + idx, "name": payload["name"], "public_key": payload["public_key"]}
+                acct_keys[token].append(kobj)
+                return 201, {"ssh_key": kobj}
+            if method == "GET" and path.startswith("/droplets?"):
+                return 200, {"droplets": list(acct_drops[token])}
+            if method == "POST" and path == "/droplets":
+                create_seq.append(token)
+                seq_id[0] += 1
+                dr = {"id": seq_id[0], "name": payload["name"], "status": "new"}
+                acct_drops[token].append(dr)
+                return 202, {"droplet": dr}
+            if method == "GET" and path.startswith("/droplets/"):
+                did = int(path.rsplit("/", 1)[-1])
+                return 200, {"droplet": {"id": did, "status": "active", "networks": {"v4": [{"type": "public", "ip_address": f"198.51.101.{did - 490}"}]}}}
+            return 404, {}
+
+        app.state.do_http_call = fake_do_multi
+        rcm = client.post("/api/v1/do/check", json={"tokens": toks_3}, headers=oh)
+        assert rcm.status_code == 200
+        rcmj = rcm.json()
+        assert rcmj["token_count"] == 3 and rcmj["droplet_limit"] == 6 and rcmj["remaining"] == 6 and len(rcmj["accounts"]) == 3
+        r_m = client.post("/api/v1/do/create", json={"tokens": toks_3, "count": 6, "delay_s": 0}, headers=oh)
+        assert r_m.status_code == 200 and r_m.json()["token_count"] == 3 and r_m.json()["remaining_after"] == 0
+        m_jid = r_m.json()["job_id"]
+        st_m = {}
+        for _ in range(60):
+            st_m = client.get(f"/api/v1/do/jobs/{m_jid}", headers=oh).json()
+            if st_m.get("status") in ("done", "error"):
+                break
+            _t.sleep(0.05)
+        assert st_m["status"] == "done" and len(st_m["droplets"]) == 6
+        assert len(create_seq) == 6 and all(create_seq.count(t) == 2 for t in toks_3)
+        assert all(create_seq[i] != create_seq[i - 1] for i in range(1, len(create_seq)))
+        assert "tok_fp" not in st_m and "per_tok_req" not in st_m and "per_tok_done" not in st_m
+        assert all(t not in repr(st_m) for t in toks_3)
+        app.state.do_http_call = fake_do
 
         # Index HTML must send Cache-Control: no-store to prevent stale app.js caches
         r_idx = client.get("/")

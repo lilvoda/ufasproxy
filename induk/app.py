@@ -481,17 +481,19 @@ class ProvisionBody(BaseModel):
 
 
 class DoCheckBody(BaseModel):
-    token: str = Field(min_length=10, max_length=256)
+    token: str = Field(default="", max_length=4096)
+    tokens: list[str] = Field(default_factory=list, max_length=10)
 
 
 class DoCreateDropletsBody(BaseModel):
-    token: str = Field(min_length=10, max_length=256)
-    count: int = Field(default=1, ge=1, le=10)
+    token: str = Field(default="", max_length=4096)
+    tokens: list[str] = Field(default_factory=list, max_length=10)
+    count: int = Field(default=1, ge=1, le=50)
     region: str = "sgp1"
     size: str = "s-4vcpu-8gb-intel"
     image: str = "ubuntu-22-04-x64"
     name_prefix: str = "sgp-4c8g-intel"
-    delay_s: int = Field(default=0, ge=0, le=600)
+    delay_s: int = Field(default=0, ge=0, le=1800)
 
 
 class ReplaceVpsBody(BaseModel):
@@ -6556,6 +6558,26 @@ def create_app(
         _, pub_s = _load_or_create_do_ssh_key()
         return {"ok": True, "public_key": pub_s}
 
+    def _parse_do_tokens(token: str = "", tokens: list[str] | None = None) -> list[str]:
+        raw_items: list[str] = []
+        if tokens:
+            raw_items.extend(str(t) for t in tokens)
+        if token:
+            raw_items.extend(re.split(r"[\r\n,]+", str(token)))
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in raw_items:
+            t = item.strip()
+            if not t or t in seen:
+                continue
+            if len(t) < 10 or len(t) > 256 or any(ch.isspace() or ord(ch) < 32 for ch in t):
+                raise HTTPException(status_code=400, detail="Invalid DigitalOcean token")
+            seen.add(t)
+            out.append(t)
+        if not out or len(out) > 10:
+            raise HTTPException(status_code=400, detail="Invalid DigitalOcean token")
+        return out
+
     async def _do_check_quota(tok: str) -> dict:
         tok = (tok or "").strip()
         if not tok or any(ch.isspace() or ord(ch) < 32 for ch in tok):
@@ -6579,11 +6601,17 @@ def create_app(
         tok_fp = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16]
         droplet_limit = int(acc.get("droplet_limit") or 0)
         existing_cnt = len(existing_drops)
-        reserved_in_flight = sum(
-            max(0, int(j.get("requested_count") or 0) - len(j.get("droplets") or []))
-            for j in do_jobs.values()
-            if j.get("status") == "running" and j.get("tok_fp") == tok_fp
-        )
+        reserved_in_flight = 0
+        for j in do_jobs.values():
+            if j.get("status") != "running":
+                continue
+            ptr = j.get("per_tok_req")
+            if isinstance(ptr, dict):
+                if tok_fp in ptr:
+                    done_n = int((j.get("per_tok_done") or {}).get(tok_fp) or 0)
+                    reserved_in_flight += max(0, int(ptr[tok_fp]) - done_n)
+            elif j.get("tok_fp") == tok_fp:
+                reserved_in_flight += max(0, int(j.get("requested_count") or 0) - len(j.get("droplets") or []))
         remaining = max(0, droplet_limit - existing_cnt - reserved_in_flight) if droplet_limit > 0 else None
         return {
             "account_email": str(acc.get("email") or ""),
@@ -6597,21 +6625,36 @@ def create_app(
 
     @app.post("/api/v1/do/check", dependencies=[Depends(require_owner_auth)])
     async def do_check_quota(body: DoCheckBody):
-        q = await _do_check_quota(body.token)
+        toks = _parse_do_tokens(body.token, body.tokens)
+        qs = [await _do_check_quota(t) for t in toks]
+        total_limit = sum(q["droplet_limit"] for q in qs)
+        total_exist = sum(q["existing_count"] for q in qs)
+        total_res = sum(q["reserved_in_flight"] for q in qs)
+        total_rem = sum(q["remaining"] for q in qs) if all(q["remaining"] is not None for q in qs) else None
+        email_str = qs[0]["account_email"] if len(qs) == 1 else ", ".join(q["account_email"] or f"acct#{i + 1}" for i, q in enumerate(qs))
         return {
             "ok": True,
-            "account_email": q["account_email"],
-            "droplet_limit": q["droplet_limit"],
-            "existing_count": q["existing_count"],
-            "reserved_in_flight": q["reserved_in_flight"],
-            "remaining": q["remaining"],
+            "token_count": len(qs),
+            "account_email": email_str,
+            "droplet_limit": total_limit,
+            "existing_count": total_exist,
+            "reserved_in_flight": total_res,
+            "remaining": total_rem,
+            "accounts": [
+                {
+                    "email": q["account_email"],
+                    "droplet_limit": q["droplet_limit"],
+                    "existing_count": q["existing_count"],
+                    "reserved_in_flight": q["reserved_in_flight"],
+                    "remaining": q["remaining"],
+                }
+                for q in qs
+            ],
         }
 
     @app.post("/api/v1/do/create", dependencies=[Depends(require_owner_auth)])
     async def do_create_droplets(body: DoCreateDropletsBody):
-        tok = (body.token or "").strip()
-        if not tok or any(ch.isspace() or ord(ch) < 32 for ch in tok):
-            raise HTTPException(status_code=400, detail="Invalid DigitalOcean token")
+        toks = _parse_do_tokens(body.token, body.tokens)
         region = (body.region or "").strip().lower()
         size = (body.size or "").strip().lower()
         image = (body.image or "").strip().lower()
@@ -6621,16 +6664,67 @@ def create_app(
                 raise HTTPException(status_code=400, detail=f"Invalid {lbl}: {val!r}")
 
         async with do_create_lock:
-            q = await _do_check_quota(tok)
-            existing_names = q["existing_names"]
-            droplet_limit = q["droplet_limit"]
-            existing_cnt = q["existing_count"]
-            reserved_in_flight = q["reserved_in_flight"]
-            if droplet_limit > 0 and existing_cnt + reserved_in_flight + body.count > droplet_limit:
+            acct_list: list[dict] = []
+            for t in toks:
+                q = await _do_check_quota(t)
+                acct_list.append({
+                    "token": t,
+                    "tok_fp": q["tok_fp"],
+                    "email": q["account_email"] or "",
+                    "droplet_limit": q["droplet_limit"],
+                    "existing_count": q["existing_count"],
+                    "reserved_in_flight": q["reserved_in_flight"],
+                    "remaining": q["remaining"],
+                    "cap": q["remaining"],
+                    "existing_names": q["existing_names"],
+                })
+            droplet_limit = sum(a["droplet_limit"] for a in acct_list)
+            existing_cnt = sum(a["existing_count"] for a in acct_list)
+            reserved_in_flight = sum(a["reserved_in_flight"] for a in acct_list)
+            all_bounded = all(a["remaining"] is not None for a in acct_list)
+            total_rem = sum(a["remaining"] for a in acct_list) if all_bounded else None
+
+            slots: list[dict] = []
+            while len(slots) < body.count:
+                added = False
+                for a in acct_list:
+                    if len(slots) >= body.count:
+                        break
+                    if a["cap"] is None or a["cap"] > 0:
+                        if a["cap"] is not None:
+                            a["cap"] -= 1
+                        slots.append(a)
+                        added = True
+                if not added:
+                    break
+            if len(slots) < body.count:
                 raise HTTPException(
                     status_code=409,
                     detail=f"Droplet quota exceeded ({existing_cnt} existing + {reserved_in_flight} pending + {body.count} requested > {droplet_limit} limit)",
                 )
+
+            if len(toks) > 1:
+                by_fp: dict[str, list[dict]] = {}
+                for s in slots:
+                    by_fp.setdefault(s["tok_fp"], []).append(s)
+                ordered: list[dict] = []
+                prev_fp = ""
+                while by_fp:
+                    cands = [fp for fp in by_fp if fp != prev_fp] or list(by_fp)
+                    random.shuffle(cands)
+                    cands.sort(key=lambda fp: len(by_fp[fp]), reverse=True)
+                    pick_fp = cands[0]
+                    ordered.append(by_fp[pick_fp].pop())
+                    if not by_fp[pick_fp]:
+                        del by_fp[pick_fp]
+                    prev_fp = pick_fp
+                slots = ordered
+
+            per_tok_req: dict[str, int] = {}
+            for s in slots:
+                per_tok_req[s["tok_fp"]] = per_tok_req.get(s["tok_fp"], 0) + 1
+            per_tok_done = {fp: 0 for fp in per_tok_req}
+            email_str = acct_list[0]["email"] if len(acct_list) == 1 else ", ".join(a["email"] or f"acct#{i + 1}" for i, a in enumerate(acct_list))
 
             if len(do_jobs) >= 16:
                 for k in [k for k, v in list(do_jobs.items()) if v.get("status") != "running"][:8]:
@@ -6639,12 +6733,15 @@ def create_app(
             job_rec: dict = {
                 "job_id": job_id,
                 "status": "running",
-                "account_email": q["account_email"],
+                "token_count": len(toks),
+                "account_email": email_str,
                 "droplet_limit": droplet_limit,
                 "existing_before": existing_cnt,
                 "requested_count": body.count,
                 "delay_s": body.delay_s,
-                "tok_fp": q["tok_fp"],
+                "tok_fp": acct_list[0]["tok_fp"],
+                "per_tok_req": per_tok_req,
+                "per_tok_done": per_tok_done,
                 "droplets": [],
                 "logs": [],
                 "error": "",
@@ -6661,27 +6758,34 @@ def create_app(
                 del logs[:-120]
             await hub.broadcast_ui({"type": "do_log", "job_id": job_id, "line": line}, owner_user=resolved_user, include_owner=True)
 
-        await _do_log(f"Account {job_rec['account_email'] or '-'}: {existing_cnt}/{droplet_limit or '?'} droplets, syncing SSH key...")
+        await _do_log(f"Account(s) [{len(toks)}]: {existing_cnt}/{droplet_limit or '?'} droplets, syncing SSH key...")
 
         _, induk_pub = _load_or_create_do_ssh_key()
         all_pubs = [induk_pub] + [k for k in _load_extra_do_pubkeys() if k != induk_pub]
-        ssh_key_ids: list[object] = []
         induk_key_sig = induk_pub.strip().split()[:2]
-        st_k, d_k = await _do_api_call(tok, "GET", "/account/keys?per_page=200")
-        if 200 <= st_k < 300:
-            for item in (d_k or {}).get("ssh_keys") or []:
-                if isinstance(item, dict) and str(item.get("public_key") or "").strip().split()[:2] == induk_key_sig:
-                    if item.get("id") is not None:
-                        ssh_key_ids = [item["id"]]
-                    break
-        if not ssh_key_ids:
-            st_ak, d_ak = await _do_api_call(tok, "POST", "/account/keys", {"name": "ufasproxy-induk", "public_key": induk_pub})
-            if 200 <= st_ak < 300 and isinstance((d_ak or {}).get("ssh_key"), dict) and d_ak["ssh_key"].get("id") is not None:
-                ssh_key_ids = [d_ak["ssh_key"]["id"]]
-        await _do_log(f"SSH key ready (DO key_id={ssh_key_ids[0] if ssh_key_ids else 'cloud-init'}, total_keys={len(all_pubs)})")
+        acct_key_ids: dict[str, list[object]] = {}
+        for a in acct_list:
+            fp = a["tok_fp"]
+            if fp not in per_tok_req:
+                continue
+            k_ids: list[object] = []
+            st_k, d_k = await _do_api_call(a["token"], "GET", "/account/keys?per_page=200")
+            if 200 <= st_k < 300:
+                for item in (d_k or {}).get("ssh_keys") or []:
+                    if isinstance(item, dict) and str(item.get("public_key") or "").strip().split()[:2] == induk_key_sig:
+                        if item.get("id") is not None:
+                            k_ids = [item["id"]]
+                        break
+            if not k_ids:
+                st_ak, d_ak = await _do_api_call(a["token"], "POST", "/account/keys", {"name": "ufasproxy-induk", "public_key": induk_pub})
+                if 200 <= st_ak < 300 and isinstance((d_ak or {}).get("ssh_key"), dict) and d_ak["ssh_key"].get("id") is not None:
+                    k_ids = [d_ak["ssh_key"]["id"]]
+            acct_key_ids[fp] = k_ids
+            await _do_log(f"SSH key ready for {a['email'] or fp[:6]} (DO key_id={k_ids[0] if k_ids else 'cloud-init'}, total_keys={len(all_pubs)})")
 
         async def _run_do_job() -> None:
             create_err = ""
+            droplet_toks: list[str] = []
             try:
                 auth_keys_yaml = "\n".join(f"  - {pk}" for pk in all_pubs)
                 user_data = (
@@ -6690,12 +6794,13 @@ def create_app(
                     "ssh_authorized_keys:\n"
                     f"{auth_keys_yaml}\n"
                 )
-                for i in range(1, body.count + 1):
+                for i, slot in enumerate(slots, 1):
                     d_name = f"{prefix}-{i}".strip("-")
-                    if d_name in existing_names:
+                    if d_name in slot["existing_names"]:
                         d_name = f"{prefix}-{i}-{secrets.token_hex(2)}"[:63].strip("-")
-                    existing_names.add(d_name)
-                    await _do_log(f"Creating ({i}/{body.count}) {d_name} ({size} @ {region})...")
+                    slot["existing_names"].add(d_name)
+                    acct_tag = f" [{slot['email'] or slot['tok_fp'][:6]}]" if len(toks) > 1 else ""
+                    await _do_log(f"Creating ({i}/{body.count}) {d_name} ({size} @ {region}){acct_tag}...")
                     create_payload: dict[str, object] = {
                         "name": d_name,
                         "region": region,
@@ -6705,10 +6810,11 @@ def create_app(
                         "backups": False,
                         "user_data": user_data,
                     }
-                    if ssh_key_ids:
-                        create_payload["ssh_keys"] = ssh_key_ids
+                    k_ids = acct_key_ids.get(slot["tok_fp"]) or []
+                    if k_ids:
+                        create_payload["ssh_keys"] = k_ids
                     st_c, d_c = await _do_api_call(
-                        tok,
+                        slot["token"],
                         "POST",
                         "/droplets",
                         create_payload,
@@ -6719,8 +6825,10 @@ def create_app(
                         await _do_log(f"ERROR: {create_err}")
                         break
                     dr = d_c["droplet"]
-                    await _do_log(f"Created {d_name} (id={dr.get('id')}, status={dr.get('status') or 'new'})")
-                    job_rec["droplets"].append({
+                    job_rec["per_tok_done"][slot["tok_fp"]] = int(job_rec["per_tok_done"].get(slot["tok_fp"]) or 0) + 1
+                    await _do_log(f"Created {d_name} (id={dr.get('id')}, status={dr.get('status') or 'new'}){acct_tag}")
+                    droplet_toks.append(slot["token"])
+                    d_rec: dict[str, object] = {
                         "id": dr.get("id"),
                         "name": d_name,
                         "region": region,
@@ -6730,7 +6838,10 @@ def create_app(
                         "auth": "ssh_key",
                         "ip": "",
                         "status": str(dr.get("status") or "new"),
-                    })
+                    }
+                    if len(toks) > 1:
+                        d_rec["account"] = slot["email"] or slot["tok_fp"][:6]
+                    job_rec["droplets"].append(d_rec)
                     if i < body.count and body.delay_s > 0:
                         wait_s = round(random.uniform(body.delay_s * 0.85, body.delay_s * 1.15), 1) if body.delay_s >= 5 else float(body.delay_s)
                         await _do_log(f"Waiting {wait_s:.0f}s before creating droplet {i + 1}/{body.count}...")
@@ -6742,14 +6853,17 @@ def create_app(
                     last_ready = -1
                     last_wait_log = time.monotonic()
                     while time.monotonic() < deadline:
-                        pend_recs = [r for r in job_rec["droplets"] if not (r["status"] == "active" and r["ip"])]
-                        if not pend_recs:
+                        pend_pairs = [
+                            (r, t) for r, t in zip(job_rec["droplets"], droplet_toks)
+                            if not (r["status"] == "active" and r["ip"])
+                        ]
+                        if not pend_pairs:
                             break
                         res_list = await asyncio.gather(
-                            *(_do_api_call(tok, "GET", f"/droplets/{r['id']}") for r in pend_recs),
+                            *(_do_api_call(d_tok, "GET", f"/droplets/{r['id']}") for r, d_tok in pend_pairs),
                             return_exceptions=True,
                         )
-                        for rec, res_i in zip(pend_recs, res_list):
+                        for (rec, _), res_i in zip(pend_pairs, res_list):
                             if isinstance(res_i, Exception):
                                 continue
                             st_g, d_g = res_i
@@ -6799,15 +6913,18 @@ def create_app(
         return {
             "ok": True,
             "job_id": job_id,
+            "token_count": len(toks),
             "account_email": job_rec["account_email"],
             "droplet_limit": droplet_limit,
-            "remaining_after": max(0, droplet_limit - existing_cnt - reserved_in_flight - body.count) if droplet_limit > 0 else None,
+            "remaining_after": max(0, total_rem - body.count) if total_rem is not None else None,
         }
+
+    _DO_INTERNAL_KEYS = {"tok_fp", "per_tok_req", "per_tok_done"}
 
     @app.get("/api/v1/do/jobs", dependencies=[Depends(require_owner_auth)])
     async def list_do_jobs():
         jobs_sorted = sorted(do_jobs.values(), key=lambda r: float(r.get("created_at") or 0.0), reverse=True)
-        return {"jobs": [{k: v for k, v in r.items() if k != "tok_fp"} for r in jobs_sorted]}
+        return {"jobs": [{k: v for k, v in r.items() if k not in _DO_INTERNAL_KEYS} for r in jobs_sorted]}
 
     @app.get("/api/v1/do/jobs/{job_id}", dependencies=[Depends(require_owner_auth)])
     async def get_do_job_status(job_id: str):
@@ -6815,7 +6932,7 @@ def create_app(
         rec = do_jobs.get(jid)
         if rec is None:
             raise HTTPException(status_code=404, detail="DO job not found")
-        return {k: v for k, v in rec.items() if k != "tok_fp"}
+        return {k: v for k, v in rec.items() if k not in _DO_INTERNAL_KEYS}
 
     @app.get("/api/v1/system/backup", dependencies=[Depends(require_owner_auth)])
     async def download_backup():

@@ -651,12 +651,12 @@
         <details id="do-create-box" style="margin-bottom:10px">
           <summary>Auto Create DigitalOcean Droplets</summary>
           <div class="row" style="margin-top:6px">
-            <label class="sr-only" for="do-token">DO API Token</label>
-            <input type="password" id="do-token" placeholder="DO API Token (dop_v1_...)" autocomplete="off" />
+            <label class="sr-only" for="do-token">DO API Token(s)</label>
+            <textarea id="do-token" rows="2" placeholder="DO API Token (1 per baris, bisa multi akun dop_v1_...)" autocomplete="off" spellcheck="false" style="flex:1;min-height:42px;resize:vertical;font-family:monospace;font-size:12px"></textarea>
             <label class="sr-only" for="do-count">Count</label>
-            <input type="number" id="do-count" min="1" max="10" value="1" title="Droplet Count (1-10)" style="width:72px" />
+            <input type="number" id="do-count" min="1" max="50" value="1" title="Droplet Count (1-50)" style="width:72px" />
             <label class="sr-only" for="do-delay">Delay (sec)</label>
-            <input type="number" id="do-delay" min="0" max="600" value="45" title="Jeda antar droplet (detik, 0-600)" placeholder="Delay(s)" style="width:76px" />
+            <input type="number" id="do-delay" min="0" max="1800" value="120" title="Jeda antar droplet (detik, 0-1800; 1 akun disarankan >=120s, multi akun ~45s)" placeholder="Delay(s)" style="width:76px" />
           </div>
           <div class="row">
             <label class="sr-only" for="do-region">Region</label>
@@ -838,6 +838,6 @@
   </footer>
 
   <script src="/static/traffic3d.js?v=3"></script>
-  <script src="/static/app.js?v=62"></script>
+  <script src="/static/app.js?v=63"></script>
 </body>
 </html>

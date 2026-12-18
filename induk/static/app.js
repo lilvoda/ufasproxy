@@ -3622,6 +3622,20 @@ if ($("do-copy-all-btn")) {
   };
 }
 
+function _parseDoTokensInput() {
+  const raw = ($("do-token") && $("do-token").value) || "";
+  const seen = new Set();
+  const out = [];
+  for (const part of raw.split(/[\r\n,]+/)) {
+    const t = part.trim();
+    if (t && !seen.has(t)) {
+      seen.add(t);
+      out.push(t);
+    }
+  }
+  return out;
+}
+
 function _syncDoBtn() {
   const btn = $("do-create-btn");
   const cntEl = $("do-count");
@@ -3630,7 +3644,7 @@ function _syncDoBtn() {
   if (!chk) {
     btn.textContent = "Check Quota";
     btn.disabled = false;
-    if (cntEl) cntEl.max = "10";
+    if (cntEl) cntEl.max = "50";
     return;
   }
   if (chk.remaining !== null && chk.remaining <= 0) {
@@ -3640,18 +3654,32 @@ function _syncDoBtn() {
     return;
   }
   const rem = chk.remaining;
-  btn.textContent = rem !== null ? `Create DO Droplets (Sisa ${rem})` : "Create DO Droplets";
+  if (chk.tokenCount > 1) {
+    btn.textContent = rem !== null ? `Create DO (${chk.tokenCount} Akun Acak · Sisa ${rem})` : `Create DO (${chk.tokenCount} Akun Acak)`;
+  } else {
+    btn.textContent = rem !== null ? `Create DO Droplets (Sisa ${rem})` : "Create DO Droplets";
+  }
   btn.disabled = false;
   if (cntEl && rem !== null) {
-    const cap = Math.min(10, rem);
+    const cap = Math.min(50, rem);
     cntEl.max = String(cap);
     if (num(cntEl.value, 1) > cap) cntEl.value = String(cap);
   }
 }
 
+if ($("do-delay")) {
+  const _markDelayManual = () => { state.doDelayManual = true; };
+  $("do-delay").addEventListener("input", _markDelayManual);
+  $("do-delay").addEventListener("change", _markDelayManual);
+}
+
 if ($("do-token")) {
   $("do-token").addEventListener("input", () => {
     state.doChecked = null;
+    if (!state.doDelayManual && $("do-delay")) {
+      const toks = _parseDoTokensInput();
+      $("do-delay").value = toks.length >= 2 ? "45" : "120";
+    }
     _syncDoBtn();
   });
 }
@@ -3704,21 +3732,25 @@ async function loadDoJobs() {
 
 if ($("do-create-btn")) {
   $("do-create-btn").onclick = async () => {
-    const token = ($("do-token") && $("do-token").value.trim()) || "";
-    if (!token) return alert("Enter DigitalOcean API Token.");
+    const tokens = _parseDoTokensInput();
+    if (!tokens.length) return alert("Enter DigitalOcean API Token.");
+    const tokenKey = tokens.join("\n");
     const btn = $("do-create-btn");
-    if (!state.doChecked || state.doChecked.token !== token) {
+    if (!state.doChecked || state.doChecked.tokenKey !== tokenKey) {
       btn.disabled = true;
       btn.textContent = "Checking...";
-      if ($("do-msg")) $("do-msg").textContent = "Checking DigitalOcean droplet quota...";
+      if ($("do-msg")) $("do-msg").textContent = `Checking DigitalOcean quota (${tokens.length} token)...`;
       try {
         const res = await api("/api/v1/do/check", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ token }),
+          body: JSON.stringify({ tokens }),
         });
+        const tCnt = res.token_count || tokens.length;
         state.doChecked = {
-          token,
+          tokenKey,
+          tokenCount: tCnt,
+          accounts: res.accounts || [],
           remaining: res.remaining === undefined ? null : res.remaining,
           limit: res.droplet_limit || 0,
           existing: res.existing_count || 0,
@@ -3729,7 +3761,9 @@ if ($("do-create-btn")) {
         const pendTxt = res.reserved_in_flight ? ` (+${res.reserved_in_flight} pending)` : "";
         const remTxt = res.remaining === null || res.remaining === undefined ? "∞" : String(res.remaining);
         if ($("do-msg")) {
-          $("do-msg").textContent = `${res.account_email || "-"} · ${limTxt} droplet${pendTxt} · Sisa ${remTxt}`;
+          $("do-msg").textContent = tCnt > 1
+            ? `${tCnt} akun · ${limTxt} droplet${pendTxt} · Sisa ${remTxt} (acak antar akun)`
+            : `${res.account_email || "-"} · ${limTxt} droplet${pendTxt} · Sisa ${remTxt}`;
         }
       } catch (e) {
         state.doChecked = null;
@@ -3744,30 +3778,32 @@ if ($("do-create-btn")) {
       return;
     }
     const count = Math.floor(num($("do-count") && $("do-count").value, 1));
-    const delay_s = Math.max(0, Math.min(600, Math.floor(num($("do-delay") && $("do-delay").value, 45))));
+    const defaultDelay = tokens.length > 1 ? 45 : 120;
+    const delay_s = Math.max(0, Math.min(1800, Math.floor(num($("do-delay") && $("do-delay").value, defaultDelay))));
     const region = ($("do-region") && $("do-region").value) || "sgp1";
     const size = ($("do-size") && $("do-size").value) || "s-4vcpu-8gb-intel";
     const image = ($("do-image") && $("do-image").value) || "ubuntu-22-04-x64";
     const prefix = ($("do-prefix") && $("do-prefix").value.trim()) || "sgp-4c8g-intel";
-    if (count < 1 || count > 10) return alert("Count must be 1..10.");
+    if (count < 1 || count > 50) return alert("Count must be 1..50.");
     if (state.doChecked.remaining !== null && count > state.doChecked.remaining) {
       return alert(`Sisa quota hanya ${state.doChecked.remaining} droplet.`);
     }
     btn.disabled = true;
     state.doActiveJobId = "";
     if (state.doPollTimer) { clearTimeout(state.doPollTimer); state.doPollTimer = null; }
+    const acctTxt = tokens.length > 1 ? ` across ${tokens.length} accounts (random)` : "";
     const delayTxt = count > 1 && delay_s > 0 ? `, jeda ~${delay_s}s` : "";
-    if ($("do-msg")) $("do-msg").textContent = `Creating ${count} droplet(s) (${size} in ${region}${delayTxt})...`;
+    if ($("do-msg")) $("do-msg").textContent = `Creating ${count} droplet(s)${acctTxt} (${size} in ${region}${delayTxt})...`;
     if ($("do-log")) {
       $("do-log").classList.remove("hidden");
-      $("do-log").textContent = `Starting ${count} droplet(s) (${size} in ${region}${delayTxt})...\n`;
+      $("do-log").textContent = `Starting ${count} droplet(s)${acctTxt} (${size} in ${region}${delayTxt})...\n`;
     }
     if ($("do-result")) $("do-result").innerHTML = "";
     try {
       const res = await api("/api/v1/do/create", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token, count, region, size, image, name_prefix: prefix, delay_s }),
+        body: JSON.stringify({ tokens, count, region, size, image, name_prefix: prefix, delay_s }),
       });
       _startDoPoll(res.job_id, res.remaining_after);
     } catch (e) {
