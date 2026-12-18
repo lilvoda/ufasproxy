@@ -462,7 +462,7 @@ class OvpnSlotManager:
 
     MAX_SLOTS = 200
     HANDSHAKE_TIMEOUT_S = 10.5
-    STOP_WAIT_S = 0.4
+    STOP_WAIT_S = 1.2
 
     def __init__(
         self,
@@ -582,7 +582,7 @@ class OvpnSlotManager:
         if tcp_mode:
             cmd.extend(["--connect-timeout", "4"])
         else:
-            cmd.extend(["--mssfix", "1360", "--fast-io"])
+            cmd.extend(["--mssfix", "1360", "--fast-io", "--explicit-exit-notify", "1"])
         if abs_auth:
             cmd.extend(["--auth-user-pass", abs_auth])
         return cmd
@@ -1924,11 +1924,20 @@ class GatewayServer:
         ak = meta[2] if meta else (self._cfg_auth.get(cfg, self._auth_file) or os.path.dirname(os.path.abspath(cfg)))
         auth_ev = getattr(self.slot_manager, "_auth_failed_events", {})
         is_auth_fail = (time.monotonic() - auth_ev.get(ak, 0.0)) < 15.0
-        a_streak = self._auth_fail_streaks.get(ak, 0) + (3 if is_auth_fail else 1)
-        self._auth_fail_streaks[ak] = a_streak
-        if a_streak >= 3:
-            cd_s = min(300.0, 45.0 * (2 ** min(3, a_streak - 3)))
-            self._auth_cooldowns[ak] = max(self._auth_cooldowns.get(ak, 0.0), time.monotonic() + cd_s)
+        has_active_on_auth = any(
+            (self._cfg_meta[rc][2] if rc in self._cfg_meta else (self._cfg_auth.get(rc, self._auth_file) or os.path.dirname(os.path.abspath(rc)))) == ak
+            for rc in self._reserved_cfgs.values()
+            if rc and rc != cfg
+        )
+        if is_auth_fail and has_active_on_auth:
+            # Account is alive; transient session-cap collision after rotation only needs a brief pause.
+            self._auth_cooldowns[ak] = max(self._auth_cooldowns.get(ak, 0.0), time.monotonic() + 18.0)
+        else:
+            a_streak = self._auth_fail_streaks.get(ak, 0) + (3 if is_auth_fail else 1)
+            self._auth_fail_streaks[ak] = a_streak
+            if a_streak >= 3:
+                cd_s = min(300.0, 45.0 * (2 ** min(3, a_streak - 3)))
+                self._auth_cooldowns[ak] = max(self._auth_cooldowns.get(ak, 0.0), time.monotonic() + cd_s)
 
     def _clear_auth_failures(self, cfg: str) -> None:
         meta = self._cfg_meta.get(cfg)
