@@ -37,6 +37,7 @@ const state = {
   wsPingTimer: null,
   provTarget: "",
   provQueue: [],
+  provQueueAutoResume: true,
   provActive: new Map(),
   provUseIndukKey: false,
   provBootUnix: "",
@@ -279,6 +280,7 @@ function clearAuth(label = "Login required") {
   state.lastVpsRenderKey = "";
   state.provTarget = "";
   state.provQueue = [];
+  state.provQueueAutoResume = true;
   if (state.provActive) state.provActive.clear();
   state.provUseIndukKey = false;
   state.provBootUnix = "";
@@ -328,7 +330,7 @@ function clearAuth(label = "Login required") {
   if ($("bank-rc-preset")) $("bank-rc-preset").value = "amateur_to_world";
   if (typeof _syncBankRcMode === "function") _syncBankRcMode();
   if ($("combo-fname")) $("combo-fname").textContent = "";
-  for (const hid of ["dl-combo-btn", "do-log", "do-copy-all-btn", "do-use-all-btn", "prov-queue-box", "prov-copy-btn", "prov-os-unix", "prov-os-win"]) {
+  for (const hid of ["dl-combo-btn", "do-log", "do-copy-all-btn", "do-use-all-btn", "do-replace-all-btn", "prov-queue-box", "prov-copy-btn", "prov-os-unix", "prov-os-win"]) {
     if ($(hid)) $(hid).classList.add("hidden");
   }
   if ($("prov-btn")) $("prov-btn").textContent = "Setup VPS";
@@ -2094,7 +2096,10 @@ function _syncProvBtnLabel() {
   if (state.replaceTarget) {
     btn.textContent = `Replace VPS (${state.replaceTarget})`;
   } else if (state.provQueue.length > 0) {
-    btn.textContent = `Setup ${state.provQueue.length} VPS`;
+    const repCnt = state.provQueue.filter((q) => q.replace).length;
+    if (repCnt === state.provQueue.length) btn.textContent = `Replace ${repCnt} VPS`;
+    else if (repCnt > 0) btn.textContent = `Run ${state.provQueue.length} VPS (${repCnt} Replace)`;
+    else btn.textContent = `Setup ${state.provQueue.length} VPS`;
   } else {
     btn.textContent = "Setup VPS";
   }
@@ -2121,20 +2126,38 @@ function _renderProvQueue() {
     _syncProvBtnLabel();
     return;
   }
+  const repCnt = state.provQueue.filter((q) => q.replace).length;
+  const hasReplace = repCnt > 0;
+  const hdrTitle = repCnt === state.provQueue.length
+    ? `Queued Replace (${state.provQueue.length})`
+    : (hasReplace ? `Queued Setup / Replace (${state.provQueue.length})` : `Queued Setup (${state.provQueue.length})`);
+  const nodeIds = (state.nodes || []).map((n) => n.vps_id);
   box.classList.remove("hidden");
   box.innerHTML =
-    `<div class="row" style="align-items:center;justify-content:space-between;margin-bottom:4px;font-size:12px">` +
-    `<strong>Queued Setup (${state.provQueue.length})</strong>` +
+    `<div class="row" style="align-items:center;justify-content:space-between;margin-bottom:4px;font-size:12px;gap:8px">` +
+    `<strong>${hdrTitle}</strong>` +
+    `<div class="row" style="align-items:center;gap:8px;margin:0">` +
+    (hasReplace ? `<label class="chk" style="margin:0;font-size:12px"><input type="checkbox" id="pq-auto-resume" ${state.provQueueAutoResume ? "checked" : ""} /> Auto-resume</label>` : "") +
     `<button type="button" id="prov-queue-clear-btn" class="btn-sm">Clear</button>` +
     `</div>` +
-    state.provQueue.map((it, idx) =>
-      `<div class="row" style="align-items:center;gap:6px;padding:4px 6px;border:1px solid var(--border);border-radius:6px;margin-bottom:4px;font-size:12px">` +
-      `<input type="text" class="pq-id" data-idx="${idx}" value="${esc(it.vps_id)}" placeholder="VPS ID" style="width:92px" />` +
-      `<input type="text" class="pq-name" data-idx="${idx}" value="${esc(it.name)}" placeholder="Label" style="width:82px" />` +
-      `<code style="flex:1;overflow:hidden;text-overflow:ellipsis">${esc(it.host)}</code>` +
-      `<button type="button" class="btn-sm pq-rm" data-idx="${idx}" title="Remove">&times;</button>` +
-      `</div>`
-    ).join("");
+    `</div>` +
+    state.provQueue.map((it, idx) => {
+      if (it.replace) {
+        const opts = nodeIds.includes(it.vps_id) ? nodeIds : [it.vps_id, ...nodeIds];
+        return `<div class="row" style="align-items:center;gap:6px;padding:4px 6px;border:1px solid var(--warn);border-radius:6px;margin-bottom:4px;font-size:12px;background:rgba(251,191,36,0.06)">` +
+          `<span class="warn" style="font-weight:600;font-size:11px">REPLACE</span>` +
+          `<select class="pq-id-sel" data-idx="${idx}" style="width:120px">${opts.map((vid) => `<option value="${esc(vid)}"${vid === it.vps_id ? " selected" : ""}>${esc(vid)}</option>`).join("")}</select>` +
+          `<code style="flex:1;overflow:hidden;text-overflow:ellipsis">${esc(it.host)}</code>` +
+          `<button type="button" class="btn-sm pq-rm" data-idx="${idx}" title="Remove">&times;</button>` +
+          `</div>`;
+      }
+      return `<div class="row" style="align-items:center;gap:6px;padding:4px 6px;border:1px solid var(--border);border-radius:6px;margin-bottom:4px;font-size:12px">` +
+        `<input type="text" class="pq-id" data-idx="${idx}" value="${esc(it.vps_id)}" placeholder="VPS ID" style="width:92px" />` +
+        `<input type="text" class="pq-name" data-idx="${idx}" value="${esc(it.name)}" placeholder="Label" style="width:82px" />` +
+        `<code style="flex:1;overflow:hidden;text-overflow:ellipsis">${esc(it.host)}</code>` +
+        `<button type="button" class="btn-sm pq-rm" data-idx="${idx}" title="Remove">&times;</button>` +
+        `</div>`;
+    }).join("");
   _syncProvBtnLabel();
 }
 
@@ -2183,6 +2206,20 @@ if ($("prov-queue-box")) {
     if (inp.classList.contains("pq-id")) item.vps_id = inp.value.trim();
     else if (inp.classList.contains("pq-name")) item.name = inp.value.trim();
   });
+  $("prov-queue-box").addEventListener("change", (ev) => {
+    if (ev.target && ev.target.id === "pq-auto-resume") {
+      state.provQueueAutoResume = Boolean(ev.target.checked);
+      return;
+    }
+    const sel = ev.target && ev.target.closest ? ev.target.closest("select.pq-id-sel[data-idx]") : null;
+    if (!sel) return;
+    const item = state.provQueue[Number(sel.dataset.idx)];
+    if (!item) return;
+    const vid = sel.value.trim();
+    const node = (state.nodes || []).find((n) => n.vps_id === vid);
+    item.vps_id = vid;
+    item.name = (node && node.name) || vid;
+  });
   $("prov-queue-box").addEventListener("click", (ev) => {
     const rm = ev.target.closest(".pq-rm");
     if (rm) {
@@ -2192,6 +2229,7 @@ if ($("prov-queue-box")) {
     }
     if (ev.target.closest("#prov-queue-clear-btn")) {
       state.provQueue = [];
+  state.provQueueAutoResume = true;
       _renderProvQueue();
     }
   });
@@ -2291,6 +2329,7 @@ $("prov-btn").onclick = async () => {
       const qid = (q.vps_id || "").trim();
       if (!qid) return alert("All queued VPS items must have a VPS ID.");
       if (seenIds.has(qid)) return alert(`Duplicate VPS ID in queue: ${qid}`);
+      if (q.replace && !(state.nodes || []).some((n) => n.vps_id === qid)) return alert(`Target VPS not found: ${qid}`);
       seenIds.add(qid);
     }
     btn.disabled = true;
@@ -2300,13 +2339,30 @@ $("prov-btn").onclick = async () => {
     const ownerUser = ($("prov-owner") && $("prov-owner").value) || "";
     const batch = [...state.provQueue];
     try {
-      const settled = await Promise.allSettled(batch.map((q) =>
-        api("/api/v1/vps/provision", {
+      const settled = await Promise.allSettled(batch.map((q) => {
+        const qid = q.vps_id.trim();
+        if (q.replace) {
+          return api(`/api/v1/vps/${encodeURIComponent(qid)}/replace`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: (q.name || "").trim() || qid,
+              host: q.host,
+              port: Number(q.port || 22),
+              username: q.username || "root",
+              password: q.password || "",
+              private_key: q.private_key || "",
+              use_induk_ssh_key: Boolean(q.use_induk_ssh_key),
+              auto_resume: Boolean(state.provQueueAutoResume),
+            }),
+          });
+        }
+        return api("/api/v1/vps/provision", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            vps_id: q.vps_id.trim(),
-            name: (q.name || "").trim() || q.vps_id.trim(),
+            vps_id: qid,
+            name: (q.name || "").trim() || qid,
             mode: "ssh",
             host: q.host,
             port: Number(q.port || 22),
@@ -2316,8 +2372,8 @@ $("prov-btn").onclick = async () => {
             use_induk_ssh_key: Boolean(q.use_induk_ssh_key),
             owner_user: ownerUser,
           }),
-        })
-      ));
+        });
+      }));
       const launched = [];
       const remaining = [];
       settled.forEach((r, idx) => {
@@ -3326,6 +3382,7 @@ function _renderDoDroplets(job) {
   const logEl = $("do-log");
   const copyAllBtn = $("do-copy-all-btn");
   const useAllBtn = $("do-use-all-btn");
+  const repAllBtn = $("do-replace-all-btn");
   if (!resEl) return;
   if (job && job.job_id) state.doActiveJobId = job.job_id;
   const drops = (job && job.droplets) || [];
@@ -3344,11 +3401,13 @@ function _renderDoDroplets(job) {
     resEl.innerHTML = "";
     if (copyAllBtn) copyAllBtn.classList.add("hidden");
     if (useAllBtn) useAllBtn.classList.add("hidden");
+    if (repAllBtn) repAllBtn.classList.add("hidden");
     return;
   }
   const hasIps = drops.some((d) => d.ip);
   if (copyAllBtn) copyAllBtn.classList.toggle("hidden", !hasIps);
   if (useAllBtn) useAllBtn.classList.toggle("hidden", !hasIps);
+  if (repAllBtn) repAllBtn.classList.toggle("hidden", !hasIps);
   resEl.innerHTML = drops.map((d, idx) => {
     const ipTxt = d.ip || "creating...";
     const authBadge = d.password ? `<code>root</code> / <code>${esc(d.password)}</code>` : `<code>root</code> (SSH Key)`;
@@ -3384,9 +3443,60 @@ if ($("do-use-all-btn")) {
   $("do-use-all-btn").onclick = () => {
     const ready = (state.doLastDroplets || []).filter((d) => d.ip);
     if (!ready.length) return;
+    if (state.replaceTarget) setReplaceMode("");
     ready.forEach((d) => _queueDropletForSetup(d));
     $("do-use-all-btn").textContent = `Queued ${ready.length} ✓`;
     setTimeout(() => { if ($("do-use-all-btn")) $("do-use-all-btn").textContent = "Use All"; }, 1500);
+  };
+}
+
+if ($("do-replace-all-btn")) {
+  $("do-replace-all-btn").onclick = () => {
+    const ready = (state.doLastDroplets || []).filter((d) => d.ip);
+    if (!ready.length) return;
+    const selSet = new Set(checkedIds());
+    const targets = (state.nodes || []).filter((n) => selSet.has(n.vps_id)).map((n) => n.vps_id);
+    if (!targets.length) {
+      alert("Centang dulu VPS yang mau di-replace di tabel VPS Nodes.");
+      return;
+    }
+    if (state.replaceTarget) setReplaceMode("");
+    const qHosts = new Set(state.provQueue.map((q) => q.host));
+    const qIds = new Set(state.provQueue.map((q) => q.vps_id));
+    const availDrops = ready.filter((d) => !qHosts.has(d.ip));
+    const availTargets = targets.filter((vid) => !qIds.has(vid));
+    const pairCnt = Math.min(availDrops.length, availTargets.length);
+    if (!pairCnt) {
+      if ($("do-msg")) $("do-msg").textContent = "Semua droplet / VPS terpilih sudah ada di antrean.";
+      return;
+    }
+    for (let i = 0; i < pairCnt; i++) {
+      const d = availDrops[i];
+      const vid = availTargets[i];
+      const node = (state.nodes || []).find((n) => n.vps_id === vid);
+      state.provQueue.push({
+        vps_id: vid,
+        name: (node && node.name) || vid,
+        host: d.ip,
+        port: 22,
+        username: "root",
+        password: d.password || "",
+        use_induk_ssh_key: !d.password || d.auth === "ssh_key",
+        replace: true,
+      });
+    }
+    if ($("prov-mode")) { $("prov-mode").value = "ssh"; state.provMode = "ssh"; }
+    if ($("ssh-fields")) $("ssh-fields").classList.remove("hidden");
+    if ($("prov-copy-btn")) $("prov-copy-btn").classList.add("hidden");
+    if ($("prov-os-unix")) $("prov-os-unix").classList.add("hidden");
+    if ($("prov-os-win")) $("prov-os-win").classList.add("hidden");
+    _renderProvQueue();
+    if ($("prov-queue-box")) $("prov-queue-box").scrollIntoView({ behavior: "smooth", block: "center" });
+    if (availDrops.length !== availTargets.length && $("do-msg")) {
+      $("do-msg").textContent = `Dipasangkan ${pairCnt} replace (${availDrops.length} droplet vs ${availTargets.length} VPS terpilih).`;
+    }
+    $("do-replace-all-btn").textContent = `Queued ${pairCnt} Replace ✓`;
+    setTimeout(() => { if ($("do-replace-all-btn")) $("do-replace-all-btn").textContent = "Replace Selected"; }, 1600);
   };
 }
 

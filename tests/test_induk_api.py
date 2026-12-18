@@ -353,6 +353,39 @@ def test_replace_vps_restores_state_outputs_and_resumes_job(tmp_path, monkeypatc
         assert "Account: u1:p1" in (out_p / "full_info_by_collector" / "09_collector.txt").read_text(encoding="utf-8")
 
 
+def test_parallel_replace_vps_with_induk_ssh_key(tmp_path, monkeypatch):
+    import time
+    import induk.app as _app
+
+    data_dir = tmp_path / "induk_par_data"
+    app = create_app(db_path=str(data_dir / "induk.db"), api_key="k", data_dir=str(data_dir))
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "k"}
+        assert client.post("/api/v1/vps", json={"vps_id": "vps-1", "name": "vps1"}, headers=hdr).status_code == 201
+        assert client.post("/api/v1/vps", json={"vps_id": "vps-2", "name": "vps2"}, headers=hdr).status_code == 201
+
+        seen: dict[str, dict] = {}
+
+        async def _ok_prov(**kw):
+            seen[kw["vps_id"]] = dict(kw)
+            await kw["on_ready"]("ubuntu-22.04", {"recommended_workers": 4})
+
+        monkeypatch.setattr(_app, "provision_via_ssh", _ok_prov)
+        r1 = client.post("/api/v1/vps/vps-1/replace", json={"host": "10.0.0.1", "use_induk_ssh_key": True, "auto_resume": True}, headers=hdr)
+        r2 = client.post("/api/v1/vps/vps-2/replace", json={"host": "10.0.0.2", "use_induk_ssh_key": True, "auto_resume": True}, headers=hdr)
+        assert r1.status_code == 200 and r1.json()["status"] == "REPLACING"
+        assert r2.status_code == 200 and r2.json()["status"] == "REPLACING"
+        for vid in ("vps-1", "vps-2"):
+            st = ""
+            for _ in range(40):
+                st = client.get(f"/api/v1/vps/provision/{vid}/logs", headers=hdr).json()["status"]
+                if st != "running":
+                    break
+                time.sleep(0.02)
+            assert st == "ok", f"{vid} ended with {st}"
+            assert seen[vid].get("private_key") and seen[vid].get("password") is None
+
+
 def test_agent_lookup_valid_endpoint(tmp_path, monkeypatch):
     import info as _info_mod
 
