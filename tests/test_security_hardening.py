@@ -320,7 +320,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=61"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=62"):
             assert eid in html_txt
 
 
@@ -389,7 +389,7 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=24", "app.js?v=61"):
+    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=24", "app.js?v=62"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
     t3d_js = (static_dir / "traffic3d.js").read_text(encoding="utf-8")
@@ -839,6 +839,24 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
         # Re-check after filling limit -> remaining == 0
         rc2 = client.post("/api/v1/do/check", json={"token": "dop_v1_valid_secret_token"}, headers=oh)
         assert rc2.status_code == 200 and rc2.json()["remaining"] == 0 and rc2.json()["existing_count"] == 3
+
+        # Validate delay_s bounds and verify inter-droplet wait log + real delay
+        assert client.post("/api/v1/do/create", json={"token": "dop_v1_valid_secret_token", "count": 1, "delay_s": 601}, headers=oh).status_code == 422
+        do_drops[:] = [{"id": 99, "name": "existing-node"}]
+        t_dl0 = _t.monotonic()
+        r_dl = client.post("/api/v1/do/create", json={"token": "dop_v1_valid_secret_token", "count": 2, "delay_s": 1}, headers=oh)
+        assert r_dl.status_code == 200
+        dl_jid = r_dl.json()["job_id"]
+        st_dl = {}
+        for _ in range(60):
+            st_dl = client.get(f"/api/v1/do/jobs/{dl_jid}", headers=oh).json()
+            if st_dl.get("status") in ("done", "error"):
+                break
+            _t.sleep(0.05)
+        elapsed_dl = _t.monotonic() - t_dl0
+        assert st_dl["status"] == "done" and st_dl["delay_s"] == 1
+        assert elapsed_dl >= 0.9
+        assert any("Waiting 1s before creating droplet 2/2..." in ln for ln in (st_dl.get("logs") or []))
 
         # Index HTML must send Cache-Control: no-store to prevent stale app.js caches
         r_idx = client.get("/")

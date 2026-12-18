@@ -3744,6 +3744,7 @@ if ($("do-create-btn")) {
       return;
     }
     const count = Math.floor(num($("do-count") && $("do-count").value, 1));
+    const delay_s = Math.max(0, Math.min(600, Math.floor(num($("do-delay") && $("do-delay").value, 45))));
     const region = ($("do-region") && $("do-region").value) || "sgp1";
     const size = ($("do-size") && $("do-size").value) || "s-4vcpu-8gb-intel";
     const image = ($("do-image") && $("do-image").value) || "ubuntu-22-04-x64";
@@ -3755,17 +3756,18 @@ if ($("do-create-btn")) {
     btn.disabled = true;
     state.doActiveJobId = "";
     if (state.doPollTimer) { clearTimeout(state.doPollTimer); state.doPollTimer = null; }
-    if ($("do-msg")) $("do-msg").textContent = `Creating ${count} droplet(s) (${size} in ${region})...`;
+    const delayTxt = count > 1 && delay_s > 0 ? `, jeda ~${delay_s}s` : "";
+    if ($("do-msg")) $("do-msg").textContent = `Creating ${count} droplet(s) (${size} in ${region}${delayTxt})...`;
     if ($("do-log")) {
       $("do-log").classList.remove("hidden");
-      $("do-log").textContent = `Starting ${count} droplet(s) (${size} in ${region})...\n`;
+      $("do-log").textContent = `Starting ${count} droplet(s) (${size} in ${region}${delayTxt})...\n`;
     }
     if ($("do-result")) $("do-result").innerHTML = "";
     try {
       const res = await api("/api/v1/do/create", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token, count, region, size, image, name_prefix: prefix }),
+        body: JSON.stringify({ token, count, region, size, image, name_prefix: prefix, delay_s }),
       });
       _startDoPoll(res.job_id, res.remaining_after);
     } catch (e) {

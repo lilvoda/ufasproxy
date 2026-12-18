@@ -15,6 +15,7 @@ import ipaddress
 import json
 import logging
 import os
+import random
 import re
 import secrets
 import shutil
@@ -490,6 +491,7 @@ class DoCreateDropletsBody(BaseModel):
     size: str = "s-4vcpu-8gb-intel"
     image: str = "ubuntu-22-04-x64"
     name_prefix: str = "sgp-4c8g-intel"
+    delay_s: int = Field(default=0, ge=0, le=600)
 
 
 class ReplaceVpsBody(BaseModel):
@@ -6641,6 +6643,7 @@ def create_app(
                 "droplet_limit": droplet_limit,
                 "existing_before": existing_cnt,
                 "requested_count": body.count,
+                "delay_s": body.delay_s,
                 "tok_fp": q["tok_fp"],
                 "droplets": [],
                 "logs": [],
@@ -6728,6 +6731,10 @@ def create_app(
                         "ip": "",
                         "status": str(dr.get("status") or "new"),
                     })
+                    if i < body.count and body.delay_s > 0:
+                        wait_s = round(random.uniform(body.delay_s * 0.85, body.delay_s * 1.15), 1) if body.delay_s >= 5 else float(body.delay_s)
+                        await _do_log(f"Waiting {wait_s:.0f}s before creating droplet {i + 1}/{body.count}...")
+                        await asyncio.sleep(wait_s)
 
                 if job_rec["droplets"]:
                     await _do_log(f"Waiting for IPv4 assignment ({len(job_rec['droplets'])} droplet)...")
