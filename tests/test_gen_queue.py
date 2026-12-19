@@ -158,8 +158,7 @@ def test_gen_bulk_labels_owner_100_queue_and_ui_elements(tmp_path):
         assert len(set(files)) == 5 and len(seen_users) == 100
 
         html_txt = client.get("/").text
-        assert 'id="gen-vps-list"' in html_txt and 'id="gen-vps-all"' in html_txt and 'id="gen-dl-all-btn"' in html_txt
-        assert 'id="gen-label"' not in html_txt
+        assert 'id="gen-card"' not in html_txt and 'id="gen-vps-list"' not in html_txt and 'id="auto-loop-card"' in html_txt
 
     # Unit check owner 100-job active queue cap and full 100-job visibility in list_jobs()
     mgr = GenQueueManager(

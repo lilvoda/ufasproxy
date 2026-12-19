@@ -60,9 +60,8 @@ const state = {
   bankLoadSeq: 0,
   bankFilterTimer: null,
   genJobs: [],
-  genPollTimer: null,
-  genSelected: new Set(),
-  lastGenVpsKey: "",
+  autoIdleCfg: null,
+  autoIdlePollTimer: null,
   doActiveJobId: "",
   lastVpsRenderKey: "",
   bankSelCols: new Set(),
@@ -76,17 +75,6 @@ const num = (v, d = 0) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : d;
 };
-
-// Populate worker options: auto + 1..30
-(() => {
-  const sel = $("run-workers");
-  for (let i = 1; i <= 30; i += 1) {
-    const opt = document.createElement("option");
-    opt.value = String(i);
-    opt.textContent = String(i);
-    sel.appendChild(opt);
-  }
-})();
 
 function headers(extra = {}) {
   return state.csrfToken ? { "X-CSRF-Token": state.csrfToken, ...extra } : { ...extra };
@@ -211,14 +199,17 @@ function setAuthUi(loggedIn) {
       $("ssh-fields").classList.toggle("hidden", $("prov-mode").value !== "ssh");
     }
   }
-  if (state.authed && !isOwner) {
-    if ($("run-workers")) $("run-workers").value = "4";
-    if ($("run-two-tab")) $("run-two-tab").value = "2";
-    if ($("run-browsers")) $("run-browsers").value = "4";
-  }
   if (state.authed) {
     if ($("auth-msg")) $("auth-msg").textContent = "";
     applyCardLayout();
+    if (isOwner && !state.autoIdlePollTimer) {
+      state.autoIdlePollTimer = setInterval(() => {
+        if (state.authed && state.role === "owner") loadAutoIdle(false);
+      }, 10000);
+    } else if (!isOwner && state.autoIdlePollTimer) {
+      clearInterval(state.autoIdlePollTimer);
+      state.autoIdlePollTimer = null;
+    }
     if (window.Traffic3D) {
       window.Traffic3D.mount();
       syncTraffic3D();
@@ -256,11 +247,10 @@ function clearAuth(label = "Login required") {
   if (state.vpsRefreshTimer) { clearTimeout(state.vpsRefreshTimer); state.vpsRefreshTimer = null; }
   if (state.fmRefreshTimer) { clearTimeout(state.fmRefreshTimer); state.fmRefreshTimer = null; }
   if (state.bankFilterTimer) { clearTimeout(state.bankFilterTimer); state.bankFilterTimer = null; }
-  if (state.genPollTimer) { clearTimeout(state.genPollTimer); state.genPollTimer = null; }
+  if (state.autoIdlePollTimer) { clearInterval(state.autoIdlePollTimer); state.autoIdlePollTimer = null; }
   if (state.doPollTimer) { clearTimeout(state.doPollTimer); state.doPollTimer = null; }
   state.genJobs = [];
-  if (state.genSelected) state.genSelected.clear();
-  state.lastGenVpsKey = "";
+  state.autoIdleCfg = null;
   state.doLastDroplets = [];
   state.doActiveJobId = "";
   state.doChecked = null;
@@ -306,11 +296,11 @@ function clearAuth(label = "Login required") {
   _lastLogRenderKey = "";
   if (typeof fmCloseViewer === "function") fmCloseViewer();
   if (typeof setReplaceMode === "function") setReplaceMode("");
-  for (const id of ["prov-log", "prov-queue-box", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "gw-msg", "gw-prov-log", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-log", "do-result"]) {
+  for (const id of ["prov-log", "prov-queue-box", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "gw-msg", "gw-prov-log", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-log", "do-result", "auto-idle-msg", "auto-idle-timers", "auto-idle-tbody"]) {
     const el = $(id);
     if (el) el.innerHTML = "";
   }
-  for (const id of ["prov-pass", "prov-key", "combo-text", "combo-file", "bank-rc-file", "bank-search", "bank-min-skins", "user-new-name", "user-new-pass", "do-token", "gw-tok-in", "gw-url-in", "gw-prov-pass", "gw-prov-key"]) {
+  for (const id of ["prov-pass", "prov-key", "bank-rc-file", "bank-search", "bank-min-skins", "user-new-name", "user-new-pass", "do-token", "gw-tok-in", "gw-url-in", "gw-prov-pass", "gw-prov-key"]) {
     const el = $(id);
     if (el) el.value = "";
   }
@@ -327,14 +317,10 @@ function clearAuth(label = "Login required") {
     $("vps-owner-filter").innerHTML = '<option value="all">All Owners (0)</option>';
     $("vps-owner-filter").value = "all";
   }
-  if ($("run-workers")) $("run-workers").value = "auto";
-  if ($("run-two-tab")) $("run-two-tab").value = "auto";
-  if ($("run-browsers")) $("run-browsers").value = "0";
   if ($("bank-full-only")) $("bank-full-only").checked = false;
   if ($("bank-rc-preset")) $("bank-rc-preset").value = "amateur_to_world";
   if (typeof _syncBankRcMode === "function") _syncBankRcMode();
-  if ($("combo-fname")) $("combo-fname").textContent = "";
-  for (const hid of ["dl-combo-btn", "do-log", "do-copy-all-btn", "do-use-all-btn", "do-replace-all-btn", "gen-dl-all-btn", "prov-queue-box", "prov-copy-btn", "prov-os-unix", "prov-os-win"]) {
+  for (const hid of ["do-log", "do-copy-all-btn", "do-use-all-btn", "do-replace-all-btn", "prov-queue-box", "prov-copy-btn", "prov-os-unix", "prov-os-win"]) {
     if ($(hid)) $(hid).classList.add("hidden");
   }
   if ($("prov-btn")) $("prov-btn").textContent = "Setup VPS";
@@ -429,7 +415,8 @@ async function _downloadBlob(path, opts = {}, fallbackName = "download.txt") {
 }
 
 function _readRunOpts() {
-  const workers = ($("run-workers") && $("run-workers").value) || "auto";
+  const defW = ($("auto-idle-workers") && $("auto-idle-workers").value) || (state.autoIdleCfg && state.autoIdleCfg.default_workers) || "4";
+  const workers = ($("run-workers") && $("run-workers").value) || String(defW);
   const tabsVal = ($("run-two-tab") && $("run-two-tab").value) || "auto";
   const browsersVal = ($("run-browsers") && $("run-browsers").value) || "0";
   const two_tab = tabsVal === "auto" ? null : (tabsVal === "2" || tabsVal === "3" || tabsVal === "y");
@@ -875,7 +862,6 @@ function renderAll() {
   updateOutNote();
   renderUpdateBoard();
   syncChkAll();
-  renderGenVpsList();
   syncTraffic3D();
   if (isOwnerUi && (state.users || []).length) renderUsers();
 }
@@ -1353,20 +1339,6 @@ function renderJobs() {
   updateOutNote();
 }
 
-if ($("dl-combo-btn")) {
-  $("dl-combo-btn").onclick = () => {
-    const txt = $("combo-text").value || "";
-    if (!txt.trim()) return alert("Combo is empty.");
-    const blob = new Blob([txt], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = state.comboFilename || "combo.txt";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
-}
-
 window.delVps = async (vid) => {
   if (!confirm(`Delete ${vid}?`)) return;
   try {
@@ -1406,7 +1378,7 @@ async function loadVps() {
   state.latestClientVersion = data.latest_client_version || null;
   _syncBatchFromSnapshot();
   renderAll();
-  await Promise.all([loadJobs(), loadGateway(), loadUsers(), loadFileManager(true), loadGenJobs(), loadDoJobs(), loadAutoIdle()]);
+  await Promise.all([loadJobs(), loadGateway(), loadUsers(), loadFileManager(true), loadDoJobs(), loadAutoIdle(true)]);
 }
 
 function scheduleFmRefresh(delayMs = 350) {
@@ -1493,12 +1465,12 @@ async function connectWs() {
       if (window.Traffic3D) window.Traffic3D.pushEvent({ kind: "bank_updated", label: "Bank updated" });
     }
     else if (msg.type === "gen_updated") {
-      loadGenJobs();
+      loadAutoIdle(false);
       scheduleFmRefresh(250);
       if (window.Traffic3D) window.Traffic3D.pushEvent({ kind: "gen_updated", label: "Combo gen update" });
     }
     else if (msg.type === "auto_idle_updated") {
-      loadAutoIdle();
+      loadAutoIdle(false);
     }
     else if (msg.type === "job_output_ready") {
       if (msg.job_id === "output.zip" && msg.vps_id) $("sys-msg").textContent = `Archive output/ for VPS ${msg.vps_id} synced ✓`;
@@ -1820,214 +1792,6 @@ $("chk-all").onchange = (e) => {
   const list = f ? state.nodes.filter((n) => String(n.owner_user || state.username) === f) : state.nodes;
   list.forEach((n) => (e.target.checked ? state.selected.add(n.vps_id) : state.selected.delete(n.vps_id)));
   renderAll();
-};
-
-function _pairBatchFiles(filesList, targets, allNodes = state.nodes) {
-  const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-  const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const nodeKeys = [];
-  for (const n of (allNodes || [])) {
-    const vid = String(n.vps_id || "").trim();
-    const lbl = String(n.name || "").trim();
-    for (const rawK of [vid, lbl]) {
-      const rl = rawK.toLowerCase();
-      const nk = norm(rawK);
-      if (rl) nodeKeys.push({ vid, label: lbl, raw: rl, normK: nk, len: Math.max(rl.length, nk.length) });
-    }
-  }
-  for (const vid of targets) {
-    if (!nodeKeys.some((x) => x.vid === vid)) {
-      const rl = String(vid).toLowerCase();
-      nodeKeys.push({ vid, label: vid, raw: rl, normK: norm(vid), len: rl.length });
-    }
-  }
-  nodeKeys.sort((a, b) => b.len - a.len);
-
-  const matchFileToVid = (fname) => {
-    const stem = String(fname || "").replace(/\.[^.]+$/, "").trim().toLowerCase();
-    const mDate = stem.match(/^\d{1,8}(?:[-_]\d{1,4})*[-_\s]+(.+)$/);
-    const afterDate = mDate ? mDate[1] : stem;
-    const afterDateNorm = norm(afterDate);
-    const stemNorm = norm(stem);
-    const tokens = stem.split(/[_\s.]+/).filter(Boolean);
-    const afterTokens = afterDate.split(/[_\s.]+/).filter(Boolean);
-    for (const k of nodeKeys) {
-      if (afterDateNorm === k.normK || stemNorm === k.normK) return { vid: k.vid, via: k.raw };
-    }
-    for (const k of nodeKeys) {
-      if (tokens.includes(k.raw) || afterTokens.includes(k.raw)) return { vid: k.vid, via: k.raw };
-    }
-    for (const k of nodeKeys) {
-      const reRaw = new RegExp(`(^|[^a-z0-9])${escRe(k.raw)}([^a-z0-9]|$)`);
-      if (reRaw.test(afterDate) || reRaw.test(stem)) return { vid: k.vid, via: k.raw };
-      if (k.normK && k.normK !== k.raw) {
-        const reNorm = new RegExp(`(^|[^a-z0-9])${escRe(k.normK)}([^a-z0-9]|$)`);
-        if (reNorm.test(afterDate) || reNorm.test(stem)) return { vid: k.vid, via: k.raw };
-      }
-    }
-    return null;
-  };
-
-  const combos = {};
-  const names = {};
-  const viaMap = {};
-  const unmatched = [];
-  const targetSet = new Set(targets);
-  for (const f of filesList) {
-    const hit = matchFileToVid(f.name);
-    if (!hit) {
-      unmatched.push(f);
-      continue;
-    }
-    if (!targetSet.has(hit.vid)) {
-      return { error: `File "${f.name}" matches "${hit.vid}" (${hit.via}), which is not checked.` };
-    }
-    if (combos[hit.vid]) {
-      return { error: `Two files ("${names[hit.vid]}" and "${f.name}") both match "${hit.vid}".` };
-    }
-    combos[hit.vid] = f.text;
-    names[hit.vid] = f.name;
-    viaMap[hit.vid] = hit.via;
-  }
-  for (const u of unmatched) {
-    const freeVid = targets.find((vid) => !combos[vid]);
-    if (!freeVid) break;
-    combos[freeVid] = u.text;
-    names[freeVid] = u.name;
-    viaMap[freeVid] = "order";
-  }
-  return { combos, names, viaMap, error: "" };
-}
-
-$("combo-file").onchange = async (e) => {
-  const files = Array.from(e.target.files || []);
-  if (!files.length) return;
-  if (files.length === 1) {
-    state.batchPerVps = null;
-    const f = files[0];
-    state.comboFilename = f.name || "";
-    $("combo-fname").textContent = `Loading ${state.comboFilename}...`;
-    $("dispatch-btn").disabled = true;
-    try {
-      $("combo-text").value = await f.text();
-      $("combo-fname").textContent = `${state.comboFilename} (1 file -> 1 VPS)`;
-      if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
-    } catch (err) {
-      $("combo-fname").textContent = "";
-      alert(`Failed to load files: ${err.message}`);
-    } finally {
-      $("dispatch-btn").disabled = false;
-    }
-    return;
-  }
-  let targets = checkedIds();
-  if (targets.length === 0 && (state.nodes || []).length >= files.length) {
-    const allIds = state.nodes.map((n) => n.vps_id);
-    const dummy = files.map((f) => ({ name: f.name, text: "" }));
-    const probe = _pairBatchFiles(dummy, allIds, state.nodes);
-    const matchedVids = Object.keys(probe.combos).filter((v) => probe.viaMap[v] !== "order");
-    if (!probe.error && matchedVids.length === files.length) {
-      matchedVids.forEach((v) => state.selected.add(v));
-      renderAll();
-      targets = checkedIds();
-    }
-  }
-  if (targets.length !== files.length) {
-    e.target.value = "";
-    return alert(`Multi-file mode requires 1 file per 1 VPS (no splitting).\nSelected ${files.length} files, checked VPS: ${targets.length}. Check exactly ${files.length} VPS first.`);
-  }
-  $("dispatch-btn").disabled = true;
-  $("combo-fname").textContent = `Loading ${files.length} batch files...`;
-  try {
-    const texts = await Promise.all(files.map((f) => f.text()));
-    const filesList = files.map((f, idx) => ({ name: f.name, text: texts[idx] }));
-    const paired = _pairBatchFiles(filesList, targets);
-    if (paired.error) {
-      e.target.value = "";
-      $("combo-fname").textContent = "";
-      return alert(paired.error);
-    }
-    const { combos, names, viaMap } = paired;
-    state.batchPerVps = { files: filesList, combos, names };
-    state.comboFilename = `batch_${files.length}_files`;
-    if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
-    const preview = targets.map((vid, i) => {
-      const lc = (combos[vid] || "").split(/\r?\n/).filter((x) => x.trim()).length;
-      return `${i + 1}. ${vid} <- ${names[vid]} (${lc} lines) [${viaMap[vid]}]`;
-    });
-    $("combo-text").value = `Multi-file batch ready (${preview.length} files -> ${preview.length} VPS):\n` + preview.join("\n");
-    $("combo-fname").textContent = `${preview.length} files -> ${preview.length} VPS ✓`;
-  } catch (err) {
-    $("combo-fname").textContent = "";
-    alert(`Failed to load files: ${err.message}`);
-  } finally {
-    $("dispatch-btn").disabled = false;
-  }
-};
-$("combo-text").oninput = () => {
-  state.batchPerVps = null;
-  state.comboFilename = "";
-  $("combo-fname").textContent = "";
-  if ($("dl-combo-btn")) $("dl-combo-btn").classList.toggle("hidden", !$("combo-text").value.trim());
-};
-
-$("dispatch-btn").onclick = async () => {
-  const btn = $("dispatch-btn");
-  if (btn.disabled) return;
-  btn.disabled = true;
-  try {
-    const vps_ids = checkedIds();
-    if (!vps_ids.length) return alert("Check at least 1 VPS.");
-    const { workers, tabsVal, browsersVal, two_tab, args: runArgs } = _readRunOpts();
-    let body;
-    if (state.batchPerVps) {
-      const filesList = state.batchPerVps.files || [];
-      if (vps_ids.length !== filesList.length) {
-        return alert(`Multi-file mode requires checked VPS count to match file count (${filesList.length} files, ${vps_ids.length} VPS checked). Splitting is disabled.`);
-      }
-      const paired = _pairBatchFiles(filesList, vps_ids);
-      if (paired.error) return alert(paired.error);
-      body = {
-        vps_ids,
-        mode: "per_vps",
-        per_vps_combos: paired.combos,
-        per_vps_filenames: paired.names,
-        workers,
-        two_tab,
-        filename: state.comboFilename,
-        args: runArgs,
-      };
-    } else {
-      if (vps_ids.length !== 1) {
-        return alert("1-file mode only supports 1 VPS (no splitting). Check exactly 1 VPS, or upload multiple files for multi-VPS.");
-      }
-      const singleVid = vps_ids[0];
-      body = {
-        vps_ids: [singleVid],
-        mode: "per_vps",
-        per_vps_combos: { [singleVid]: $("combo-text").value },
-        per_vps_filenames: state.comboFilename ? { [singleVid]: state.comboFilename } : {},
-        workers,
-        two_tab,
-        filename: state.comboFilename,
-        args: runArgs,
-      };
-    }
-    const res = await api("/api/v1/jobs/dispatch", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    $("sys-msg").textContent = `Job ${res.job_id} started on ${res.queued.length} VPS (${workers}w, tabs=${tabsVal}, browsers=${browsersVal === "0" ? "auto" : browsersVal}).`;
-    $("combo-text").value = "";
-    $("combo-file").value = "";
-    $("combo-fname").textContent = "";
-    state.comboFilename = "";
-    state.batchPerVps = null;
-    if ($("dl-combo-btn")) $("dl-combo-btn").classList.add("hidden");
-    await Promise.all([loadJobs()]);
-  } catch (e) { alert(e.message); }
-  finally { btn.disabled = false; }
 };
 
 let provPollTimer = null;
@@ -2566,154 +2330,69 @@ $("update-all-btn").onclick = () => {
   triggerAgentUpdate(ids);
 };
 
-function _genLabelForNode(n) {
-  const clean = (s) => String(s || "").trim().replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 32);
-  return clean(n && n.name) || clean(n && n.vps_id) || "vps";
+function _fmtSecShort(sec) {
+  const s = Math.max(0, Math.floor(num(sec, 0)));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return m > 0 ? `${m}m${String(r).padStart(2, "0")}s` : `${r}s`;
 }
 
-function _syncGenSelectionUi() {
-  const list = state.nodes || [];
-  const total = list.length;
-  const sel = state.genSelected.size;
-  const box = $("gen-vps-list");
-  if (box) {
-    box.querySelectorAll(".gen-vps-chk").forEach((el) => {
-      el.checked = state.genSelected.has(el.dataset.id);
-    });
-  }
-  const allEl = $("gen-vps-all");
-  if (allEl) {
-    allEl.checked = total > 0 && sel === total;
-    allEl.indeterminate = sel > 0 && sel < total;
-  }
-  if ($("gen-sel-note")) $("gen-sel-note").textContent = `${sel} / ${total} selected`;
-  if ($("gen-btn") && !$("gen-btn").disabled) {
-    $("gen-btn").textContent = sel ? `Generate Combo (${sel})` : "Generate Combo";
-  }
+function _setInputIfIdle(id, val, force) {
+  const el = $(id);
+  if (!el) return;
+  if (force || document.activeElement !== el) el.value = String(val);
 }
 
-function renderGenVpsList() {
-  const box = $("gen-vps-list");
-  if (!box) return;
-  const list = state.nodes || [];
-  const validIds = new Set(list.map((n) => n.vps_id));
-  for (const id of [...state.genSelected]) {
-    if (!validIds.has(id)) state.genSelected.delete(id);
-  }
-  const key = list.map((n) => `${n.vps_id}:${n.name || ""}`).join("|");
-  if (key !== state.lastGenVpsKey) {
-    state.lastGenVpsKey = key;
-    if (!list.length) {
-      box.innerHTML = '<span class="muted">No VPS registered yet</span>';
-    } else {
-      box.innerHTML = list.map((n) =>
-        `<label class="gen-vps-chip" title="${esc(n.vps_id)}"><input type="checkbox" class="gen-vps-chk" data-id="${esc(n.vps_id)}" ${state.genSelected.has(n.vps_id) ? "checked" : ""} /><span>${esc(_genLabelForNode(n))}</span></label>`
-      ).join("");
-    }
-  }
-  _syncGenSelectionUi();
-}
-
-if ($("gen-vps-list")) {
-  $("gen-vps-list").addEventListener("change", (ev) => {
-    const chk = ev.target && ev.target.closest ? ev.target.closest(".gen-vps-chk") : null;
-    if (!chk || !chk.dataset.id) return;
-    if (chk.checked) state.genSelected.add(chk.dataset.id);
-    else state.genSelected.delete(chk.dataset.id);
-    _syncGenSelectionUi();
-  });
-}
-if ($("gen-vps-all")) {
-  $("gen-vps-all").onchange = (ev) => {
-    state.genSelected.clear();
-    if (ev.target.checked) (state.nodes || []).forEach((n) => state.genSelected.add(n.vps_id));
-    _syncGenSelectionUi();
-  };
-}
-
-function renderGenJobs(seenTotal) {
-  if ($("gen-seen-note") && typeof seenTotal === "number") {
-    $("gen-seen-note").textContent = `Global Seen DB: ${_fmtNum(seenTotal)} usernames`;
-  }
-  const tb = $("gen-tbody");
-  if (!tb) return;
-  const rows = state.genJobs || [];
-  const doneFiles = [...new Set(rows.filter((j) => j.status === "done" && j.filename).map((j) => j.filename))];
-  const dlAllBtn = $("gen-dl-all-btn");
-  if (dlAllBtn) {
-    dlAllBtn.classList.toggle("hidden", !doneFiles.length);
-    if (!dlAllBtn.disabled) dlAllBtn.textContent = `Download All (${doneFiles.length} .txt)`;
-  }
-  if (!rows.length) {
-    tb.innerHTML = '<tr><td colspan="5" class="muted">No Gen jobs yet</td></tr>';
-    return;
-  }
-  tb.innerHTML = rows.map((j) => {
-    const st = j.status === "queued" && j.queue_pos ? `queued (#${j.queue_pos})` : j.status;
-    const cntTxt = j.status === "done" ? `${_fmtNum(j.generated)}/${_fmtNum(j.count)}` : _fmtNum(j.count);
-    const act = j.status === "done" && j.filename
-      ? `<button type="button" class="gen-dl-btn" data-fn="${esc(j.filename)}">Download</button>`
-      : (j.error ? `<span class="err">${esc(j.error)}</span>` : "-");
-    return `<tr>
-      <td>${j.filename ? `<strong>${esc(j.filename)}</strong>` : `<span class="muted">${esc(j.job_id)}</span>`}</td>
-      <td>${esc(j.vps_label)}</td>
-      <td>${cntTxt}</td>
-      <td><span class="badge">${esc(st)}</span></td>
-      <td>${act}</td>
-    </tr>`;
-  }).join("");
-  tb.querySelectorAll(".gen-dl-btn").forEach((el) => {
-    el.onclick = () => _downloadBlob(`/api/v1/files/server/${encodeURIComponent(el.dataset.fn)}/download`, {}, el.dataset.fn).catch((e) => alert(e.message));
-  });
-}
-
-if ($("gen-dl-all-btn")) {
-  $("gen-dl-all-btn").onclick = async () => {
-    const doneFiles = [...new Set((state.genJobs || []).filter((j) => j.status === "done" && j.filename).map((j) => j.filename))];
-    if (!doneFiles.length) return;
-    const btn = $("gen-dl-all-btn");
-    btn.disabled = true;
-    let ok = 0;
-    let fail = 0;
-    try {
-      for (let i = 0; i < doneFiles.length; i++) {
-        const fn = doneFiles[i];
-        btn.textContent = `Downloading ${i + 1}/${doneFiles.length}...`;
-        if ($("gen-msg")) $("gen-msg").textContent = `Downloading ${i + 1}/${doneFiles.length}: ${fn}...`;
-        try {
-          await _downloadBlob(`/api/v1/files/server/${encodeURIComponent(fn)}/download`, {}, fn);
-          ok++;
-        } catch (_) {
-          fail++;
-        }
-        if (i + 1 < doneFiles.length) await new Promise((r) => setTimeout(r, 350));
-      }
-      if ($("gen-msg")) {
-        $("gen-msg").textContent = `Downloaded ${ok}/${doneFiles.length} .txt${fail ? ` (${fail} failed)` : " ✓"}`;
-      }
-    } finally {
-      btn.disabled = false;
-      btn.textContent = `Download All (${doneFiles.length} .txt)`;
-    }
-  };
-}
-
-async function loadAutoIdle() {
-  if (!state.authed || state.role !== "owner" || !$("auto-idle-box")) return;
+async function loadAutoIdle(forceInputs = false) {
+  if (!state.authed || state.role !== "owner" || !$("auto-loop-card")) return;
   try {
     const res = await api("/api/v1/auto-idle");
     const cfg = res.config || {};
-    if ($("auto-idle-enabled")) $("auto-idle-enabled").checked = !!cfg.enabled;
-    if ($("auto-idle-mins")) $("auto-idle-mins").value = String(cfg.idle_minutes || 5);
-    if ($("auto-idle-count")) $("auto-idle-count").value = String(cfg.count || 50000);
-    if ($("auto-idle-skip-win")) $("auto-idle-skip-win").checked = cfg.skip_windows !== false;
+    state.autoIdleCfg = cfg;
+    const enabledEl = $("auto-idle-enabled");
+    if (enabledEl && (forceInputs || document.activeElement !== enabledEl)) enabledEl.checked = !!cfg.enabled;
+    const kVal = Math.max(1, Math.round(num(cfg.count, 50000) / 1000));
+    const minsVal = num(cfg.idle_minutes, 5);
+    const defW = num(cfg.default_workers, 4);
+    _setInputIfIdle("auto-idle-k", kVal, forceInputs);
+    _setInputIfIdle("auto-idle-mins", minsVal, forceInputs);
+    _setInputIfIdle("auto-idle-workers", defW, forceInputs);
+    const skipWinEl = $("auto-idle-skip-win");
+    if (skipWinEl && (forceInputs || document.activeElement !== skipWinEl)) skipWinEl.checked = cfg.skip_windows !== false;
+    if ($("auto-idle-seen")) {
+      $("auto-idle-seen").textContent = `Global Seen DB: ${_fmtNum(num(res.seen_total, 0))} usernames`;
+    }
     if ($("auto-idle-msg")) {
       const inf = res.in_flight || [];
-      const rec = (res.recent || [])[0];
-      const base = cfg.enabled ? `Auto ON (${cfg.idle_minutes}m -> ${num(cfg.count, 50000).toLocaleString()} combo)` : "Auto OFF";
-      const infTxt = inf.length ? ` · running: ${inf.join(", ")}` : "";
-      const recTxt = rec ? ` · last: ${rec.vps_id} (${rec.gen_file})` : "";
-      $("auto-idle-msg").textContent = `${base}${infTxt}${recTxt}`;
+      const stopped = res.manual_stopped || [];
+      const base = cfg.enabled
+        ? `Auto-Loop ON · ${kVal}k combo/loop · jeda ${minsVal}m · ${defW} worker`
+        : "Auto-Loop OFF";
+      const infTxt = inf.length ? ` · berjalan: ${inf.join(", ")}` : "";
+      const stopTxt = stopped.length ? ` · stop manual: ${stopped.join(", ")}` : "";
+      $("auto-idle-msg").textContent = `${base}${infTxt}${stopTxt}`;
+    }
+    if ($("auto-idle-timers")) {
+      const track = res.idle_tracking || {};
+      const keys = Object.keys(track);
+      $("auto-idle-timers").textContent = keys.length
+        ? `Idle timer: ${keys.map((v) => `${v} ${_fmtSecShort(track[v])}/${minsVal}m`).join(", ")}`
+        : "Tidak ada VPS sedang idle timer";
+    }
+    const tb = $("auto-idle-tbody");
+    if (tb) {
+      const rows = res.recent || [];
+      if (!rows.length) {
+        tb.innerHTML = '<tr><td colspan="5" class="muted">Belum ada riwayat Auto-Loop</td></tr>';
+      } else {
+        tb.innerHTML = rows.map((r) => `<tr>
+          <td>${esc(r.vps_id)}</td>
+          <td><strong>${esc(r.gen_file || "-")}</strong></td>
+          <td>${esc(_fmtNum(num(r.count, 0)))}</td>
+          <td>${esc(r.workers != null ? r.workers : "-")}</td>
+          <td class="muted">${esc(_fmtTs(r.at))}</td>
+        </tr>`).join("");
+      }
     }
   } catch (_) {}
 }
@@ -2721,74 +2400,20 @@ async function loadAutoIdle() {
 if ($("auto-idle-save-btn")) {
   $("auto-idle-save-btn").onclick = async () => {
     const enabled = !!($("auto-idle-enabled") && $("auto-idle-enabled").checked);
+    const kVal = Math.max(1, Math.min(200, Math.floor(num($("auto-idle-k") && $("auto-idle-k").value, 50))));
     const idle_minutes = Math.max(1, Math.min(120, Math.floor(num($("auto-idle-mins") && $("auto-idle-mins").value, 5))));
-    const count = Math.max(1000, Math.min(200000, Math.floor(num($("auto-idle-count") && $("auto-idle-count").value, 50000))));
+    const default_workers = Math.max(1, Math.min(30, Math.floor(num($("auto-idle-workers") && $("auto-idle-workers").value, 4))));
     const skip_windows = !!($("auto-idle-skip-win") && $("auto-idle-skip-win").checked);
     try {
       await api("/api/v1/auto-idle", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled, idle_minutes, count, skip_windows }),
+        body: JSON.stringify({ enabled, idle_minutes, count: kVal * 1000, default_workers, skip_windows }),
       });
-      await loadAutoIdle();
+      await loadAutoIdle(true);
+      if ($("auto-idle-msg")) $("auto-idle-msg").textContent += " (Tersimpan ✓)";
     } catch (e) {
       if ($("auto-idle-msg")) $("auto-idle-msg").textContent = `ERROR: ${e.message}`;
-    }
-  };
-}
-
-async function loadGenJobs() {
-  if (!state.authed || !$("gen-tbody")) return;
-  try {
-    const res = await api("/api/v1/gen/jobs");
-    const prevActive = (state.genJobs || []).some((j) => j.status === "queued" || j.status === "running");
-    state.genJobs = res.jobs || [];
-    renderGenJobs(num(res.seen_total, 0));
-    syncTraffic3D();
-    const hasActive = state.genJobs.some((j) => j.status === "queued" || j.status === "running");
-    if (prevActive && !hasActive) scheduleFmRefresh(200);
-    if (hasActive && !state.genPollTimer) {
-      state.genPollTimer = setTimeout(() => {
-        state.genPollTimer = null;
-        loadGenJobs();
-      }, 1500);
-    }
-  } catch (_) {}
-}
-
-if ($("gen-btn")) {
-  $("gen-btn").onclick = async () => {
-    const labels = (state.nodes || []).filter((n) => state.genSelected.has(n.vps_id)).map((n) => _genLabelForNode(n));
-    const count = parseInt($("gen-count").value || "1000", 10);
-    const gender = ($("gen-gender").value || "all").trim();
-    const rawC = ($("gen-countries").value || "").trim();
-    const countries = rawC ? rawC.split(",").map((x) => x.trim().toUpperCase()).filter(Boolean) : null;
-    if (!labels.length) {
-      if ($("gen-msg")) $("gen-msg").textContent = "Centang minimal 1 VPS label di atas.";
-      return;
-    }
-    if (!Number.isInteger(count) || count < 1 || count > 200000) {
-      if ($("gen-msg")) $("gen-msg").textContent = "Count harus 1..200000.";
-      return;
-    }
-    const btn = $("gen-btn");
-    btn.disabled = true;
-    try {
-      const res = await api("/api/v1/gen", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ vps_labels: labels, count, countries, gender }),
-      });
-      await loadGenJobs();
-      if ($("gen-msg")) {
-        const activeNow = (state.genJobs || []).filter((j) => j.status === "queued" || j.status === "running").length;
-        $("gen-msg").textContent = `Queued ${res.queued || labels.length} job(s) (active queue: ${activeNow}/100)`;
-      }
-    } catch (e) {
-      if ($("gen-msg")) $("gen-msg").textContent = e.message;
-    } finally {
-      btn.disabled = false;
-      _syncGenSelectionUi();
     }
   };
 }

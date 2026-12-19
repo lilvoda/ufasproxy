@@ -13,7 +13,7 @@ def test_static_ui_and_full_dispatch_hit_flow(tmp_path):
     app = create_app(db_path=str(tmp_path / "induk.db"), api_key="k", data_dir=str(tmp_path), repo_dir=str(tmp_path))
     with TestClient(app) as client:
         html = client.get("/").text
-        assert "run-workers" in html and "run-two-tab" in html
+        assert 'id="auto-loop-card"' in html and 'id="sec-run"' not in html and 'id="gen-card"' not in html
         assert "backup-btn" in html and "restore-btn" in html and "restore-file" in html
         assert "download-zip-btn" not in html and "send-tg-btn" not in html
         assert "sec-tiers" not in html and "tier-total-note" not in html and "col-tbody" not in html
@@ -764,9 +764,13 @@ def test_recheck_valid_and_web_file_manager(tmp_path):
         assert bp_res.status_code == 200
         by_v = {q["vps_id"]: q["payload"]["output_name"] for q in bp_res.json()["queued"]}
         assert by_v == {"vps-1": "vps1", "vps-2": "vps2"}
-        assert 'id="combo-file" accept=".txt" multiple' in client.get("/").text
-        app_js = client.get("/static/app.js").text
-        assert 'mode: "split"' not in app_js and "1-file mode only supports 1 VPS" in app_js
+        html_txt = client.get("/").text
+        assert 'id="auto-loop-card"' in html_txt
+        assert 'id="auto-idle-k"' in html_txt
+        assert 'id="auto-idle-workers"' in html_txt
+        assert 'id="sec-run"' not in html_txt
+        assert 'id="gen-card"' not in html_txt
+        assert 'id="combo-file"' not in html_txt
 
 
 

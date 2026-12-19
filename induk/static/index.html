@@ -60,9 +60,8 @@
       <a class="nav-link" href="#sec-traffic3d">Traffic</a>
       <a class="nav-link" href="#sec-live">Live</a>
       <a class="nav-link" href="#sec-vps">VPS</a>
-      <a class="nav-link" href="#sec-run">Run</a>
+      <a class="nav-link" href="#auto-loop-card" data-owner-only="1">Auto-Loop</a>
       <a class="nav-link" href="#file-mgr-card">Bank &amp; Files</a>
-      <a class="nav-link" href="#gen-card">Gen</a>
       <a class="nav-link" href="#sec-outputs" data-owner-only="1">Backup</a>
       <a class="nav-link" href="#sec-setup" data-owner-only="1">Setup</a>
       <a class="nav-link" href="#users-card" data-owner-only="1">Users</a>
@@ -269,11 +268,11 @@
         </div>
       </section>
 
-      <section class="card dash-card" id="sec-run" data-card-id="run" data-default-span="1">
+      <section class="card dash-card" id="auto-loop-card" data-card-id="autoloop" data-default-span="1" data-owner-only="1">
         <div class="win-bar" draggable="true">
           <div class="win-title">
             <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
-            <h2>Send Input &amp; Run</h2>
+            <h2>Auto-Loop (Global)</h2>
           </div>
           <div class="win-actions">
             <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">1W</button>
@@ -281,42 +280,31 @@
             <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
           </div>
         </div>
-        <div class="row">
-          <label for="combo-file">Combo .txt:
-            <input type="file" id="combo-file" accept=".txt" multiple />
+        <div id="auto-idle-box" class="row" style="flex-wrap:wrap;gap:10px;align-items:center">
+          <label class="chk" style="margin:0"><input type="checkbox" id="auto-idle-enabled" checked /> Auto-Loop Aktif</label>
+          <label for="auto-idle-k">Combo/Loop (k):
+            <input type="number" id="auto-idle-k" min="1" max="200" step="1" value="50" style="width:74px" />
           </label>
-          <span class="muted" id="combo-fname"></span>
-          <button type="button" id="dl-combo-btn" class="hidden">Download .txt</button>
+          <label for="auto-idle-mins">Jeda Idle (menit):
+            <input type="number" id="auto-idle-mins" min="1" max="120" step="1" value="5" style="width:68px" />
+          </label>
+          <label for="auto-idle-workers">Worker Default:
+            <input type="number" id="auto-idle-workers" min="1" max="30" step="1" value="4" style="width:68px" />
+          </label>
+          <label class="chk" style="margin:0"><input type="checkbox" id="auto-idle-skip-win" checked /> Skip PC/Win</label>
+          <button type="button" class="primary" id="auto-idle-save-btn">Simpan</button>
         </div>
-        <label class="sr-only" for="combo-text">Combo list text</label>
-        <textarea id="combo-text" rows="5" placeholder="Paste user:pass combos per line..."></textarea>
-        <div class="row">
-          <label for="run-workers">Workers:
-            <select id="run-workers">
-              <option value="auto">Auto</option>
-            </select>
-          </label>
-          <label for="run-two-tab">Tabs:
-            <select id="run-two-tab">
-              <option value="auto">Auto</option>
-              <option value="1">1 Tab</option>
-              <option value="2">2 Tabs</option>
-              <option value="3">3 Tabs</option>
-            </select>
-          </label>
-          <label for="run-browsers">Browsers:
-            <select id="run-browsers">
-              <option value="0">Auto</option>
-              <option value="1">1</option>
-              <option value="2">2</option>
-              <option value="3">3</option>
-              <option value="4">4</option>
-              <option value="5">5</option>
-              <option value="6">6</option>
-            </select>
-          </label>
+        <div id="auto-idle-seen" class="muted">Global Seen DB: 0 usernames</div>
+        <div id="auto-idle-msg" class="muted" aria-live="polite"></div>
+        <div id="auto-idle-timers" class="muted"></div>
+        <div class="table-wrap" role="region" aria-label="Auto-Loop History" tabindex="0">
+          <table>
+            <thead>
+              <tr><th>VPS</th><th>File</th><th>Combo</th><th>Workers</th><th>Waktu</th></tr>
+            </thead>
+            <tbody id="auto-idle-tbody"></tbody>
+          </table>
         </div>
-        <button type="button" class="primary" id="dispatch-btn">Send Input &amp; Run</button>
       </section>
 
       <section class="card dash-card" id="file-mgr-card" data-card-id="files" data-default-span="2">
@@ -500,60 +488,6 @@
         </div>
 
         <div id="fm-msg" class="muted" aria-live="polite"></div>
-      </section>
-
-      <section class="card dash-card" id="gen-card" data-card-id="gen" data-default-span="1">
-        <div class="win-bar" draggable="true">
-          <div class="win-title">
-            <span class="win-grip" aria-hidden="true">&#8942;&#8942;</span>
-            <h2>Combo Generator</h2>
-          </div>
-          <div class="win-actions">
-            <button type="button" class="win-btn win-span-btn" data-card-act="span" title="Toggle 1/2 width">1W</button>
-            <button type="button" class="win-btn" data-card-act="up" title="Move up">&uarr;</button>
-            <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
-          </div>
-        </div>
-        <div class="gen-vps-head">
-          <label class="chk" style="margin:0"><input type="checkbox" id="gen-vps-all" /> All VPS</label>
-          <span class="muted" id="gen-sel-note">0 selected</span>
-        </div>
-        <div id="gen-vps-list" class="gen-vps-list" role="group" aria-label="Select VPS Labels"></div>
-        <div class="row">
-          <label class="sr-only" for="gen-count">Count</label>
-          <input type="number" id="gen-count" value="1000" min="1" max="200000" style="width:110px" />
-          <label class="sr-only" for="gen-gender">Gender</label>
-          <select id="gen-gender">
-            <option value="all">All</option>
-            <option value="male">Male</option>
-            <option value="female">Female</option>
-          </select>
-          <label class="sr-only" for="gen-countries">Countries (optional, comma separated)</label>
-          <input type="text" id="gen-countries" placeholder="Countries (optional: ID,PH,MY)" />
-        </div>
-        <div class="row">
-          <button type="button" class="primary" id="gen-btn">Generate Combo</button>
-          <button type="button" id="gen-dl-all-btn" class="hidden">Download All (.txt)</button>
-        </div>
-        <div id="gen-seen-note" class="muted">Global Seen DB: 0 usernames</div>
-        <div id="auto-idle-box" data-owner-only="1" class="row" style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border);align-items:center;flex-wrap:wrap;gap:6px">
-          <label class="chk" style="margin:0"><input type="checkbox" id="auto-idle-enabled" checked /> Auto-Idle</label>
-          <input type="number" id="auto-idle-mins" min="1" max="120" value="5" title="Menit idle sebelum auto-gen" style="width:56px" />
-          <span class="muted" style="font-size:12px">m</span>
-          <input type="number" id="auto-idle-count" min="1000" max="200000" step="1000" value="50000" title="Jumlah combo auto-gen" style="width:82px" />
-          <label class="chk" style="margin:0"><input type="checkbox" id="auto-idle-skip-win" checked /> Skip Win</label>
-          <button type="button" id="auto-idle-save-btn" class="btn-sm">Save</button>
-        </div>
-        <div id="auto-idle-msg" data-owner-only="1" class="muted" aria-live="polite"></div>
-        <div id="gen-msg" class="muted" aria-live="polite"></div>
-        <div class="table-wrap" role="region" aria-label="Gen Queue Table" tabindex="0">
-          <table>
-            <thead>
-              <tr><th>File</th><th>Label</th><th>Count</th><th>Status</th><th>Action</th></tr>
-            </thead>
-            <tbody id="gen-tbody"></tbody>
-          </table>
-        </div>
       </section>
 
       <section class="card dash-card" id="sec-outputs" data-card-id="outputs" data-default-span="1" data-owner-only="1">
@@ -859,6 +793,6 @@
   </footer>
 
   <script src="/static/traffic3d.js?v=3"></script>
-  <script src="/static/app.js?v=65"></script>
+  <script src="/static/app.js?v=66"></script>
 </body>
 </html>
