@@ -536,6 +536,15 @@
           <button type="button" id="gen-dl-all-btn" class="hidden">Download All (.txt)</button>
         </div>
         <div id="gen-seen-note" class="muted">Global Seen DB: 0 usernames</div>
+        <div id="auto-idle-box" data-owner-only="1" class="row" style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border);align-items:center;flex-wrap:wrap;gap:6px">
+          <label class="chk" style="margin:0"><input type="checkbox" id="auto-idle-enabled" checked /> Auto-Idle</label>
+          <input type="number" id="auto-idle-mins" min="1" max="120" value="5" title="Menit idle sebelum auto-gen" style="width:56px" />
+          <span class="muted" style="font-size:12px">m</span>
+          <input type="number" id="auto-idle-count" min="1000" max="200000" step="1000" value="50000" title="Jumlah combo auto-gen" style="width:82px" />
+          <label class="chk" style="margin:0"><input type="checkbox" id="auto-idle-skip-win" checked /> Skip Win</label>
+          <button type="button" id="auto-idle-save-btn" class="btn-sm">Save</button>
+        </div>
+        <div id="auto-idle-msg" data-owner-only="1" class="muted" aria-live="polite"></div>
         <div id="gen-msg" class="muted" aria-live="polite"></div>
         <div class="table-wrap" role="region" aria-label="Gen Queue Table" tabindex="0">
           <table>
@@ -850,6 +859,6 @@
   </footer>
 
   <script src="/static/traffic3d.js?v=3"></script>
-  <script src="/static/app.js?v=64"></script>
+  <script src="/static/app.js?v=65"></script>
 </body>
 </html>

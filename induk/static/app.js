@@ -1406,7 +1406,7 @@ async function loadVps() {
   state.latestClientVersion = data.latest_client_version || null;
   _syncBatchFromSnapshot();
   renderAll();
-  await Promise.all([loadJobs(), loadGateway(), loadUsers(), loadFileManager(true), loadGenJobs(), loadDoJobs()]);
+  await Promise.all([loadJobs(), loadGateway(), loadUsers(), loadFileManager(true), loadGenJobs(), loadDoJobs(), loadAutoIdle()]);
 }
 
 function scheduleFmRefresh(delayMs = 350) {
@@ -1496,6 +1496,9 @@ async function connectWs() {
       loadGenJobs();
       scheduleFmRefresh(250);
       if (window.Traffic3D) window.Traffic3D.pushEvent({ kind: "gen_updated", label: "Combo gen update" });
+    }
+    else if (msg.type === "auto_idle_updated") {
+      loadAutoIdle();
     }
     else if (msg.type === "job_output_ready") {
       if (msg.job_id === "output.zip" && msg.vps_id) $("sys-msg").textContent = `Archive output/ for VPS ${msg.vps_id} synced ✓`;
@@ -2691,6 +2694,45 @@ if ($("gen-dl-all-btn")) {
     } finally {
       btn.disabled = false;
       btn.textContent = `Download All (${doneFiles.length} .txt)`;
+    }
+  };
+}
+
+async function loadAutoIdle() {
+  if (!state.authed || state.role !== "owner" || !$("auto-idle-box")) return;
+  try {
+    const res = await api("/api/v1/auto-idle");
+    const cfg = res.config || {};
+    if ($("auto-idle-enabled")) $("auto-idle-enabled").checked = !!cfg.enabled;
+    if ($("auto-idle-mins")) $("auto-idle-mins").value = String(cfg.idle_minutes || 5);
+    if ($("auto-idle-count")) $("auto-idle-count").value = String(cfg.count || 50000);
+    if ($("auto-idle-skip-win")) $("auto-idle-skip-win").checked = cfg.skip_windows !== false;
+    if ($("auto-idle-msg")) {
+      const inf = res.in_flight || [];
+      const rec = (res.recent || [])[0];
+      const base = cfg.enabled ? `Auto ON (${cfg.idle_minutes}m -> ${num(cfg.count, 50000).toLocaleString()} combo)` : "Auto OFF";
+      const infTxt = inf.length ? ` · running: ${inf.join(", ")}` : "";
+      const recTxt = rec ? ` · last: ${rec.vps_id} (${rec.gen_file})` : "";
+      $("auto-idle-msg").textContent = `${base}${infTxt}${recTxt}`;
+    }
+  } catch (_) {}
+}
+
+if ($("auto-idle-save-btn")) {
+  $("auto-idle-save-btn").onclick = async () => {
+    const enabled = !!($("auto-idle-enabled") && $("auto-idle-enabled").checked);
+    const idle_minutes = Math.max(1, Math.min(120, Math.floor(num($("auto-idle-mins") && $("auto-idle-mins").value, 5))));
+    const count = Math.max(1000, Math.min(200000, Math.floor(num($("auto-idle-count") && $("auto-idle-count").value, 50000))));
+    const skip_windows = !!($("auto-idle-skip-win") && $("auto-idle-skip-win").checked);
+    try {
+      await api("/api/v1/auto-idle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled, idle_minutes, count, skip_windows }),
+      });
+      await loadAutoIdle();
+    } catch (e) {
+      if ($("auto-idle-msg")) $("auto-idle-msg").textContent = `ERROR: ${e.message}`;
     }
   };
 }

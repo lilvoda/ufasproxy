@@ -673,3 +673,93 @@ def test_replace_restore_barrier_monotonic_merge_and_skip_failed_start(tmp_path,
             m2 = ws_new.receive_json()
             assert m2["type"] == "command" and m2["command"]["type"] == "START"
             assert m2["command"]["payload"]["job_id"] == jid1
+
+
+def test_auto_idle_generates_and_restarts_with_previous_config(tmp_path):
+    import time
+
+    app = create_app(
+        db_path=str(tmp_path / "ai.db"),
+        data_dir=str(tmp_path / "ai_data"),
+        api_key="ai-key",
+        auto_idle_poll_s=0.0,
+    )
+    hdr = {"X-API-Key": "ai-key"}
+
+    with TestClient(app) as client:
+        # Owner-only auth and defaults
+        assert client.get("/api/v1/auto-idle").status_code == 401
+        client.post("/api/v1/users", json={"username": "vip_ai", "password": "VipAiPass123!", "tier": "vip20"}, headers=hdr)
+        vh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_ai", "password": "VipAiPass123!"}).json()["token"]}
+        assert client.get("/api/v1/auto-idle", headers=vh).status_code == 403
+        assert client.post("/api/v1/auto-idle", json={"enabled": False}, headers=vh).status_code == 403
+
+        st0 = client.get("/api/v1/auto-idle", headers=hdr)
+        assert st0.status_code == 200
+        assert st0.json()["config"] == {"enabled": True, "idle_minutes": 5, "count": 50000, "skip_windows": True}
+
+        # Update to count=1000 for fast generation in test & confirm persistence
+        r_upd = client.post("/api/v1/auto-idle", json={"enabled": True, "idle_minutes": 5, "count": 1000, "skip_windows": True}, headers=hdr)
+        assert r_upd.status_code == 200 and r_upd.json()["config"]["count"] == 1000
+
+        t_lin = client.post("/api/v1/vps", json={"vps_id": "vps-auto1"}, headers=hdr).json()["agent_token"]
+        t_win = client.post("/api/v1/vps", json={"vps_id": "omah"}, headers=hdr).json()["agent_token"]
+        ah_lin = {"Authorization": f"Bearer {t_lin}"}
+        ah_win = {"Authorization": f"Bearer {t_win}"}
+
+        # Initial job with custom args on Linux node
+        prev_args = ["--tabs", "3", "--browsers", "3", "--workers", "3", "--two-tab"]
+        r_d = client.post(
+            "/api/v1/jobs/dispatch",
+            json={"vps_ids": ["vps-auto1"], "mode": "split", "combo_text": "u1:p1\nu2:p2", "args": prev_args, "workers": "auto"},
+            headers=hdr,
+        )
+        assert r_d.status_code == 200
+        first_jid = r_d.json()["job_id"]
+
+        with client.websocket_connect("/ws/agent", headers=ah_lin) as ws_l, client.websocket_connect("/ws/agent", headers=ah_win) as ws_w:
+            # Drain initial START on vps-auto1 and ACK it
+            m_init = ws_l.receive_json()
+            assert m_init["command"]["type"] == "START"
+            ws_l.send_json({"type": "cmd_ack", "cmd_id": m_init["command"]["cmd_id"], "ok": True, "message": "started"})
+            # Report IDLE on both nodes
+            ws_l.send_json({"type": "telemetry", "agent_state": "IDLE", "os_info": "ubuntu-22.04"})
+            ws_w.send_json({"type": "telemetry", "agent_state": "IDLE", "os_info": "windows-11"})
+            ws_l.send_json({"type": "ping"})
+            assert ws_l.receive_json()["type"] == "pong"
+            ws_w.send_json({"type": "ping"})
+            assert ws_w.receive_json()["type"] == "pong"
+
+            # Tick immediately (< 5 min): nothing triggered
+            assert client.portal.call(app.state.run_auto_idle_tick) == []
+
+            # Backdate idle_since by 310s (> 5 min) on both nodes
+            old_t = time.time() - 310.0
+            app.state.auto_idle_idle_since["vps-auto1"] = old_t
+            app.state.auto_idle_idle_since["omah"] = old_t
+            trig = client.portal.call(app.state.run_auto_idle_tick)
+            assert trig == ["vps-auto1"]  # omah (windows) skipped!
+
+            # Wait for auto-gen + START push on ws_l
+            m_auto = None
+            for _ in range(100):
+                st_ai = client.get("/api/v1/auto-idle", headers=hdr).json()
+                if st_ai["recent"]:
+                    m_auto = ws_l.receive_json()
+                    break
+                time.sleep(0.05)
+            assert m_auto is not None, "Auto-idle did not dispatch START"
+            assert m_auto["command"]["type"] == "START"
+            pl = m_auto["command"]["payload"]
+            assert pl["job_id"] != first_jid
+            assert pl["args"] == prev_args
+            c_resp = client.get(pl["combo_url"], headers=ah_lin)
+            assert c_resp.status_code == 200
+            gen_lines = [ln for ln in c_resp.text.splitlines() if ln.strip()]
+            assert len(gen_lines) == 1000
+
+            # Manual STOP prevents auto-idle restart even after > 5 min IDLE
+            client.post("/api/v1/commands/bulk", json={"vps_ids": ["vps-auto1"], "type": "STOP"}, headers=hdr)
+            assert "vps-auto1" in app.state.auto_idle_manual_stopped
+            app.state.auto_idle_idle_since["vps-auto1"] = time.time() - 400.0
+            assert client.portal.call(app.state.run_auto_idle_tick) == []

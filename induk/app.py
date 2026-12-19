@@ -268,6 +268,13 @@ class GenRequestBody(BaseModel):
     gender: str = "all"
 
 
+class AutoIdleConfigBody(BaseModel):
+    enabled: bool = True
+    idle_minutes: int = Field(default=5, ge=1, le=120)
+    count: int = Field(default=50000, ge=1000, le=200000)
+    skip_windows: bool = True
+
+
 class ClearOutputsBody(BaseModel):
     vps_ids: list[str] = Field(default_factory=list)
     clear_server: bool = True
@@ -840,6 +847,7 @@ def create_app(
     turnstile_site_key: str | None = None,
     turnstile_secret_key: str | None = None,
     state_backup_interval_s: float = 300.0,
+    auto_idle_poll_s: float = 15.0,
 ) -> FastAPI:
     base_data = os.path.abspath(data_dir or os.environ.get("INDUK_DATA_DIR", "induk_data"))
     ts_site = (turnstile_site_key if turnstile_site_key is not None else os.environ.get("TURNSTILE_SITE_KEY", "")).strip()
@@ -998,6 +1006,57 @@ def create_app(
 
     vpn_provider_expiry: dict[str, float] = _load_vpn_expiry()
     vpn_expiry_lock = asyncio.Lock()
+    _auto_idle_path = os.path.join(base_data, "auto_idle.json")
+
+    def _load_auto_idle_cfg() -> dict[str, object]:
+        cfg: dict[str, object] = {
+            "enabled": True,
+            "idle_minutes": 5,
+            "count": 50000,
+            "skip_windows": True,
+        }
+        if not os.path.isfile(_auto_idle_path):
+            return cfg
+        try:
+            with open(_auto_idle_path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except Exception:
+            return cfg
+        if not isinstance(raw, dict):
+            return cfg
+        if isinstance(raw.get("enabled"), bool):
+            cfg["enabled"] = raw["enabled"]
+        if isinstance(raw.get("skip_windows"), bool):
+            cfg["skip_windows"] = raw["skip_windows"]
+        try:
+            if raw.get("idle_minutes") is not None:
+                cfg["idle_minutes"] = max(1, min(120, int(raw["idle_minutes"])))
+        except (TypeError, ValueError):
+            pass
+        try:
+            if raw.get("count") is not None:
+                cfg["count"] = max(1000, min(200000, int(raw["count"])))
+        except (TypeError, ValueError):
+            pass
+        return cfg
+
+    def _save_auto_idle_cfg() -> None:
+        with contextlib.suppress(OSError):
+            os.makedirs(base_data, exist_ok=True)
+            tmp_p = f"{_auto_idle_path}.tmp.{secrets.token_hex(4)}"
+            with open(tmp_p, "w", encoding="utf-8") as fh:
+                json.dump(auto_idle_cfg, fh, separators=(",", ":"))
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_p, 0o600)
+            os.replace(tmp_p, _auto_idle_path)
+
+    auto_idle_cfg: dict[str, object] = _load_auto_idle_cfg()
+    idle_since: dict[str, float] = {}
+    manual_stopped_vids: set[str] = set()
+    auto_idle_in_flight: set[str] = set()
+    auto_idle_cooldown: dict[str, float] = {}
+    auto_idle_recent: list[dict] = []
     do_jobs: dict[str, dict] = {}
     do_create_lock = asyncio.Lock()
     do_replace_lock = asyncio.Lock()
@@ -1300,10 +1359,27 @@ def create_app(
                         LOG.warning("Periodic running-state backup failed: %s", exc)
 
             sb_task = asyncio.create_task(_state_backup_loop())
+        ai_task: asyncio.Task[None] | None = None
+        if auto_idle_poll_s > 0:
+            async def _auto_idle_loop() -> None:
+                while not app_closing[0]:
+                    await asyncio.sleep(float(auto_idle_poll_s))
+                    try:
+                        await _auto_idle_tick_once()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        LOG.warning("Auto-idle loop tick failed: %s", exc)
+
+            ai_task = asyncio.create_task(_auto_idle_loop())
         try:
             yield
         finally:
             app_closing[0] = True
+            if ai_task is not None:
+                ai_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await ai_task
             if sb_task is not None:
                 sb_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -1605,6 +1681,12 @@ def create_app(
         payload: dict,
         ack_event: asyncio.Event | None = None,
     ) -> dict:
+        if cmd_type == "STOP":
+            manual_stopped_vids.add(vps_id)
+            idle_since.pop(vps_id, None)
+        elif cmd_type in ("START", "RESTART"):
+            manual_stopped_vids.discard(vps_id)
+            idle_since.pop(vps_id, None)
         if cmd_type in ("START", "RESTART"):
             jid_c = str((payload or {}).get("job_id") or "").strip()
             if not jid_c and cmd_type == "RESTART":
@@ -2257,6 +2339,9 @@ def create_app(
         _invalidate_token_cache(vid)
         live_nodes.pop(vid, None)
         state_backup_ts.pop(vid, None)
+        idle_since.pop(vid, None)
+        manual_stopped_vids.discard(vid)
+        auto_idle_cooldown.pop(vid, None)
         bcast_state["last_inputs"].pop(vid, None)  # type: ignore[union-attr]
         old_ws = hub.agent_sockets.pop(vid, None)
         if old_ws is not None:
@@ -4441,6 +4526,167 @@ def create_app(
         if not _is_owner(user) and str(job.get("owner_user") or "") != _tenant_of(user):
             raise HTTPException(status_code=403, detail="Forbidden")
         return {"job": job}
+
+    async def _auto_idle_gen_and_start(vid: str, n_owner: str, last_start: dict, count: int) -> None:
+        try:
+            safe_lbl = re.sub(r"[^A-Za-z0-9_-]+", "_", vid)[:32].strip("_-") or "vps"
+            try:
+                job = gen_mgr.enqueue(n_owner, vps_label=safe_lbl, count=count, is_owner=True)
+            except Exception as exc:
+                auto_idle_cooldown[vid] = time.time() + 120.0
+                LOG.warning("Auto-idle gen enqueue failed for %s: %s", vid, exc)
+                return
+            jid = str(job.get("job_id") or "")
+            await hub.broadcast_ui({"type": "gen_updated"}, owner_user=n_owner, include_owner=True)
+
+            deadline = time.monotonic() + 300.0
+            cur_job: dict | None = None
+            while time.monotonic() < deadline and not app_closing[0]:
+                cur_job = gen_mgr.get_job(jid)
+                if cur_job and str(cur_job.get("status") or "") in ("done", "failed"):
+                    break
+                await asyncio.sleep(0.5)
+            if not cur_job or str(cur_job.get("status") or "") != "done" or not cur_job.get("filename"):
+                auto_idle_cooldown[vid] = time.time() + 120.0
+                LOG.warning("Auto-idle gen failed/timed out for %s (job=%s)", vid, jid)
+                return
+
+            if vid not in hub.agent_sockets or vid in manual_stopped_vids:
+                return
+            nodes_now, _ = await _list_nodes_live()
+            node_now = next((x for x in nodes_now if str(x.get("vps_id") or "") == vid), None)
+            if node_now is None or str(node_now.get("effective_state") or "").upper() != "IDLE":
+                return
+
+            fname = str(cur_job["filename"])
+            fpath = os.path.join(_tenant_subdir(n_owner, "files"), fname)
+            if not os.path.isfile(fpath):
+                auto_idle_cooldown[vid] = time.time() + 120.0
+                return
+            combo_text = await asyncio.to_thread(lambda: open(fpath, "r", encoding="utf-8", errors="ignore").read())
+            if not combo_text.strip():
+                auto_idle_cooldown[vid] = time.time() + 120.0
+                return
+
+            prev_args = [str(x) for x in (last_start.get("args") or [])] or ["--workers", "4"]
+            disp = await _dispatch_job_internal(
+                JobDispatchBody(
+                    vps_ids=[vid],
+                    mode="split",
+                    combo_text=combo_text,
+                    filename=fname,
+                    args=prev_args,
+                    workers="auto",
+                    two_tab=None,
+                    distribute_vpn=False,
+                ),
+                owner_user=n_owner,
+                user=None,
+            )
+            now_d = time.time()
+            auto_idle_cooldown[vid] = now_d + 120.0
+            auto_idle_recent.append({
+                "vps_id": vid,
+                "job_id": disp["job_id"],
+                "gen_file": fname,
+                "count": int(cur_job.get("generated") or count),
+                "args": prev_args,
+                "at": round(now_d, 1),
+            })
+            if len(auto_idle_recent) > 20:
+                del auto_idle_recent[:-20]
+            LOG.info("Auto-idle started %s with %s (%d combos, args=%s)", vid, fname, int(cur_job.get("generated") or count), prev_args)
+            await hub.broadcast_ui({"type": "auto_idle_updated", "vps_id": vid}, owner_user=n_owner, include_owner=True)
+            await hub.broadcast_ui({"type": "gen_updated"}, owner_user=n_owner, include_owner=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            auto_idle_cooldown[vid] = time.time() + 120.0
+            LOG.warning("Auto-idle worker error for %s: %s", vid, exc)
+        finally:
+            auto_idle_in_flight.discard(vid)
+            idle_since.pop(vid, None)
+
+    async def _auto_idle_tick_once() -> list[str]:
+        nodes, _ = await _list_nodes_live()
+        now = time.time()
+        live_ids: set[str] = set()
+        for n in nodes:
+            vid = str(n.get("vps_id") or "")
+            if not vid:
+                continue
+            live_ids.add(vid)
+            eff_st = str(n.get("effective_state") or "OFFLINE").upper()
+            if eff_st in ("RUNNING", "ROTATING", "STARTING"):
+                idle_since.pop(vid, None)
+                manual_stopped_vids.discard(vid)
+            elif eff_st == "IDLE" and vid in hub.agent_sockets:
+                idle_since.setdefault(vid, now)
+            else:
+                idle_since.pop(vid, None)
+        for stale_v in [k for k in list(idle_since) if k not in live_ids]:
+            idle_since.pop(stale_v, None)
+
+        if not bool(auto_idle_cfg.get("enabled")):
+            return []
+        override_d = getattr(app.state, "auto_idle_delay_override_s", None)
+        delay_s = float(override_d) if override_d is not None else max(60.0, float(auto_idle_cfg.get("idle_minutes") or 5) * 60.0)
+        skip_win = bool(auto_idle_cfg.get("skip_windows", True))
+        gen_cnt = max(1000, min(200000, int(auto_idle_cfg.get("count") or 50000)))
+        triggered: list[str] = []
+
+        for n in nodes:
+            vid = str(n.get("vps_id") or "")
+            if not vid or vid not in hub.agent_sockets:
+                continue
+            if str(n.get("effective_state") or "").upper() != "IDLE":
+                continue
+            if vid in manual_stopped_vids or vid in auto_idle_in_flight:
+                continue
+            if now < float(auto_idle_cooldown.get(vid) or 0.0):
+                continue
+            if (prov_jobs.get(vid) or {}).get("status") == "running":
+                continue
+            if skip_win and "win" in str(n.get("os_info") or "").lower():
+                continue
+            if (now - float(idle_since.get(vid) or now)) < delay_s:
+                continue
+            last_start = await db.get_last_start_payload(vid)
+            if not last_start:
+                continue
+            n_owner = str(n.get("owner_user") or resolved_user)
+            auto_idle_in_flight.add(vid)
+            t = asyncio.create_task(_auto_idle_gen_and_start(vid, n_owner, last_start, gen_cnt))
+            ssh_tasks.add(t)
+            t.add_done_callback(ssh_tasks.discard)
+            triggered.append(vid)
+        return triggered
+
+    app.state.run_auto_idle_tick = _auto_idle_tick_once
+    app.state.auto_idle_idle_since = idle_since
+    app.state.auto_idle_manual_stopped = manual_stopped_vids
+
+    @app.get("/api/v1/auto-idle", dependencies=[Depends(require_owner_auth)])
+    async def get_auto_idle_status():
+        now = time.time()
+        return {
+            "ok": True,
+            "config": dict(auto_idle_cfg),
+            "idle_tracking": {vid: round(max(0.0, now - ts), 1) for vid, ts in sorted(idle_since.items())},
+            "in_flight": sorted(auto_idle_in_flight),
+            "manual_stopped": sorted(manual_stopped_vids),
+            "recent": list(reversed(auto_idle_recent)),
+        }
+
+    @app.post("/api/v1/auto-idle", dependencies=[Depends(require_owner_auth)])
+    async def set_auto_idle_config(body: AutoIdleConfigBody):
+        auto_idle_cfg["enabled"] = bool(body.enabled)
+        auto_idle_cfg["idle_minutes"] = int(body.idle_minutes)
+        auto_idle_cfg["count"] = int(body.count)
+        auto_idle_cfg["skip_windows"] = bool(body.skip_windows)
+        _save_auto_idle_cfg()
+        await hub.broadcast_ui({"type": "auto_idle_updated"}, owner_user=resolved_user, include_owner=True)
+        return {"ok": True, "config": dict(auto_idle_cfg)}
 
     @app.post("/api/v1/files/server/rename")
     async def rename_server_file(body: FileRenameBody, user: dict = Depends(require_ui_auth)):
