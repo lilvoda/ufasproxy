@@ -483,6 +483,7 @@ class ProvisionBody(BaseModel):
 class DoCheckBody(BaseModel):
     token: str = Field(default="", max_length=4096)
     tokens: list[str] = Field(default_factory=list, max_length=10)
+    relay_vps_id: str = Field(default="auto", max_length=64)
 
 
 class DoCreateDropletsBody(BaseModel):
@@ -494,6 +495,9 @@ class DoCreateDropletsBody(BaseModel):
     image: str = "ubuntu-22-04-x64"
     name_prefix: str = "sgp-4c8g-intel"
     delay_s: int = Field(default=0, ge=0, le=1800)
+    relay_vps_id: str = Field(default="auto", max_length=64)
+    auto_replace: bool = False
+    replace_delay_s: int = Field(default=180, ge=0, le=1800)
 
 
 class ReplaceVpsBody(BaseModel):
@@ -996,6 +1000,8 @@ def create_app(
     vpn_expiry_lock = asyncio.Lock()
     do_jobs: dict[str, dict] = {}
     do_create_lock = asyncio.Lock()
+    do_replace_lock = asyncio.Lock()
+    pending_do_rpcs: dict[str, tuple[str, asyncio.Future]] = {}
     state_backup_ts: dict[str, float] = {}
     restore_locks: dict[str, asyncio.Lock] = {}
     app_closing = [False]
@@ -6074,6 +6080,41 @@ def create_app(
             fut.set_result(body)
         return {"ok": True}
 
+    @app.post("/api/v1/agent/do-rpc/{req_id}")
+    async def agent_upload_do_rpc(req_id: str, request: Request, vps_id: str = Depends(require_agent_auth)):
+        entry = pending_do_rpcs.get(req_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Unknown or expired DO RPC")
+        expected_vid, fut = entry
+        if expected_vid != vps_id:
+            raise HTTPException(status_code=403, detail="Forbidden")
+        if fut.done():
+            return {"ok": True}
+        chunks: list[bytes] = []
+        total_rx = 0
+        async for chunk in request.stream():
+            total_rx += len(chunk)
+            if total_rx > 2 * 1024 * 1024:
+                if not fut.done():
+                    fut.set_result((502, {"message": "Relay response exceeds 2MB limit"}))
+                raise HTTPException(status_code=413, detail="Response exceeds 2MB limit")
+            chunks.append(chunk)
+        body_raw = b"".join(chunks)
+        if fut.done():
+            return {"ok": True}
+        try:
+            obj = json.loads(body_raw.decode("utf-8"))
+        except Exception:
+            fut.set_result((502, {"message": "Invalid JSON from relay"}))
+            return {"ok": True}
+        if not isinstance(obj, dict):
+            fut.set_result((502, {"message": "Invalid relay payload"}))
+            return {"ok": True}
+        st_code = int(obj.get("status") or 502)
+        d_obj = obj.get("data")
+        fut.set_result((st_code, d_obj if isinstance(d_obj, dict) else {}))
+        return {"ok": True}
+
     @app.get("/api/v1/vps/provision/{vps_id}/logs", dependencies=[Depends(require_owner_auth)])
     async def get_provision_logs(vps_id: str):
         vid = _validate_safe_id(vps_id, "vps_id")
@@ -6522,10 +6563,59 @@ def create_app(
 
     _DO_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?\Z")
 
-    async def _do_api_call(token: str, method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+    async def _resolve_do_relay_vid(requested: str = "auto") -> str:
+        if getattr(app.state, "do_http_call", None) is not None:
+            return ""
+        req = (requested or "auto").strip()
+        if req.lower() == "direct":
+            return ""
+        if req.lower() != "auto":
+            if req not in hub.agent_sockets:
+                raise HTTPException(status_code=503, detail=f"Relay node '{req}' is offline")
+            return req
+        if "omah" in hub.agent_sockets:
+            return "omah"
+        nodes, _ = await _list_nodes_live()
+        for n in nodes:
+            vid = str(n.get("vps_id") or "")
+            if vid in hub.agent_sockets and "win" in str(n.get("os_info") or "").lower() and str(n.get("owner_user") or resolved_user) == resolved_user:
+                return vid
+        raise HTTPException(status_code=503, detail="Relay PC (omah) sedang offline — nyalakan agent di PC atau pilih Direct Induk")
+
+    async def _do_api_call(
+        token: str,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        relay_vid: str = "",
+    ) -> tuple[int, dict]:
         custom_fn = getattr(app.state, "do_http_call", None)
         if custom_fn is not None:
             return await custom_fn(token, method, path, payload)
+
+        if relay_vid:
+            ws = hub.agent_sockets.get(relay_vid)
+            if ws is None:
+                return 503, {"message": f"Relay '{relay_vid}' disconnected"}
+            req_id = secrets.token_hex(12)
+            fut = asyncio.get_running_loop().create_future()
+            pending_do_rpcs[req_id] = (relay_vid, fut)
+            try:
+                await ws.send_json({
+                    "type": "do_rpc",
+                    "req_id": req_id,
+                    "upload_url": f"/api/v1/agent/do-rpc/{req_id}",
+                    "method": method,
+                    "path": path,
+                    "token": token,
+                    "payload": payload,
+                })
+                return await asyncio.wait_for(fut, timeout=35.0)
+            except Exception as exc:
+                return 502, {"message": f"Relay {relay_vid} error: {str(exc)[:180]}"}
+            finally:
+                pending_do_rpcs.pop(req_id, None)
 
         def _req_sync() -> tuple[int, dict]:
             data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -6578,19 +6668,33 @@ def create_app(
             raise HTTPException(status_code=400, detail="Invalid DigitalOcean token")
         return out
 
-    async def _do_check_quota(tok: str) -> dict:
+    async def _do_check_quota(tok: str, *, relay_vid: str = "") -> dict:
         tok = (tok or "").strip()
         if not tok or any(ch.isspace() or ord(ch) < 32 for ch in tok):
             raise HTTPException(status_code=400, detail="Invalid DigitalOcean token")
-        st_acc, d_acc = await _do_api_call(tok, "GET", "/account")
+        st_acc, d_acc = await _do_api_call(tok, "GET", "/account", relay_vid=relay_vid)
         if st_acc in (401, 403):
             raise HTTPException(status_code=400, detail="Invalid or unauthorized DigitalOcean token")
         if not (200 <= st_acc < 300):
             raise HTTPException(status_code=502, detail=f"DigitalOcean account check failed ({st_acc})")
         acc = (d_acc or {}).get("account") or {}
+        acc_status = str(acc.get("status") or "active").lower()
+        tok_fp = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16]
+        droplet_limit = int(acc.get("droplet_limit") or 0)
+        if acc_status != "active":
+            return {
+                "account_email": str(acc.get("email") or ""),
+                "account_status": acc_status,
+                "droplet_limit": droplet_limit,
+                "existing_count": 0,
+                "reserved_in_flight": 0,
+                "remaining": 0,
+                "existing_names": set(),
+                "tok_fp": tok_fp,
+            }
         existing_drops: list[dict] = []
         for pg in range(1, 11):
-            st_dr, d_dr = await _do_api_call(tok, "GET", f"/droplets?per_page=200&page={pg}")
+            st_dr, d_dr = await _do_api_call(tok, "GET", f"/droplets?per_page=200&page={pg}", relay_vid=relay_vid)
             if not (200 <= st_dr < 300):
                 raise HTTPException(status_code=502, detail=f"DigitalOcean droplet list failed ({st_dr})")
             batch_dr = [d for d in ((d_dr or {}).get("droplets") or []) if isinstance(d, dict)]
@@ -6598,8 +6702,6 @@ def create_app(
             next_pg = ((d_dr or {}).get("links") or {}).get("pages", {}).get("next")
             if not next_pg or len(batch_dr) < 200:
                 break
-        tok_fp = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16]
-        droplet_limit = int(acc.get("droplet_limit") or 0)
         existing_cnt = len(existing_drops)
         reserved_in_flight = 0
         for j in do_jobs.values():
@@ -6615,6 +6717,7 @@ def create_app(
         remaining = max(0, droplet_limit - existing_cnt - reserved_in_flight) if droplet_limit > 0 else None
         return {
             "account_email": str(acc.get("email") or ""),
+            "account_status": acc_status,
             "droplet_limit": droplet_limit,
             "existing_count": existing_cnt,
             "reserved_in_flight": reserved_in_flight,
@@ -6626,14 +6729,16 @@ def create_app(
     @app.post("/api/v1/do/check", dependencies=[Depends(require_owner_auth)])
     async def do_check_quota(body: DoCheckBody):
         toks = _parse_do_tokens(body.token, body.tokens)
-        qs = [await _do_check_quota(t) for t in toks]
-        total_limit = sum(q["droplet_limit"] for q in qs)
+        relay_vid = await _resolve_do_relay_vid(body.relay_vps_id)
+        qs = [await _do_check_quota(t, relay_vid=relay_vid) for t in toks]
+        total_limit = sum(q["droplet_limit"] for q in qs if q.get("account_status", "active") == "active")
         total_exist = sum(q["existing_count"] for q in qs)
         total_res = sum(q["reserved_in_flight"] for q in qs)
         total_rem = sum(q["remaining"] for q in qs) if all(q["remaining"] is not None for q in qs) else None
         email_str = qs[0]["account_email"] if len(qs) == 1 else ", ".join(q["account_email"] or f"acct#{i + 1}" for i, q in enumerate(qs))
         return {
             "ok": True,
+            "relay_vps_id": relay_vid or "direct",
             "token_count": len(qs),
             "account_email": email_str,
             "droplet_limit": total_limit,
@@ -6643,6 +6748,7 @@ def create_app(
             "accounts": [
                 {
                     "email": q["account_email"],
+                    "status": q.get("account_status", "active"),
                     "droplet_limit": q["droplet_limit"],
                     "existing_count": q["existing_count"],
                     "reserved_in_flight": q["reserved_in_flight"],
@@ -6653,8 +6759,11 @@ def create_app(
         }
 
     @app.post("/api/v1/do/create", dependencies=[Depends(require_owner_auth)])
-    async def do_create_droplets(body: DoCreateDropletsBody):
+    async def do_create_droplets(body: DoCreateDropletsBody, request: Request):
         toks = _parse_do_tokens(body.token, body.tokens)
+        relay_vid = await _resolve_do_relay_vid(body.relay_vps_id)
+        gw_pub_url, _ = _resolve_gw_cfg(loopback=False)
+        base_induk_url = _resolve_client_induk_url("", request, gw_pub_url)
         region = (body.region or "").strip().lower()
         size = (body.size or "").strip().lower()
         image = (body.image or "").strip().lower()
@@ -6666,11 +6775,12 @@ def create_app(
         async with do_create_lock:
             acct_list: list[dict] = []
             for t in toks:
-                q = await _do_check_quota(t)
+                q = await _do_check_quota(t, relay_vid=relay_vid)
                 acct_list.append({
                     "token": t,
                     "tok_fp": q["tok_fp"],
                     "email": q["account_email"] or "",
+                    "status": q.get("account_status", "active"),
                     "droplet_limit": q["droplet_limit"],
                     "existing_count": q["existing_count"],
                     "reserved_in_flight": q["reserved_in_flight"],
@@ -6690,6 +6800,8 @@ def create_app(
                 for a in acct_list:
                     if len(slots) >= body.count:
                         break
+                    if a["status"] != "active":
+                        continue
                     if a["cap"] is None or a["cap"] > 0:
                         if a["cap"] is not None:
                             a["cap"] -= 1
@@ -6733,6 +6845,9 @@ def create_app(
             job_rec: dict = {
                 "job_id": job_id,
                 "status": "running",
+                "relay_vps_id": relay_vid or "direct",
+                "auto_replace": bool(body.auto_replace),
+                "replace_delay_s": int(body.replace_delay_s),
                 "token_count": len(toks),
                 "account_email": email_str,
                 "droplet_limit": droplet_limit,
@@ -6758,7 +6873,8 @@ def create_app(
                 del logs[:-120]
             await hub.broadcast_ui({"type": "do_log", "job_id": job_id, "line": line}, owner_user=resolved_user, include_owner=True)
 
-        await _do_log(f"Account(s) [{len(toks)}]: {existing_cnt}/{droplet_limit or '?'} droplets, syncing SSH key...")
+        rep_tag = f" | Auto-replace: +{body.replace_delay_s}s" if body.auto_replace else ""
+        await _do_log(f"Account(s) [{len(toks)}]: {existing_cnt}/{droplet_limit or '?'} droplets | Relay: {relay_vid or 'direct (Induk IP)'}{rep_tag}")
 
         _, induk_pub = _load_or_create_do_ssh_key()
         all_pubs = [induk_pub] + [k for k in _load_extra_do_pubkeys() if k != induk_pub]
@@ -6769,7 +6885,7 @@ def create_app(
             if fp not in per_tok_req:
                 continue
             k_ids: list[object] = []
-            st_k, d_k = await _do_api_call(a["token"], "GET", "/account/keys?per_page=200")
+            st_k, d_k = await _do_api_call(a["token"], "GET", "/account/keys?per_page=200", relay_vid=relay_vid)
             if 200 <= st_k < 300:
                 for item in (d_k or {}).get("ssh_keys") or []:
                     if isinstance(item, dict) and str(item.get("public_key") or "").strip().split()[:2] == induk_key_sig:
@@ -6777,15 +6893,81 @@ def create_app(
                             k_ids = [item["id"]]
                         break
             if not k_ids:
-                st_ak, d_ak = await _do_api_call(a["token"], "POST", "/account/keys", {"name": "ufasproxy-induk", "public_key": induk_pub})
+                st_ak, d_ak = await _do_api_call(a["token"], "POST", "/account/keys", {"name": "ufasproxy-induk", "public_key": induk_pub}, relay_vid=relay_vid)
                 if 200 <= st_ak < 300 and isinstance((d_ak or {}).get("ssh_key"), dict) and d_ak["ssh_key"].get("id") is not None:
                     k_ids = [d_ak["ssh_key"]["id"]]
             acct_key_ids[fp] = k_ids
             await _do_log(f"SSH key ready for {a['email'] or fp[:6]} (DO key_id={k_ids[0] if k_ids else 'cloud-init'}, total_keys={len(all_pubs)})")
 
+        async def _schedule_auto_replace(d_rec: dict[str, object]) -> None:
+            ip_r = str(d_rec.get("ip") or "")
+            dn_r = str(d_rec.get("name") or ip_r)
+            if not ip_r:
+                return
+            if body.replace_delay_s > 0:
+                d_rec["replace_status"] = f"waiting {body.replace_delay_s}s"
+                await _do_log(f"Queued {ip_r} ({dn_r}) for auto-replace in {body.replace_delay_s}s")
+                await asyncio.sleep(body.replace_delay_s)
+            vid = ""
+            async with do_replace_lock:
+                nodes, _ = await _list_nodes_live()
+                cands = [
+                    n for n in nodes
+                    if str(n.get("effective_state") or "").upper() == "OFFLINE"
+                    and "win" not in str(n.get("os_info") or "").lower()
+                    and (prov_jobs.get(str(n.get("vps_id") or "")) or {}).get("status") != "running"
+                ]
+                cands.sort(key=lambda item: str(item.get("vps_id") or ""))
+                if not cands:
+                    d_rec["replace_status"] = "no offline vps"
+                    await _do_log(f"Auto-replace skipped for {ip_r}: no offline Linux VPS remaining")
+                    return
+                chosen = cands[0]
+                vid = str(chosen["vps_id"])
+                prog = (chosen.get("telemetry") or {}).get("progress") or {}
+                checked = int(prog.get("checked") or 0)
+                total = int(prog.get("total") or 0)
+                finished_idle = str(chosen.get("state") or "").upper() == "IDLE" and total > 0 and checked >= total
+                auto_resume = not finished_idle
+                d_rec["replace_vps"] = vid
+                d_rec["replace_status"] = "replacing"
+                try:
+                    await _launch_ssh_provision(
+                        vid,
+                        ReplaceVpsBody(
+                            host=ip_r,
+                            port=22,
+                            username="root",
+                            induk_url=base_induk_url,
+                            use_induk_ssh_key=True,
+                            auto_resume=auto_resume,
+                        ),
+                        request,
+                        replace_state=True,
+                        auto_resume=auto_resume,
+                    )
+                except Exception as exc:
+                    d_rec["replace_status"] = "error"
+                    await _do_log(f"Auto-replace start failed {vid} -> {ip_r}: {exc}")
+                    return
+                await _do_log(f"Auto-replacing {vid} -> {ip_r} (auto_resume={auto_resume})...")
+
+            deadline_r = time.monotonic() + 420.0
+            final_st = "error"
+            while time.monotonic() < deadline_r:
+                await asyncio.sleep(2.0)
+                cur_st = str((prov_jobs.get(vid) or {}).get("status") or "")
+                if cur_st in ("ok", "error"):
+                    final_st = cur_st
+                    break
+            d_rec["replace_status"] = final_st
+            await _do_log(f"Auto-replace {final_st.upper()}: {vid} -> {ip_r}")
+
         async def _run_do_job() -> None:
             create_err = ""
             droplet_toks: list[str] = []
+            dead_fps: set[str] = set()
+            replace_tasks: list[asyncio.Task[None]] = []
             try:
                 auth_keys_yaml = "\n".join(f"  - {pk}" for pk in all_pubs)
                 user_data = (
@@ -6795,6 +6977,8 @@ def create_app(
                     f"{auth_keys_yaml}\n"
                 )
                 for i, slot in enumerate(slots, 1):
+                    if slot["tok_fp"] in dead_fps:
+                        continue
                     d_name = f"{prefix}-{i}".strip("-")
                     if d_name in slot["existing_names"]:
                         d_name = f"{prefix}-{i}-{secrets.token_hex(2)}"[:63].strip("-")
@@ -6818,11 +7002,19 @@ def create_app(
                         "POST",
                         "/droplets",
                         create_payload,
+                        relay_vid=relay_vid,
                     )
                     if not (200 <= st_c < 300) or not isinstance((d_c or {}).get("droplet"), dict):
                         msg = str((d_c or {}).get("message") or f"HTTP {st_c}")
-                        create_err = f"Create {d_name} failed: {msg}"
-                        await _do_log(f"ERROR: {create_err}")
+                        err_line = f"Create {d_name} failed: {msg}"
+                        await _do_log(f"ERROR: {err_line}")
+                        is_acct_dead = st_c in (401, 403, 422) or any(w in msg.lower() for w in ("lock", "suspend", "restrict"))
+                        if len(toks) > 1 and is_acct_dead:
+                            dead_fps.add(slot["tok_fp"])
+                            if any(s["tok_fp"] not in dead_fps for s in slots[i:]):
+                                await _do_log(f"Skipped inactive account{acct_tag}; continuing with remaining keys.")
+                                continue
+                        create_err = err_line
                         break
                     dr = d_c["droplet"]
                     job_rec["per_tok_done"][slot["tok_fp"]] = int(job_rec["per_tok_done"].get(slot["tok_fp"]) or 0) + 1
@@ -6838,20 +7030,45 @@ def create_app(
                         "auth": "ssh_key",
                         "ip": "",
                         "status": str(dr.get("status") or "new"),
+                        "replace_vps": "",
+                        "replace_status": "",
                     }
                     if len(toks) > 1:
                         d_rec["account"] = slot["email"] or slot["tok_fp"][:6]
                     job_rec["droplets"].append(d_rec)
-                    if i < body.count and body.delay_s > 0:
-                        wait_s = round(random.uniform(body.delay_s * 0.85, body.delay_s * 1.15), 1) if body.delay_s >= 5 else float(body.delay_s)
-                        await _do_log(f"Waiting {wait_s:.0f}s before creating droplet {i + 1}/{body.count}...")
-                        await asyncio.sleep(wait_s)
 
-                if job_rec["droplets"]:
-                    await _do_log(f"Waiting for IPv4 assignment ({len(job_rec['droplets'])} droplet)...")
-                    deadline = time.monotonic() + 120.0
-                    last_ready = -1
-                    last_wait_log = time.monotonic()
+                    t_poll0 = time.monotonic()
+                    poll_deadline = t_poll0 + 90.0
+                    while time.monotonic() < poll_deadline:
+                        st_g, d_g = await _do_api_call(slot["token"], "GET", f"/droplets/{d_rec['id']}", relay_vid=relay_vid)
+                        if 200 <= st_g < 300 and isinstance((d_g or {}).get("droplet"), dict):
+                            info = d_g["droplet"]
+                            d_rec["status"] = str(info.get("status") or d_rec["status"])
+                            for v4 in (info.get("networks") or {}).get("v4") or []:
+                                if isinstance(v4, dict) and v4.get("type") == "public" and v4.get("ip_address"):
+                                    d_rec["ip"] = str(v4["ip_address"])
+                                    break
+                            if d_rec["status"] == "active" and d_rec["ip"]:
+                                await _do_log(f"Ready {d_name}: {d_rec['ip']}")
+                                break
+                        await asyncio.sleep(2.5)
+                    poll_elapsed = time.monotonic() - t_poll0
+
+                    if body.auto_replace and d_rec["ip"]:
+                        rt = asyncio.create_task(_schedule_auto_replace(d_rec))
+                        replace_tasks.append(rt)
+
+                    if i < len(slots) and body.delay_s > 0:
+                        wait_s = round(random.uniform(body.delay_s * 0.85, body.delay_s * 1.15), 1) if body.delay_s >= 5 else float(body.delay_s)
+                        if body.delay_s >= 30:
+                            wait_s = max(0.0, round(wait_s - poll_elapsed, 1))
+                        if wait_s > 0:
+                            await _do_log(f"Waiting {wait_s:.0f}s before creating droplet {i + 1}/{len(slots)}...")
+                            await asyncio.sleep(wait_s)
+
+                if job_rec["droplets"] and any(not (r["status"] == "active" and r["ip"]) for r in job_rec["droplets"]):
+                    await _do_log("Waiting for remaining IPv4 assignments...")
+                    deadline = time.monotonic() + 90.0
                     while time.monotonic() < deadline:
                         pend_pairs = [
                             (r, t) for r, t in zip(job_rec["droplets"], droplet_toks)
@@ -6860,7 +7077,7 @@ def create_app(
                         if not pend_pairs:
                             break
                         res_list = await asyncio.gather(
-                            *(_do_api_call(d_tok, "GET", f"/droplets/{r['id']}") for r, d_tok in pend_pairs),
+                            *(_do_api_call(d_tok, "GET", f"/droplets/{r['id']}", relay_vid=relay_vid) for r, d_tok in pend_pairs),
                             return_exceptions=True,
                         )
                         for (rec, _), res_i in zip(pend_pairs, res_list):
@@ -6877,15 +7094,12 @@ def create_app(
                                         break
                                 if rec["status"] == "active" and rec["ip"] and not prev_ready:
                                     await _do_log(f"Ready {rec['name']}: {rec['ip']}")
-                        ready_cnt = sum(1 for r in job_rec["droplets"] if r["status"] == "active" and r["ip"])
-                        if ready_cnt == len(job_rec["droplets"]):
-                            break
-                        now_m = time.monotonic()
-                        if ready_cnt != last_ready or (now_m - last_wait_log) >= 10.0:
-                            last_ready = ready_cnt
-                            last_wait_log = now_m
-                            await _do_log(f"Waiting for IPv4 ({ready_cnt}/{len(job_rec['droplets'])} active)...")
+                                    if body.auto_replace:
+                                        replace_tasks.append(asyncio.create_task(_schedule_auto_replace(rec)))
                         await asyncio.sleep(2.5)
+                if replace_tasks:
+                    await _do_log(f"Waiting for {len(replace_tasks)} auto-replace task(s) to finish...")
+                    await asyncio.gather(*replace_tasks, return_exceptions=True)
                 if create_err:
                     job_rec["error"] = create_err[:200]
                     job_rec["status"] = "error"
@@ -6913,6 +7127,7 @@ def create_app(
         return {
             "ok": True,
             "job_id": job_id,
+            "relay_vps_id": relay_vid or "direct",
             "token_count": len(toks),
             "account_email": job_rec["account_email"],
             "droplet_limit": droplet_limit,

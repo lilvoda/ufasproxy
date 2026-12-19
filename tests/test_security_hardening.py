@@ -320,7 +320,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=63"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=64"):
             assert eid in html_txt
 
 
@@ -389,7 +389,7 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=24", "app.js?v=63"):
+    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=24", "app.js?v=64"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
     t3d_js = (static_dir / "traffic3d.js").read_text(encoding="utf-8")
@@ -966,8 +966,85 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
 
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-    for eid in ("do-create-box", "do-create-btn", "do-log", "do-use-all-btn", "do-replace-all-btn", "prov-queue-box", "prov-owner", "vps-owner-filter"):
+    for eid in ("do-create-box", "do-create-btn", "do-relay", "do-auto-replace", "do-replace-delay", "do-log", "do-use-all-btn", "do-replace-all-btn", "prov-queue-box", "prov-owner", "vps-owner-filter"):
         assert eid in html_txt
+
+
+def test_do_relay_requires_pc_online_and_auto_replace_skips_windows(tmp_path: Path):
+    import asyncio
+    import time as _t
+    import induk.app as _app_m
+
+    data_dir = tmp_path / "do_rel_data"
+    app = create_app(
+        db_path=str(data_dir / "induk.db"),
+        data_dir=str(data_dir),
+        password="OwnerPass123!",
+    )
+
+    with TestClient(app) as client:
+        oh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        # Without do_http_call mock and with no relay agent connected, auto relay MUST return 503 (never leak Induk IP)
+        r_503 = client.post("/api/v1/do/check", json={"tokens": ["dop_v1_valid_secret_token"], "relay_vps_id": "auto"}, headers=oh)
+        assert r_503.status_code == 503
+
+        # Register 1 Windows node (omah) and 1 offline Linux node (vps-off1)
+        client.post("/api/v1/vps", json={"vps_id": "omah"}, headers=oh)
+        client.post("/api/v1/vps", json={"vps_id": "vps-off1"}, headers=oh)
+        asyncio.run(app.state.db.update_telemetry("omah", {"state": "IDLE", "os_info": "windows-11"}))
+        asyncio.run(app.state.db.update_telemetry("vps-off1", {"state": "RUNNING", "os_info": "ubuntu-22.04"}))
+        import sqlite3
+        with sqlite3.connect(str(data_dir / "induk.db")) as _con:
+            _con.execute("UPDATE nodes SET last_seen = 1.0 WHERE vps_id IN ('omah', 'vps-off1')")
+            _con.commit()
+
+        async def _fake_do(tok: str, method: str, path: str, payload=None):
+            if method == "GET" and path == "/account":
+                return 200, {"account": {"email": "rel@example.com", "status": "active", "droplet_limit": 5}}
+            if method == "GET" and path.startswith("/droplets?"):
+                return 200, {"droplets": []}
+            if method == "GET" and path.startswith("/account/keys"):
+                return 200, {"ssh_keys": [{"id": 1, "public_key": "ssh-ed25519 AAAA induk"}]}
+            if method == "POST" and path == "/account/keys":
+                return 201, {"ssh_key": {"id": 2}}
+            if method == "POST" and path == "/droplets":
+                return 202, {"droplet": {"id": 701, "name": payload["name"], "status": "new"}}
+            if method == "GET" and path == "/droplets/701":
+                return 200, {"droplet": {"id": 701, "status": "active", "networks": {"v4": [{"type": "public", "ip_address": "198.51.100.77"}]}}}
+            return 404, {}
+
+        prov_calls: list[dict] = []
+
+        async def _fake_prov(**kw):
+            prov_calls.append(dict(kw))
+            return {"ok": True}
+
+        app.state.do_http_call = _fake_do
+        orig_prov = _app_m.provision_via_ssh
+        _app_m.provision_via_ssh = _fake_prov
+        try:
+            r_cr = client.post(
+                "/api/v1/do/create",
+                json={"tokens": ["dop_v1_valid_secret_token"], "count": 1, "delay_s": 0, "auto_replace": True, "replace_delay_s": 0},
+                headers=oh,
+            )
+            assert r_cr.status_code == 200
+            jid = r_cr.json()["job_id"]
+            st = {}
+            for _ in range(80):
+                st = client.get(f"/api/v1/do/jobs/{jid}", headers=oh).json()
+                if st.get("status") in ("done", "error"):
+                    break
+                _t.sleep(0.05)
+            assert st["status"] == "done"
+            assert len(prov_calls) == 1
+            assert prov_calls[0]["vps_id"] == "vps-off1"
+            assert prov_calls[0]["host"] == "198.51.100.77"
+            assert "PRIVATE KEY" in str(prov_calls[0].get("private_key") or "")
+            assert st["droplets"][0]["replace_vps"] == "vps-off1"
+            assert st["droplets"][0]["replace_status"] == "ok"
+        finally:
+            _app_m.provision_via_ssh = orig_prov
 
 
 def test_vip_defaults_and_running_only_state_backup(tmp_path: Path):

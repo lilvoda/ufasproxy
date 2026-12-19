@@ -656,7 +656,7 @@
             <label class="sr-only" for="do-count">Count</label>
             <input type="number" id="do-count" min="1" max="50" value="1" title="Droplet Count (1-50)" style="width:72px" />
             <label class="sr-only" for="do-delay">Delay (sec)</label>
-            <input type="number" id="do-delay" min="0" max="1800" value="120" title="Jeda antar droplet (detik, 0-1800; 1 akun disarankan >=120s, multi akun ~45s)" placeholder="Delay(s)" style="width:76px" />
+            <input type="number" id="do-delay" min="0" max="1800" value="300" title="Jeda create antar droplet (detik, 0-1800; default 300s = 5 menit)" placeholder="Delay(s)" style="width:76px" />
           </div>
           <div class="row">
             <label class="sr-only" for="do-region">Region</label>
@@ -684,6 +684,18 @@
             </select>
             <label class="sr-only" for="do-prefix">Hostname Prefix</label>
             <input type="text" id="do-prefix" value="sgp-4c8g-intel" placeholder="Hostname prefix" maxlength="40" />
+          </div>
+          <div class="row">
+            <label class="sr-only" for="do-relay">DO IP Relay</label>
+            <select id="do-relay" title="IP yang dipakai saat call API DigitalOcean">
+              <option value="auto" selected>Relay: PC (omah)</option>
+              <option value="direct">Direct (IP Induk)</option>
+            </select>
+            <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap">
+              <input type="checkbox" id="do-auto-replace" checked /> Auto-Replace
+            </label>
+            <label class="sr-only" for="do-replace-delay">Replace Delay (sec)</label>
+            <input type="number" id="do-replace-delay" min="0" max="1800" value="180" title="Jeda replace setelah droplet aktif (detik, default 180s = 3 menit)" placeholder="Rep(s)" style="width:74px" />
           </div>
           <div class="row">
             <button type="button" id="do-create-btn" class="primary">Check Quota</button>
@@ -838,6 +850,6 @@
   </footer>
 
   <script src="/static/traffic3d.js?v=3"></script>
-  <script src="/static/app.js?v=63"></script>
+  <script src="/static/app.js?v=64"></script>
 </body>
 </html>

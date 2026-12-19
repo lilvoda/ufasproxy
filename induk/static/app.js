@@ -3501,8 +3501,9 @@ function _renderDoDroplets(job) {
   state.doLastDroplets = drops;
   if (msgEl) {
     const stTxt = job ? String(job.status || "").toUpperCase() : "";
+    const relayTxt = job && job.relay_vps_id ? ` · via ${job.relay_vps_id}` : "";
     const errTxt = job && job.error ? ` · ${job.error}` : "";
-    msgEl.textContent = `${job && job.account_email ? job.account_email + " · " : ""}${stTxt} (${drops.length} droplet)${errTxt}`;
+    msgEl.textContent = `${job && job.account_email ? job.account_email + " · " : ""}${stTxt} (${drops.length} droplet)${relayTxt}${errTxt}`;
   }
   if (logEl && job && Array.isArray(job.logs) && job.logs.length) {
     logEl.classList.remove("hidden");
@@ -3523,8 +3524,9 @@ function _renderDoDroplets(job) {
   resEl.innerHTML = drops.map((d, idx) => {
     const ipTxt = d.ip || "creating...";
     const authBadge = d.password ? `<code>root</code> / <code>${esc(d.password)}</code>` : `<code>root</code> (SSH Key)`;
+    const repTag = d.replace_status ? ` · <span class="muted">replace ${d.replace_vps ? esc(d.replace_vps) + ": " : ""}${esc(d.replace_status)}</span>` : "";
     return `<div class="row" style="align-items:center;justify-content:space-between;padding:4px 6px;border:1px solid var(--border);border-radius:6px;margin-bottom:4px;font-size:12px">` +
-      `<div><strong>${esc(d.name)}</strong> · <code>${esc(ipTxt)}</code> · ${authBadge} <span class="muted">(${esc(d.status)})</span></div>` +
+      `<div><strong>${esc(d.name)}</strong> · <code>${esc(ipTxt)}</code> · ${authBadge} <span class="muted">(${esc(d.status)})</span>${repTag}</div>` +
       `<div class="bulk-bar">` +
       `<button type="button" class="btn-sm do-copy-one" data-idx="${idx}">Copy</button>` +
       `<button type="button" class="btn-sm do-use-one" data-idx="${idx}" ${d.ip ? "" : "disabled"}>Use</button>` +
@@ -3677,8 +3679,7 @@ if ($("do-token")) {
   $("do-token").addEventListener("input", () => {
     state.doChecked = null;
     if (!state.doDelayManual && $("do-delay")) {
-      const toks = _parseDoTokensInput();
-      $("do-delay").value = toks.length >= 2 ? "45" : "120";
+      $("do-delay").value = "300";
     }
     _syncDoBtn();
   });
@@ -3741,12 +3742,14 @@ if ($("do-create-btn")) {
       btn.textContent = "Checking...";
       if ($("do-msg")) $("do-msg").textContent = `Checking DigitalOcean quota (${tokens.length} token)...`;
       try {
+        const relay_vps_id = ($("do-relay") && $("do-relay").value) || "auto";
         const res = await api("/api/v1/do/check", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tokens }),
+          body: JSON.stringify({ tokens, relay_vps_id }),
         });
         const tCnt = res.token_count || tokens.length;
+        const relayTag = res.relay_vps_id ? ` · via ${res.relay_vps_id}` : "";
         state.doChecked = {
           tokenKey,
           tokenCount: tCnt,
@@ -3762,8 +3765,8 @@ if ($("do-create-btn")) {
         const remTxt = res.remaining === null || res.remaining === undefined ? "∞" : String(res.remaining);
         if ($("do-msg")) {
           $("do-msg").textContent = tCnt > 1
-            ? `${tCnt} akun · ${limTxt} droplet${pendTxt} · Sisa ${remTxt} (acak antar akun)`
-            : `${res.account_email || "-"} · ${limTxt} droplet${pendTxt} · Sisa ${remTxt}`;
+            ? `${tCnt} akun · ${limTxt} droplet${pendTxt} · Sisa ${remTxt} (acak antar akun)${relayTag}`
+            : `${res.account_email || "-"} · ${limTxt} droplet${pendTxt} · Sisa ${remTxt}${relayTag}`;
         }
       } catch (e) {
         state.doChecked = null;
@@ -3778,8 +3781,10 @@ if ($("do-create-btn")) {
       return;
     }
     const count = Math.floor(num($("do-count") && $("do-count").value, 1));
-    const defaultDelay = tokens.length > 1 ? 45 : 120;
-    const delay_s = Math.max(0, Math.min(1800, Math.floor(num($("do-delay") && $("do-delay").value, defaultDelay))));
+    const delay_s = Math.max(0, Math.min(1800, Math.floor(num($("do-delay") && $("do-delay").value, 300))));
+    const relay_vps_id = ($("do-relay") && $("do-relay").value) || "auto";
+    const auto_replace = !!($("do-auto-replace") && $("do-auto-replace").checked);
+    const replace_delay_s = Math.max(0, Math.min(1800, Math.floor(num($("do-replace-delay") && $("do-replace-delay").value, 180))));
     const region = ($("do-region") && $("do-region").value) || "sgp1";
     const size = ($("do-size") && $("do-size").value) || "s-4vcpu-8gb-intel";
     const image = ($("do-image") && $("do-image").value) || "ubuntu-22-04-x64";
@@ -3803,7 +3808,7 @@ if ($("do-create-btn")) {
       const res = await api("/api/v1/do/create", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tokens, count, region, size, image, name_prefix: prefix, delay_s }),
+        body: JSON.stringify({ tokens, count, region, size, image, name_prefix: prefix, delay_s, relay_vps_id, auto_replace, replace_delay_s }),
       });
       _startDoPoll(res.job_id, res.remaining_after);
     } catch (e) {

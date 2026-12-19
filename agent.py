@@ -18,12 +18,14 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 from collections import deque
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_DO_RPC_PATH_RE = re.compile(r"^/[A-Za-z0-9_/?=&.-]{1,256}\Z")
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -1578,6 +1580,59 @@ class MuseAgent:
             with contextlib.suppress(Exception):
                 self._http_request("POST", upload_url, {"ok": False, "error": str(exc)[:200]}, timeout=10.0)
 
+    def _run_do_rpc_sync(self, msg: dict) -> None:
+        upload_url = str(msg.get("upload_url") or "").strip()
+        if not upload_url.startswith("/api/v1/agent/do-rpc/"):
+            return
+        method = str(msg.get("method") or "GET").strip().upper()
+        path = str(msg.get("path") or "").strip()
+        token = str(msg.get("token") or "").strip()
+        payload = msg.get("payload")
+        if (
+            method not in ("GET", "POST")
+            or not _DO_RPC_PATH_RE.match(path)
+            or ".." in path
+            or not token
+            or any(ch.isspace() or ord(ch) < 32 for ch in token)
+        ):
+            with contextlib.suppress(Exception):
+                self._http_request(
+                    "POST",
+                    upload_url,
+                    {"status": 400, "data": {"message": "Invalid DO RPC request"}},
+                    timeout=10.0,
+                )
+            return
+
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            f"https://api.digitalocean.com/v2{path}",
+            data=data,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25.0) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+                st = int(getattr(resp, "status", 200))
+                body_obj = json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as he:
+            raw = he.read().decode("utf-8", "replace")
+            with contextlib.suppress(Exception):
+                he.close()
+            st = int(he.code)
+            try:
+                body_obj = json.loads(raw)
+            except Exception:
+                body_obj = {"message": raw[:200]}
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            st = 502
+            body_obj = {"message": str(exc)[:200]}
+        if not isinstance(body_obj, dict):
+            body_obj = {"data": body_obj}
+        with contextlib.suppress(Exception):
+            self._http_request("POST", upload_url, {"status": st, "data": body_obj}, timeout=15.0)
+
     def _scan_local_inputs(self) -> list[dict]:
         found: list[dict] = []
         in_dir = os.path.join(self.work_dir, "input")
@@ -1772,6 +1827,10 @@ class MuseAgent:
                         async with fetch_sem:
                             await asyncio.to_thread(self._upload_scoped_file_sync, fmsg)
 
+                    async def _run_do_rpc(dmsg: dict) -> None:
+                        async with fetch_sem:
+                            await asyncio.to_thread(self._run_do_rpc_sync, dmsg)
+
                     restore_tasks: set[asyncio.Task] = set()
 
                     async def _run_cmd(cmd: dict, wait_tasks: list[asyncio.Task] | None = None) -> None:
@@ -1815,6 +1874,11 @@ class MuseAgent:
                             mtype = msg.get("type")
                             if mtype == "fetch_file":
                                 task = asyncio.create_task(_run_fetch_file(msg))
+                                self._fetch_tasks.add(task)
+                                task.add_done_callback(self._fetch_tasks.discard)
+                                continue
+                            if mtype == "do_rpc":
+                                task = asyncio.create_task(_run_do_rpc(msg))
                                 self._fetch_tasks.add(task)
                                 task.add_done_callback(self._fetch_tasks.discard)
                                 continue
