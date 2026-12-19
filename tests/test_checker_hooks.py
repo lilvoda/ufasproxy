@@ -336,6 +336,32 @@ def test_role_packets_abort_immediately_on_disconnect():
     assert conn.recv_calls == 2
 
 
+def test_role_packets_discard_stale_mismatched_role_id():
+    import info as _info
+
+    class _StaleSeqConn(_info.GameConnection):
+        def __init__(self, seq):
+            self._seq = list(seq)
+
+        def send_data(self, cmd, data):
+            pass
+
+        def recv_data(self):
+            return self._seq.pop(0) if self._seq else (-1, None)
+
+    c_info = _StaleSeqConn([
+        (10144, {0: 111, 6: 0}),
+        (10144, {0: 222, 6: 29}),
+    ])
+    assert c_info.get_role_info(222, 1000) == {0: 222, 6: 29}
+
+    c_det = _StaleSeqConn([
+        (11154, {0: [{0: 111, 8: 0}]}),
+        (11154, {0: [{0: 222, 8: 29}]}),
+    ])
+    assert c_det.get_role_detail(222) == {0: [{0: 222, 8: 29}]}
+
+
 def test_full_upas_info_resolver_rotation_20002_and_compact_token_retry(monkeypatch):
     import info as _info
 

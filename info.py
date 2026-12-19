@@ -912,7 +912,12 @@ class GameConnection(BaseConnection):
 
         return best_ori_role or best_adv_role or (None, None)
 
-    def _recv_role_packet(self, expected_cmd: int, deadline: Optional[float] = None) -> Optional[SdpStruct]:
+    def _recv_role_packet(
+        self,
+        expected_cmd: int,
+        deadline: Optional[float] = None,
+        expected_role_id: int = 0,
+    ) -> Optional[SdpStruct]:
         prev_dl = getattr(self, "_deadline", None)
         eff_dl = deadline if prev_dl is None else (prev_dl if deadline is None else min(prev_dl, deadline))
         if eff_dl is not None:
@@ -934,6 +939,18 @@ class GameConnection(BaseConnection):
                     timeout_count += 1
                     continue
                 if cmd == expected_cmd:
+                    if expected_role_id > 0 and isinstance(res, dict):
+                        if expected_cmd == 10144:
+                            got_rid = res.get(0)
+                            if got_rid is not None and _int_or_0(got_rid) != expected_role_id:
+                                continue
+                        elif expected_cmd == 11154:
+                            plist = res.get(0)
+                            if isinstance(plist, list) and plist and not any(
+                                isinstance(p, dict) and _int_or_0(p.get(0)) == expected_role_id
+                                for p in plist
+                            ):
+                                continue
                     return res
         except Exception:
             pass
@@ -944,14 +961,14 @@ class GameConnection(BaseConnection):
     def get_role_detail(self, role_id: int, deadline: Optional[float] = None) -> Optional[SdpStruct]:
         try:
             self.send_data(11153, SdpStruct({1: role_id}))
-            return self._recv_role_packet(11154, deadline=deadline)
+            return self._recv_role_packet(11154, deadline=deadline, expected_role_id=role_id)
         except Exception:
             return None
 
     def get_role_info(self, role_id: int, zone_id: int, deadline: Optional[float] = None) -> Optional[SdpStruct]:
         try:
             self.send_data(10143, SdpStruct({0: role_id, 1: zone_id}))
-            return self._recv_role_packet(10144, deadline=deadline)
+            return self._recv_role_packet(10144, deadline=deadline, expected_role_id=role_id)
         except Exception:
             return None
 
