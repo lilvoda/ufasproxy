@@ -81,7 +81,7 @@ function headers(extra = {}) {
 }
 
 const LAYOUT_KEY = "ufas_layout_v1";
-const DEFAULT_CARD_ORDER = ["kpi", "traffic3d", "live", "vps", "run", "files", "gen", "outputs", "gw", "setup", "users", "updates"];
+const DEFAULT_CARD_ORDER = ["kpi", "traffic3d", "live", "vps", "autoloop", "files", "outputs", "gw", "setup", "users", "updates"];
 const DEFAULT_CARD_SPANS = { kpi: 2, traffic3d: 2, files: 2 };
 let dragCardId = "";
 let _masonryRaf = 0;

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import asyncio
 import io
+import re
 import threading
 import zipfile
 
@@ -401,8 +402,10 @@ def test_audit_fixes_auth_withdraw_zip_recheck_inspect_ws(tmp_path, monkeypatch)
         root = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (root / "index.html").read_text(encoding="utf-8")
         js_txt = (root / "app.js").read_text(encoding="utf-8")
-        assert "app.js?v=67" in html_txt and "sec-traffic3d" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
+        assert "app.js?v=68" in html_txt and "sec-traffic3d" in html_txt and "sec-live" in html_txt and "sk-feed" in html_txt and "bank-pager" in html_txt and "bank-prev-btn" in html_txt and "bank-next-btn" in html_txt and "bk-twofa" in html_txt and "data-bank-mode=\"2fa\"" in html_txt and 'max="50000"' in html_txt
         assert "auto-loop-card" in html_txt and "auto-idle-workers" in html_txt and "auto-idle-k" in html_txt
+        m_ord = re.search(r"const DEFAULT_CARD_ORDER\s*=\s*\[([^\]]+)\]", js_txt)
+        assert m_ord and set(re.findall(r'data-card-id="([^"]+)"', html_txt)).issubset(set(re.findall(r'"([^"]+)"', m_ord.group(1))))
         for removed in ("bank-sync-tg-btn", "bank-sync-send-tg", "bank-take-tg-btn", "Send Telegram", "Telegram ZIP", "fm-panel-vps", 'data-fm-tab="vps"', "VPS input/", "check-input-btn", "input-num", "srv-push", "srv-split"):
             assert removed not in html_txt and removed not in js_txt
         assert 'value="upload"' in html_txt and "bank-rc-pick-btn" in html_txt and "bank-rc-file" in html_txt and "bankRcUpload" in js_txt
