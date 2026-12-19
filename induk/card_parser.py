@@ -200,6 +200,13 @@ def parse_full_card(card: str, *, fallback_bucket: str = "", source_folder: str 
 
     rank_now_raw = "No Character" if no_char else _fix_mythic_boundary_label(fields.get("RANK.Now", fields.get("Now", "")))
     rank_max_raw = "No Character" if no_char else _fix_mythic_boundary_label(fields.get("RANK.Max", fields.get("Max", "")))
+    lvl_m = _SKIN_INT_RE.search(fields.get("Level", ""))
+    level_n = int(lvl_m.group(1)) if lvl_m else 0
+    if not no_char and level_n >= 1:
+        if rank_now_raw.lower() in ("", "unknown", "-"):
+            rank_now_raw = "Warrior III"
+        if rank_max_raw.lower() in ("", "unknown", "-"):
+            rank_max_raw = rank_now_raw
     collector_raw = "No Character" if (no_char or advance_only) else fields.get("Collector", "")
     if no_char or advance_only:
         collector_bucket = "10_belum_buat_karakter.txt"

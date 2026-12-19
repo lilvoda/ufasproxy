@@ -228,23 +228,29 @@ def test_rank_accuracy_mythic_boundaries_omitted_zero_and_season_reset(monkeypat
     monkeypatch.setattr(_info, "_CURRENT_SEASON", 43)
     monkeypatch.setattr(_info, "_SEASON_RESET_TS", 1797408000)
 
-    # Un-reset S42 accounts with server_season=43
-    assert _info.adjust_rank_for_season(194, acct_season=42, server_season=43) == 102  # Glory 58 -> Epic I
-    assert _info.adjust_rank_for_season(150, acct_season=42, server_season=43) == 96   # Mythic 14 -> Epic II
-    assert _info.adjust_rank_for_season(125, acct_season=42, server_season=43) == 90   # Legend II -> Epic III
-    assert _info.adjust_rank_for_season(250, acct_season=42, server_season=43) == 108  # Immortal 114 -> Legend V
+    # Un-reset S42 accounts with server_season=43 (exact 0-star reset floors)
+    assert _info.adjust_rank_for_season(194, acct_season=42, server_season=43) == 101  # Glory 58 -> Epic I
+    assert _info.adjust_rank_for_season(150, acct_season=42, server_season=43) == 95   # Mythic 14 -> Epic II
+    assert _info.adjust_rank_for_season(125, acct_season=42, server_season=43) == 89   # Legend II -> Epic III
+    assert _info.adjust_rank_for_season(250, acct_season=42, server_season=43) == 107  # Immortal 114 -> Legend V
 
     # Already-reset S43 account never double-drops even with old last_on_ts
     assert _info.adjust_rank_for_season(104, acct_season=43, server_season=43, last_on_ts=1794000000) == 104
 
     # Non-Epic accounts lacking ri[132] use last_on_ts vs _SEASON_RESET_TS
-    assert _info.adjust_rank_for_season(50, acct_season=None, last_on_ts=1794000000) == 38   # GM V -> Master II
-    assert _info.adjust_rank_for_season(91, acct_season=None, last_on_ts=1794000000) == 78   # Epic III -> Epic V
+    assert _info.adjust_rank_for_season(27, acct_season=None, last_on_ts=1794000000) == 27   # Master IV stays Master IV
+    assert _info.adjust_rank_for_season(34, acct_season=None, last_on_ts=1794000000) == 27   # Master III -> Master IV (never Elite I)
+    assert _info.adjust_rank_for_season(39, acct_season=None, last_on_ts=1794000000) == 27   # Master II -> Master IV (never Elite I)
+    assert _info.map_rank(_info.adjust_rank_for_season(34, acct_season=None, last_on_ts=1794000000)) == "Master IV"
+    assert _info.adjust_rank_for_season(45, acct_season=None, last_on_ts=1794000000) == 32   # Master I -> Master III
+    assert _info.adjust_rank_for_season(25, acct_season=None, last_on_ts=1794000000) == 22   # Elite I -> Elite I
+    assert _info.adjust_rank_for_season(50, acct_season=None, last_on_ts=1794000000) == 37   # GM V -> Master II
+    assert _info.adjust_rank_for_season(91, acct_season=None, last_on_ts=1794000000) == 77   # Epic III -> Epic V
     assert _info.adjust_rank_for_season(5, acct_season=None, last_on_ts=1794000000) == 4     # Warrior II -> Warrior II
     assert _info.adjust_rank_for_season(50, acct_season=None, last_on_ts=1797600000) == 50   # Post-reset kept
 
     # Auto-ratchet when server_season=44 appears
-    assert _info.adjust_rank_for_season(104, acct_season=43, server_season=44) == 84  # Epic I -> Epic IV
+    assert _info.adjust_rank_for_season(104, acct_season=43, server_season=44) == 83  # Epic I -> Epic IV
     assert _info._CURRENT_SEASON == 44
     monkeypatch.setattr(_info, "_CURRENT_SEASON", 43)
 
@@ -288,6 +294,17 @@ def test_rank_accuracy_mythic_boundaries_omitted_zero_and_season_reset(monkeypat
     assert res_s42 is not None
     assert res_s42["full_data"]["rank_now"] == "Epic I"
     assert res_s42["full_data"]["rank_max"] == "Mythical Glory 58"
+
+    class _S43Ri107Conn(_ZeroRankConn):
+        def get_role_info(self, rid, zid, deadline=None):
+            return {2: "PostS43", 3: 60, 6: 95, 15: 194, 107: 43}
+        def get_role_detail(self, rid, deadline=None):
+            return {0: [{0: 1, 1: 2000, 2: "PostS43", 3: 60, 5: 1794000000, 8: 95, 95: 194}]}
+
+    monkeypatch.setattr(_info, "GameConnection", _S43Ri107Conn)
+    res_107 = _info.get_full_upas_info(1, "sess", _BaseDM(), upas="r107:p")
+    assert res_107 is not None
+    assert res_107["full_data"]["rank_now"] == "Epic II"
 
 
 def test_load_done_skips_cleared_valid_tracker(tmp_path, monkeypatch):

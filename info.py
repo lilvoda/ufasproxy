@@ -282,28 +282,27 @@ _CURRENT_SEASON = int(os.environ.get("MLBB_CURRENT_SEASON", "43") or 43)
 _SEASON_RESET_TS = int(os.environ.get("MLBB_SEASON_RESET_TS", "1797408000") or 1797408000)
 
 _SEASON_RESET_TABLE = (
-    (0, 3, 0),      # Warrior III
-    (4, 7, 4),      # Warrior II
-    (8, 11, 8),     # Warrior I
-    (12, 16, 12),   # Elite III
-    (17, 21, 17),   # Elite II
-    (22, 26, 22),   # Elite I
-    (27, 36, 23),   # Master IV-III -> Elite I
-    (37, 41, 28),   # Master II -> Master IV
-    (42, 46, 33),   # Master I -> Master III
-    (47, 52, 38),   # Grandmaster V -> Master II
-    (53, 58, 43),   # Grandmaster IV -> Master I
-    (59, 64, 48),   # Grandmaster III -> Grandmaster V
-    (65, 70, 54),   # Grandmaster II -> Grandmaster IV
-    (71, 76, 60),   # Grandmaster I -> Grandmaster III
-    (77, 82, 66),   # Epic V -> Grandmaster II
-    (83, 88, 72),   # Epic IV -> Grandmaster I
-    (89, 100, 78),  # Epic III-II -> Epic V
-    (101, 112, 84), # Epic I-Legend V -> Epic IV
-    (113, 136, 90), # Legend IV-I -> Epic III
-    (137, 160, 96), # Mythic 1-24 -> Epic II
-    (161, 235, 102),# Mythical Honor 25-49 & Glory 50-99 -> Epic I
-    (236, 9999, 108),# Mythical Immortal 100+ -> Legend V
+    (0, 3, 0),        # Warrior III -> Warrior III
+    (4, 7, 4),        # Warrior II -> Warrior II
+    (8, 11, 8),       # Warrior I -> Warrior I
+    (12, 16, 12),     # Elite III -> Elite III
+    (17, 21, 17),     # Elite II -> Elite II
+    (22, 26, 22),     # Elite I -> Elite I
+    (27, 41, 27),     # Master IV-II -> Master IV (never drops to Elite I)
+    (42, 46, 32),     # Master I -> Master III
+    (47, 52, 37),     # Grandmaster V -> Master II
+    (53, 58, 42),     # Grandmaster IV -> Master I
+    (59, 64, 47),     # Grandmaster III -> Grandmaster V
+    (65, 70, 53),     # Grandmaster II -> Grandmaster IV
+    (71, 76, 59),     # Grandmaster I -> Grandmaster III
+    (77, 82, 65),     # Epic V -> Grandmaster II
+    (83, 88, 71),     # Epic IV -> Grandmaster I
+    (89, 100, 77),    # Epic III-II -> Epic V
+    (101, 112, 83),   # Epic I-Legend V -> Epic IV
+    (113, 136, 89),   # Legend IV-I -> Epic III
+    (137, 160, 95),   # Mythic 1-24 -> Epic II
+    (161, 235, 101),  # Mythical Honor 25-49 & Glory 50-99 -> Epic I
+    (236, 9999, 107), # Mythical Immortal 100+ -> Legend V
 )
 
 
@@ -368,7 +367,7 @@ def extract_player_data(result, role_info=None, creation_ts=0) -> Optional[Dict]
         if tag_95 is None and tag_8 is not None:
             tag_95 = tag_8
         if isinstance(tag_8, int):
-            acct_s = ri.get(132) if ri.get(132) is not None else player.get(156)
+            acct_s = ri.get(132) if ri.get(132) is not None else (ri.get(107) if ri.get(107) is not None else player.get(156))
             srv_s = player.get(122)
             lo_ts = player.get(5) or 0
             tag_8 = adjust_rank_for_season(tag_8, acct_season=acct_s, server_season=srv_s, last_on_ts=lo_ts)
@@ -1786,7 +1785,7 @@ def get_full_upas_info(
         r_now_v = 0
     if r_max_v is None and r_now_v is not None:
         r_max_v = r_now_v
-    acct_season = _si(ri.get(132), 0) or _si(p.get(156), 0) or None
+    acct_season = _si(ri.get(132), 0) or _si(ri.get(107), 0) or _si(p.get(156), 0) or None
     srv_season = _si(p.get(122), 0) or None
     if r_now_v is not None:
         try:

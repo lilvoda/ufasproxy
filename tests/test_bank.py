@@ -796,3 +796,9 @@ def test_parse_full_card_fixes_mythic_boundary_labels():
     assert rec_adv is not None
     assert rec_adv["rank_now"] == "[ADVANCE]  Mythical Immortal 100"
     assert rec_adv["rank_max_group"] == "Mythical Immortal"
+    card_unk = _sample_card("b3:pw3", rank_now="Unknown", rank_max="Unknown").replace("Level      : 50", "Level      : 4")
+    rec_unk = parse_full_card(card_unk)
+    assert rec_unk is not None
+    assert rec_unk["rank_now"] == "Warrior III"
+    assert rec_unk["rank_now_group"] == "Warrior"
+    assert rec_unk["rank_max"] == "Warrior III"
