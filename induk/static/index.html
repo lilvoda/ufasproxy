@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ufasproxy Induk Controller</title>
-  <link rel="stylesheet" href="/static/styles.css?v=24" />
+  <link rel="stylesheet" href="/static/styles.css?v=25" />
 </head>
 <body>
   <main class="login-screen" id="login-screen">
@@ -280,27 +280,90 @@
             <button type="button" class="win-btn" data-card-act="down" title="Move down">&darr;</button>
           </div>
         </div>
-        <div id="auto-idle-box" class="row" style="flex-wrap:wrap;gap:10px;align-items:center">
-          <label class="chk" style="margin:0"><input type="checkbox" id="auto-idle-enabled" checked /> Auto-Loop Aktif</label>
-          <label for="auto-idle-k">Combo/Loop (k):
-            <input type="number" id="auto-idle-k" min="1" max="200" step="1" value="50" style="width:74px" />
-          </label>
-          <label for="auto-idle-mins">Jeda Idle (menit):
-            <input type="number" id="auto-idle-mins" min="1" max="120" step="1" value="5" style="width:68px" />
-          </label>
-          <label for="auto-idle-workers">Worker Default:
-            <input type="number" id="auto-idle-workers" min="1" max="30" step="1" value="4" style="width:68px" />
-          </label>
-          <label class="chk" style="margin:0"><input type="checkbox" id="auto-idle-skip-win" checked /> Skip PC/Win</label>
-          <button type="button" class="primary" id="auto-idle-save-btn">Simpan</button>
+        <div class="al-hero">
+          <div class="al-hero-left">
+            <span class="al-status-pill on" id="auto-idle-pill">
+              <i class="al-dot" aria-hidden="true"></i>
+              <span id="auto-idle-pill-txt">AUTO-LOOP ON</span>
+            </span>
+            <span class="al-seen-pill" id="auto-idle-seen">Seen DB: 0</span>
+          </div>
+          <div class="al-toggles">
+            <label class="al-switch">
+              <input type="checkbox" id="auto-idle-enabled" checked />
+              <span class="al-slider" aria-hidden="true"></span>
+              <span>Aktif</span>
+            </label>
+            <label class="al-switch">
+              <input type="checkbox" id="auto-idle-skip-win" checked />
+              <span class="al-slider" aria-hidden="true"></span>
+              <span>Skip PC/Win</span>
+            </label>
+          </div>
         </div>
-        <div id="auto-idle-seen" class="muted">Global Seen DB: 0 usernames</div>
-        <div id="auto-idle-msg" class="muted" aria-live="polite"></div>
-        <div id="auto-idle-timers" class="muted"></div>
+        <div id="auto-idle-box" class="al-grid">
+          <label class="al-tile" for="auto-idle-k">
+            <span class="al-tile-lbl">Combo / Loop</span>
+            <span class="al-tile-ctrl">
+              <input type="number" id="auto-idle-k" min="1" max="200" step="1" value="50" />
+              <span class="al-unit">k</span>
+            </span>
+            <span class="al-tile-sub" id="auto-idle-k-sub">50,000 combo</span>
+          </label>
+          <label class="al-tile" for="auto-idle-mins">
+            <span class="al-tile-lbl">Jeda Idle</span>
+            <span class="al-tile-ctrl">
+              <input type="number" id="auto-idle-mins" min="1" max="120" step="1" value="5" />
+              <span class="al-unit">mnt</span>
+            </span>
+            <span class="al-tile-sub">sebelum auto-start</span>
+          </label>
+          <label class="al-tile" for="auto-idle-workers">
+            <span class="al-tile-lbl">Workers</span>
+            <span class="al-tile-ctrl">
+              <input type="number" id="auto-idle-workers" min="1" max="30" step="1" value="4" />
+              <span class="al-unit">wrk</span>
+            </span>
+            <span class="al-tile-sub">per VPS</span>
+          </label>
+          <label class="al-tile" for="auto-idle-tabs">
+            <span class="al-tile-lbl">Tabs</span>
+            <span class="al-tile-ctrl">
+              <select id="auto-idle-tabs">
+                <option value="1">1 Tab</option>
+                <option value="2" selected>2 Tabs</option>
+                <option value="3">3 Tabs</option>
+              </select>
+            </span>
+            <span class="al-tile-sub">per browser</span>
+          </label>
+          <label class="al-tile" for="auto-idle-browsers">
+            <span class="al-tile-lbl">Browsers</span>
+            <span class="al-tile-ctrl">
+              <select id="auto-idle-browsers">
+                <option value="0">Auto</option>
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4" selected>4</option>
+                <option value="5">5</option>
+                <option value="6">6</option>
+                <option value="7">7</option>
+                <option value="8">8</option>
+              </select>
+            </span>
+            <span class="al-tile-sub">0 = auto</span>
+          </label>
+        </div>
+        <div class="al-action-bar">
+          <div id="auto-idle-msg" class="muted" aria-live="polite"></div>
+          <button type="button" class="primary" id="auto-idle-save-btn">Simpan Konfigurasi</button>
+        </div>
+        <div id="auto-idle-timers" class="al-timers"></div>
         <div class="table-wrap" role="region" aria-label="Auto-Loop History" tabindex="0">
           <table>
             <thead>
-              <tr><th>VPS</th><th>File</th><th>Combo</th><th>Workers</th><th>Waktu</th></tr>
+              <tr><th>VPS</th><th>File</th><th>Combo</th><th>Config</th><th>Waktu</th></tr>
             </thead>
             <tbody id="auto-idle-tbody"></tbody>
           </table>
@@ -793,6 +856,6 @@
   </footer>
 
   <script src="/static/traffic3d.js?v=3"></script>
-  <script src="/static/app.js?v=66"></script>
+  <script src="/static/app.js?v=67"></script>
 </body>
 </html>

@@ -768,6 +768,8 @@ def test_recheck_valid_and_web_file_manager(tmp_path):
         assert 'id="auto-loop-card"' in html_txt
         assert 'id="auto-idle-k"' in html_txt
         assert 'id="auto-idle-workers"' in html_txt
+        assert 'id="auto-idle-tabs"' in html_txt
+        assert 'id="auto-idle-browsers"' in html_txt
         assert 'id="sec-run"' not in html_txt
         assert 'id="gen-card"' not in html_txt
         assert 'id="combo-file"' not in html_txt

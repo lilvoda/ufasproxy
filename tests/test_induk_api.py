@@ -701,19 +701,31 @@ def test_auto_idle_generates_and_restarts_with_previous_config(tmp_path):
             "idle_minutes": 5,
             "count": 50000,
             "default_workers": 4,
+            "default_tabs": 2,
+            "default_browsers": 4,
             "skip_windows": True,
         }
         assert isinstance(st0.json()["seen_total"], int)
 
-        # Update to count=1000 and global default_workers=5 for fast generation in test & confirm persistence
+        # Update to count=1000 and global 5w / 3t / 6b for fast generation in test & confirm persistence
         r_upd = client.post(
             "/api/v1/auto-idle",
-            json={"enabled": True, "idle_minutes": 5, "count": 1000, "default_workers": 5, "skip_windows": True},
+            json={
+                "enabled": True,
+                "idle_minutes": 5,
+                "count": 1000,
+                "default_workers": 5,
+                "default_tabs": 3,
+                "default_browsers": 6,
+                "skip_windows": True,
+            },
             headers=hdr,
         )
         assert r_upd.status_code == 200
         assert r_upd.json()["config"]["count"] == 1000
         assert r_upd.json()["config"]["default_workers"] == 5
+        assert r_upd.json()["config"]["default_tabs"] == 3
+        assert r_upd.json()["config"]["default_browsers"] == 6
 
         t_lin = client.post("/api/v1/vps", json={"vps_id": "vps-auto1"}, headers=hdr).json()["agent_token"]
         t_fresh = client.post("/api/v1/vps", json={"vps_id": "vps-fresh"}, headers=hdr).json()["agent_token"]
@@ -777,19 +789,37 @@ def test_auto_idle_generates_and_restarts_with_previous_config(tmp_path):
             assert m_auto["command"]["type"] == "START"
             pl = m_auto["command"]["payload"]
             assert pl["job_id"] != first_jid
-            assert pl["args"] == ["--tabs", "2", "--browsers", "3", "--two-tab", "--workers", "5"]
+            assert pl["args"] == ["--tabs", "3", "--two-tab", "--browsers", "6", "--workers", "5"]
             rec_lin = next(r for r in st_ai["recent"] if r["vps_id"] == "vps-auto1")
-            assert rec_lin["workers"] == 5
+            assert rec_lin["workers"] == 5 and rec_lin["tabs"] == 3 and rec_lin["browsers"] == 6
             c_resp = client.get(pl["combo_url"], headers=ah_lin)
             assert c_resp.status_code == 200
             assert len([ln for ln in c_resp.text.splitlines() if ln.strip()]) == 1000
 
             assert m_fresh["command"]["type"] == "START"
             pl_f = m_fresh["command"]["payload"]
-            assert pl_f["args"] == ["--tabs", "2", "--browsers", "4", "--two-tab", "--workers", "5"]
+            assert pl_f["args"] == ["--tabs", "3", "--two-tab", "--browsers", "6", "--workers", "5"]
             rec_f = next(r for r in st_ai["recent"] if r["vps_id"] == "vps-fresh")
-            assert rec_f["workers"] == 5
+            assert rec_f["workers"] == 5 and rec_f["tabs"] == 3 and rec_f["browsers"] == 6
             assert st_ai["seen_total"] >= 1000
+
+            # Verify default_tabs=1 and default_browsers=0 (Auto) persist cleanly without coercion
+            r_auto_b = client.post(
+                "/api/v1/auto-idle",
+                json={
+                    "enabled": True,
+                    "idle_minutes": 5,
+                    "count": 1000,
+                    "default_workers": 5,
+                    "default_tabs": 1,
+                    "default_browsers": 0,
+                    "skip_windows": True,
+                },
+                headers=hdr,
+            )
+            assert r_auto_b.status_code == 200
+            st_ab = client.get("/api/v1/auto-idle", headers=hdr).json()["config"]
+            assert st_ab["default_tabs"] == 1 and st_ab["default_browsers"] == 0
 
             # Manual STOP prevents auto-idle restart even after > 5 min IDLE
             client.post("/api/v1/commands/bulk", json={"vps_ids": ["vps-auto1"], "type": "STOP"}, headers=hdr)

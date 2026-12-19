@@ -416,9 +416,13 @@ async function _downloadBlob(path, opts = {}, fallbackName = "download.txt") {
 
 function _readRunOpts() {
   const defW = ($("auto-idle-workers") && $("auto-idle-workers").value) || (state.autoIdleCfg && state.autoIdleCfg.default_workers) || "4";
+  const defT = ($("auto-idle-tabs") && $("auto-idle-tabs").value) || (state.autoIdleCfg && state.autoIdleCfg.default_tabs) || "2";
+  const defB = ($("auto-idle-browsers") && $("auto-idle-browsers").value !== "")
+    ? $("auto-idle-browsers").value
+    : ((state.autoIdleCfg && state.autoIdleCfg.default_browsers !== undefined) ? String(state.autoIdleCfg.default_browsers) : "4");
   const workers = ($("run-workers") && $("run-workers").value) || String(defW);
-  const tabsVal = ($("run-two-tab") && $("run-two-tab").value) || "auto";
-  const browsersVal = ($("run-browsers") && $("run-browsers").value) || "0";
+  const tabsVal = ($("run-two-tab") && $("run-two-tab").value) || String(defT);
+  const browsersVal = ($("run-browsers") && $("run-browsers").value) || String(defB);
   const two_tab = tabsVal === "auto" ? null : (tabsVal === "2" || tabsVal === "3" || tabsVal === "y");
   const args = [];
   if (tabsVal === "1" || tabsVal === "2" || tabsVal === "3") args.push("--tabs", tabsVal);
@@ -2343,41 +2347,71 @@ function _setInputIfIdle(id, val, force) {
   if (force || document.activeElement !== el) el.value = String(val);
 }
 
+function _syncAutoIdleKSub() {
+  const sub = $("auto-idle-k-sub");
+  if (!sub) return;
+  const kVal = Math.max(1, Math.min(200, Math.floor(num($("auto-idle-k") && $("auto-idle-k").value, 50))));
+  sub.textContent = `${_fmtNum(kVal * 1000)} combo`;
+}
+
+if ($("auto-idle-k")) {
+  $("auto-idle-k").addEventListener("input", _syncAutoIdleKSub);
+}
+
 async function loadAutoIdle(forceInputs = false) {
   if (!state.authed || state.role !== "owner" || !$("auto-loop-card")) return;
   try {
     const res = await api("/api/v1/auto-idle");
     const cfg = res.config || {};
     state.autoIdleCfg = cfg;
+    const isOn = !!cfg.enabled;
     const enabledEl = $("auto-idle-enabled");
-    if (enabledEl && (forceInputs || document.activeElement !== enabledEl)) enabledEl.checked = !!cfg.enabled;
+    if (enabledEl && (forceInputs || document.activeElement !== enabledEl)) enabledEl.checked = isOn;
     const kVal = Math.max(1, Math.round(num(cfg.count, 50000) / 1000));
     const minsVal = num(cfg.idle_minutes, 5);
     const defW = num(cfg.default_workers, 4);
+    const defT = Math.max(1, Math.min(3, num(cfg.default_tabs, 2)));
+    const defB = cfg.default_browsers !== undefined ? Math.max(0, Math.min(8, num(cfg.default_browsers, 4))) : 4;
     _setInputIfIdle("auto-idle-k", kVal, forceInputs);
     _setInputIfIdle("auto-idle-mins", minsVal, forceInputs);
     _setInputIfIdle("auto-idle-workers", defW, forceInputs);
+    _setInputIfIdle("auto-idle-tabs", defT, forceInputs);
+    _setInputIfIdle("auto-idle-browsers", defB, forceInputs);
+    if (forceInputs || document.activeElement !== $("auto-idle-k")) _syncAutoIdleKSub();
     const skipWinEl = $("auto-idle-skip-win");
     if (skipWinEl && (forceInputs || document.activeElement !== skipWinEl)) skipWinEl.checked = cfg.skip_windows !== false;
+    const pill = $("auto-idle-pill");
+    if (pill) {
+      pill.classList.toggle("on", isOn);
+      pill.classList.toggle("off", !isOn);
+    }
+    if ($("auto-idle-pill-txt")) {
+      $("auto-idle-pill-txt").textContent = isOn ? "AUTO-LOOP ON" : "AUTO-LOOP OFF";
+    }
     if ($("auto-idle-seen")) {
-      $("auto-idle-seen").textContent = `Global Seen DB: ${_fmtNum(num(res.seen_total, 0))} usernames`;
+      $("auto-idle-seen").textContent = `Seen DB: ${_fmtNum(num(res.seen_total, 0))}`;
     }
     if ($("auto-idle-msg")) {
-      const inf = res.in_flight || [];
-      const stopped = res.manual_stopped || [];
-      const base = cfg.enabled
-        ? `Auto-Loop ON · ${kVal}k combo/loop · jeda ${minsVal}m · ${defW} worker`
-        : "Auto-Loop OFF";
-      const infTxt = inf.length ? ` · berjalan: ${inf.join(", ")}` : "";
-      const stopTxt = stopped.length ? ` · stop manual: ${stopped.join(", ")}` : "";
-      $("auto-idle-msg").textContent = `${base}${infTxt}${stopTxt}`;
+      const bLbl = defB > 0 ? `${defB}b` : "auto-b";
+      $("auto-idle-msg").textContent = isOn
+        ? `Global: ${kVal}k combo · idle ${minsVal}m · ${defW}w · ${defT}t · ${bLbl}`
+        : "Auto-Loop nonaktif";
     }
     if ($("auto-idle-timers")) {
+      const chips = [];
+      (res.in_flight || []).forEach((v) => {
+        chips.push(`<span class="al-timer-chip running">RUN ${esc(v)}</span>`);
+      });
       const track = res.idle_tracking || {};
-      const keys = Object.keys(track);
-      $("auto-idle-timers").textContent = keys.length
-        ? `Idle timer: ${keys.map((v) => `${v} ${_fmtSecShort(track[v])}/${minsVal}m`).join(", ")}`
-        : "Tidak ada VPS sedang idle timer";
+      Object.keys(track).forEach((v) => {
+        chips.push(`<span class="al-timer-chip">${esc(v)} ${esc(_fmtSecShort(track[v]))}/${minsVal}m</span>`);
+      });
+      (res.manual_stopped || []).forEach((v) => {
+        chips.push(`<span class="al-timer-chip stopped">STOP ${esc(v)}</span>`);
+      });
+      $("auto-idle-timers").innerHTML = chips.length
+        ? chips.join("")
+        : '<span class="muted">Tidak ada VPS sedang idle timer</span>';
     }
     const tb = $("auto-idle-tbody");
     if (tb) {
@@ -2385,13 +2419,18 @@ async function loadAutoIdle(forceInputs = false) {
       if (!rows.length) {
         tb.innerHTML = '<tr><td colspan="5" class="muted">Belum ada riwayat Auto-Loop</td></tr>';
       } else {
-        tb.innerHTML = rows.map((r) => `<tr>
-          <td>${esc(r.vps_id)}</td>
-          <td><strong>${esc(r.gen_file || "-")}</strong></td>
-          <td>${esc(_fmtNum(num(r.count, 0)))}</td>
-          <td>${esc(r.workers != null ? r.workers : "-")}</td>
-          <td class="muted">${esc(_fmtTs(r.at))}</td>
-        </tr>`).join("");
+        tb.innerHTML = rows.map((r) => {
+          const wTxt = r.workers != null ? `${r.workers}w` : "-";
+          const tTxt = r.tabs != null ? `${r.tabs}t` : "-";
+          const bTxt = r.browsers === 0 ? "auto-b" : (r.browsers != null ? `${r.browsers}b` : "-");
+          return `<tr>
+            <td>${esc(r.vps_id)}</td>
+            <td><strong>${esc(r.gen_file || "-")}</strong></td>
+            <td>${esc(_fmtNum(num(r.count, 0)))}</td>
+            <td><span class="al-cfg-pill">${esc(`${wTxt} · ${tTxt} · ${bTxt}`)}</span></td>
+            <td class="muted">${esc(_fmtTs(r.at))}</td>
+          </tr>`;
+        }).join("");
       }
     }
   } catch (_) {}
@@ -2403,15 +2442,25 @@ if ($("auto-idle-save-btn")) {
     const kVal = Math.max(1, Math.min(200, Math.floor(num($("auto-idle-k") && $("auto-idle-k").value, 50))));
     const idle_minutes = Math.max(1, Math.min(120, Math.floor(num($("auto-idle-mins") && $("auto-idle-mins").value, 5))));
     const default_workers = Math.max(1, Math.min(30, Math.floor(num($("auto-idle-workers") && $("auto-idle-workers").value, 4))));
+    const default_tabs = Math.max(1, Math.min(3, Math.floor(num($("auto-idle-tabs") && $("auto-idle-tabs").value, 2))));
+    const default_browsers = Math.max(0, Math.min(8, Math.floor(num($("auto-idle-browsers") && $("auto-idle-browsers").value, 4))));
     const skip_windows = !!($("auto-idle-skip-win") && $("auto-idle-skip-win").checked);
     try {
       await api("/api/v1/auto-idle", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled, idle_minutes, count: kVal * 1000, default_workers, skip_windows }),
+        body: JSON.stringify({
+          enabled,
+          idle_minutes,
+          count: kVal * 1000,
+          default_workers,
+          default_tabs,
+          default_browsers,
+          skip_windows,
+        }),
       });
       await loadAutoIdle(true);
-      if ($("auto-idle-msg")) $("auto-idle-msg").textContent += " (Tersimpan ✓)";
+      if ($("auto-idle-msg")) $("auto-idle-msg").textContent += " · Tersimpan ✓";
     } catch (e) {
       if ($("auto-idle-msg")) $("auto-idle-msg").textContent = `ERROR: ${e.message}`;
     }

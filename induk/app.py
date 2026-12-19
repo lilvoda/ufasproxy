@@ -273,6 +273,8 @@ class AutoIdleConfigBody(BaseModel):
     idle_minutes: int = Field(default=5, ge=1, le=120)
     count: int = Field(default=50000, ge=1000, le=200000)
     default_workers: int = Field(default=4, ge=1, le=30)
+    default_tabs: int = Field(default=2, ge=1, le=3)
+    default_browsers: int = Field(default=4, ge=0, le=8)
     skip_windows: bool = True
 
 
@@ -1015,6 +1017,8 @@ def create_app(
             "idle_minutes": 5,
             "count": 50000,
             "default_workers": 4,
+            "default_tabs": 2,
+            "default_browsers": 4,
             "skip_windows": True,
         }
         if not os.path.isfile(_auto_idle_path):
@@ -1043,6 +1047,16 @@ def create_app(
         try:
             if raw.get("default_workers") is not None:
                 cfg["default_workers"] = max(1, min(30, int(raw["default_workers"])))
+        except (TypeError, ValueError):
+            pass
+        try:
+            if raw.get("default_tabs") is not None:
+                cfg["default_tabs"] = max(1, min(3, int(raw["default_tabs"])))
+        except (TypeError, ValueError):
+            pass
+        try:
+            if raw.get("default_browsers") is not None:
+                cfg["default_browsers"] = max(0, min(8, int(raw["default_browsers"])))
         except (TypeError, ValueError):
             pass
         return cfg
@@ -4540,6 +4554,8 @@ def create_app(
         last_start: dict | None,
         count: int,
         default_workers: int,
+        default_tabs: int,
+        default_browsers: int,
     ) -> None:
         try:
             safe_lbl = re.sub(r"[^A-Za-z0-9_-]+", "_", vid)[:32].strip("_-") or "vps"
@@ -4582,6 +4598,8 @@ def create_app(
                 return
 
             eff_workers = max(1, min(30, int(default_workers)))
+            eff_tabs = max(1, min(3, int(default_tabs)))
+            eff_browsers = max(0, min(8, int(default_browsers)))
             raw_args = [str(x) for x in ((last_start or {}).get("args") or [])]
             filtered_args: list[str] = []
             skip_next = False
@@ -4589,22 +4607,19 @@ def create_app(
                 if skip_next:
                     skip_next = False
                     continue
-                if tok in ("--workers", "-w"):
+                if tok in ("--workers", "-w", "--tabs", "--browsers"):
                     skip_next = True
                     continue
-                if tok.startswith(("--workers=", "-w=")):
+                if tok.startswith(("--workers=", "-w=", "--tabs=", "--browsers=")):
+                    continue
+                if tok in ("--two-tab", "--no-two-tab"):
                     continue
                 filtered_args.append(tok)
-            has_layout_flag = any(
-                a in ("--tabs", "--browsers", "--two-tab", "--no-two-tab")
-                or a.startswith(("--tabs=", "--browsers="))
-                for a in filtered_args
-            )
-            eff_args = (
-                [*filtered_args, "--workers", str(eff_workers)]
-                if has_layout_flag
-                else ["--tabs", "2", "--browsers", "4", "--two-tab", *filtered_args, "--workers", str(eff_workers)]
-            )
+            eff_args = ["--tabs", str(eff_tabs), "--two-tab" if eff_tabs >= 2 else "--no-two-tab"]
+            if eff_browsers > 0:
+                eff_args.extend(["--browsers", str(eff_browsers)])
+            eff_args.extend(filtered_args)
+            eff_args.extend(["--workers", str(eff_workers)])
             disp = await _dispatch_job_internal(
                 JobDispatchBody(
                     vps_ids=[vid],
@@ -4627,12 +4642,14 @@ def create_app(
                 "gen_file": fname,
                 "count": int(cur_job.get("generated") or count),
                 "workers": eff_workers,
+                "tabs": eff_tabs,
+                "browsers": eff_browsers,
                 "args": eff_args,
                 "at": round(now_d, 1),
             })
             if len(auto_idle_recent) > 20:
                 del auto_idle_recent[:-20]
-            LOG.info("Auto-idle started %s with %s (%d combos, workers=%d, args=%s)", vid, fname, int(cur_job.get("generated") or count), eff_workers, eff_args)
+            LOG.info("Auto-idle started %s with %s (%d combos, %dw/%dt/%db, args=%s)", vid, fname, int(cur_job.get("generated") or count), eff_workers, eff_tabs, eff_browsers, eff_args)
             await hub.broadcast_ui({"type": "auto_idle_updated", "vps_id": vid}, owner_user=n_owner, include_owner=True)
             await hub.broadcast_ui({"type": "gen_updated"}, owner_user=n_owner, include_owner=True)
         except asyncio.CancelledError:
@@ -4671,6 +4688,8 @@ def create_app(
         skip_win = bool(auto_idle_cfg.get("skip_windows", True))
         gen_cnt = max(1000, min(200000, int(auto_idle_cfg.get("count") or 50000)))
         def_workers = max(1, min(30, int(auto_idle_cfg.get("default_workers") or 4)))
+        def_tabs = max(1, min(3, int(auto_idle_cfg.get("default_tabs") or 2)))
+        def_browsers = max(0, min(8, int(auto_idle_cfg.get("default_browsers") if auto_idle_cfg.get("default_browsers") is not None else 4)))
         triggered: list[str] = []
 
         for n in nodes:
@@ -4692,7 +4711,7 @@ def create_app(
             last_start = await db.get_last_start_payload(vid)
             n_owner = str(n.get("owner_user") or resolved_user)
             auto_idle_in_flight.add(vid)
-            t = asyncio.create_task(_auto_idle_gen_and_start(vid, n_owner, last_start or {}, gen_cnt, def_workers))
+            t = asyncio.create_task(_auto_idle_gen_and_start(vid, n_owner, last_start or {}, gen_cnt, def_workers, def_tabs, def_browsers))
             ssh_tasks.add(t)
             t.add_done_callback(ssh_tasks.discard)
             triggered.append(vid)
@@ -4722,6 +4741,8 @@ def create_app(
         auto_idle_cfg["idle_minutes"] = int(body.idle_minutes)
         auto_idle_cfg["count"] = int(body.count)
         auto_idle_cfg["default_workers"] = int(body.default_workers)
+        auto_idle_cfg["default_tabs"] = int(body.default_tabs)
+        auto_idle_cfg["default_browsers"] = int(body.default_browsers)
         auto_idle_cfg["skip_windows"] = bool(body.skip_windows)
         _save_auto_idle_cfg()
         await hub.broadcast_ui({"type": "auto_idle_updated"}, owner_user=resolved_user, include_owner=True)
