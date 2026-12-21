@@ -317,6 +317,11 @@ function clearAuth(label = "Login required") {
     $("vps-owner-filter").innerHTML = '<option value="all">All Owners (0)</option>';
     $("vps-owner-filter").value = "all";
   }
+  if ($("do-relay")) {
+    $("do-relay").innerHTML = '<option value="auto" selected>Relay: Auto PC (Windows)</option><option value="direct">Direct (IP Induk)</option>';
+    $("do-relay").value = "auto";
+    delete $("do-relay").dataset.key;
+  }
   if ($("bank-full-only")) $("bank-full-only").checked = false;
   if ($("bank-rc-preset")) $("bank-rc-preset").value = "amateur_to_world";
   if (typeof _syncBankRcMode === "function") _syncBankRcMode();
@@ -866,8 +871,39 @@ function renderAll() {
   updateOutNote();
   renderUpdateBoard();
   syncChkAll();
+  _syncDoRelayOptions();
   syncTraffic3D();
   if (isOwnerUi && (state.users || []).length) renderUsers();
+}
+
+function _syncDoRelayOptions() {
+  const sel = $("do-relay");
+  if (!sel || state.role !== "owner") return;
+  const winNodes = (state.nodes || [])
+    .filter((n) => /win/i.test(`${n.os_info || ""} ${(n.telemetry && n.telemetry.os_info) || ""}`))
+    .map((n) => ({
+      vid: String(n.vps_id || ""),
+      label: String(n.name || n.vps_id || ""),
+      online: String(n.effective_state || "OFFLINE").toUpperCase() !== "OFFLINE",
+    }))
+    .filter((x) => x.vid)
+    .sort((a, b) => (b.online - a.online) || a.vid.localeCompare(b.vid));
+  const key = winNodes.map((x) => `${x.vid}:${x.label}:${x.online ? 1 : 0}`).join("|");
+  if (sel.dataset.key === key) return;
+  sel.dataset.key = key;
+  const prev = sel.value || "auto";
+  const firstOn = winNodes.find((x) => x.online);
+  const autoLbl = firstOn
+    ? `Relay: Auto PC (${firstOn.label})`
+    : (winNodes.length ? "Relay: Auto PC (Windows offline)" : "Relay: Auto PC (Windows)");
+  const opts = [`<option value="auto">${esc(autoLbl)}</option>`];
+  for (const w of winNodes) {
+    opts.push(`<option value="${esc(w.vid)}">PC: ${esc(w.label)} (${w.online ? "online" : "offline"})</option>`);
+  }
+  opts.push('<option value="direct">Direct (IP Induk)</option>');
+  sel.innerHTML = opts.join("");
+  const validVals = new Set(["auto", "direct", ...winNodes.map((w) => w.vid)]);
+  sel.value = validVals.has(prev) ? prev : "auto";
 }
 
 function updateOutNote() {

@@ -320,7 +320,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=68"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=69"):
             assert eid in html_txt
 
 
@@ -389,7 +389,7 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=25", "app.js?v=68"):
+    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=25", "app.js?v=69"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
     t3d_js = (static_dir / "traffic3d.js").read_text(encoding="utf-8")
@@ -964,10 +964,28 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
         finally:
             _app_m.provision_via_ssh = orig_prov
 
+        # Auto-detect ANY online Windows node (not hardcoded 'omah') as PC relay
+        t_win = client.post("/api/v1/vps", json={"vps_id": "pc-kantor"}, headers=oh).json()["agent_token"]
+        t_lin = client.post("/api/v1/vps", json={"vps_id": "vps-lin1"}, headers=oh).json()["agent_token"]
+        app.state.do_http_call = None
+        with (
+            client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t_lin}"}) as ws_lin,
+            client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t_win}"}) as ws_win,
+        ):
+            ws_lin.send_json({"type": "telemetry", "agent_state": "IDLE", "os_info": "ubuntu-22.04"})
+            ws_win.send_json({"type": "telemetry", "agent_state": "IDLE", "os_info": "windows-11"})
+            ws_lin.send_json({"type": "ping"})
+            assert ws_lin.receive_json()["type"] == "pong"
+            ws_win.send_json({"type": "ping"})
+            assert ws_win.receive_json()["type"] == "pong"
+            assert client.portal.call(app.state.resolve_do_relay_vid, "auto") == "pc-kantor"
+
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     for eid in ("do-create-box", "do-create-btn", "do-relay", "do-auto-replace", "do-replace-delay", "do-log", "do-use-all-btn", "do-replace-all-btn", "prov-queue-box", "prov-owner", "vps-owner-filter"):
         assert eid in html_txt
+    assert "Relay: PC (omah)" not in html_txt
+    assert "Relay: Auto PC (Windows)" in html_txt
 
 
 def test_do_relay_requires_pc_online_and_auto_replace_skips_windows(tmp_path: Path):
@@ -1045,6 +1063,22 @@ def test_do_relay_requires_pc_online_and_auto_replace_skips_windows(tmp_path: Pa
             assert st["droplets"][0]["replace_status"] == "ok"
         finally:
             _app_m.provision_via_ssh = orig_prov
+
+        # Auto-detect ANY online Windows node (not hardcoded 'omah') as PC relay
+        t_win = client.post("/api/v1/vps", json={"vps_id": "pc-kantor"}, headers=oh).json()["agent_token"]
+        t_lin = client.post("/api/v1/vps", json={"vps_id": "vps-lin1"}, headers=oh).json()["agent_token"]
+        app.state.do_http_call = None
+        with (
+            client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t_lin}"}) as ws_lin,
+            client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t_win}"}) as ws_win,
+        ):
+            ws_lin.send_json({"type": "telemetry", "agent_state": "IDLE", "os_info": "ubuntu-22.04"})
+            ws_win.send_json({"type": "telemetry", "agent_state": "IDLE", "os_info": "windows-11"})
+            ws_lin.send_json({"type": "ping"})
+            assert ws_lin.receive_json()["type"] == "pong"
+            ws_win.send_json({"type": "ping"})
+            assert ws_win.receive_json()["type"] == "pong"
+            assert client.portal.call(app.state.resolve_do_relay_vid, "auto") == "pc-kantor"
 
 
 def test_vip_defaults_and_running_only_state_backup(tmp_path: Path):

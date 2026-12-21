@@ -6879,14 +6879,22 @@ def create_app(
             if req not in hub.agent_sockets:
                 raise HTTPException(status_code=503, detail=f"Relay node '{req}' is offline")
             return req
-        if "omah" in hub.agent_sockets:
-            return "omah"
         nodes, _ = await _list_nodes_live()
-        for n in nodes:
-            vid = str(n.get("vps_id") or "")
-            if vid in hub.agent_sockets and "win" in str(n.get("os_info") or "").lower() and str(n.get("owner_user") or resolved_user) == resolved_user:
-                return vid
-        raise HTTPException(status_code=503, detail="Relay PC (omah) sedang offline — nyalakan agent di PC atau pilih Direct Induk")
+        win_online = [
+            n for n in nodes
+            if str(n.get("vps_id") or "") in hub.agent_sockets
+            and str(n.get("owner_user") or resolved_user) == resolved_user
+            and "win" in f"{n.get('os_info') or ''} {(n.get('telemetry') or {}).get('os_info') or ''}".lower()
+        ]
+        if win_online:
+            win_online.sort(key=lambda x: float(x.get("last_seen") or 0.0), reverse=True)
+            return str(win_online[0]["vps_id"])
+        raise HTTPException(
+            status_code=503,
+            detail="Tidak ada PC Windows online untuk relay — nyalakan agent di PC Windows atau pilih Direct (IP Induk)",
+        )
+
+    app.state.resolve_do_relay_vid = _resolve_do_relay_vid
 
     async def _do_api_call(
         token: str,
