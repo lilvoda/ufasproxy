@@ -1697,6 +1697,10 @@ class GatewayServer:
     AUTH_FAIL_MAX = 20
     AUTH_FAIL_WINDOW_S = 60.0
     AUTH_FAIL_MAX_IPS = 2048
+    NORD_MAX_CONCURRENT_HANDSHAKES = 2
+    NORD_HANDSHAKE_SPACING_S = 1.5
+    NORD_AUTH_FAIL_TRIP = 5
+    NORD_CIRCUIT_BREAKER_S = 600.0
 
     def __init__(
         self,
@@ -1792,6 +1796,11 @@ class GatewayServer:
         self._fail_streaks: dict[str, int] = {}
         self._auth_cooldowns: dict[str, float] = {}
         self._auth_fail_streaks: dict[str, int] = {}
+        self._nord_handshake_sem = asyncio.Semaphore(self.NORD_MAX_CONCURRENT_HANDSHAKES)
+        self._nord_pace_lock = asyncio.Lock()
+        self._nord_last_handshake_mono: float | None = None
+        self._nord_auth_fail_streak = 0
+        self._nord_circuit_until = 0.0
         self._rr_idx = 0
         self._server: asyncio.AbstractServer | None = None
         self._reaper_task: asyncio.Task[None] | None = None
@@ -1998,9 +2007,21 @@ class GatewayServer:
         dur = min(self.MAX_FAIL_COOLDOWN_S, self.FAIL_COOLDOWN_S * min(4, streak))
         self._mark_cooldown(cfg, dur)
         meta = self._cfg_meta.get(cfg)
+        prov = meta[0] if meta else _provider_label(cfg)
         ak = meta[2] if meta else (self._cfg_auth.get(cfg, self._auth_file) or os.path.dirname(os.path.abspath(cfg)))
         auth_ev = getattr(self.slot_manager, "_auth_failed_events", {})
         is_auth_fail = (time.monotonic() - auth_ev.get(ak, 0.0)) < 15.0
+        if prov == "nord" and is_auth_fail:
+            self._nord_auth_fail_streak += 1
+            if self._nord_auth_fail_streak >= self.NORD_AUTH_FAIL_TRIP:
+                self._nord_circuit_until = max(
+                    self._nord_circuit_until, time.monotonic() + self.NORD_CIRCUIT_BREAKER_S
+                )
+                LOG.warning(
+                    "nord circuit breaker tripped for %ds after %d consecutive AUTH_FAILED events",
+                    int(self.NORD_CIRCUIT_BREAKER_S),
+                    self._nord_auth_fail_streak,
+                )
         has_active_on_auth = any(
             (self._cfg_meta[rc][2] if rc in self._cfg_meta else (self._cfg_auth.get(rc, self._auth_file) or os.path.dirname(os.path.abspath(rc)))) == ak
             for rc in self._reserved_cfgs.values()
@@ -2018,9 +2039,27 @@ class GatewayServer:
 
     def _clear_auth_failures(self, cfg: str) -> None:
         meta = self._cfg_meta.get(cfg)
+        prov = meta[0] if meta else _provider_label(cfg)
         ak = meta[2] if meta else (self._cfg_auth.get(cfg, self._auth_file) or os.path.dirname(os.path.abspath(cfg)))
         self._auth_fail_streaks.pop(ak, None)
         self._auth_cooldowns.pop(ak, None)
+        if prov == "nord":
+            self._nord_auth_fail_streak = 0
+            self._nord_circuit_until = 0.0
+
+    @contextlib.asynccontextmanager
+    async def _handshake_gate(self, cfg: str):
+        if _provider_label(cfg) != "nord":
+            yield
+            return
+        async with self._nord_handshake_sem:
+            async with self._nord_pace_lock:
+                if self._nord_last_handshake_mono is not None:
+                    wait_s = self._nord_last_handshake_mono + self.NORD_HANDSHAKE_SPACING_S - time.monotonic()
+                    if wait_s > 0:
+                        await asyncio.sleep(wait_s)
+                self._nord_last_handshake_mono = time.monotonic()
+            yield
 
     _PROVIDER_CAPS = (
         ("proton-free", 1),
@@ -2142,6 +2181,8 @@ class GatewayServer:
                         if c in used:
                             continue
                         pr, tier, ak, cap, bn, rip = self._cfg_meta[c]
+                        if pr == "nord" and self._nord_circuit_until > now:
+                            continue
                         if skip_bad_auth and self._auth_cooldowns.get(ak, 0.0) > now:
                             continue
                         if enforce_cap and cap > 0 and active_by_auth.get(ak, 0) >= cap:
@@ -2593,7 +2634,8 @@ class GatewayServer:
 
                         ok = False
                         try:
-                            ok = await self.slot_manager.start_slot(entry.slot, cfg)
+                            async with self._handshake_gate(cfg):
+                                ok = await self.slot_manager.start_slot(entry.slot, cfg)
                         except Exception as exc:
                             LOG.warning("slot %d start_slot error: %s", entry.slot, exc)
                             ok = False
@@ -2844,8 +2886,9 @@ class GatewayServer:
 
                 ok = False
                 try:
-                    async with self._start_sem:
-                        ok = await self.slot_manager.rotate_slot(entry.slot, new_cfg)
+                    async with self._handshake_gate(new_cfg):
+                        async with self._start_sem:
+                            ok = await self.slot_manager.rotate_slot(entry.slot, new_cfg)
                     if ok:
                         aborted = await _abort_if_closed(new_cfg)
                         if aborted is not None:
@@ -4231,7 +4274,7 @@ async def _selftest_gateway_async() -> None:
                             assert gw_c2._auth_cap_for("/vpns-surfshark/auth.txt") == 18
                             assert gw_c2._auth_cap_for("/vpns-proton/auth.txt") == 9
                             assert gw_c2._auth_cap_for("/vpns-proton-free/auth.txt") == 1
-                            assert gw_c2._auth_cap_for("/vpns-nord/auth.txt") == 6
+                            assert gw_c2._auth_cap_for("/vpns-nord/auth.txt") == 5
                             assert gw_c2._auth_cap_for("/vpns-purevpn/auth.txt") == 9
                             assert gw_c2._auth_cap_for("/vpns-pia/auth.txt") == 15
                             assert gw_c2._auth_cap_for("/vpns-express/auth.txt") == 10

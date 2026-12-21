@@ -805,3 +805,66 @@ def test_parse_full_card_fixes_mythic_boundary_labels():
     assert rec_unk["rank_now"] == "Warrior III"
     assert rec_unk["rank_now_group"] == "Warrior"
     assert rec_unk["rank_max"] == "Warrior III"
+
+
+def test_manual_stopped_grace_window_prevents_early_auto_idle_clear(tmp_path):
+    import time as _t
+
+    app = create_app(
+        db_path=str(tmp_path / "grace.db"),
+        api_key="k",
+        data_dir=str(tmp_path / "data"),
+        repo_dir=str(tmp_path),
+    )
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "k"}
+        tok = client.post("/api/v1/vps", json={"vps_id": "vps-1"}, headers=hdr).json()["agent_token"]
+        ah = {"Authorization": f"Bearer {tok}"}
+
+        with client.websocket_connect("/ws/agent", headers=ah) as ws:
+            ws.send_json({
+                "type": "telemetry",
+                "agent_state": "RUNNING",
+                "progress": {"checked": 1, "total": 10},
+            })
+            # Wait briefly until live state reflects RUNNING
+            for _ in range(20):
+                nodes = client.get("/api/v1/vps", headers=hdr).json()["nodes"]
+                if nodes and nodes[0]["effective_state"] == "RUNNING":
+                    break
+                _t.sleep(0.05)
+            assert nodes[0]["effective_state"] == "RUNNING"
+
+            # STOP records monotonic timestamp and keeps vid protected while RUNNING for < 45s
+            t_before = _t.monotonic()
+            client.portal.call(app.state.push_command_to_node, "vps-1", "STOP", {})
+            assert "vps-1" in app.state.auto_idle_manual_stopped
+            assert app.state.auto_idle_manual_stopped_at["vps-1"] >= t_before
+
+            # Simulate 30s elapsed (< 45.0s grace window): must NOT discard
+            app.state.auto_idle_manual_stopped_at["vps-1"] = _t.monotonic() - 30.0
+            client.portal.call(app.state.run_auto_idle_tick)
+            assert "vps-1" in app.state.auto_idle_manual_stopped
+            assert "vps-1" in app.state.auto_idle_manual_stopped_at
+
+            # Simulate 46s elapsed (>= 45.0s grace window) while RUNNING: auto-idle clears both
+            app.state.auto_idle_manual_stopped_at["vps-1"] = _t.monotonic() - 46.0
+            client.portal.call(app.state.run_auto_idle_tick)
+            assert "vps-1" not in app.state.auto_idle_manual_stopped
+            assert "vps-1" not in app.state.auto_idle_manual_stopped_at
+
+            # Explicit START clears both immediately even inside the 45s window
+            client.portal.call(app.state.push_command_to_node, "vps-1", "STOP", {})
+            assert "vps-1" in app.state.auto_idle_manual_stopped
+            assert "vps-1" in app.state.auto_idle_manual_stopped_at
+            client.portal.call(app.state.push_command_to_node, "vps-1", "START", {})
+            assert "vps-1" not in app.state.auto_idle_manual_stopped
+            assert "vps-1" not in app.state.auto_idle_manual_stopped_at
+
+            # Explicit RESTART also clears both immediately
+            client.portal.call(app.state.push_command_to_node, "vps-1", "STOP", {})
+            assert "vps-1" in app.state.auto_idle_manual_stopped
+            assert "vps-1" in app.state.auto_idle_manual_stopped_at
+            client.portal.call(app.state.push_command_to_node, "vps-1", "RESTART", {})
+            assert "vps-1" not in app.state.auto_idle_manual_stopped
+            assert "vps-1" not in app.state.auto_idle_manual_stopped_at

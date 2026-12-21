@@ -1075,6 +1075,7 @@ def create_app(
     auto_idle_cfg: dict[str, object] = _load_auto_idle_cfg()
     idle_since: dict[str, float] = {}
     manual_stopped_vids: set[str] = set()
+    manual_stopped_at: dict[str, float] = {}
     auto_idle_in_flight: set[str] = set()
     auto_idle_cooldown: dict[str, float] = {}
     auto_idle_recent: list[dict] = []
@@ -1704,9 +1705,11 @@ def create_app(
     ) -> dict:
         if cmd_type == "STOP":
             manual_stopped_vids.add(vps_id)
+            manual_stopped_at[vps_id] = time.monotonic()
             idle_since.pop(vps_id, None)
         elif cmd_type in ("START", "RESTART"):
             manual_stopped_vids.discard(vps_id)
+            manual_stopped_at.pop(vps_id, None)
             idle_since.pop(vps_id, None)
         if cmd_type in ("START", "RESTART"):
             jid_c = str((payload or {}).get("job_id") or "").strip()
@@ -2362,6 +2365,7 @@ def create_app(
         state_backup_ts.pop(vid, None)
         idle_since.pop(vid, None)
         manual_stopped_vids.discard(vid)
+        manual_stopped_at.pop(vid, None)
         auto_idle_cooldown.pop(vid, None)
         bcast_state["last_inputs"].pop(vid, None)  # type: ignore[union-attr]
         old_ws = hub.agent_sockets.pop(vid, None)
@@ -4733,7 +4737,10 @@ def create_app(
             eff_st = str(n.get("effective_state") or "OFFLINE").upper()
             if eff_st in ("RUNNING", "ROTATING", "STARTING"):
                 idle_since.pop(vid, None)
-                manual_stopped_vids.discard(vid)
+                stopped_at = manual_stopped_at.get(vid)
+                if stopped_at is None or (time.monotonic() - stopped_at) >= 45.0:
+                    manual_stopped_vids.discard(vid)
+                    manual_stopped_at.pop(vid, None)
             elif eff_st == "IDLE" and vid in hub.agent_sockets:
                 idle_since.setdefault(vid, now)
             else:
@@ -4780,6 +4787,7 @@ def create_app(
     app.state.run_auto_idle_tick = _auto_idle_tick_once
     app.state.auto_idle_idle_since = idle_since
     app.state.auto_idle_manual_stopped = manual_stopped_vids
+    app.state.auto_idle_manual_stopped_at = manual_stopped_at
 
     @app.get("/api/v1/auto-idle", dependencies=[Depends(require_owner_auth)])
     async def get_auto_idle_status():

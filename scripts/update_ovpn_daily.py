@@ -175,10 +175,31 @@ def update_proton(base_dir: str) -> str:
     return f"proton: {len(main_files)} files (+{added} new IPv4) synced to {len(dirs)} dirs"
 
 
-def update_gluetun_template(base_dir: str, folder: str, json_name: str, prefix: str, min_ips: int) -> str:
-    dpath = os.path.join(base_dir, folder)
-    if not os.path.isdir(dpath) or not _check_auth([dpath]):
+def update_gluetun_template(
+    base_dir: str, folder: str, json_name: str, prefix: str, min_ips: int, sync_multi: bool = False
+) -> str:
+    if sync_multi or folder == "vpns-purevpn":
+        dirs = sorted(
+            (
+                d for d in glob.glob(os.path.join(base_dir, f"{folder}*"))
+                if os.path.isdir(d) and (
+                    os.path.basename(d) == folder
+                    or os.path.basename(d).startswith((f"{folder}-", f"{folder}_"))
+                )
+            ),
+            key=lambda p: (
+                0 if os.path.basename(p) == folder
+                else (1 if os.path.basename(p).split("-")[-1].isdigit() else 2),
+                int(os.path.basename(p).split("-")[-1]) if os.path.basename(p).split("-")[-1].isdigit() else 0,
+                os.path.basename(p),
+            ),
+        )
+    else:
+        dp = os.path.join(base_dir, folder)
+        dirs = [dp] if os.path.isdir(dp) else []
+    if not dirs or not _check_auth(dirs):
         return f"{prefix}: skipped (no dir or missing auth.txt)"
+    dpath = dirs[0]
     old_files = sorted(glob.glob(os.path.join(dpath, "*.ovpn")))
     if not old_files:
         raise RuntimeError(f"No existing .ovpn template in {dpath}")
@@ -206,6 +227,14 @@ def update_gluetun_template(base_dir: str, folder: str, json_name: str, prefix: 
         ) + "\n"
         with open(os.path.join(dpath, f"{prefix}_{cc}_{ip.replace('.', '-')}.udp.ovpn"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(body)
+    if len(dirs) > 1:
+        main_files = sorted(glob.glob(os.path.join(dpath, "*.ovpn")))
+        for pd in dirs[1:]:
+            for fp in glob.glob(os.path.join(pd, "*.ovpn")):
+                os.remove(fp)
+            for src in main_files:
+                shutil.copy2(src, os.path.join(pd, os.path.basename(src)))
+        return f"{prefix}: {len(by_ip)} unique IPv4 synced to {len(dirs)} dirs"
     return f"{prefix}: {len(by_ip)} unique IPv4"
 
 
@@ -285,7 +314,7 @@ def main() -> int:
         ("nord", lambda: update_nord(args.base_dir)),
         ("proton", lambda: update_proton(args.base_dir)),
         ("surfshark", lambda: update_gluetun_template(args.base_dir, "vpns-surfshark", "surfshark.json", "ss", 300)),
-        ("purevpn", lambda: update_gluetun_template(args.base_dir, "vpns-purevpn", "purevpn.json", "pure", 150)),
+        ("purevpn", lambda: update_gluetun_template(args.base_dir, "vpns-purevpn", "purevpn.json", "pure", 150, sync_multi=True)),
         ("pia", lambda: update_pia(args.base_dir)),
     )
     ok_any = False

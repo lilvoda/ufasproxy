@@ -273,3 +273,142 @@ def test_update_proton_skips_free_servers(tmp_path, monkeypatch):
     names = sorted(p.name for p in pdir.glob("*.ovpn"))
     assert "sg-10-198-51-100-10.protonvpn.udp.ovpn" in names
     assert not any("free" in n.lower() for n in names)
+
+
+def test_nord_auth_cap_and_circuit_breaker_across_folders(tmp_path):
+    n1 = tmp_path / "vpns-nord"
+    n2 = tmp_path / "vpns-nord-2"
+    p1 = tmp_path / "vpns-proton"
+    for d in (n1, n2, p1):
+        d.mkdir()
+        (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    nc1 = n1 / "us1.nordvpn.com.udp.ovpn"
+    nc2 = n2 / "uk1.nordvpn.com.udp.ovpn"
+    pc1 = p1 / "sg1.protonvpn.udp.ovpn"
+    nc1.write_text("client\nproto udp\nremote 198.51.100.1 1194\n", encoding="utf-8")
+    nc2.write_text("client\nproto udp\nremote 198.51.100.2 1194\n", encoding="utf-8")
+    pc1.write_text("client\nproto udp\nremote 198.51.100.3 1194\n", encoding="utf-8")
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(tmp_path), auth_file=str(n1 / "auth.txt"), state_dir=str(tmp_path / "st"))
+    gw = _srv.GatewayServer(
+        ovpn_dir=[str(n1), str(n2), str(p1)],
+        max_slots=6,
+        public_ip="127.0.0.1",
+        slot_manager=mgr,
+    )
+    assert gw._auth_cap_for("/vpns-nord/auth.txt") == 5
+    assert gw.NORD_MAX_CONCURRENT_HANDSHAKES == 2
+    assert gw.NORD_HANDSHAKE_SPACING_S == 1.5
+    assert gw.NORD_AUTH_FAIL_TRIP == 5
+    assert gw.NORD_CIRCUIT_BREAKER_S == 600.0
+
+    # Simulate 4 consecutive AUTH_FAILED across Nord folders: circuit stays closed.
+    for i in range(4):
+        cfg = str(nc1 if i % 2 == 0 else nc2)
+        ak = gw._cfg_meta[cfg][2]
+        mgr._auth_failed_events[ak] = time.monotonic()
+        gw._mark_failed(cfg)
+    assert gw._nord_circuit_until == 0.0
+    assert gw._nord_auth_fail_streak == 4
+
+    # 5th consecutive AUTH_FAILED trips the 600s circuit breaker across all Nord folders.
+    ak1 = gw._cfg_meta[str(nc1)][2]
+    mgr._auth_failed_events[ak1] = time.monotonic()
+    gw._mark_failed(str(nc1))
+    rem = gw._nord_circuit_until - time.monotonic()
+    assert 595.0 <= rem <= 600.5
+
+    # Selecting configs skips Nord even with allow_cooldown_fallback=True and Proton excluded.
+    assert gw._pick_next_config({str(pc1)}, allow_cooldown_fallback=True) is None
+    assert gw._pick_next_config(set(), allow_cooldown_fallback=False) == str(pc1)
+
+    # A successful Nord connection resets streak and closes the circuit breaker.
+    gw._clear_auth_failures(str(nc2))
+    assert gw._nord_auth_fail_streak == 0
+    assert gw._nord_circuit_until == 0.0
+    gw._cooldowns.clear()
+    gw._auth_cooldowns.clear()
+    assert gw._pick_next_config({str(pc1)}, allow_cooldown_fallback=False) in {str(nc1), str(nc2)}
+
+
+def test_nord_handshake_gate_limits_concurrency_and_spacing(tmp_path):
+    n1 = tmp_path / "vpns-nord"
+    p1 = tmp_path / "vpns-proton"
+    n1.mkdir()
+    p1.mkdir()
+    (n1 / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (p1 / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    nc = n1 / "us1.nordvpn.com.udp.ovpn"
+    pc = p1 / "sg1.protonvpn.udp.ovpn"
+    nc.write_text("client\nproto udp\nremote 198.51.100.1 1194\n", encoding="utf-8")
+    pc.write_text("client\nproto udp\nremote 198.51.100.2 1194\n", encoding="utf-8")
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(n1), auth_file=str(n1 / "auth.txt"), state_dir=str(tmp_path / "st"))
+    gw = _srv.GatewayServer(ovpn_dir=[str(n1), str(p1)], max_slots=4, public_ip="127.0.0.1", slot_manager=mgr)
+    gw.NORD_HANDSHAKE_SPACING_S = 0.06  # speed up test while exercising real gate logic
+
+    active = 0
+    peak = 0
+    starts: list[float] = []
+
+    async def _run():
+        nonlocal active, peak
+
+        async def _nord_task():
+            nonlocal active, peak
+            async with gw._handshake_gate(str(nc)):
+                active += 1
+                peak = max(peak, active)
+                starts.append(time.monotonic())
+                await asyncio.sleep(0.14)
+                active -= 1
+
+        async def _proton_task():
+            async with gw._handshake_gate(str(pc)):
+                return time.monotonic()
+
+        t_p_start = time.monotonic()
+        _, _, _, _, p_done = await asyncio.gather(
+            _nord_task(), _nord_task(), _nord_task(), _nord_task(), _proton_task()
+        )
+        return p_done - t_p_start
+
+    proton_elapsed = asyncio.run(_run())
+    assert peak <= 2
+    assert len(starts) == 4
+    starts.sort()
+    gaps = [starts[i + 1] - starts[i] for i in range(len(starts) - 1)]
+    assert all(g >= 0.05 for g in gaps), f"expected >=0.05s spacing, got {gaps}"
+    assert proton_elapsed < 0.05, f"non-nord should not be paced, took {proton_elapsed:.3f}s"
+
+
+def test_update_purevpn_syncs_all_directories(tmp_path, monkeypatch):
+    import json
+    from scripts import update_ovpn_daily as upd
+
+    d1 = tmp_path / "vpns-purevpn"
+    d2 = tmp_path / "vpns-purevpn-2"
+    d3 = tmp_path / "vpns-purevpn-3"
+    other = tmp_path / "vpns-purevpnextra"
+    for d in (d1, d2, d3, other):
+        d.mkdir()
+        (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (d1 / "tmpl.udp.ovpn").write_text("client\nproto udp\nremote 198.51.100.1 1194\n", encoding="utf-8")
+    (d2 / "stale_old.udp.ovpn").write_text("client\nproto udp\nremote 198.51.100.250 1194\n", encoding="utf-8")
+    (other / "keep.udp.ovpn").write_text("client\nproto udp\nremote 198.51.100.251 1194\n", encoding="utf-8")
+
+    payload = {
+        "servers": [
+            {"vpn": "openvpn", "udp": True, "country": "SG", "ips": ["198.51.100.10"]},
+            {"vpn": "openvpn", "udp": True, "country": "US", "ips": ["198.51.100.11"]},
+        ]
+    }
+    monkeypatch.setattr(upd, "_fetch", lambda url, timeout=45: json.dumps(payload).encode("utf-8"))
+    msg = upd.update_gluetun_template(str(tmp_path), "vpns-purevpn", "purevpn.json", "pure", 2)
+    assert "2 unique IPv4 synced to 3 dirs" in msg
+
+    expected = ["pure_sg_198-51-100-10.udp.ovpn", "pure_us_198-51-100-11.udp.ovpn"]
+    assert sorted(p.name for p in d1.glob("*.ovpn")) == expected
+    assert sorted(p.name for p in d2.glob("*.ovpn")) == expected
+    assert sorted(p.name for p in d3.glob("*.ovpn")) == expected
+    assert sorted(p.name for p in other.glob("*.ovpn")) == ["keep.udp.ovpn"]

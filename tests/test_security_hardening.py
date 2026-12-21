@@ -151,11 +151,18 @@ def test_gateway_auth_rate_limit_and_conn_cap(tmp_path: Path):
     asyncio.run(_run())
 
 
-def test_switch_gateway_owner_only_and_agent_use_token(tmp_path: Path):
+def test_switch_gateway_owner_only_and_agent_use_token(tmp_path: Path, monkeypatch):
     from agent import MuseAgent
 
+    for k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN", "INDUK_REPO_DIR"):
+        monkeypatch.delenv(k, raising=False)
     data_dir = tmp_path / "data"
-    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+    app = create_app(
+        db_path=str(data_dir / "induk.db"),
+        data_dir=str(data_dir),
+        repo_dir=str(tmp_path),
+        password="OwnerPass123!",
+    )
 
     gw_calls: list[tuple[str, str, dict | None]] = []
     decomm_mode = {"status": 200}
