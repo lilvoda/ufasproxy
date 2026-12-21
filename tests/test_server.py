@@ -248,3 +248,28 @@ def test_stop_openvpn_only_restores_default_route_and_falls_back(tmp_path):
     ovpn_proc2 = _FakeProc(rc=None)
     mgr._slots[5] = ("old2.ovpn", [ovpn_proc2, ms_proc])  # type: ignore[list-item]
     assert asyncio.run(mgr._stop_openvpn_only(5)) is None
+
+
+def test_update_proton_skips_free_servers(tmp_path, monkeypatch):
+    import json
+    from scripts import update_ovpn_daily as upd
+
+    pdir = tmp_path / "vpns-proton"
+    pdir.mkdir()
+    (pdir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (pdir / "tmpl.protonvpn.udp.ovpn").write_text(
+        "client\nproto udp\nremote 198.51.100.1 1194\n<ca>\nCERT\n</ca>\n<tls-crypt>\nKEY\n</tls-crypt>\n",
+        encoding="utf-8",
+    )
+    payload = {
+        "servers": [
+            {"vpn": "openvpn", "udp": True, "free": False, "server_name": "SG#10", "ips": ["198.51.100.10"]},
+            {"vpn": "openvpn", "udp": True, "free": True, "server_name": "JP-FREE#99", "ips": ["198.51.100.99"]},
+        ]
+    }
+    monkeypatch.setattr(upd, "_fetch", lambda url, timeout=45: json.dumps(payload).encode("utf-8"))
+    msg = upd.update_proton(str(tmp_path))
+    assert "+1 new IPv4" in msg
+    names = sorted(p.name for p in pdir.glob("*.ovpn"))
+    assert "sg-10-198-51-100-10.protonvpn.udp.ovpn" in names
+    assert not any("free" in n.lower() for n in names)

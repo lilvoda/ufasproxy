@@ -461,7 +461,7 @@ class OvpnSlotManager:
     """Manage isolated ip netns OpenVPN slots with microsocks and kill-switch."""
 
     MAX_SLOTS = 200
-    HANDSHAKE_TIMEOUT_S = 10.5
+    HANDSHAKE_TIMEOUT_S = 8.0
     STOP_WAIT_S = 1.2
 
     def __init__(
@@ -963,7 +963,7 @@ class OvpnSlotManager:
                 if ovpn_proc.returncode is None and ovpn_proc.pid in set(pids) and tun_up:
                     ready = True
                     break
-            await asyncio.sleep(0.12)
+            await asyncio.sleep(0.05)
 
         if not ready:
             self._last_rtt_ms[abs_cfg] = 99999 if auth_failed else 9999
@@ -1689,7 +1689,7 @@ class GatewayServer:
     MAX_FAIL_COOLDOWN_S = 7200.0
     MAX_BODY_BYTES = 65536
     REQUEST_TIMEOUT_S = 10.0
-    LEASE_CONCURRENCY = 16
+    LEASE_CONCURRENCY = 32
     MAX_LEASE_ATTEMPTS_PER_SLOT = 8
     MAX_ROTATE_ATTEMPTS = 12
     MAX_API_CONNS = 256
@@ -2659,12 +2659,15 @@ class GatewayServer:
         tasks = [asyncio.create_task(_start_one(e)) for e in entries]
         committed = False
         try:
+            gather_fut = asyncio.gather(*tasks, return_exceptions=True)
             try:
-                results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=lease_budget_s)
+                results = await asyncio.wait_for(gather_fut, timeout=lease_budget_s)
             except asyncio.TimeoutError:
                 abort_event.set()
                 for t in tasks:
                     t.cancel()
+                with contextlib.suppress(BaseException):
+                    await gather_fut
                 await asyncio.gather(*tasks, return_exceptions=True)
                 await self._rollback_reserved(entries, lease_id=lease_id)
                 return 503, {"ok": False, "error": f"lease timed out after {int(lease_budget_s)}s"}

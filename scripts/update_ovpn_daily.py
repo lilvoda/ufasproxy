@@ -145,7 +145,7 @@ def update_proton(base_dir: str) -> str:
     for srv in data.get("servers") or []:
         if srv.get("vpn", "openvpn") != "openvpn" or not srv.get("udp"):
             continue
-        if srv.get("tor") or srv.get("secure_core"):
+        if srv.get("tor") or srv.get("secure_core") or srv.get("free"):
             continue
         sl = _slug(srv.get("server_name") or srv.get("hostname") or "proton")
         for ip in srv.get("ips") or []:
