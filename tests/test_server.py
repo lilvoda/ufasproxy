@@ -198,3 +198,53 @@ def test_update_nord_filters_dedicated_ip_and_offline(tmp_path, monkeypatch):
         upd.update_nord(str(tmp_path), min_ips=2)
     assert sorted(p.name for p in d1.glob("*.ovpn")) == f1
     assert sorted(p.name for p in d2.glob("*.ovpn")) == f2
+
+
+def test_stop_openvpn_only_restores_default_route_and_falls_back(tmp_path):
+    class _FakeProc:
+        def __init__(self, rc: int | None = None):
+            self.returncode = rc
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(tmp_path), auth_file="", state_dir=str(tmp_path / "st"))
+    cmds: list[tuple[str, ...]] = []
+    replace_rc = {"val": 0}
+
+    async def _fake_tun_up(_slot: int) -> bool:
+        return False
+
+    async def _fake_run(*args: str, timeout_s: float = 15.0) -> tuple[int, str, str]:
+        cmds.append(args)
+        if args[-1] == "ovw5" and "replace" in args:
+            return replace_rc["val"], "", ""
+        return 0, "", ""
+
+    mgr._tun_is_up = _fake_tun_up  # type: ignore[method-assign]
+    mgr._run = _fake_run  # type: ignore[method-assign]
+
+    ovpn_proc = _FakeProc(rc=None)
+    ms_proc = _FakeProc(rc=None)
+    mgr._slot_killswitch[5] = True
+    mgr._slots[5] = ("old.ovpn", [ovpn_proc, ms_proc])  # type: ignore[list-item]
+
+    got = asyncio.run(mgr._stop_openvpn_only(5))
+    assert got is ms_proc
+    assert ("ip", "-n", "ovns5", "route", "flush", "proto", "boot") in cmds
+    assert ("ip", "-n", "ovns5", "route", "replace", "default", "via", "198.18.5.1", "dev", "ovw5") in cmds
+
+    # Failure path: route replace failure forces rotate_slot to rebuild the namespace
+    cmds.clear()
+    replace_rc["val"] = 1
+    ovpn_proc2 = _FakeProc(rc=None)
+    mgr._slots[5] = ("old2.ovpn", [ovpn_proc2, ms_proc])  # type: ignore[list-item]
+    assert asyncio.run(mgr._stop_openvpn_only(5)) is None

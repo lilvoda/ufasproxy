@@ -823,6 +823,16 @@ class OvpnSlotManager:
             await asyncio.gather(*wait_tasks.keys(), return_exceptions=True)
             pass
 
+    async def _reset_slot_routes(self, slot: int) -> bool:
+        """Flush stale OpenVPN routes and restore default via ovw{slot} before netns reuse."""
+        ns = f"ovns{slot}"
+        await self._run("ip", "-n", ns, "route", "flush", "proto", "boot")
+        rc, _, _ = await self._run(
+            "ip", "-n", ns, "route", "replace",
+            "default", "via", f"198.18.{slot}.1", "dev", f"ovw{slot}",
+        )
+        return rc == 0
+
     async def _stop_openvpn_only(self, slot: int) -> asyncio.subprocess.Process | None:
         """Stop only OpenVPN inside an existing kill-switch netns; return live microsocks if reusable."""
         cur_task = asyncio.current_task()
@@ -847,6 +857,8 @@ class OvpnSlotManager:
                 os.remove(self._sanitized_cfg_path(slot))
             with contextlib.suppress(FileNotFoundError):
                 os.remove(self._auth_path(slot))
+            if not await self._reset_slot_routes(slot):
+                return None
             return ms_proc
         if len(procs) < 2:
             return None
@@ -880,6 +892,8 @@ class OvpnSlotManager:
             os.remove(self._sanitized_cfg_path(slot))
         with contextlib.suppress(FileNotFoundError):
             os.remove(self._auth_path(slot))
+        if not await self._reset_slot_routes(slot):
+            return None
         self._slots[slot] = ("", [ms_proc])
         return ms_proc
 
@@ -940,6 +954,9 @@ class OvpnSlotManager:
             if "AUTH_FAILED" in log_txt:
                 auth_failed = True
                 LOG.warning("slot %d auth failed for %s", slot, abs_cfg)
+                break
+            if "network-unreachable" in log_txt or "Network unreachable" in log_txt:
+                LOG.warning("slot %d network unreachable for %s", slot, abs_cfg)
                 break
             if "Initialization Sequence Completed" in log_txt:
                 pids, tun_up = await asyncio.gather(self._netns_pids(slot), self._tun_is_up(slot))
