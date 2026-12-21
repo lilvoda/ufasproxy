@@ -2010,7 +2010,7 @@ class GatewayServer:
         ("proton_free", 1),
         ("proton", 9),
         ("surfshark", 18),
-        ("nord", 6),
+        ("nord", 5),
         ("purevpn", 9),
         ("pia", 15),
         ("express", 10),
@@ -2019,7 +2019,7 @@ class GatewayServer:
 
     @staticmethod
     def _auth_cap_for(auth_path: str, cfg_path: str = "") -> int:
-        """Concurrent tunnel caps per auth account/provider (surfshark=18, pia=15, express=10, proton=9, nord=6, purevpn=9, free=1)."""
+        """Concurrent tunnel caps per auth account/provider (surfshark=18, pia=15, express=10, proton=9, nord=5, purevpn=9, free=1)."""
         local_parts: list[str] = []
         for p in (auth_path, cfg_path):
             if not p:
