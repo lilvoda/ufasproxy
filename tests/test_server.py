@@ -92,3 +92,36 @@ def test_gateway_hot_reload_updates_configs_without_dropping_active_leases(tmp_p
     assert gw._reserved_cfgs[1] == str(cfg1)
     assert "lease-1" in gw._leases
     assert gw._cooldowns[str(cfg1)] == cd_val
+
+
+def test_gateway_decommission_releases_leases_and_calls_hook(tmp_path):
+    auth_f = tmp_path / "auth.txt"
+    auth_f.write_text("u\np\n", encoding="utf-8")
+    cfg1 = tmp_path / "sg1.ovpn"
+    cfg1.write_text("client\nproto udp\nremote 198.51.100.1 1194\n", encoding="utf-8")
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(tmp_path), auth_file=str(auth_f), state_dir=str(tmp_path / "st"))
+    gw = _srv.GatewayServer(ovpn_dir=str(tmp_path), max_slots=1, public_ip="127.0.0.1", slot_manager=mgr)
+    called: list[str] = []
+    gw._decommission_hook = lambda: called.append("wiped")  # type: ignore[attr-defined]
+    released_ids: list[str] = []
+
+    async def _fake_rel(lid: str):
+        released_ids.append(lid)
+        gw._leases.pop(lid, None)
+        return 2
+
+    gw._release_lease = _fake_rel  # type: ignore[method-assign]
+    gw._leases["lease-a"] = object()  # type: ignore[assignment]
+    gw._leases["lease-b"] = object()  # type: ignore[assignment]
+
+    async def _run():
+        st, res = await gw._api_decommission()
+        await asyncio.sleep(0.55)
+        return st, res
+
+    st, res = asyncio.run(_run())
+    assert st == 200 and res == {"ok": True, "decommissioning": True, "released": 4}
+    assert sorted(released_ids) == ["lease-a", "lease-b"]
+    assert gw._leases == {}
+    assert called == ["wiped"]

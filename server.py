@@ -2281,6 +2281,11 @@ class GatewayServer:
                     await self._send_json(writer, 405, "Method Not Allowed", {"ok": False, "error": "use POST"})
                     return
                 status_code, payload = await self._api_reload()
+            elif path == "/decommission":
+                if method != "POST":
+                    await self._send_json(writer, 405, "Method Not Allowed", {"ok": False, "error": "use POST"})
+                    return
+                status_code, payload = await self._api_decommission()
             elif path in ("/lease", "/rotate", "/heartbeat", "/release"):
                 if method != "POST":
                     await self._send_json(writer, 405, "Method Not Allowed", {"ok": False, "error": "use POST"})
@@ -2952,6 +2957,50 @@ class GatewayServer:
         if released is None:
             return 404, {"ok": False, "error": "unknown lease"}
         return 200, {"ok": True, "released": released}
+
+    async def _api_decommission(self) -> tuple[int, dict[str, Any]]:
+        async with self._lock:
+            lease_ids = list(self._leases.keys())
+        released_slots = 0
+        if lease_ids:
+            results = await asyncio.gather(*(self._release_lease(lid) for lid in lease_ids), return_exceptions=True)
+            released_slots = sum(r for r in results if isinstance(r, int))
+        hook = getattr(self, "_decommission_hook", None)
+
+        async def _exec_decommission() -> None:
+            await asyncio.sleep(0.4)
+            if hook is not None:
+                res = hook()
+                if asyncio.iscoroutine(res):
+                    await res
+                return
+            if os.name == "nt":
+                return
+            import shutil as _shutil
+            import subprocess as _sp
+
+            for p in ("/root/ufasvpn", "/root/ufasproxy/token.env"):
+                with contextlib.suppress(OSError):
+                    if os.path.isdir(p):
+                        _shutil.rmtree(p, ignore_errors=True)
+                    elif os.path.isfile(p):
+                        os.remove(p)
+            for cmd in (
+                ["pkill", "-9", "openvpn"],
+                ["pkill", "-9", "microsocks"],
+                ["systemctl", "disable", "--now", "ufasproxy-expire.timer", "ufasvpn-update.timer", "ufasproxy"],
+            ):
+                with contextlib.suppress(Exception):
+                    _sp.run(cmd, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=10)
+
+        t = asyncio.create_task(_exec_decommission())
+        bg_tasks = getattr(self, "_bg_tasks", None)
+        if isinstance(bg_tasks, set):
+            bg_tasks.add(t)
+            t.add_done_callback(bg_tasks.discard)
+        else:
+            self._decommission_task = t
+        return 200, {"ok": True, "decommissioning": True, "released": released_slots}
 
     async def reap_expired(self) -> int:
         now = time.monotonic()

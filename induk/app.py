@@ -3833,6 +3833,61 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"New gateway unreachable: {str(exc)[:120]}") from exc
 
+    async def _decommission_old_gateway(old_url: str, old_tok: str, new_url: str) -> str:
+        o_url = (old_url or "").strip().rstrip("/")
+        n_url = (new_url or "").strip().rstrip("/")
+        if not o_url or not old_tok or o_url == n_url:
+            return "skipped"
+        custom_fn = getattr(app.state, "gw_http_call", None)
+        if custom_fn is not None:
+            try:
+                st, _ = await custom_fn("POST", f"{o_url}/decommission", {"token": old_tok}, timeout_s=6.0)
+                if st == 200:
+                    return "decommissioned"
+                if st == 404:
+                    rs, _ = await custom_fn("POST", f"{o_url}/release", {"token": old_tok, "all": True}, timeout_s=6.0)
+                    return "released" if rs == 200 else "unreachable"
+                return "unreachable"
+            except Exception:
+                return "unreachable"
+
+        def _req(method: str, path: str, body_dict: dict | None = None) -> tuple[int, dict]:
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+
+            opener = urllib.request.build_opener(_NoRedirect())
+            raw = json.dumps(body_dict).encode("utf-8") if body_dict is not None else b""
+            hdrs = {"Authorization": f"Bearer {old_tok}"}
+            if body_dict is not None:
+                hdrs["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"{o_url}{path}", data=raw, headers=hdrs, method=method)
+            try:
+                with opener.open(req, timeout=6.0) as r:
+                    return int(getattr(r, "status", 200)), json.loads(r.read().decode("utf-8", "replace"))
+            except urllib.error.HTTPError as he:
+                return int(he.code), {}
+
+        def _run_sync() -> str:
+            st, _ = _req("POST", "/decommission")
+            if st == 200:
+                return "decommissioned"
+            if st == 404:
+                sc_s, st_d = _req("GET", "/status")
+                if sc_s == 200 and isinstance(st_d, dict):
+                    for ls in st_d.get("leases") or []:
+                        lid = str(ls.get("lease_id") or "").strip()
+                        if lid:
+                            with contextlib.suppress(Exception):
+                                _req("POST", "/release", {"lease_id": lid})
+                    return "released"
+            return "unreachable"
+
+        try:
+            return await asyncio.to_thread(_run_sync)
+        except Exception:
+            return "unreachable"
+
     @app.post("/api/v1/vpn/gateway/switch", dependencies=[Depends(require_owner_auth)])
     async def switch_vpn_gateway(body: SwitchGatewayBody):
         clean_url = (body.gateway_url or "").strip().rstrip("/")
@@ -3849,8 +3904,8 @@ def create_app(
                 raise HTTPException(status_code=400, detail="Link-local gateway_url is forbidden")
         except ValueError:
             pass
-        _, cur_tok = _resolve_gw_cfg()
-        eff_tok = (body.gateway_token or cur_tok or "").strip()
+        prev_url, prev_tok = _resolve_gw_cfg()
+        eff_tok = (body.gateway_token or prev_tok or "").strip()
         if not eff_tok:
             raise HTTPException(status_code=400, detail="gateway_token required")
         if any(ch.isspace() or ord(ch) < 32 for ch in eff_tok):
@@ -3862,7 +3917,8 @@ def create_app(
             active_broker_leases.clear()
             _save_broker_leases_locked()
         broker_reconcile_state["last_t"] = 0.0
-        return {"ok": True, "gateway_url": clean_url}
+        old_status = await _decommission_old_gateway(prev_url, prev_tok, clean_url)
+        return {"ok": True, "gateway_url": clean_url, "old_gateway_decommission": old_status}
 
     @app.post("/api/v1/vpn/gateway/provision", dependencies=[Depends(require_owner_auth)])
     async def provision_vpn_gateway(body: ProvisionGatewayBody):
@@ -3923,6 +3979,7 @@ def create_app(
                     known_hosts_path=os.path.join(base_data, "known_hosts"),
                 )
                 if body.auto_switch:
+                    prev_url, prev_tok = _resolve_gw_cfg()
                     new_url = str(res["gateway_url"]).rstrip("/")
                     new_tok = str(res["gateway_token"]).strip()
                     await _probe_gw_status(new_url, new_tok)
@@ -3932,6 +3989,9 @@ def create_app(
                         _save_broker_leases_locked()
                     broker_reconcile_state["last_t"] = 0.0
                     await _emit(f"[vpn-gateway] Auto-switched Induk gateway -> {new_url} ✓")
+                    if prev_url and prev_url.rstrip("/") != new_url:
+                        old_status = await _decommission_old_gateway(prev_url, prev_tok, new_url)
+                        await _emit(f"[vpn-gateway] Old gateway {prev_url}: {old_status}")
                 pstate["status"] = "done"
             except asyncio.CancelledError:
                 pstate["status"] = "error"

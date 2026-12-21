@@ -157,8 +157,16 @@ def test_switch_gateway_owner_only_and_agent_use_token(tmp_path: Path):
     data_dir = tmp_path / "data"
     app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
 
+    gw_calls: list[tuple[str, str, dict | None]] = []
+    decomm_mode = {"status": 200}
+
     async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        gw_calls.append((method, path, payload))
         if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True}
+        if method == "POST" and path.endswith("/decommission"):
+            return decomm_mode["status"], {"ok": decomm_mode["status"] == 200}
+        if method == "POST" and path.endswith("/release"):
             return 200, {"ok": True}
         return 404, {"ok": False}
 
@@ -193,7 +201,11 @@ def test_switch_gateway_owner_only_and_agent_use_token(tmp_path: Path):
             json={"gateway_url": "http://10.20.30.40:8080/", "gateway_token": "tok-new", "verify": True},
             headers=ohdr,
         )
-        assert r_sw.status_code == 200 and r_sw.json() == {"ok": True, "gateway_url": "http://10.20.30.40:8080"}
+        assert r_sw.status_code == 200 and r_sw.json() == {
+            "ok": True,
+            "gateway_url": "http://10.20.30.40:8080",
+            "old_gateway_decommission": "skipped",
+        }
         gw_env = (data_dir / "gateway.env").read_text(encoding="utf-8")
         assert "INDUK_GATEWAY_URL=http://10.20.30.40:8080" in gw_env
         assert "INDUK_GATEWAY_TOKEN=tok-new" in gw_env
@@ -240,8 +252,16 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
     data_dir = tmp_path / "data"
     app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
 
+    gw_calls: list[tuple[str, str, dict | None]] = []
+    decomm_mode = {"status": 200}
+
     async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        gw_calls.append((method, path, payload))
         if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True}
+        if method == "POST" and path.endswith("/decommission"):
+            return decomm_mode["status"], {"ok": decomm_mode["status"] == 200}
+        if method == "POST" and path.endswith("/release"):
             return 200, {"ok": True}
         return 404, {"ok": False}
 
@@ -310,6 +330,27 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
         gw_env = (data_dir / "gateway.env").read_text(encoding="utf-8")
         assert "INDUK_GATEWAY_URL=http://203.0.113.55:8080" in gw_env
         assert "INDUK_GATEWAY_TOKEN=tok-restored-999" in gw_env
+
+        # Switching to a new gateway must automatically call POST /decommission on the old gateway
+        gw_calls.clear()
+        r_sw = client.post(
+            "/api/v1/vpn/gateway/switch",
+            json={"gateway_url": "http://203.0.113.99:8080", "gateway_token": "tok-new-111", "verify": True},
+            headers=ohdr,
+        )
+        assert r_sw.status_code == 200 and r_sw.json()["old_gateway_decommission"] == "decommissioned"
+        assert any(m == "POST" and p == "http://203.0.113.55:8080/decommission" for m, p, _ in gw_calls)
+
+        # Fallback to /release all=True when old gateway returns 404 (older server.py)
+        gw_calls.clear()
+        decomm_mode["status"] = 404
+        r_sw2 = client.post(
+            "/api/v1/vpn/gateway/switch",
+            json={"gateway_url": "http://203.0.113.100:8080", "gateway_token": "tok-new-222", "verify": True},
+            headers=ohdr,
+        )
+        assert r_sw2.status_code == 200 and r_sw2.json()["old_gateway_decommission"] == "released"
+        assert any(m == "POST" and p == "http://203.0.113.99:8080/release" and (pl or {}).get("all") is True for m, p, pl in gw_calls)
 
         # Sanity-check setup script & HTML IDs
         h, ip_c, ap, sl = _validate_gw_inputs("203.0.113.55", str(bak_file), "43.128.98.125", 8080, 160)
