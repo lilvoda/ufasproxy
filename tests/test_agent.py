@@ -900,6 +900,37 @@ def test_agent_do_rpc_allowlist_and_relay(tmp_path, monkeypatch):
     )
 
 
+def test_auto_resume_allows_vpn_lease_lost_and_blocks_aborted(tmp_path):
+    import json
+    from pathlib import Path
+
+    ag = MuseAgent(vps_id="v1", induk_url="http://127.0.0.1:8000", token="tok", work_dir=str(tmp_path))
+    jdir = Path(ag.state_dir) / "jobs" / "j_lease"
+    jdir.mkdir(parents=True)
+    (jdir / "combo.txt").write_text("u1:p1\n", encoding="utf-8")
+    st_f = jdir / "status.json"
+
+    st_f.write_text(json.dumps({"stats": {"status": "VPN_LEASE_LOST", "total": 10, "checked": 2}}), encoding="utf-8")
+    job = {
+        "payload": {"job_id": "j_lease"},
+        "status_json": str(st_f),
+        "auto_resumes": 3,
+        "lifetime_resumes": 6,
+        "started_at": time.time(),
+    }
+    ok, payload, prev = ag._can_auto_resume(job)
+    assert ok is True and payload == {"job_id": "j_lease"} and prev == 3
+
+    st_f.write_text(json.dumps({"stats": {"status": "ABORTED", "total": 10, "checked": 2}}), encoding="utf-8")
+    ok_ab, _, _ = ag._can_auto_resume(job)
+    assert ok_ab is False
+
+    # Normal crash still respects lower cap (2/5)
+    st_f.write_text(json.dumps({"stats": {"status": "CRASHED", "total": 10, "checked": 2}}), encoding="utf-8")
+    ok_cr, _, _ = ag._can_auto_resume(job)
+    assert ok_cr is False
+
+
 
 
 

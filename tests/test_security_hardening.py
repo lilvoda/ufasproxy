@@ -375,7 +375,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=69"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=70"):
             assert eid in html_txt
 
 
@@ -444,7 +444,7 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=25", "app.js?v=69"):
+    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=25", "app.js?v=70"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
     t3d_js = (static_dir / "traffic3d.js").read_text(encoding="utf-8")
@@ -741,7 +741,7 @@ def test_phase3_proton_dedup_tenant_isolation_and_proxy_lookup(tmp_path: Path, m
         ovpn_dir=[str(p_dir), str(s_dir)], host="127.0.0.1", port=18082, token="t",
         max_slots=80, public_ip="127.0.0.1", tg_token="", tg_chat_id="",
     )
-    assert gw_clamp.max_slots == 27
+    assert gw_clamp.max_slots == 34
     picked_opt2: list[str] = []
     for idx in range(1, 4):
         c = gw_opt2._pick_next_config(exclude=set(), allow_cooldown_fallback=False)
@@ -1278,3 +1278,62 @@ def test_audit_fixes_broker_status_bulk_partial_and_done_strip(tmp_path: Path):
         with zipfile.ZipFile(saved_zip, "r") as zf:
             assert "final:hit" in zf.read("hit_valid.txt").decode()
             assert "stale:hit" not in zf.read("hit_valid.txt").decode()
+
+
+def test_multi_gateway_pool_add_route_aggregate_and_remove(tmp_path: Path, monkeypatch):
+    import time
+
+    for env_k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN", "INDUK_REPO_DIR"):
+        monkeypatch.delenv(env_k, raising=False)
+    data_dir = tmp_path / "mgw_data"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        calls.append((method, path))
+        if method == "GET" and path.endswith("/status"):
+            if "10.0.0.1" in path:
+                return 200, {"ok": True, "active_slots": 70, "max_slots": 81, "total_configs": 5000, "unique_configs": 2000, "fresh_configs": 500, "cooldown_configs": 100, "uptime_s": 50.0, "providers": [{"provider": "proton", "active": 30, "cap": 36, "ready": 500, "total": 893, "next_cd_s": 10.0}], "leases": []}
+            if "10.0.0.2" in path:
+                return 200, {"ok": True, "active_slots": 5, "max_slots": 60, "total_configs": 4000, "unique_configs": 1500, "fresh_configs": 1200, "cooldown_configs": 20, "uptime_s": 30.0, "providers": [{"provider": "proton", "active": 5, "cap": 36, "ready": 800, "total": 893, "next_cd_s": 5.0}], "leases": []}
+            return 200, {"ok": True, "active_slots": 70, "max_slots": 81}
+        if method == "POST" and path.endswith("/lease"):
+            return 200, {"lease_id": "lid-gw2", "proxies": ["http://u:p@10.0.0.2:20001"] * int((payload or {}).get("count") or 1), "expires_at": time.time() + 300}
+        if method == "POST" and (path.endswith("/rotate") or path.endswith("/heartbeat") or path.endswith("/release")):
+            return 200, {"ok": True, "expires_at": time.time() + 300}
+        return 404, {"ok": False}
+
+    app.state.gw_http_call = fake_gw
+
+    with TestClient(app) as client:
+        oh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        tok_a = client.post("/api/v1/vps", json={"vps_id": "n1", "owner_user": "lilvoda"}, headers=oh).json()["agent_token"]
+        ah = {"Authorization": f"Bearer {tok_a}"}
+
+        # Initial single gateway switch, then add second gateway
+        assert client.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://10.0.0.1:8080", "gateway_token": "tok1", "verify": True}, headers=oh).status_code == 200
+        r_add = client.post("/api/v1/vpn/gateway/add", json={"gateway_url": "http://10.0.0.2:8080", "gateway_token": "tok2", "verify": True}, headers=oh)
+        assert r_add.status_code == 200 and r_add.json()["count"] == 2
+
+        # Aggregated owner + agent status
+        rg = client.get("/api/v1/vpn/gateway", headers=oh)
+        assert rg.status_code == 200 and rg.json()["max_slots"] == 141 and rg.json()["active_slots"] == 75
+        assert len(rg.json()["gateways"]) == 2
+        rs = client.get("/api/v1/agent/vpn/status", headers=ah)
+        assert rs.status_code == 200 and rs.json()["max_slots"] == 141 and rs.json()["active_slots"] == 75
+
+        # Lease routes to gw2 (55 free slots vs 11 on gw1), then rotate/heartbeat follow lease to gw2
+        calls.clear()
+        rl = client.post("/api/v1/agent/vpn/lease", json={"count": 4, "ttl_s": 300}, headers=ah)
+        assert rl.status_code == 200 and rl.json()["lease_id"] == "lid-gw2"
+        assert ("POST", "http://10.0.0.2:8080/lease") in calls
+        assert client.post("/api/v1/agent/vpn/rotate", json={"lease_id": "lid-gw2", "proxy": "http://u:p@10.0.0.2:20001"}, headers=ah).status_code == 200
+        assert ("POST", "http://10.0.0.2:8080/rotate") in calls
+        assert client.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": "lid-gw2"}, headers=ah).status_code == 200
+        assert ("POST", "http://10.0.0.2:8080/heartbeat") in calls
+
+        # Removing gw2 succeeds; removing last remaining gw1 returns 400
+        r_rm = client.post("/api/v1/vpn/gateway/remove", json={"gateway_url": "http://10.0.0.2:8080"}, headers=oh)
+        assert r_rm.status_code == 200 and r_rm.json()["count"] == 1
+        assert client.post("/api/v1/vpn/gateway/remove", json={"gateway_url": "http://10.0.0.1:8080"}, headers=oh).status_code == 400

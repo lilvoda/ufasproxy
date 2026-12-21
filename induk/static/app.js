@@ -1148,6 +1148,16 @@ function renderGateway() {
   });
   const ls = d.leases || [];
   if (relAllBtn) relAllBtn.classList.toggle("hidden", !ls.length);
+  const poolEl = $("gw-pool-list");
+  if (poolEl) {
+    const gws = Array.isArray(d.gateways) ? d.gateways : [];
+    poolEl.innerHTML = gws.length > 1
+      ? gws.map((g) => `• <code>${esc(g.url)}</code>: <b>${num(g.active_slots)}/${num(g.max_slots)}</b> · ${g.ok ? "ok" : `<span style="color:#f87171">OFFLINE</span>`} <button type="button" class="gw-rm-btn" data-gw-url="${esc(g.url)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Remove</button>`).join("<br>")
+      : "";
+    poolEl.querySelectorAll(".gw-rm-btn").forEach((b) => {
+      b.onclick = () => window.removeGwFromPool(b.dataset.gwUrl);
+    });
+  }
   $("gw-leases").innerHTML = ls.length
     ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · slot ${x.slots && x.slots.length ? `${num(x.slots[0])}-${num(x.slots[x.slots.length - 1])}` : "-"} · exp ${_fmtSec(x.rem_ttl_s)} <button type="button" class="gw-rel-btn" data-lease-id="${esc(x.lease_id)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Release</button>`).join("<br>")
     : "Leases: empty";
@@ -1245,6 +1255,48 @@ if ($("gw-switch-btn")) {
       await loadGateway();
     } catch (e) {
       if ($("gw-msg")) $("gw-msg").textContent = `Switch failed: ${e.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
+window.removeGwFromPool = async (gwUrl) => {
+  if (!gwUrl || !confirm(`Remove ${gwUrl} from gateway pool?`)) return;
+  try {
+    await api("/api/v1/vpn/gateway/remove", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ gateway_url: gwUrl, decommission: false }),
+    });
+    if ($("gw-msg")) $("gw-msg").textContent = `Removed ${gwUrl} from pool.`;
+    await loadGateway();
+  } catch (e) {
+    if ($("gw-msg")) $("gw-msg").textContent = `Remove failed: ${e.message}`;
+  }
+};
+
+if ($("gw-add-btn")) {
+  $("gw-add-btn").onclick = async () => {
+    const u = ($("gw-url-in") && $("gw-url-in").value || "").trim();
+    const t = ($("gw-tok-in") && $("gw-tok-in").value || "").trim();
+    if (!u) {
+      if ($("gw-msg")) $("gw-msg").textContent = "Enter Gateway URL to add.";
+      return;
+    }
+    const btn = $("gw-add-btn");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/v1/vpn/gateway/add", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gateway_url: u, gateway_token: t, verify: true }),
+      });
+      if ($("gw-tok-in")) $("gw-tok-in").value = "";
+      if ($("gw-msg")) $("gw-msg").textContent = `Pool updated (${res.count} gateways) ✓`;
+      await loadGateway();
+    } catch (e) {
+      if ($("gw-msg")) $("gw-msg").textContent = `Add failed: ${e.message}`;
     } finally {
       btn.disabled = false;
     }

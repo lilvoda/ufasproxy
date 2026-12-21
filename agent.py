@@ -504,13 +504,6 @@ class MuseAgent:
         jid = str((payload or {}).get("job_id") or "").strip()
         if not jid or job.get("output_uploaded") or job.get("stop_requested") or job.get("manual"):
             return False, {}, 0
-        resumes = int(job.get("auto_resumes") or 0)
-        lifetime_resumes = int(job.get("lifetime_resumes") or resumes)
-        started_at = float(job.get("started_at") or 0.0)
-        if resumes > 0 and started_at > 0 and (time.time() - started_at) >= 300.0:
-            resumes = 0
-        if resumes >= 2 or lifetime_resumes >= 5:
-            return False, {}, resumes
         snap = {}
         st_p = str(job.get("status_json") or "")
         if st_p and os.path.isfile(st_p):
@@ -521,11 +514,22 @@ class MuseAgent:
         total = int(st_s.get("total") or 0)
         checked = int(st_s.get("checked") or 0)
         if st_str in ("DONE", "ABORTED") or (total > 0 and checked >= total):
+            return False, {}, 0
+        resumes = int(job.get("auto_resumes") or 0)
+        lifetime_resumes = int(job.get("lifetime_resumes") or resumes)
+        started_at = float(job.get("started_at") or 0.0)
+        if resumes > 0 and started_at > 0 and (time.time() - started_at) >= 300.0:
+            resumes = 0
+        max_r = 5 if st_str == "VPN_LEASE_LOST" else 2
+        max_life = 20 if st_str == "VPN_LEASE_LOST" else 5
+        if resumes >= max_r or lifetime_resumes >= max_life:
             return False, {}, resumes
         combo_p = os.path.join(self.state_dir, "jobs", jid, "combo.txt")
         if not (os.path.isfile(combo_p) and os.path.getsize(combo_p) > 0) and not payload.get("local_combo_path"):
             return False, {}, resumes
         return True, payload, resumes
+
+    LEASE_RESUME_DELAY_S = 3.0
 
     def _maybe_auto_resume_dead_job(self) -> bool:
         if not self._lifecycle_lock.acquire(blocking=False):
@@ -546,11 +550,20 @@ class MuseAgent:
                 can_res, payload, prev_resumes = self._can_auto_resume(job)
                 if not can_res:
                     return False
+                is_lease_lost = False
+                st_p = str(job.get("status_json") or "")
+                if st_p and os.path.isfile(st_p):
+                    with contextlib.suppress(Exception):
+                        is_lease_lost = str(((json.loads(open(st_p, "r", encoding="utf-8").read()).get("stats") or {}).get("status") or "")).upper() == "VPN_LEASE_LOST"
                 next_life = int(job.get("lifetime_resumes") or prev_resumes) + 1
                 self.active_job["auto_resumes"] = prev_resumes + 1
                 self.active_job["lifetime_resumes"] = next_life
                 self.save_active_job(self.active_job)
             try:
+                if is_lease_lost:
+                    delay_s = float(getattr(self, "_lease_resume_delay_s", self.LEASE_RESUME_DELAY_S))
+                    if delay_s > 0:
+                        time.sleep(delay_s)
                 self._safe_flush_hits()
                 self._start_checker(payload, upload_prev=False, auto_resumes=prev_resumes + 1)
                 return True

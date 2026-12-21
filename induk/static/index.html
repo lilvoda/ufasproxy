@@ -597,8 +597,10 @@
           <label class="sr-only" for="gw-tok-in">Gateway Token</label>
           <input type="password" id="gw-tok-in" placeholder="Token (blank = keep)" />
           <button type="button" id="gw-switch-btn">Switch Gateway</button>
+          <button type="button" id="gw-add-btn">+ Add Pool</button>
         </div>
         <div id="gw-msg" class="muted" aria-live="polite"></div>
+        <div id="gw-pool-list" class="muted" style="margin:6px 0;font-size:12px"></div>
         <details id="gw-prov-box">
           <summary>Setup VPS VPN (Auto-SSH + Restore Backup)</summary>
           <div class="grid">
@@ -856,6 +858,6 @@
   </footer>
 
   <script src="/static/traffic3d.js?v=3"></script>
-  <script src="/static/app.js?v=69"></script>
+  <script src="/static/app.js?v=70"></script>
 </body>
 </html>

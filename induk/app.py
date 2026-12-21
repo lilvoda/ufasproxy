@@ -349,6 +349,11 @@ class SwitchGatewayBody(BaseModel):
     verify: bool = True
 
 
+class RemoveGatewayBody(BaseModel):
+    gateway_url: str
+    decommission: bool = False
+
+
 class GatewayProviderExpiryBody(BaseModel):
     provider: str
     expires_at: float | None = None
@@ -3620,7 +3625,42 @@ def create_app(
                             gt = v
         return gu, gt
 
-    def _persist_gw_cfg(gw_url: str, gw_tok: str) -> None:
+    gw_pool_file = os.path.join(base_data, "gateways.json")
+
+    def _load_gw_pool_file() -> list[dict[str, str]]:
+        if not os.path.isfile(gw_pool_file):
+            return []
+        try:
+            raw = json.loads(open(gw_pool_file, encoding="utf-8", errors="ignore").read())
+        except Exception:
+            return []
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            u = str(item.get("url") or "").strip().rstrip("/")
+            t = str(item.get("token") or "").strip()
+            if u and t and u not in seen:
+                seen.add(u)
+                out.append({"url": u, "token": t})
+        return out
+
+    def _persist_gw_pool(pool: list[dict[str, str]]) -> None:
+        os.makedirs(base_data, exist_ok=True)
+        tmp_p = f"{gw_pool_file}.tmp.{secrets.token_hex(4)}"
+        with open(tmp_p, "w", encoding="utf-8") as fh:
+            json.dump(pool, fh, separators=(",", ":"))
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_p, 0o600)
+        os.replace(tmp_p, gw_pool_file)
+        if pool:
+            _persist_gw_cfg(pool[0]["url"], pool[0]["token"], sync_pool=False)
+
+    def _persist_gw_cfg(gw_url: str, gw_tok: str, *, sync_pool: bool = True) -> None:
         gw_override["url"] = gw_url
         gw_override["tok"] = gw_tok
         os.makedirs(base_data, exist_ok=True)
@@ -3632,6 +3672,14 @@ def create_app(
             with contextlib.suppress(OSError):
                 os.chmod(tmp_gf, 0o600)
         os.replace(tmp_gf, gf)
+        if sync_pool and os.path.isfile(gw_pool_file):
+            tmp_p = f"{gw_pool_file}.tmp.{secrets.token_hex(4)}"
+            with open(tmp_p, "w", encoding="utf-8") as pfh:
+                json.dump([{"url": gw_url, "token": gw_tok}], pfh, separators=(",", ":"))
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_p, 0o600)
+            os.replace(tmp_p, gw_pool_file)
         sys_env = "/etc/ufasproxy-induk/env"
         if os.name != "nt" and os.path.isfile(sys_env) and os.access(sys_env, os.W_OK):
             with contextlib.suppress(OSError):
@@ -3675,13 +3723,43 @@ def create_app(
                 u = f"http://127.0.0.1:{pr.port}"
         return u.rstrip("/"), t
 
+    def _resolve_gw_pool(loopback: bool = True) -> list[dict[str, str]]:
+        loaded = _load_gw_pool_file()
+        if loaded:
+            return loaded
+        u, t = _resolve_gw_cfg(loopback=loopback)
+        if u and t:
+            return [{"url": u, "token": t}]
+        return []
+
+    def _lookup_gw_creds(target_url: str) -> tuple[str, str]:
+        tu = (target_url or "").strip().rstrip("/")
+        if tu:
+            for item in _resolve_gw_pool():
+                if item["url"] == tu:
+                    return item["url"], item["token"]
+        return _resolve_gw_cfg()
+
     async def _gw_http_call(
-        method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0, retries: int = 2
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        timeout_s: float = 120.0,
+        retries: int = 2,
+        gw_url_override: str = "",
+        gw_tok_override: str = "",
     ) -> tuple[int, dict]:
         custom_fn = getattr(app.state, "gw_http_call", None)
         if custom_fn is not None:
-            return await custom_fn(method, path, payload, timeout_s=timeout_s)
-        gw_url, gw_tok = _resolve_gw_cfg()
+            eff_path = path
+            if gw_url_override and len(_resolve_gw_pool()) > 1 and not path.startswith(("http://", "https://")):
+                eff_path = f"{gw_url_override.rstrip('/')}{path if path.startswith('/') else '/' + path}"
+            return await custom_fn(method, eff_path, payload, timeout_s=timeout_s)
+        if gw_url_override and gw_tok_override:
+            gw_url, gw_tok = gw_url_override.rstrip("/"), gw_tok_override
+        else:
+            gw_url, gw_tok = _resolve_gw_cfg()
         if not gw_url or not gw_tok:
             return 503, {"ok": False, "error": "VPN gateway not configured"}
         max_attempts = max(1, int(retries))
@@ -3737,46 +3815,51 @@ def create_app(
             return await asyncio.get_running_loop().run_in_executor(ge, _do)
         return await asyncio.to_thread(_do)
 
+    async def _fetch_pool_statuses(pool: list[dict[str, str]], timeout_s: float = 2.5) -> list[tuple[dict[str, str], int, dict]]:
+        async def _one(g: dict[str, str]) -> tuple[dict[str, str], int, dict]:
+            try:
+                sc, st = await _gw_http_call(
+                    "GET", "/status", None, timeout_s=timeout_s, retries=1,
+                    gw_url_override=g["url"], gw_tok_override=g["token"],
+                )
+                return g, sc, st if isinstance(st, dict) else {}
+            except Exception as exc:
+                return g, 502, {"ok": False, "error": str(exc)[:120]}
+
+        return list(await asyncio.gather(*(_one(g) for g in pool)))
+
     async def _release_broker_leases(*, owner_user: str | None = None, vps_id: str | None = None) -> int:
         async with broker_lock:
             to_rel = [
-                lid
+                (lid, str(rec.get("gw_url") or ""))
                 for lid, rec in active_broker_leases.items()
                 if (owner_user is None or rec.get("owner") == owner_user)
                 and (vps_id is None or rec.get("vps_id") == vps_id)
             ]
-            for lid in to_rel:
+            for lid, _ in to_rel:
                 active_broker_leases.pop(lid, None)
             if to_rel:
                 _save_broker_leases_locked()
-        for lid in to_rel:
+        multi = len(_resolve_gw_pool()) > 1
+        for lid, gurl in to_rel:
             with contextlib.suppress(Exception):
-                await _gw_http_call("POST", "/release", {"lease_id": lid}, timeout_s=10.0)
+                if multi and gurl:
+                    tu, tt = _lookup_gw_creds(gurl)
+                    await _gw_http_call("POST", "/release", {"lease_id": lid}, timeout_s=10.0, gw_url_override=tu, gw_tok_override=tt)
+                else:
+                    await _gw_http_call("POST", "/release", {"lease_id": lid}, timeout_s=10.0)
         return len(to_rel)
 
     @app.get("/api/v1/vpn/gateway", dependencies=[Depends(require_owner_auth)])
     async def get_vpn_gateway_status():
-        gw_url, gw_tok = _resolve_gw_cfg()
-        if not gw_url or not gw_tok:
-            return {"ok": False, "configured": False, "gateway_url": gw_url}
+        pool = _resolve_gw_pool()
+        if not pool:
+            gw_url, _ = _resolve_gw_cfg()
+            return {"ok": False, "configured": False, "gateway_url": gw_url, "gateways": []}
 
-        def _fetch() -> dict:
-            import json as _json
-            req = urllib.request.Request(
-                f"{gw_url}/status",
-                headers={"Authorization": f"Bearer {gw_tok}"},
-            )
-            with urllib.request.urlopen(req, timeout=2.0) as r:
-                return _json.loads(r.read().decode("utf-8", "replace"))
-
-        try:
-            data = await asyncio.to_thread(_fetch)
-            data["configured"] = True
-            data["gateway_url"] = gw_url
+        def _apply_expiry(payload: dict) -> None:
             now_w = time.time()
-            async with vpn_expiry_lock:
-                exp_snap = dict(vpn_provider_expiry)
-            for prov_row in data.get("providers") or []:
+            for prov_row in payload.get("providers") or []:
                 if not isinstance(prov_row, dict):
                     continue
                 pname = str(prov_row.get("provider") or "").strip().lower()
@@ -3784,10 +3867,101 @@ def create_app(
                 if exp_v and exp_v > 0:
                     prov_row["expires_at"] = exp_v
                     prov_row["rem_expire_s"] = round(exp_v - now_w, 1)
-            data["provider_expiry"] = exp_snap
-            return data
-        except Exception as exc:
-            return {"ok": False, "configured": True, "gateway_url": gw_url, "error": str(exc)[:120]}
+            payload["provider_expiry"] = exp_snap
+
+        async with vpn_expiry_lock:
+            exp_snap = dict(vpn_provider_expiry)
+
+        if len(pool) == 1:
+            gw_url, gw_tok = pool[0]["url"], pool[0]["token"]
+            def _fetch() -> dict:
+                import json as _json
+                req = urllib.request.Request(
+                    f"{gw_url}/status",
+                    headers={"Authorization": f"Bearer {gw_tok}"},
+                )
+                with urllib.request.urlopen(req, timeout=2.0) as r:
+                    return _json.loads(r.read().decode("utf-8", "replace"))
+            try:
+                if getattr(app.state, "gw_http_call", None) is not None:
+                    sc, data = await _gw_http_call("GET", "/status", None, timeout_s=2.0, retries=1)
+                    if sc != 200 or not isinstance(data, dict):
+                        raise RuntimeError(f"HTTP {sc}")
+                else:
+                    data = await asyncio.to_thread(_fetch)
+                data["configured"] = True
+                data["gateway_url"] = gw_url
+                data["gateways"] = [{"url": gw_url, "ok": bool(data.get("ok")), "active_slots": int(data.get("active_slots") or 0), "max_slots": int(data.get("max_slots") or 0)}]
+                _apply_expiry(data)
+                return data
+            except Exception as exc:
+                return {"ok": False, "configured": True, "gateway_url": gw_url, "error": str(exc)[:120], "gateways": [{"url": gw_url, "ok": False, "active_slots": 0, "max_slots": 0, "error": str(exc)[:120]}]}
+
+        results = await _fetch_pool_statuses(pool, timeout_s=2.5)
+        gw_rows: list[dict] = []
+        prov_map: dict[str, dict] = {}
+        leases_all: list[dict] = []
+        act_tot = max_tot = cfg_tot = uniq_tot = fresh_tot = cd_tot = 0
+        uptimes: list[float] = []
+        any_ok = False
+        for g, sc, st in results:
+            g_ok = 200 <= sc < 300 and bool(st.get("ok"))
+            row = {
+                "url": g["url"],
+                "ok": g_ok,
+                "active_slots": int(st.get("active_slots") or 0) if g_ok else 0,
+                "max_slots": int(st.get("max_slots") or 0) if g_ok else 0,
+            }
+            if not g_ok:
+                row["error"] = str(st.get("error") or f"HTTP {sc}")[:120]
+                gw_rows.append(row)
+                continue
+            any_ok = True
+            gw_rows.append(row)
+            act_tot += row["active_slots"]
+            max_tot += row["max_slots"]
+            cfg_tot += int(st.get("total_configs") or 0)
+            uniq_tot += int(st.get("unique_configs") or 0)
+            fresh_tot += int(st.get("fresh_configs") or 0)
+            cd_tot += int(st.get("cooldown_configs") or 0)
+            if st.get("uptime_s") is not None:
+                uptimes.append(float(st.get("uptime_s") or 0.0))
+            for pr in st.get("providers") or []:
+                if not isinstance(pr, dict):
+                    continue
+                pn = str(pr.get("provider") or "").strip().lower()
+                if not pn:
+                    continue
+                agg = prov_map.setdefault(pn, {"provider": pn, "active": 0, "cap": 0, "ready": 0, "total": 0, "next_cd_s": 0.0})
+                agg["active"] += int(pr.get("active") or 0)
+                agg["cap"] += int(pr.get("cap") or 0)
+                agg["ready"] += int(pr.get("ready") or 0)
+                agg["total"] += int(pr.get("total") or 0)
+                ncd = float(pr.get("next_cd_s") or 0.0)
+                if ncd > 0 and (agg["next_cd_s"] <= 0 or ncd < agg["next_cd_s"]):
+                    agg["next_cd_s"] = ncd
+            for ls in st.get("leases") or []:
+                if isinstance(ls, dict):
+                    lcopy = dict(ls)
+                    lcopy["gateway_url"] = g["url"]
+                    leases_all.append(lcopy)
+        out = {
+            "ok": any_ok,
+            "configured": True,
+            "gateway_url": pool[0]["url"],
+            "gateways": gw_rows,
+            "active_slots": act_tot,
+            "max_slots": max_tot,
+            "total_configs": cfg_tot,
+            "unique_configs": uniq_tot,
+            "fresh_configs": fresh_tot,
+            "cooldown_configs": cd_tot,
+            "uptime_s": min(uptimes) if uptimes else 0.0,
+            "providers": [prov_map[k] for k in sorted(prov_map)],
+            "leases": leases_all,
+        }
+        _apply_expiry(out)
+        return out
 
     @app.post("/api/v1/vpn/gateway/expiry", dependencies=[Depends(require_owner_auth)])
     async def set_vpn_provider_expiry(body: GatewayProviderExpiryBody):
@@ -3924,6 +4098,64 @@ def create_app(
         old_status = await _decommission_old_gateway(prev_url, prev_tok, clean_url)
         return {"ok": True, "gateway_url": clean_url, "old_gateway_decommission": old_status}
 
+    @app.post("/api/v1/vpn/gateway/add", dependencies=[Depends(require_owner_auth)])
+    async def add_vpn_gateway(body: SwitchGatewayBody):
+        clean_url = (body.gateway_url or "").strip().rstrip("/")
+        parsed_gw = urlparse(clean_url)
+        if (
+            not clean_url.startswith(("http://", "https://"))
+            or any(ch.isspace() or ord(ch) < 32 for ch in clean_url)
+            or not parsed_gw.netloc
+        ):
+            raise HTTPException(status_code=400, detail="Invalid gateway_url (must be http:// or https://)")
+        try:
+            gw_ip = ipaddress.ip_address((parsed_gw.hostname or "").strip("[]"))
+            if gw_ip.is_link_local:
+                raise HTTPException(status_code=400, detail="Link-local gateway_url is forbidden")
+        except ValueError:
+            pass
+        _, prev_tok = _resolve_gw_cfg()
+        eff_tok = (body.gateway_token or prev_tok or "").strip()
+        if not eff_tok:
+            raise HTTPException(status_code=400, detail="gateway_token required")
+        if any(ch.isspace() or ord(ch) < 32 for ch in eff_tok):
+            raise HTTPException(status_code=400, detail="Invalid gateway_token")
+        if body.verify:
+            await _probe_gw_status(clean_url, eff_tok)
+        pool = _resolve_gw_pool(loopback=False)
+        for item in pool:
+            if item["url"] == clean_url:
+                item["token"] = eff_tok
+                break
+        else:
+            pool.append({"url": clean_url, "token": eff_tok})
+        _persist_gw_pool(pool)
+        return {"ok": True, "gateway_url": clean_url, "gateways": [g["url"] for g in pool], "count": len(pool)}
+
+    @app.post("/api/v1/vpn/gateway/remove", dependencies=[Depends(require_owner_auth)])
+    async def remove_vpn_gateway(body: RemoveGatewayBody):
+        clean_url = (body.gateway_url or "").strip().rstrip("/")
+        pool = _resolve_gw_pool(loopback=False)
+        target = next((g for g in pool if g["url"] == clean_url), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Gateway not found in pool")
+        if len(pool) <= 1:
+            raise HTTPException(status_code=400, detail="Cannot remove the last active gateway; use /switch instead")
+        new_pool = [g for g in pool if g["url"] != clean_url]
+        _persist_gw_pool(new_pool)
+        async with broker_lock:
+            drop_lids = [k for k, v in active_broker_leases.items() if str(v.get("gw_url") or "").rstrip("/") == clean_url]
+            for lid in drop_lids:
+                active_broker_leases.pop(lid, None)
+            if drop_lids:
+                _save_broker_leases_locked()
+        decomm_st = (
+            await _decommission_old_gateway(clean_url, target["token"], new_pool[0]["url"])
+            if body.decommission
+            else "skipped"
+        )
+        return {"ok": True, "removed": clean_url, "gateways": [g["url"] for g in new_pool], "count": len(new_pool), "decommission": decomm_st}
+
     @app.post("/api/v1/vpn/gateway/provision", dependencies=[Depends(require_owner_auth)])
     async def provision_vpn_gateway(body: ProvisionGatewayBody):
         clean_host = (body.host or "").strip()
@@ -4012,8 +4244,8 @@ def create_app(
 
     @app.post("/api/v1/vpn/gateway/release", dependencies=[Depends(require_owner_auth)])
     async def release_vpn_gateway_lease(body: GatewayReleaseBody):
-        gw_url, gw_tok = _resolve_gw_cfg()
-        if not gw_url or not gw_tok:
+        pool = _resolve_gw_pool()
+        if not pool:
             raise HTTPException(status_code=400, detail="Gateway not configured")
         lid = (body.lease_id or "").strip()
         if not body.all and not lid:
@@ -4021,13 +4253,13 @@ def create_app(
         if lid and (not _VPS_ID_PAT.match(lid) or ".." in lid):
             raise HTTPException(status_code=422, detail=f"Invalid lease_id: {lid!r}")
 
-        def _gw_req(method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+        def _gw_req(g_url: str, g_tok: str, method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
             import json as _json
             raw = _json.dumps(payload).encode("utf-8") if payload is not None else None
-            hdrs = {"Authorization": f"Bearer {gw_tok}"}
+            hdrs = {"Authorization": f"Bearer {g_tok}"}
             if raw is not None:
                 hdrs["Content-Type"] = "application/json"
-            req = urllib.request.Request(f"{gw_url}{path}", data=raw, headers=hdrs, method=method)
+            req = urllib.request.Request(f"{g_url}{path}", data=raw, headers=hdrs, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=5.0) as r:
                     return r.status, _json.loads(r.read().decode("utf-8", "replace"))
@@ -4038,28 +4270,49 @@ def create_app(
                 except Exception:
                     return he.code, {"ok": False, "error": txt[:120]}
 
+        known_gw = str((active_broker_leases.get(lid) or {}).get("gw_url") or "").rstrip("/") if lid else ""
+
         def _release_sync() -> dict:
-            targets: list[str] = []
-            if body.all:
-                sc, st = _gw_req("GET", "/status")
-                if sc != 200 or not isinstance(st, dict):
-                    raise RuntimeError(f"Gateway /status HTTP {sc}")
-                targets = [str(ls.get("lease_id") or "").strip() for ls in (st.get("leases") or []) if ls.get("lease_id")]
-            else:
-                targets = [lid]
             released_leases: list[str] = []
             released_slots = 0
             errors: list[str] = []
-            for tid in targets:
-                code, res = _gw_req("POST", "/release", {"lease_id": tid})
-                if code == 200 and isinstance(res, dict) and res.get("ok"):
-                    released_leases.append(tid)
-                    released_slots += int(res.get("released") or 0)
-                elif not body.all and code == 404:
-                    raise KeyError(f"Unknown lease: {tid}")
-                else:
-                    err = res.get("error", f"HTTP {code}") if isinstance(res, dict) else f"HTTP {code}"
-                    errors.append(f"{tid[:8]}: {err}")
+            if body.all:
+                for g in pool:
+                    sc, st = _gw_req(g["url"], g["token"], "GET", "/status")
+                    if sc != 200 or not isinstance(st, dict):
+                        errors.append(f"{g['url']}: /status HTTP {sc}")
+                        continue
+                    for ls in st.get("leases") or []:
+                        tid = str(ls.get("lease_id") or "").strip()
+                        if not tid:
+                            continue
+                        code, res = _gw_req(g["url"], g["token"], "POST", "/release", {"lease_id": tid})
+                        if code == 200 and isinstance(res, dict) and res.get("ok"):
+                            released_leases.append(tid)
+                            released_slots += int(res.get("released") or 0)
+                        else:
+                            err = res.get("error", f"HTTP {code}") if isinstance(res, dict) else f"HTTP {code}"
+                            errors.append(f"{tid[:8]}: {err}")
+                if not released_leases and errors and len(pool) == 1:
+                    raise RuntimeError(errors[0])
+            else:
+                ordered = sorted(pool, key=lambda g: 0 if g["url"] == known_gw else 1)
+                found_ok = False
+                last_err = ""
+                for g in ordered:
+                    code, res = _gw_req(g["url"], g["token"], "POST", "/release", {"lease_id": lid})
+                    if code == 200 and isinstance(res, dict) and res.get("ok"):
+                        released_leases.append(lid)
+                        released_slots += int(res.get("released") or 0)
+                        found_ok = True
+                        break
+                    if code != 404:
+                        last_err = res.get("error", f"HTTP {code}") if isinstance(res, dict) else f"HTTP {code}"
+                if not found_ok:
+                    if last_err:
+                        errors.append(f"{lid[:8]}: {last_err}")
+                    else:
+                        raise KeyError(f"Unknown lease: {lid}")
             return {
                 "ok": not errors or bool(released_leases),
                 "released_leases": released_leases,
@@ -6163,11 +6416,20 @@ def create_app(
     async def agent_vpn_status(vps_id: str = Depends(require_agent_auth)):
         eff_owner, u_rec = await _broker_owner_and_user(vps_id)
         is_own = bool(u_rec and str(u_rec.get("role") or "") == "owner") or (eff_owner == resolved_user)
-        status, gw_resp = await _gw_http_call("GET", "/status", None, timeout_s=8.0, retries=1)
-        if not (200 <= status < 300) or not isinstance(gw_resp, dict):
-            return JSONResponse(status_code=status, content=gw_resp if isinstance(gw_resp, dict) else {"ok": False})
-        gw_max = int(gw_resp.get("max_slots") or 0)
-        gw_active = int(gw_resp.get("active_slots") or 0)
+        pool = _resolve_gw_pool()
+        if len(pool) > 1:
+            results = await _fetch_pool_statuses(pool, timeout_s=8.0)
+            ok_rows = [st for _, sc, st in results if 200 <= sc < 300 and isinstance(st, dict) and st.get("ok", True)]
+            if not ok_rows:
+                return JSONResponse(status_code=502, content={"ok": False, "error": "VPN gateway unreachable"})
+            gw_max = sum(int(st.get("max_slots") or 0) for st in ok_rows)
+            gw_active = sum(int(st.get("active_slots") or 0) for st in ok_rows)
+        else:
+            status, gw_resp = await _gw_http_call("GET", "/status", None, timeout_s=8.0, retries=1)
+            if not (200 <= status < 300) or not isinstance(gw_resp, dict):
+                return JSONResponse(status_code=status, content=gw_resp if isinstance(gw_resp, dict) else {"ok": False})
+            gw_max = int(gw_resp.get("max_slots") or 0)
+            gw_active = int(gw_resp.get("active_slots") or 0)
         gw_avail = max(0, gw_max - gw_active)
         if not is_own:
             async with broker_lock:
@@ -6234,7 +6496,29 @@ def create_app(
             for opt_k in ("providers", "region"):
                 if opt_k in body and body[opt_k] is not None:
                     fwd[opt_k] = body[opt_k]
-            status, gw_resp = await _gw_http_call("POST", "/lease", fwd, timeout_s=180.0, retries=1)
+            pool = _resolve_gw_pool()
+            chosen_gw_url = pool[0]["url"] if pool else ""
+            chosen_gw_tok = pool[0]["token"] if pool else ""
+            if len(pool) > 1:
+                p_stats = await _fetch_pool_statuses(pool, timeout_s=3.0)
+                ranked: list[tuple[int, int, dict[str, str]]] = []
+                for g, sc, st in p_stats:
+                    if 200 <= sc < 300 and isinstance(st, dict) and st.get("ok", True):
+                        free_s = max(0, int(st.get("max_slots") or 0) - int(st.get("active_slots") or 0))
+                        ranked.append((1 if free_s >= count else 0, free_s, g))
+                ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                candidates = [g for _, _, g in ranked] or list(pool)
+                status, gw_resp = 502, {"ok": False, "error": "VPN gateway unreachable"}
+                for cand in candidates:
+                    status, gw_resp = await _gw_http_call(
+                        "POST", "/lease", fwd, timeout_s=180.0, retries=1,
+                        gw_url_override=cand["url"], gw_tok_override=cand["token"],
+                    )
+                    if 200 <= status < 300 and isinstance(gw_resp, dict) and gw_resp.get("lease_id"):
+                        chosen_gw_url, chosen_gw_tok = cand["url"], cand["token"]
+                        break
+            else:
+                status, gw_resp = await _gw_http_call("POST", "/lease", fwd, timeout_s=180.0, retries=1)
             if 200 <= status < 300 and gw_resp.get("lease_id"):
                 new_lid = str(gw_resp["lease_id"])
                 u_now = await db.get_user(eff_owner)
@@ -6242,15 +6526,23 @@ def create_app(
                     exp_now = float((u_now or {}).get("expires_at") or 0.0)
                     if u_now is None or str(u_now.get("status") or "") != "active" or (exp_now > 0 and exp_now <= time.time()):
                         with contextlib.suppress(Exception):
-                            await _gw_http_call("POST", "/release", {"lease_id": new_lid}, timeout_s=10.0)
+                            await _gw_http_call(
+                                "POST", "/release", {"lease_id": new_lid}, timeout_s=10.0,
+                                gw_url_override=(chosen_gw_url if len(pool) > 1 else ""),
+                                gw_tok_override=(chosen_gw_tok if len(pool) > 1 else ""),
+                            )
                         raise HTTPException(status_code=403, detail="Account suspended or expired")
+                old_cross_gw: list[tuple[str, str]] = []
                 async with broker_lock:
                     if replace_flag:
                         for old_lid in [
                             k for k, v in active_broker_leases.items()
                             if v.get("owner") == eff_owner and v.get("vps_id") == vps_id
                         ]:
-                            active_broker_leases.pop(old_lid, None)
+                            prev_rec = active_broker_leases.pop(old_lid, None)
+                            prev_g = str((prev_rec or {}).get("gw_url") or "")
+                            if len(pool) > 1 and prev_g and prev_g != chosen_gw_url:
+                                old_cross_gw.append((old_lid, prev_g))
                     actual_cnt = len(gw_resp.get("proxies") or []) or count
                     exp_at = float(gw_resp.get("expires_at") or (time.time() + float(ttl_s)))
                     active_broker_leases[new_lid] = {
@@ -6259,8 +6551,13 @@ def create_app(
                         "count": actual_cnt,
                         "expires_at": exp_at,
                         "created_at": time.time(),
+                        "gw_url": chosen_gw_url,
                     }
                     _save_broker_leases_locked()
+                for old_lid, prev_g in old_cross_gw:
+                    tu, tt = _lookup_gw_creds(prev_g)
+                    with contextlib.suppress(Exception):
+                        await _gw_http_call("POST", "/release", {"lease_id": old_lid}, timeout_s=10.0, gw_url_override=tu, gw_tok_override=tt)
             elif replace_flag and status in (404, 409, 503):
                 async with broker_lock:
                     stale_lids = [
@@ -6294,7 +6591,12 @@ def create_app(
         err_resp = await _verify_or_reconcile_broker_lease(lid, eff_owner, vps_id)
         if err_resp is not None:
             return err_resp
-        status, gw_resp = await _gw_http_call("POST", "/heartbeat", body, timeout_s=30.0)
+        rec_gw = str((active_broker_leases.get(lid) or {}).get("gw_url") or "")
+        if len(_resolve_gw_pool()) > 1 and rec_gw:
+            tu, tt = _lookup_gw_creds(rec_gw)
+            status, gw_resp = await _gw_http_call("POST", "/heartbeat", body, timeout_s=30.0, gw_url_override=tu, gw_tok_override=tt)
+        else:
+            status, gw_resp = await _gw_http_call("POST", "/heartbeat", body, timeout_s=30.0)
         async with broker_lock:
             rec2 = active_broker_leases.get(lid)
             if status == 404:
@@ -6318,7 +6620,12 @@ def create_app(
         err_resp = await _verify_or_reconcile_broker_lease(lid, eff_owner, vps_id)
         if err_resp is not None:
             return err_resp
-        status, gw_resp = await _gw_http_call("POST", "/rotate", body, timeout_s=90.0)
+        rec_gw = str((active_broker_leases.get(lid) or {}).get("gw_url") or "")
+        if len(_resolve_gw_pool()) > 1 and rec_gw:
+            tu, tt = _lookup_gw_creds(rec_gw)
+            status, gw_resp = await _gw_http_call("POST", "/rotate", body, timeout_s=90.0, gw_url_override=tu, gw_tok_override=tt)
+        else:
+            status, gw_resp = await _gw_http_call("POST", "/rotate", body, timeout_s=90.0)
         async with broker_lock:
             rec2 = active_broker_leases.get(lid)
             if status == 404:
@@ -6342,7 +6649,12 @@ def create_app(
         err_resp = await _verify_or_reconcile_broker_lease(lid, eff_owner, vps_id, pop=False)
         if err_resp is not None:
             return err_resp
-        status, gw_resp = await _gw_http_call("POST", "/release", body, timeout_s=30.0)
+        rec_gw = str((active_broker_leases.get(lid) or {}).get("gw_url") or "")
+        if len(_resolve_gw_pool()) > 1 and rec_gw:
+            tu, tt = _lookup_gw_creds(rec_gw)
+            status, gw_resp = await _gw_http_call("POST", "/release", body, timeout_s=30.0, gw_url_override=tu, gw_tok_override=tt)
+        else:
+            status, gw_resp = await _gw_http_call("POST", "/release", body, timeout_s=30.0)
         if 200 <= status < 300 or status == 404:
             async with broker_lock:
                 if active_broker_leases.pop(lid, None) is not None:

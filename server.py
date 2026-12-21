@@ -2065,7 +2065,7 @@ class GatewayServer:
         ("proton-free", 1),
         ("proton_free", 1),
         ("proton", 9),
-        ("surfshark", 18),
+        ("surfshark", 25),
         ("nord", 5),
         ("purevpn", 9),
         ("pia", 15),
@@ -2075,7 +2075,7 @@ class GatewayServer:
 
     @staticmethod
     def _auth_cap_for(auth_path: str, cfg_path: str = "") -> int:
-        """Concurrent tunnel caps per auth account/provider (surfshark=18, pia=15, express=10, proton=9, nord=5, purevpn=9, free=1)."""
+        """Concurrent tunnel caps per auth account/provider (surfshark=25, pia=15, express=10, proton=9, nord=5, purevpn=9, free=1)."""
         local_parts: list[str] = []
         for p in (auth_path, cfg_path):
             if not p:
@@ -4271,7 +4271,7 @@ async def _selftest_gateway_async() -> None:
                             pf_cnt = sum(1 for v in gw_c2._reserved_cfgs.values() if "vpns-proton-free" + os.sep in v)
                             s_cnt = sum(1 for v in gw_c2._reserved_cfgs.values() if "vpns-surfshark" + os.sep in v)
                             assert p_cnt == 9 and pf_cnt == 1 and s_cnt == 6, (p_cnt, pf_cnt, s_cnt)
-                            assert gw_c2._auth_cap_for("/vpns-surfshark/auth.txt") == 18
+                            assert gw_c2._auth_cap_for("/vpns-surfshark/auth.txt") == 25
                             assert gw_c2._auth_cap_for("/vpns-proton/auth.txt") == 9
                             assert gw_c2._auth_cap_for("/vpns-proton-free/auth.txt") == 1
                             assert gw_c2._auth_cap_for("/vpns-nord/auth.txt") == 5

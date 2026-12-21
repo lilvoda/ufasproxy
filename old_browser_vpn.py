@@ -8036,7 +8036,10 @@ async def async_main():
             stats['lookup_pending'] = 0
         if _CACHE_DIRTY:
             _save_static_cache()
-        stats['status'] = 'ABORTED' if aborted_on_errors else ('STOPPED' if interrupted else ('DONE' if work_finished else 'ABORTED'))
+        stats['status'] = (
+            'VPN_LEASE_LOST' if (aborted_on_errors and _VPNPOOL_CFG.get('api_lease_dead'))
+            else ('ABORTED' if aborted_on_errors else ('STOPPED' if interrupted else ('DONE' if work_finished else 'ABORTED')))
+        )
         _flush_status_json()
         if _TUI_ACTIVE:
             render_dashboard(force=True)
