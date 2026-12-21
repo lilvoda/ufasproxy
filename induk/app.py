@@ -362,7 +362,7 @@ class ProvisionGatewayBody(BaseModel):
     password: str = ""
     private_key: str = ""
     api_port: int = Field(default=8080, ge=1025, le=65535)
-    max_slots: int = Field(default=160, ge=1, le=200)
+    max_slots: int = Field(default=160, ge=1, le=300)
     gateway_token: str = ""
     auto_switch: bool = True
 

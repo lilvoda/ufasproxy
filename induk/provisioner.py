@@ -500,8 +500,8 @@ def _validate_gw_inputs(
     if not (1025 <= port_i <= 65535):
         raise ValueError("api_port must be 1025..65535")
     slots_i = int(max_slots)
-    if not (1 <= slots_i <= 120):
-        raise ValueError("max_slots must be 1..120")
+    if not (1 <= slots_i <= 300):
+        raise ValueError("max_slots must be 1..300")
     clean_induk = (induk_ip or "").strip()
     if clean_induk:
         clean_induk = str(ipaddress.ip_address(clean_induk))
@@ -641,6 +641,8 @@ def _render_gateway_setup_script(
         'echo "[gw] Starting ufasproxy.service and waiting for /status..."',
         "systemctl daemon-reload",
         "systemctl enable ufasproxy >/dev/null",
+        "[ -f /etc/systemd/system/ufasproxy-expire.timer ] && systemctl enable --now ufasproxy-expire.timer >/dev/null 2>&1 || true",
+        "[ -f /etc/systemd/system/ufasvpn-update.timer ] && systemctl enable --now ufasvpn-update.timer >/dev/null 2>&1 || true",
         "systemctl restart ufasproxy",
         'LOCAL_TOK=$(grep -m1 "^UFASPROXY_TOKEN=" /root/ufasproxy/token.env | cut -d= -f2- | tr -d "\\"\'\\r\\n")',
         "READY=0",

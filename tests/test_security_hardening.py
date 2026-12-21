@@ -312,10 +312,17 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
         assert "INDUK_GATEWAY_TOKEN=tok-restored-999" in gw_env
 
         # Sanity-check setup script & HTML IDs
-        h, ip_c, ap, sl = _validate_gw_inputs("203.0.113.55", str(bak_file), "43.128.98.125", 8080, 60)
-        assert (h, ip_c, ap, sl) == ("203.0.113.55", "43.128.98.125", 8080, 60)
+        h, ip_c, ap, sl = _validate_gw_inputs("203.0.113.55", str(bak_file), "43.128.98.125", 8080, 160)
+        assert (h, ip_c, ap, sl) == ("203.0.113.55", "43.128.98.125", 8080, 160)
+        assert _validate_gw_inputs("203.0.113.55", str(bak_file), "43.128.98.125", 8080, 200)[3] == 200
+        try:
+            _validate_gw_inputs("203.0.113.55", str(bak_file), "43.128.98.125", 8080, 301)
+            raise AssertionError("expected ValueError for max_slots=301")
+        except ValueError as exc:
+            assert "1..300" in str(exc)
         sc = _render_gateway_setup_script(h, 22, ip_c, ap, sl, "", "https://github.com/lilvoda/ufasproxy.git")
         assert "ufw allow from \"$INDUK_IP\" to any port \"$API_PORT\" proto tcp" in sc
+        assert "ufasproxy-expire.timer" in sc
         assert "/root/ufasproxy/token.env" in sc
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
