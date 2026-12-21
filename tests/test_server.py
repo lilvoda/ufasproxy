@@ -297,8 +297,8 @@ def test_nord_auth_cap_and_circuit_breaker_across_folders(tmp_path):
         slot_manager=mgr,
     )
     assert gw._auth_cap_for("/vpns-nord/auth.txt") == 5
-    assert gw.NORD_MAX_CONCURRENT_HANDSHAKES == 2
-    assert gw.NORD_HANDSHAKE_SPACING_S == 1.5
+    assert gw.NORD_MAX_CONCURRENT_HANDSHAKES == 4
+    assert gw.NORD_HANDSHAKE_SPACING_S == 0.5
     assert gw.NORD_AUTH_FAIL_TRIP == 5
     assert gw.NORD_CIRCUIT_BREAKER_S == 600.0
 
@@ -368,14 +368,14 @@ def test_nord_handshake_gate_limits_concurrency_and_spacing(tmp_path):
                 return time.monotonic()
 
         t_p_start = time.monotonic()
-        _, _, _, _, p_done = await asyncio.gather(
-            _nord_task(), _nord_task(), _nord_task(), _nord_task(), _proton_task()
+        _, _, _, _, _, _, p_done = await asyncio.gather(
+            _nord_task(), _nord_task(), _nord_task(), _nord_task(), _nord_task(), _nord_task(), _proton_task()
         )
         return p_done - t_p_start
 
     proton_elapsed = asyncio.run(_run())
-    assert peak <= 2
-    assert len(starts) == 4
+    assert peak <= 4
+    assert len(starts) == 6
     starts.sort()
     gaps = [starts[i + 1] - starts[i] for i in range(len(starts) - 1)]
     assert all(g >= 0.05 for g in gaps), f"expected >=0.05s spacing, got {gaps}"

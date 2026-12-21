@@ -1697,8 +1697,8 @@ class GatewayServer:
     AUTH_FAIL_MAX = 20
     AUTH_FAIL_WINDOW_S = 60.0
     AUTH_FAIL_MAX_IPS = 2048
-    NORD_MAX_CONCURRENT_HANDSHAKES = 2
-    NORD_HANDSHAKE_SPACING_S = 1.5
+    NORD_MAX_CONCURRENT_HANDSHAKES = 4
+    NORD_HANDSHAKE_SPACING_S = 0.5
     NORD_AUTH_FAIL_TRIP = 5
     NORD_CIRCUIT_BREAKER_S = 600.0
 
@@ -2618,85 +2618,85 @@ class GatewayServer:
         lease_budget_s = min(165.0, max(75.0, count * 8.0))
 
         async def _start_one(entry: _SlotEntry) -> bool:
-            async with sem:
-                async with self._slot_locks[entry.slot]:
-                    for _attempt in range(self.MAX_LEASE_ATTEMPTS_PER_SLOT):
-                        if abort_event.is_set() or self._stopping:
+            async with self._slot_locks[entry.slot]:
+                for _attempt in range(self.MAX_LEASE_ATTEMPTS_PER_SLOT):
+                    if abort_event.is_set() or self._stopping:
+                        return False
+                    async with self._lock:
+                        cfg = self._pick_next_config(attempted, allow_cooldown_fallback=True)
+                        if cfg is None:
+                            if not allow_partial:
+                                abort_event.set()
                             return False
-                        async with self._lock:
-                            cfg = self._pick_next_config(attempted, allow_cooldown_fallback=True)
-                            if cfg is None:
-                                if not allow_partial:
-                                    abort_event.set()
-                                return False
-                            attempted.add(cfg)
-                            self._reserved_cfgs[entry.slot] = cfg
+                        attempted.add(cfg)
+                        self._reserved_cfgs[entry.slot] = cfg
 
-                        ok = False
-                        try:
-                            async with self._handshake_gate(cfg):
+                    ok = False
+                    try:
+                        async with self._handshake_gate(cfg):
+                            async with sem:
                                 ok = await self.slot_manager.start_slot(entry.slot, cfg)
+                    except Exception as exc:
+                        LOG.warning("slot %d start_slot error: %s", entry.slot, exc)
+                        ok = False
+
+                    if ok:
+                        if abort_event.is_set() or self._stopping:
+                            with contextlib.suppress(Exception):
+                                await self.slot_manager.stop_slot(entry.slot)
+                            async with self._lock:
+                                if self._reserved_cfgs.get(entry.slot) == cfg:
+                                    self._reserved_cfgs.pop(entry.slot, None)
+                            return False
+                        bridge = HttpToSocksBridge(host=self.host, idle_timeout_s=min(180.0, max(60.0, ttl_s)))
+                        try:
+                            await bridge.start(
+                                entry.port,
+                                f"198.18.{entry.slot}.2",
+                                1080,
+                                make_basic_auth_fn(entry.user, entry.passwd),
+                            )
+                            async with self._lock:
+                                if self._stopping or abort_event.is_set():
+                                    abort_now = True
+                                else:
+                                    entry.cfg = cfg
+                                    entry.bridge = bridge
+                                    entry.alive = True
+                                    self._fail_streaks.pop(cfg, None)
+                                    self._clear_auth_failures(cfg)
+                                    abort_now = False
                         except Exception as exc:
-                            LOG.warning("slot %d start_slot error: %s", entry.slot, exc)
-                            ok = False
-
-                        if ok:
-                            if abort_event.is_set() or self._stopping:
-                                with contextlib.suppress(Exception):
-                                    await self.slot_manager.stop_slot(entry.slot)
-                                async with self._lock:
-                                    if self._reserved_cfgs.get(entry.slot) == cfg:
-                                        self._reserved_cfgs.pop(entry.slot, None)
-                                return False
-                            bridge = HttpToSocksBridge(host=self.host, idle_timeout_s=min(180.0, max(60.0, ttl_s)))
-                            try:
-                                await bridge.start(
-                                    entry.port,
-                                    f"198.18.{entry.slot}.2",
-                                    1080,
-                                    make_basic_auth_fn(entry.user, entry.passwd),
-                                )
-                                async with self._lock:
-                                    if self._stopping or abort_event.is_set():
-                                        abort_now = True
-                                    else:
-                                        entry.cfg = cfg
-                                        entry.bridge = bridge
-                                        entry.alive = True
-                                        self._fail_streaks.pop(cfg, None)
-                                        self._clear_auth_failures(cfg)
-                                        abort_now = False
-                            except Exception as exc:
-                                LOG.warning("slot %d bridge bind failed on %d: %s", entry.slot, entry.port, exc)
-                                if not allow_partial:
-                                    abort_event.set()
-                                abort_now = True
-                            except BaseException:
-                                with contextlib.suppress(Exception):
-                                    await bridge.stop()
-                                with contextlib.suppress(Exception):
-                                    await self.slot_manager.stop_slot(entry.slot)
-                                async with self._lock:
-                                    if self._reserved_cfgs.get(entry.slot) == cfg:
-                                        self._reserved_cfgs.pop(entry.slot, None)
-                                raise
-                            if abort_now:
+                            LOG.warning("slot %d bridge bind failed on %d: %s", entry.slot, entry.port, exc)
+                            if not allow_partial:
+                                abort_event.set()
+                            abort_now = True
+                        except BaseException:
+                            with contextlib.suppress(Exception):
                                 await bridge.stop()
-                                with contextlib.suppress(Exception):
-                                    await self.slot_manager.stop_slot(entry.slot)
-                                async with self._lock:
-                                    if self._reserved_cfgs.get(entry.slot) == cfg:
-                                        self._reserved_cfgs.pop(entry.slot, None)
-                                return False
-                            return True
+                            with contextlib.suppress(Exception):
+                                await self.slot_manager.stop_slot(entry.slot)
+                            async with self._lock:
+                                if self._reserved_cfgs.get(entry.slot) == cfg:
+                                    self._reserved_cfgs.pop(entry.slot, None)
+                            raise
+                        if abort_now:
+                            await bridge.stop()
+                            with contextlib.suppress(Exception):
+                                await self.slot_manager.stop_slot(entry.slot)
+                            async with self._lock:
+                                if self._reserved_cfgs.get(entry.slot) == cfg:
+                                    self._reserved_cfgs.pop(entry.slot, None)
+                            return False
+                        return True
 
-                        async with self._lock:
-                            if self._reserved_cfgs.get(entry.slot) == cfg:
-                                self._reserved_cfgs.pop(entry.slot, None)
-                            self._mark_failed(cfg)
-                    if not allow_partial:
-                        abort_event.set()
-                    return False
+                    async with self._lock:
+                        if self._reserved_cfgs.get(entry.slot) == cfg:
+                            self._reserved_cfgs.pop(entry.slot, None)
+                        self._mark_failed(cfg)
+                if not allow_partial:
+                    abort_event.set()
+                return False
 
         tasks = [asyncio.create_task(_start_one(e)) for e in entries]
         committed = False
