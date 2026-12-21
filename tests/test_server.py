@@ -125,3 +125,76 @@ def test_gateway_decommission_releases_leases_and_calls_hook(tmp_path):
     assert sorted(released_ids) == ["lease-a", "lease-b"]
     assert gw._leases == {}
     assert called == ["wiped"]
+
+
+def test_update_nord_filters_dedicated_ip_and_offline(tmp_path, monkeypatch):
+    import io
+    import json
+    import zipfile
+    import pytest
+    from scripts import update_ovpn_daily as upd
+
+    d1 = tmp_path / "vpns-nord"
+    d2 = tmp_path / "vpns-nord-2"
+    d1.mkdir()
+    d2.mkdir()
+    (d1 / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (d2 / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (d1 / "stale.nordvpn.com.udp.ovpn").write_text("client\nremote 198.51.100.250 1194\n", encoding="utf-8")
+
+    def _srv_entry(host: str, status: str, groups: list[str], udp_status: str = "online") -> dict:
+        return {
+            "hostname": host,
+            "status": status,
+            "groups": [{"identifier": g} for g in groups],
+            "technologies": [{"identifier": "openvpn_udp", "pivot": {"status": udp_status}}],
+        }
+
+    api_payload = [
+        _srv_entry("sg554.nordvpn.com", "online", ["legacy_standard", "asia_pacific"]),
+        _srv_entry("jp1284.nordvpn.com", "online", ["legacy_standard", "legacy_p2p"]),
+        _srv_entry("sg607.nordvpn.com", "online", ["legacy_dedicated_ip"]),
+        _srv_entry("kr164.nordvpn.com", "online", ["legacy_standard", "legacy_dedicated_ip"]),
+        _srv_entry("us500.nordvpn.com", "offline", ["legacy_standard"]),
+        _srv_entry("nl100.nordvpn.com", "online", ["legacy_standard"], udp_status="offline"),
+    ]
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        for idx, host in enumerate([
+            "sg554.nordvpn.com",
+            "jp1284.nordvpn.com",
+            "sg607.nordvpn.com",
+            "kr164.nordvpn.com",
+            "us500.nordvpn.com",
+            "nl100.nordvpn.com",
+            "de999.nordvpn.com",
+        ], 1):
+            zf.writestr(f"ovpn_udp/{host}.udp.ovpn", f"client\nproto udp\nremote 198.51.100.{idx} 1194\n")
+    zip_bytes = zip_buf.getvalue()
+
+    def _fake_fetch(url: str, timeout: int = 45) -> bytes:
+        if url == upd.NORD_API_URL:
+            return json.dumps(api_payload).encode("utf-8")
+        if url == upd.NORD_ZIP_URL:
+            return zip_bytes
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(upd, "_fetch", _fake_fetch)
+    msg = upd.update_nord(str(tmp_path), min_ips=2)
+    assert "2 standard IPv4 across 2 dirs" in msg
+
+    f1 = sorted(p.name for p in d1.glob("*.ovpn"))
+    f2 = sorted(p.name for p in d2.glob("*.ovpn"))
+    assert len(f1) == 1 and len(f2) == 1
+    assert sorted(f1 + f2) == ["jp1284.nordvpn.com.udp.ovpn", "sg554.nordvpn.com.udp.ovpn"]
+
+    # Fail-closed: API returning fewer than min_ips must raise and keep existing files untouched.
+    monkeypatch.setattr(
+        upd,
+        "_fetch",
+        lambda url, timeout=45: json.dumps([api_payload[0]]).encode("utf-8"),
+    )
+    with pytest.raises(RuntimeError, match="standard pool too small"):
+        upd.update_nord(str(tmp_path), min_ips=2)
+    assert sorted(p.name for p in d1.glob("*.ovpn")) == f1
+    assert sorted(p.name for p in d2.glob("*.ovpn")) == f2

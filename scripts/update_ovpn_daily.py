@@ -18,6 +18,8 @@ import zipfile
 
 PROTON_PORTS = (1194, 5060, 4569, 51820, 80)
 NORD_ZIP_URL = "https://downloads.nordcdn.com/configs/archives/servers/ovpn.zip"
+NORD_API_URL = "https://api.nordvpn.com/v1/servers?limit=10000"
+_NORD_EXCLUDED_GROUPS = frozenset({"legacy_dedicated_ip", "legacy_double_vpn", "legacy_onion_over_vpn"})
 PIA_ZIP_URL = "https://www.privateinternetaccess.com/openvpn/openvpn.zip"
 GLUETUN_BASE = "https://raw.githubusercontent.com/qdm12/gluetun-servers/main/pkg/servers"
 _IP_RE = re.compile(r"(?m)^\s*remote\s+(\S+)")
@@ -48,13 +50,40 @@ def _check_auth(dirs: list[str]) -> bool:
     return True
 
 
-def update_nord(base_dir: str) -> str:
+def _fetch_nord_standard_hosts(min_hosts: int = 3000) -> set[str]:
+    servers = json.loads(_fetch(NORD_API_URL, timeout=45).decode("utf-8"))
+    if not isinstance(servers, list):
+        raise RuntimeError("Nord API returned unexpected payload")
+    hosts: set[str] = set()
+    for srv in servers:
+        if not isinstance(srv, dict) or srv.get("status") != "online":
+            continue
+        groups = {g.get("identifier") for g in (srv.get("groups") or []) if isinstance(g, dict)}
+        if "legacy_standard" not in groups or not groups.isdisjoint(_NORD_EXCLUDED_GROUPS):
+            continue
+        techs = {
+            t.get("identifier")
+            for t in (srv.get("technologies") or [])
+            if isinstance(t, dict) and (t.get("pivot") or {}).get("status") == "online"
+        }
+        if "openvpn_udp" not in techs:
+            continue
+        host = str(srv.get("hostname") or "").strip().lower()
+        if host:
+            hosts.add(host)
+    if len(hosts) < min_hosts:
+        raise RuntimeError(f"Nord API standard pool too small ({len(hosts)} < {min_hosts})")
+    return hosts
+
+
+def update_nord(base_dir: str, min_ips: int = 3000) -> str:
     dirs = sorted(
         (d for d in glob.glob(os.path.join(base_dir, "vpns-nord*")) if os.path.isdir(d)),
         key=lambda p: (0 if os.path.basename(p) == "vpns-nord" else int(os.path.basename(p).split("-")[-1])),
     )
     if not dirs or not _check_auth(dirs):
         return "nord: skipped (no dirs or missing auth.txt)"
+    valid_hosts = _fetch_nord_standard_hosts(min_hosts=min_ips)
     zf = zipfile.ZipFile(io.BytesIO(_fetch(NORD_ZIP_URL, timeout=60)))
     by_ip: dict[str, tuple[str, bytes]] = {}
     for n in sorted(zf.namelist()):
@@ -65,6 +94,9 @@ def update_nord(base_dir: str) -> str:
         bnl = bn.lower()
         if "onion" in bnl or re.match(r"^[a-z]{2}-[a-z]{2}\d+", bnl):
             continue
+        host = bnl[:-9] if bnl.endswith(".udp.ovpn") else ""
+        if host not in valid_hosts:
+            continue
         data = zf.read(n)
         m = _IP_RE.search(data.decode("utf-8", "ignore"))
         if not m or not _is_ipv4(m.group(1)):
@@ -72,8 +104,8 @@ def update_nord(base_dir: str) -> str:
         ip = m.group(1)
         if ip not in by_ip:
             by_ip[ip] = (bn, data)
-    if len(by_ip) < 3000:
-        raise RuntimeError(f"Nord pool too small ({len(by_ip)} < 3000)")
+    if len(by_ip) < min_ips:
+        raise RuntimeError(f"Nord pool too small ({len(by_ip)} < {min_ips})")
     items = sorted(by_ip.values(), key=lambda x: x[0])
     for d in dirs:
         for fp in glob.glob(os.path.join(d, "*.ovpn")):
@@ -81,7 +113,7 @@ def update_nord(base_dir: str) -> str:
     for i, (bn, data) in enumerate(items):
         with open(os.path.join(dirs[i % len(dirs)], bn), "wb") as fh:
             fh.write(data)
-    return f"nord: {len(items)} unique IPv4 across {len(dirs)} dirs"
+    return f"nord: {len(items)} standard IPv4 across {len(dirs)} dirs (api={len(valid_hosts)})"
 
 
 def update_proton(base_dir: str) -> str:
