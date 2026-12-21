@@ -413,3 +413,63 @@ def test_update_purevpn_syncs_all_directories(tmp_path, monkeypatch):
     assert sorted(p.name for p in d2.glob("*.ovpn")) == expected
     assert sorted(p.name for p in d3.glob("*.ovpn")) == expected
     assert sorted(p.name for p in other.glob("*.ovpn")) == ["keep.udp.ovpn"]
+
+
+def test_extract_ovpn_remote_ip_keeps_proton_b_exit_distinct(tmp_path):
+    p_dir = tmp_path / "vpns-proton"
+    p_dir.mkdir()
+    (p_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    node1 = p_dir / "node1.protonvpn.udp.ovpn"
+    node2 = p_dir / "node2.protonvpn.udp.ovpn"
+    plain1 = p_dir / "plain1.protonvpn.udp.ovpn"
+    plain2 = p_dir / "plain2.protonvpn.udp.ovpn"
+    node1.write_text(
+        '# Please use "proton+b:1" in order to enforce exiting through CH#1.\nclient\nproto udp\nremote 198.51.100.10 1194\n',
+        encoding="utf-8",
+    )
+    node2.write_text(
+        '# Please use "proton+b:2" in order to enforce exiting through CH#2.\nclient\nproto udp\nremote 198.51.100.10 1194\n',
+        encoding="utf-8",
+    )
+    plain1.write_text("client\nproto udp\nremote 198.51.100.20 1194\n", encoding="utf-8")
+    plain2.write_text("client\nproto udp\nremote 198.51.100.20 1194\n", encoding="utf-8")
+
+    assert _srv._extract_ovpn_remote_ip(str(node1)) == "198.51.100.10+b:1"
+    assert _srv._extract_ovpn_remote_ip(str(node2)) == "198.51.100.10+b:2"
+    assert _srv._extract_ovpn_remote_ip(str(plain1)) == "198.51.100.20"
+    assert _srv._extract_ovpn_remote_ip(str(plain2)) == "198.51.100.20"
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(p_dir), auth_file=str(p_dir / "auth.txt"), state_dir=str(tmp_path / "st"))
+    gw = _srv.GatewayServer(ovpn_dir=str(p_dir), max_slots=4, public_ip="127.0.0.1", slot_manager=mgr)
+
+    now = time.monotonic()
+    gw._mark_cooldown(str(node1), 600.0)
+    assert gw._cooldowns.get(str(node2), 0.0) <= now
+
+    gw._mark_cooldown(str(plain1), 600.0)
+    assert gw._cooldowns.get(str(plain2), 0.0) > now
+
+
+def test_pick_next_config_cooldown_prefers_longest_rested_across_providers(tmp_path):
+    pure_dir = tmp_path / "vpns-purevpn"
+    ss_dir = tmp_path / "vpns-surfshark"
+    pure_dir.mkdir()
+    ss_dir.mkdir()
+    (pure_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (ss_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    pure1 = pure_dir / "pure_sg_1.udp.ovpn"
+    ss1 = ss_dir / "ss_sg_1.udp.ovpn"
+    ss2 = ss_dir / "ss_sg_2.udp.ovpn"
+    pure1.write_text("client\nproto udp\nremote 198.51.100.1 1194\n", encoding="utf-8")
+    ss1.write_text("client\nproto udp\nremote 198.51.100.2 1194\n", encoding="utf-8")
+    ss2.write_text("client\nproto udp\nremote 198.51.100.3 1194\n", encoding="utf-8")
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(pure_dir), auth_file=str(pure_dir / "auth.txt"), state_dir=str(tmp_path / "st"))
+    gw = _srv.GatewayServer(ovpn_dir=[str(pure_dir), str(ss_dir)], max_slots=6, public_ip="127.0.0.1", slot_manager=mgr)
+
+    gw._reserved_cfgs[1] = str(ss1)
+    now = time.monotonic()
+    gw._cooldowns[str(pure1)] = now + 900.0
+    gw._cooldowns[str(ss2)] = now + 30.0
+
+    assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == str(ss2)

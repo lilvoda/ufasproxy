@@ -88,14 +88,18 @@ def _ovpn_region_tier(path: str) -> int:
 
 
 def _extract_ovpn_remote_ip(path: str) -> str:
-    """Read the first OpenVPN `remote <host>` entry so configs sharing an exit IP can be deduplicated."""
+    """Read the first OpenVPN `remote <host>` entry (plus Proton `+b:N` exit tag if present) for dedup/cooldown."""
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as fh:
             head = fh.read(4096)
     except OSError:
         return ""
     m = re.search(r"^\s*remote\s+([^\s#;]+)", head, re.M | re.I)
-    return m.group(1).strip().lower() if m else ""
+    if not m:
+        return ""
+    ip = m.group(1).strip().lower()
+    m_b = re.search(r"(?m)^#.*\+(b:\d+)\b", head, re.I)
+    return f"{ip}+{m_b.group(1).lower()}" if m_b else ip
 
 
 def discover_ovpn_configs(ovpn_dir: str, shuffle: bool = False) -> tuple[list[str], str]:
@@ -2158,9 +2162,9 @@ class GatewayServer:
                         1 if ic[5] in used_bnames else 0,
                         1 if (avoid_auth and ic[4] == avoid_auth) else 0,
                         self._fail_streaks.get(ic[1], 0),
+                        int(max(0.0, self._cooldowns.get(ic[1], 0.0) - now) // 60),
                         _prov_util(ic[2]),
                         active_by_auth.get(ic[4], 0) if balance_auth else 0,
-                        int(max(0.0, self._cooldowns.get(ic[1], 0.0) - now) // 60),
                         ic[3],
                         _rtt_bucket(ic[1]),
                         self._PROVIDER_ORDER.get(ic[2], 99),
