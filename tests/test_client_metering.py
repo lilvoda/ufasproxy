@@ -1170,3 +1170,140 @@ def test_immediate_rotation_split_retry_budgets_requeue_and_waf_classification(m
         obv._PROXY_FAILS.update(saved_fails)
         obv._PROXY_WAF_STREAK.clear()
         obv._PROXY_WAF_STREAK.update(saved_streak)
+
+
+def test_metered_cdn_direct_bypass_and_upstream_fallback(monkeypatch):
+    for h in (
+        "g.alicdn.com",
+        "o.alicdn.com",
+        "aeis.alicdn.com",
+        "d.alicdn.com",
+        "laz-g-cdn.alicdn.com",
+        "cdn.web.moontontech.com",
+    ):
+        assert h in obv._METERED_CDN_DIRECT_HOSTS
+    for non_direct in (
+        "sg-captcha.alicdn.com",
+        "cf.aliyun.com",
+        "acjs.aliyun.com",
+        "ynuf.aliapp.org",
+        "mtacc.mobilelegends.com",
+        "accountmtapi.mobilelegends.com",
+        "mtpassapi.mobilelegends.com",
+        "mpass.mobilelegends.com",
+        "api.moba5v5.com",
+    ):
+        assert non_direct not in obv._METERED_CDN_DIRECT_HOSTS
+
+    saved_tx = obv.stats.get("bytes_tx")
+    saved_rx = obv.stats.get("bytes_rx")
+    saved_used = obv.stats.get("bytes_used")
+
+    async def _run():
+        upstream_seen = []
+        direct_seen = []
+        fail_direct = {"flag": False}
+
+        async def _mock_up(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                upstream_seen.append(head)
+                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await writer.drain()
+                data = await reader.read(4096)
+                if data:
+                    writer.write(b"UP:" + data)
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        async def _mock_cdn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            try:
+                data = await reader.read(4096)
+                direct_seen.append(data)
+                if data:
+                    writer.write(b"CDN:" + data)
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        up_srv = await asyncio.start_server(_mock_up, "127.0.0.1", 0)
+        cdn_srv = await asyncio.start_server(_mock_cdn, "127.0.0.1", 0)
+        up_port = up_srv.sockets[0].getsockname()[1]
+        cdn_port = cdn_srv.sockets[0].getsockname()[1]
+
+        orig_open = asyncio.open_connection
+
+        async def _fake_open(host=None, port=None, **kw):
+            if host in ("g.alicdn.com", "o.alicdn.com"):
+                if fail_direct["flag"]:
+                    raise OSError("direct cdn unreachable")
+                assert port == 443
+                return await orig_open("127.0.0.1", cdn_port)
+            return await orig_open(host, port, **kw)
+
+        monkeypatch.setattr(asyncio, "open_connection", _fake_open)
+
+        mp = obv._LocalMeteringProxy()
+        await mp.start()
+        try:
+            loc = mp.register_slot(f"http://u:p@127.0.0.1:{up_port}")
+            parsed = obv.parse_proxy(loc)
+            auth = base64.b64encode(f"{parsed['username']}:{parsed['password']}".encode()).decode()
+
+            # 1. Pure static CDN hosts go direct with 0 upstream connects and 0 metered bytes
+            for cdn_host, payload in (("g.alicdn.com", b"JS_BUNDLE"), ("o.alicdn.com", b"LOCALE_JSON")):
+                r, w = await orig_open("127.0.0.1", mp.port)
+                w.write(
+                    f"CONNECT {cdn_host}:443 HTTP/1.1\r\nHost: {cdn_host}:443\r\n"
+                    f"Proxy-Authorization: Basic {auth}\r\n\r\n".encode()
+                )
+                await w.drain()
+                est = await r.readuntil(b"\r\n\r\n")
+                assert b"200 Connection Established" in est
+                w.write(payload)
+                await w.drain()
+                w.write_eof()
+                echo = await r.read(4096)
+                w.close()
+                assert echo == b"CDN:" + payload
+
+            await asyncio.sleep(0.05)
+            assert len(direct_seen) == 2
+            assert len(upstream_seen) == 0
+            assert mp.tx_bytes == 0 and mp.rx_bytes == 0
+            assert mp.host_bytes == {}
+
+            # 2. Automatic fallback to DataImpulse upstream if direct open_connection raises OSError
+            fail_direct["flag"] = True
+            r, w = await orig_open("127.0.0.1", mp.port)
+            w.write(
+                f"CONNECT g.alicdn.com:443 HTTP/1.1\r\nHost: g.alicdn.com:443\r\n"
+                f"Proxy-Authorization: Basic {auth}\r\n\r\n".encode()
+            )
+            await w.drain()
+            est = await r.readuntil(b"\r\n\r\n")
+            assert b"200 Connection Established" in est
+            w.write(b"FALLBACK_OK")
+            await w.drain()
+            w.write_eof()
+            echo = await r.read(4096)
+            w.close()
+            assert echo == b"UP:FALLBACK_OK"
+
+            await asyncio.sleep(0.05)
+            assert len(upstream_seen) == 1
+            assert b"CONNECT g.alicdn.com:443 HTTP/1.1" in upstream_seen[0]
+            assert mp.tx_bytes > 0 and mp.rx_bytes > 0
+            assert mp.host_bytes["g.alicdn.com"]["n"] == 1
+        finally:
+            await mp.stop()
+            up_srv.close()
+            cdn_srv.close()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        obv.stats["bytes_tx"] = saved_tx
+        obv.stats["bytes_rx"] = saved_rx
+        obv.stats["bytes_used"] = saved_used

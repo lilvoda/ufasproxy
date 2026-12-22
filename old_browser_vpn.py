@@ -5424,6 +5424,16 @@ _METERED_ALLOWED_HOSTS = frozenset({
     'ynuf.aliapp.org',
 })
 
+# Pure static CDN hosts routed directly from the node instead of DataImpulse (with upstream fallback)
+_METERED_CDN_DIRECT_HOSTS = frozenset({
+    'g.alicdn.com',
+    'o.alicdn.com',
+    'aeis.alicdn.com',
+    'd.alicdn.com',
+    'laz-g-cdn.alicdn.com',
+    'cdn.web.moontontech.com',
+})
+
 def _is_metered_allowed_host(host: str) -> bool:
     """Strict metered-mode allowlist: only login SPA, auth API, and required challenge CDN/API hosts."""
     h = (host or '').strip().strip('[]').rstrip('.').lower()
@@ -5640,37 +5650,57 @@ class _LocalMeteringProxy:
                 writer.write(b'HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n')
                 await writer.drain()
                 return
-            t_host = target.rsplit(':', 1)[0] if ':' in target else target
+            t_host = target
+            t_port = 443
+            if ':' in target and not target.endswith(']'):
+                t_host, p_part = target.rsplit(':', 1)
+                try:
+                    p_val = int(p_part)
+                    if 1 <= p_val <= 65535:
+                        t_port = p_val
+                except ValueError:
+                    pass
             t_host_key = (t_host or '').strip().strip('[]').rstrip('.').lower()
             if _is_blocked_host_only(t_host_key) or not _is_metered_allowed_host(t_host_key):
                 writer.write(b'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
                 await writer.drain()
                 return
-            up_ssl = ssl.create_default_context() if up.get('scheme') == 'https' else None
-            up_r, up_w = await asyncio.wait_for(asyncio.open_connection(up['host'], up['port'], ssl=up_ssl), timeout=12.0)
+            direct_cdn = False
+            up_r = None
+            if t_host_key in _METERED_CDN_DIRECT_HOSTS:
+                try:
+                    up_r, up_w = await asyncio.wait_for(asyncio.open_connection(t_host_key, t_port), timeout=4.0)
+                    direct_cdn = True
+                except Exception:
+                    up_r, up_w = None, None
+                    direct_cdn = False
+            if not direct_cdn:
+                up_ssl = ssl.create_default_context() if up.get('scheme') == 'https' else None
+                up_r, up_w = await asyncio.wait_for(asyncio.open_connection(up['host'], up['port'], ssl=up_ssl), timeout=12.0)
             wset = self._slot_writers.setdefault(slot_u, set())
             wset.add(writer)
             wset.add(up_w)
-            hb_rec = self.host_bytes.get(t_host_key)
-            if hb_rec is None:
-                hb_rec = {'tx': 0, 'rx': 0, 'n': 0}
-                self.host_bytes[t_host_key] = hb_rec
-            hb_rec['n'] += 1
-            c_req = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{up['auth_hdr']}Proxy-Connection: keep-alive\r\n\r\n".encode('latin-1')
-            up_w.write(c_req)
-            await up_w.drain()
-            self._add_tx(len(c_req), t_host_key)
-            up_head = await asyncio.wait_for(up_r.readuntil(b'\r\n\r\n'), timeout=15.0)
-            self._add_rx(len(up_head), t_host_key)
-            status_ln = up_head.split(b'\r\n', 1)[0]
-            sp_st = status_ln.split(None, 2)
-            if len(sp_st) < 2 or sp_st[1] != b'200':
-                if len(sp_st) >= 2 and sp_st[1] == b'407':
-                    self.upstream_407s = getattr(self, 'upstream_407s', 0) + 1
-                    dbg(f"meter upstream CONNECT 407 ({slot_u} -> {t_host_key})")
-                writer.write(status_ln + b'\r\nConnection: close\r\n\r\n')
-                await writer.drain()
-                return
+            if not direct_cdn:
+                hb_rec = self.host_bytes.get(t_host_key)
+                if hb_rec is None:
+                    hb_rec = {'tx': 0, 'rx': 0, 'n': 0}
+                    self.host_bytes[t_host_key] = hb_rec
+                hb_rec['n'] += 1
+                c_req = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{up['auth_hdr']}Proxy-Connection: keep-alive\r\n\r\n".encode('latin-1')
+                up_w.write(c_req)
+                await up_w.drain()
+                self._add_tx(len(c_req), t_host_key)
+                up_head = await asyncio.wait_for(up_r.readuntil(b'\r\n\r\n'), timeout=15.0)
+                self._add_rx(len(up_head), t_host_key)
+                status_ln = up_head.split(b'\r\n', 1)[0]
+                sp_st = status_ln.split(None, 2)
+                if len(sp_st) < 2 or sp_st[1] != b'200':
+                    if len(sp_st) >= 2 and sp_st[1] == b'407':
+                        self.upstream_407s = getattr(self, 'upstream_407s', 0) + 1
+                        dbg(f"meter upstream CONNECT 407 ({slot_u} -> {t_host_key})")
+                    writer.write(status_ln + b'\r\nConnection: close\r\n\r\n')
+                    await writer.drain()
+                    return
             writer.write(b'HTTP/1.1 200 Connection Established\r\n\r\n')
             await writer.drain()
 
@@ -5682,10 +5712,11 @@ class _LocalMeteringProxy:
                             break
                         dst.write(chunk)
                         await dst.drain()
-                        if is_tx:
-                            self._add_tx(len(chunk), t_host_key)
-                        else:
-                            self._add_rx(len(chunk), t_host_key)
+                        if not direct_cdn:
+                            if is_tx:
+                                self._add_tx(len(chunk), t_host_key)
+                            else:
+                                self._add_rx(len(chunk), t_host_key)
                 except Exception:
                     pass
                 finally:
