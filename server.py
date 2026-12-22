@@ -387,8 +387,8 @@ async def _upgrade_tls(
 async def probe_socks_mt_api(
     socks_host: str,
     socks_port: int,
-    timeout_s: float = 3.5,
-    max_rtt_ms: int = 2800,
+    timeout_s: float = 4.5,
+    max_rtt_ms: int = 4000,
 ) -> tuple[bool, int, str]:
     """Probe Moonton API over SOCKS5+TLS and enforce HTTP status + RTT budget."""
     t0 = time.monotonic()
@@ -2331,27 +2331,20 @@ class GatewayServer:
             return max(0.0, self._clean_cooldown_for(cfg) - max(0.0, exp - now))
 
         def _pick_from(cands: list[tuple[int, str, str, int, str, str, str]], balance_auth: bool = False, use_cooldown: bool = False) -> str | None:
-            eligible: list[tuple[tuple[int, str, str, int, str, str, str], bool]] = []
-            for ic in cands:
-                cd_exp = self._cooldowns.get(ic[1], 0.0)
-                if cd_exp <= now:
-                    eligible.append((ic, False))
-                elif allow_cooldown_fallback and ic[3] <= 2 and self._fail_streaks.get(ic[1], 0) == 0 and _rested_s(ic[1], cd_exp) >= 300.0:
-                    eligible.append((ic, True))
-            if eligible:
-                (chosen_i, chosen_c, _, _, _, _, _), _ = min(
-                    eligible,
-                    key=lambda item: (
-                        1 if (item[0][6] and item[0][6] in used_ips) else 0,
-                        1 if item[0][5] in used_bnames else 0,
-                        1 if (avoid_auth and item[0][4] == avoid_auth) else 0,
-                        2 if item[1] else (0 if item[0][3] <= 2 else (1 if item[0][3] == 3 else 3)),
-                        int(max(0.0, self._cooldowns.get(item[0][1], 0.0) - now) // 5) if item[1] else 0,
-                        int(_prov_util(item[0][2]) * 5),
-                        active_by_auth.get(item[0][4], 0) if balance_auth else 0,
-                        item[0][3],
-                        _rtt_bucket(item[0][1]),
-                        self._PROVIDER_ORDER.get(item[0][2], 99),
+            fresh = [ic for ic in cands if self._cooldowns.get(ic[1], 0.0) <= now]
+            if fresh:
+                chosen_i, chosen_c, _, _, _, _, _ = min(
+                    fresh,
+                    key=lambda ic: (
+                        1 if (ic[6] and ic[6] in used_ips) else 0,
+                        1 if ic[5] in used_bnames else 0,
+                        1 if (avoid_auth and ic[4] == avoid_auth) else 0,
+                        _region_band(ic[3]),
+                        int(_prov_util(ic[2]) * 5),
+                        active_by_auth.get(ic[4], 0) if balance_auth else 0,
+                        ic[3],
+                        _rtt_bucket(ic[1]),
+                        self._PROVIDER_ORDER.get(ic[2], 99),
                     ),
                 )
             elif use_cooldown:
@@ -2362,8 +2355,8 @@ class GatewayServer:
                         1 if ic[5] in used_bnames else 0,
                         1 if (avoid_auth and ic[4] == avoid_auth) else 0,
                         self._fail_streaks.get(ic[1], 0),
-                        _region_band(ic[3]),
                         int(max(0.0, self._cooldowns.get(ic[1], 0.0) - now) // 5),
+                        _region_band(ic[3]),
                         int(_prov_util(ic[2]) * 5),
                         active_by_auth.get(ic[4], 0) if balance_auth else 0,
                         ic[3],
@@ -3076,11 +3069,11 @@ class GatewayServer:
                 entry.alive = False
                 entry.cfg = ""
                 attempted: set[str] = {old_cfg} if old_cfg else set()
-                rot_reason = str(body.get("reason", "")).lower()
-                if old_cfg and any(tok in rot_reason for tok in ("403", "429")):
-                    rot_cd = self.COOLDOWN_S
-                else:
+                rot_reason = str(body.get("reason", "")).strip().lower()
+                if old_cfg and rot_reason in ("clean", "scheduled", "idle"):
                     rot_cd = self._clean_cooldown_for(old_cfg)
+                else:
+                    rot_cd = self.COOLDOWN_S
                 self._mark_cooldown(old_cfg, rot_cd)
                 if not old_cfg or self._reserved_cfgs.get(entry.slot) == old_cfg:
                     self._reserved_cfgs.pop(entry.slot, None)

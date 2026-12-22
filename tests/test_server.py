@@ -632,10 +632,10 @@ def test_tier02_clean_rotation_cooldown_scaling_and_fail_escalation(tmp_path):
     try:
         async def _run_rot():
             for slot_i, cfg_path, exp_cd, reason in (
-                (1, pure_sg, 360.0, ""),
-                (2, pr_sg, 600.0, ""),
-                (3, pure_br, 1800.0, ""),
-                (4, ss_sg, 1800.0, "HTTP 429"),
+                (1, pure_sg, 360.0, "clean"),
+                (2, pr_sg, 600.0, "scheduled"),
+                (3, pure_sg, 1800.0, ""),
+                (4, ss_sg, 1800.0, "waf"),
             ):
                 lid = f"L{slot_i}"
                 ent = _srv._SlotEntry(
@@ -714,25 +714,19 @@ def test_pick_next_config_region_first_strict_cap_and_rested_tier02(tmp_path):
     picked_cap = gw._pick_next_config(set(), allow_cooldown_fallback=False)
     assert picked_cap == str(pure_us.resolve())
 
-    # Rested Tier 0-2 (>= 300s, fail_streak == 0) beats fresh Tier 4 when no fresh Tier 0-3 exist
+    # Fresh Tier 4 always beats cooled-down Tier 0-2 (no premature hot-IP recycling)
     gw._reserved_cfgs.clear()
     now = time.monotonic()
     gw._cooldowns[str(pure_us.resolve())] = now + 1800.0
     for c in p_sgs:
-        gw._cooldowns[c] = now + 350.0
-        gw._cooldown_started[c] = (now - 50.0, now + 350.0)
-    # Only rested 50s (< 300s) -> falls back to fresh Tier 4
+        gw._cooldowns[c] = now + 280.0
+        gw._cooldown_started[c] = (now - 320.0, now + 280.0)
     assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == str(pure_br.resolve())
-
-    # Mark p_sgs[0] rested 320s (>= 300s) with fail_streak == 0 -> beats fresh Tier 4
-    exp_rested = now + 280.0
-    gw._cooldowns[p_sgs[0]] = exp_rested
-    gw._cooldown_started[p_sgs[0]] = (now - 320.0, exp_rested)
-    assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == p_sgs[0]
-    # allow_cooldown_fallback=False must NOT pick cooled-down Tier 0-2
     assert gw._pick_next_config(set(), allow_cooldown_fallback=False) == str(pure_br.resolve())
-    # Active fail_streak disqualifies early reuse -> falls back to fresh Tier 4
-    gw._fail_streaks[p_sgs[0]] = 1
+
+    # When ALL configs are on cooldown, wrap-around picks longest-rested IP first (not hot Tier 0)
+    gw._cooldowns[str(pure_br.resolve())] = now + 60.0
+    gw._cooldowns[p_sgs[0]] = now + 1700.0
     assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == str(pure_br.resolve())
 
 
@@ -740,8 +734,8 @@ def test_probe_defaults_rtt_buckets_and_ovpn_timeouts(tmp_path):
     import inspect
 
     sig = inspect.signature(_srv.probe_socks_mt_api)
-    assert sig.parameters["timeout_s"].default == 3.5
-    assert sig.parameters["max_rtt_ms"].default == 2800
+    assert sig.parameters["timeout_s"].default == 4.5
+    assert sig.parameters["max_rtt_ms"].default == 4000
     assert _srv.OvpnSlotManager.HANDSHAKE_TIMEOUT_S == 6.0
 
     # _rtt_bucket_for thresholds
