@@ -662,9 +662,9 @@ def test_tier02_clean_rotation_cooldown_scaling_and_fail_escalation(tmp_path):
     finally:
         _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
 
-    # Transient handshake/probe failure escalation: 300 -> 900 -> 1800 -> 7200s
+    # Transient handshake/probe failure escalation: 1800 -> 3600 -> 7200s (never below COOLDOWN_S)
     fail_cfg = str((pure_dir / "pure_sg_010.udp.ovpn").resolve())
-    for expected in (300.0, 900.0, 1800.0, 7200.0, 7200.0):
+    for expected in (1800.0, 3600.0, 7200.0, 7200.0):
         gw._cooldowns.pop(fail_cfg, None)
         mgr._last_fail_kind[fail_cfg] = "probe"
         gw._mark_failed(fail_cfg)
@@ -760,8 +760,8 @@ def test_probe_defaults_rtt_buckets_and_ovpn_timeouts(tmp_path):
 
     mgr = _srv.OvpnSlotManager(ovpn_dir=str(p_dir), auth_file=str(p_dir / "auth.txt"), state_dir=str(tmp_path / "st"))
     cmd = mgr._build_ovpn_cmd(1, str(c_fast), is_tcp=False)
-    assert cmd[cmd.index("--ping") + 1] == "10"
-    assert cmd[cmd.index("--ping-exit") + 1] == "40"
+    assert cmd[cmd.index("--ping") + 1] == "15"
+    assert cmd[cmd.index("--ping-exit") + 1] == "90"
     assert cmd[cmd.index("--hand-window") + 1] == "6"
 
     gw = _srv.GatewayServer(ovpn_dir=str(p_dir), max_slots=3, public_ip="127.0.0.1", slot_manager=mgr)
@@ -1238,6 +1238,197 @@ def test_api_lease_allow_partial_clamps_available_slots_and_configs(tmp_path):
             assert st_nocfg == 409
             await gw_cfg._release_lease(d3["lease_id"])
 
+        asyncio.run(_run())
+    finally:
+        _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+
+def test_mark_failed_enforces_cooldown_s_floor_across_fail_kinds(tmp_path):
+    auth_f = tmp_path / "auth.txt"
+    auth_f.write_text("u\np\n", encoding="utf-8")
+    cfgs = []
+    for i, fk in enumerate(("", "probe", "handshake", "auth", "probe_ban")):
+        p = tmp_path / f"sg-{i:02d}.protonvpn.udp.ovpn"
+        p.write_text(f"client\nproto udp\nremote 198.51.70.{i + 1} 1194\n", encoding="utf-8")
+        cfgs.append((str(p.resolve()), fk))
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(tmp_path), auth_file=str(auth_f), state_dir=str(tmp_path / "st"))
+    gw = _srv.GatewayServer(ovpn_dir=str(tmp_path), max_slots=1, public_ip="127.0.0.1", slot_manager=mgr)
+    assert gw.FAIL_COOLDOWN_S >= gw.COOLDOWN_S
+    # Even if FAIL_COOLDOWN_S is lowered, COOLDOWN_S remains the minimum floor.
+    gw.FAIL_COOLDOWN_S = 300.0
+    for cfg_path, fk in cfgs:
+        if fk:
+            mgr._last_fail_kind[cfg_path] = fk
+        gw._mark_failed(cfg_path)
+        rem = gw._cooldowns[cfg_path] - time.monotonic()
+        assert rem >= gw.COOLDOWN_S - 2.0, (fk, rem)
+
+
+def test_api_rotate_timeout_bounds_stuck_rotate_and_cleans_reservation(tmp_path):
+    for i in range(3):
+        (tmp_path / f"sg-{i:02d}.protonvpn.udp.ovpn").write_text(
+            f"client\nproto udp\nremote 198.51.71.{i + 1} 1194\n", encoding="utf-8"
+        )
+
+    class _StuckRotMgr:
+        def __init__(self):
+            self.stopped: list[int] = []
+            self._last_fail_kind: dict[str, str] = {}
+            self._auth_failed_events: dict[str, float] = {}
+
+        async def rotate_slot(self, slot: int, cfg: str) -> bool:
+            await asyncio.sleep(10.0)
+            return True
+
+        async def stop_slot(self, slot: int) -> None:
+            self.stopped.append(slot)
+
+        async def stop_all(self) -> None:
+            pass
+
+    mgr = _StuckRotMgr()
+    gw = _srv.GatewayServer(ovpn_dir=str(tmp_path), max_slots=1, public_ip="127.0.0.1", slot_manager=mgr)
+    assert gw.ROTATE_TIMEOUT_S == 50.0
+    gw.ROTATE_TIMEOUT_S = 0.12
+
+    orig_cfg = gw._configs[0]
+    ent = _srv._SlotEntry(
+        slot=1,
+        port=20001,
+        user="u1",
+        passwd="p1",
+        proxy_url="http://u1:p1@127.0.0.1:20001",
+        cfg=orig_cfg,
+        alive=True,
+    )
+    gw._leases["L1"] = _srv._Lease("L1", "c1", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: ent})
+    gw._slot_owners[1] = "L1"
+    gw._reserved_cfgs[1] = orig_cfg
+
+    t0 = time.monotonic()
+    st, res = asyncio.run(gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url}))
+    elapsed = time.monotonic() - t0
+    assert st == 503 and res == {"ok": False, "error": "rotate timed out"}
+    assert elapsed < 1.0, elapsed
+    assert 1 not in gw._reserved_cfgs
+    assert 1 in mgr.stopped
+
+
+def test_unexpected_exit_auto_recovers_dead_slot_and_stop_cancels_tasks(tmp_path):
+    for i in range(4):
+        (tmp_path / f"sg-{i:02d}.protonvpn.udp.ovpn").write_text(
+            f"client\nproto udp\nremote 198.51.72.{i + 1} 1194\n", encoding="utf-8"
+        )
+
+    class _RecovMgr:
+        def __init__(self, fail_cfgs: set[str], hang: bool = False):
+            self.fail_cfgs = set(fail_cfgs)
+            self.hang = hang
+            self.started: list[tuple[int, str]] = []
+            self.stopped: list[int] = []
+            self.cancelled = False
+            self._last_fail_kind: dict[str, str] = {}
+            self._auth_failed_events: dict[str, float] = {}
+
+        async def start_slot(self, slot: int, cfg: str) -> bool:
+            self.started.append((slot, cfg))
+            if self.hang:
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    self.cancelled = True
+                    raise
+            return cfg not in self.fail_cfgs
+
+        async def stop_slot(self, slot: int) -> None:
+            self.stopped.append(slot)
+
+        async def stop_slots_batch(self, slots: list[int]) -> None:
+            self.stopped.extend(slots)
+
+        async def stop_all(self) -> None:
+            pass
+
+    class _FakeBridge:
+        instances: list["_FakeBridge"] = []
+
+        def __init__(self, *a, **kw):
+            self.started_args: tuple | None = None
+            self.stopped = False
+            _FakeBridge.instances.append(self)
+
+        async def start(self, port, host, socks_port, auth_fn):
+            self.started_args = (port, host, socks_port, auth_fn("u1", "p1"))
+
+        async def stop(self):
+            self.stopped = True
+
+    orig_br = _srv.HttpToSocksBridge
+    _srv.HttpToSocksBridge = _FakeBridge  # type: ignore[misc]
+    try:
+        async def _run():
+            # 1. Crash on dead_cfg -> skips failing next candidate -> recovers on 2nd candidate keeping port/creds
+            dead_cfg = gw._configs[0]
+            fail_first = gw._configs[1]
+            mgr.fail_cfgs.add(fail_first)
+            old_br = _FakeBridge()
+            ent = _srv._SlotEntry(
+                slot=1,
+                port=20555,
+                user="u1",
+                passwd="p1",
+                proxy_url="http://u1:p1@127.0.0.1:20555",
+                cfg=dead_cfg,
+                bridge=old_br,  # type: ignore[arg-type]
+                alive=True,
+            )
+            gw._leases["L1"] = _srv._Lease("L1", "c1", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: ent})
+            gw._slot_owners[1] = "L1"
+            gw._reserved_cfgs[1] = dead_cfg
+
+            await gw._handle_unexpected_exit(1, dead_cfg)
+            assert old_br.stopped is True
+            for _ in range(40):
+                if ent.alive:
+                    break
+                await asyncio.sleep(0.01)
+
+            assert ent.alive is True
+            assert ent.cfg not in ("", dead_cfg, fail_first)
+            assert gw._reserved_cfgs.get(1) == ent.cfg
+            assert ent.port == 20555 and ent.user == "u1" and ent.passwd == "p1"
+            assert isinstance(ent.bridge, _FakeBridge)
+            assert ent.bridge.started_args == (20555, "198.18.1.2", 1080, True)
+            assert gw._recovery_tasks == set()
+            await gw.stop()
+
+            # 2. GatewayServer.stop() cancels in-flight recovery tasks cleanly
+            hang_mgr = _RecovMgr(set(), hang=True)
+            gw2 = _srv.GatewayServer(ovpn_dir=str(tmp_path), max_slots=1, public_ip="127.0.0.1", slot_manager=hang_mgr)
+            ent2 = _srv._SlotEntry(
+                slot=1,
+                port=20556,
+                user="u1",
+                passwd="p1",
+                proxy_url="http://u1:p1@127.0.0.1:20556",
+                cfg=gw2._configs[0],
+                alive=True,
+            )
+            gw2._leases["L2"] = _srv._Lease("L2", "c2", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: ent2})
+            gw2._slot_owners[1] = "L2"
+            gw2._reserved_cfgs[1] = gw2._configs[0]
+
+            await gw2._handle_unexpected_exit(1, gw2._configs[0])
+            await asyncio.sleep(0.02)
+            assert len(gw2._recovery_tasks) == 1
+            await gw2.stop()
+            assert hang_mgr.cancelled is True
+            assert gw2._recovery_tasks == set()
+            assert gw2._reserved_cfgs == {}
+
+        mgr = _RecovMgr(set())
+        gw = _srv.GatewayServer(ovpn_dir=str(tmp_path), max_slots=1, public_ip="127.0.0.1", slot_manager=mgr)
         asyncio.run(_run())
     finally:
         _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]

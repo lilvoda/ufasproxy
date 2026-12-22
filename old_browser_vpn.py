@@ -5120,11 +5120,15 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None, force: bool = False):
                             api_url, _VPNPOOL_CFG.get('api_token', ''), 'POST', '/rotate',
                             _rot_payload, timeout_s=195.0,
                         )
-                    except Exception:
+                    except asyncio.CancelledError:
                         _rollback_meter_traffic(_td_rot)
                         raise
-                    if code not in (200, 403, 404):
+                    except Exception as _gw_exc:
                         _rollback_meter_traffic(_td_rot)
+                        code, res = 0, {'error': f"{type(_gw_exc).__name__}: {_gw_exc}"[:200]}
+                    else:
+                        if code not in (200, 403, 404):
+                            _rollback_meter_traffic(_td_rot)
                     if _handle_broker_response_signal(code, res, source='rotate') == 'quota_exceeded':
                         return
                     if code == 200 and isinstance(res, dict) and res.get('ok'):
@@ -5163,6 +5167,10 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None, force: bool = False):
                         if n503 < 2 and _attempt == 0 and _active():
                             await asyncio.sleep(2.0)
                             continue
+                    elif code in (502, 504, 0):
+                        if _attempt == 0 and _active():
+                            await asyncio.sleep(2.0)
+                            continue
                     break
                 err_r = (res.get('error') or res.get('detail') or f'HTTP {code}') if isinstance(res, dict) else f'HTTP {code}'
                 err_r_low = str(err_r).lower()
@@ -5184,7 +5192,7 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None, force: bool = False):
                 else:
                     if code != 503:
                         rot_503.pop(pk, None)
-                    _PROXY_FAILS[pk] = min(_PROXY_FAILS.get(pk, 0), 1)
+                    _PROXY_FAILS[pk] = min(_PROXY_FAILS.get(pk, 0), 2)
                     _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}API slot #{port_lbl} failed to rotate{W}")
                 dbg(f"api rotate slot #{port_lbl} failed ({code}): {err_r}")
                 return
@@ -5224,7 +5232,7 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None, force: bool = False):
         except Exception as e:
             dbg(f"vpnpool rotate {cd_key} err: {e}")
         finally:
-            base_cd = (12.0 if ok_rot else 8.0) if is_api else (45.0 if ok_rot else 20.0)
+            base_cd = (12.0 if ok_rot else 2.5) if is_api else (45.0 if ok_rot else 3.0)
             cd[done_cd_key] = time.monotonic() + (min(base_cd, 2.0) if force else base_cd)
             _VPNPOOL_CFG['rotating'].discard(rot_key)
             _VPNPOOL_CFG['rotating'].discard(srv)
@@ -7652,8 +7660,12 @@ async def async_main():
                     _req_p = _gw_calls[-1][2].get('proxy', '')
                     if '20002' in _req_p:
                         resp_c, resp_p = 503, {'ok': False, 'error': 'rotate failed'}
+                    elif '20003' in _req_p and sum(1 for p_c, _, b_c in _gw_calls if p_c == '/rotate' and '20003' in b_c.get('proxy', '')) == 1:
+                        resp_c, resp_p = 502, {'ok': False, 'error': 'bad gateway'}
+                    elif '20004' in _req_p:
+                        resp_c, resp_p = 502, {'ok': False, 'error': 'bad gateway'}
                     else:
-                        _rot_out = _req_p.replace('u1:p1@', 'u9:p9@', 1) if 'u1:p1@' in _req_p else _req_p
+                        _rot_out = _req_p.replace('u1:p1@', 'u9:p9@', 1) if 'u1:p1@' in _req_p else _req_p.replace('u3:p3@', 'u3b:p3b@', 1)
                         resp_c, resp_p = 200, {'ok': True, 'proxy': _rot_out}
                 elif self.path == '/release':
                     resp_c, resp_p = 200, {'ok': True, 'released': 2}
@@ -7720,6 +7732,30 @@ async def async_main():
                 await asyncio.gather(*list(_VPNPOOL_CFG['tasks']), return_exceptions=True)
             assert _dead_pk in _VPNPOOL_CFG['dead_proxies'] and _dead_p['server'] not in _VPNPOOL_CFG['dead_proxies']
             assert _dead_pk not in _VPNPOOL_CFG['proxy_urls']
+            # Transient 502 on /rotate retries once without incrementing rot_503, and failed 502 keeps slot alive with short cooldown
+            _raw_502_ok = 'http://u3:p3@127.0.0.1:20003'
+            _p502_ok = parse_proxy(_raw_502_ok)
+            assert _p502_ok is not None
+            _pk502_ok = (_p502_ok['server'], _p502_ok['username'])
+            _VPNPOOL_CFG['proxy_urls'][_pk502_ok] = _raw_502_ok
+            _maybe_rotate_vpnpool_slot(_p502_ok)
+            if _VPNPOOL_CFG['tasks']:
+                await asyncio.gather(*list(_VPNPOOL_CFG['tasks']), return_exceptions=True)
+            assert _p502_ok.get('username') == 'u3b' and _pk502_ok not in _VPNPOOL_CFG['dead_proxies']
+            assert not _VPNPOOL_CFG['rot_503'].get(_pk502_ok)
+            _raw_502_fail = 'http://u4:p4@127.0.0.1:20004'
+            _p502_fail = parse_proxy(_raw_502_fail)
+            assert _p502_fail is not None
+            _pk502_fail = (_p502_fail['server'], _p502_fail['username'])
+            _VPNPOOL_CFG['proxy_urls'][_pk502_fail] = _raw_502_fail
+            _PROXY_FAILS[_pk502_fail] = 3
+            _maybe_rotate_vpnpool_slot(_p502_fail)
+            if _VPNPOOL_CFG['tasks']:
+                await asyncio.gather(*list(_VPNPOOL_CFG['tasks']), return_exceptions=True)
+            assert _pk502_fail not in _VPNPOOL_CFG['dead_proxies'] and _pk502_fail in _VPNPOOL_CFG['proxy_urls']
+            assert not _VPNPOOL_CFG['rot_503'].get(_pk502_fail) and _PROXY_FAILS.get(_pk502_fail) == 2
+            _fail_cd_rem = _VPNPOOL_CFG['cooldown'].get(_pk502_fail, 0.0) - time.monotonic()
+            assert 0.0 < _fail_cd_rem <= 3.05, f"Failed rotate cooldown too long: {_fail_cd_rem}"
             # Headroom wait_for_slot exits promptly without sleeping when api_lease_dead is set
             _VPNPOOL_CFG['api_lease_dead'] = True
             _PERF.configure_workers(min_w=1, start_w=1, max_w=2, auto_scale=False)

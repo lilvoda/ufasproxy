@@ -1344,5 +1344,98 @@ def test_api_rotate_retries_first_503_and_disables_on_second(monkeypatch):
         obv._VPNPOOL_CFG.update(prev_cfg)
 
 
+def test_api_rotate_retries_transient_502_504_and_network_err_with_short_cooldown(monkeypatch):
+    import asyncio as _asyncio
+    import time as _time
+    import old_browser_vpn as obv
+
+    pk = ("http://188.166.183.155:20001", "u1")
+    proxy = {"server": "http://188.166.183.155:20001", "username": "u1", "password": "p1"}
+    sleeps = []
+
+    async def _fast_sleep(s):
+        sleeps.append(s)
+        return None
+
+    async def _run():
+        monkeypatch.setattr(obv.asyncio, "sleep", _fast_sleep)
+
+        # 1. Transient 502, 504, and network exception each retry once after 2.0s without incrementing rot_503
+        for first_resp in (
+            (502, {"error": "bad gateway"}),
+            (504, {"error": "gateway timeout"}),
+            OSError("connection reset"),
+            (0, {"error": "network error"}),
+        ):
+            proxy.update({"server": "http://188.166.183.155:20001", "username": "u1", "password": "p1"})
+            sleeps.clear()
+            seq = iter([first_resp, (200, {"ok": True, "proxy": "http://u2:p2@188.166.183.155:20001"})])
+
+            async def _gw_retry(url, tok, meth, path, body, timeout_s=0.0):
+                item = next(seq)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+            monkeypatch.setattr(obv, "_gw_api_call", _gw_retry)
+            obv._VPNPOOL_CFG.update({
+                "api_url": "http://188.166.183.155:8080",
+                "api_token": "tok",
+                "api_lease_id": "lease1",
+                "api_lease_dead": False,
+                "proxy_urls": {pk: "http://u1:p1@188.166.183.155:20001"},
+                "dead_proxies": set(),
+                "rotating": set(),
+                "cooldown": {},
+                "rot_503": {},
+                "tasks": set(),
+            })
+            obv._maybe_rotate_vpnpool_slot(proxy)
+            for t in list(obv._VPNPOOL_CFG["tasks"]):
+                await t
+            assert proxy["username"] == "u2" and proxy["password"] == "p2"
+            assert pk not in obv._VPNPOOL_CFG["dead_proxies"]
+            assert obv._VPNPOOL_CFG["rot_503"] == {}
+            assert sleeps == [2.0]
+
+        # 2. Persistent 502 keeps slot out of dead_proxies, caps _PROXY_FAILS at 2 for fast re-rotation, and uses short <= 3s cooldown
+        proxy.update({"server": "http://188.166.183.155:20001", "username": "u1", "password": "p1"})
+        sleeps.clear()
+
+        async def _gw_502_both(url, tok, meth, path, body, timeout_s=0.0):
+            return 502, {"error": "bad gateway"}
+
+        monkeypatch.setattr(obv, "_gw_api_call", _gw_502_both)
+        obv._VPNPOOL_CFG.update({
+            "proxy_urls": {pk: "http://u1:p1@188.166.183.155:20001"},
+            "dead_proxies": set(),
+            "rotating": set(),
+            "cooldown": {},
+            "rot_503": {},
+            "tasks": set(),
+        })
+        obv._PROXY_FAILS[pk] = 3
+        obv._maybe_rotate_vpnpool_slot(proxy)
+        for t in list(obv._VPNPOOL_CFG["tasks"]):
+            await t
+        assert pk not in obv._VPNPOOL_CFG["dead_proxies"]
+        assert pk in obv._VPNPOOL_CFG["proxy_urls"]
+        assert obv._VPNPOOL_CFG["rot_503"] == {}
+        assert obv._PROXY_FAILS[pk] == 2
+        cd_rem = obv._VPNPOOL_CFG["cooldown"][pk] - _time.monotonic()
+        assert 0.0 < cd_rem <= 3.05, cd_rem
+        assert sleeps == [2.0]
+
+    prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
+    prev_fails = dict(obv._PROXY_FAILS)
+    try:
+        _asyncio.run(_run())
+    finally:
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(prev_cfg)
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_FAILS.update(prev_fails)
+
+
 
 
