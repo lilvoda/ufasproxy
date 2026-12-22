@@ -629,6 +629,76 @@ def test_lookup_proxy_refuses_empty_pool_and_rotates_on_fail_streak(tmp_path: Pa
         thr.join(timeout=2.0)
 
 
+def test_lookup_uses_hybrid_proxy_without_gateway_lease_and_rotates(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_lk_hyb"
+    seen_px: list[str] = []
+    seen_paths: list[str] = []
+
+    class _FakeDM:
+        def __init__(self, _path: str = ""):
+            self.devices = ["d1", "d2"]
+
+    fake_info = types.ModuleType("info")
+    fake_info.DeviceManager = _FakeDM  # type: ignore[attr-defined]
+    fake_info.set_lookup_proxy = lambda u: seen_px.append(u)  # type: ignore[attr-defined]
+    fake_info.get_full_upas_info = lambda *a, **kw: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "info", fake_info)
+
+    class _MockGw(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(ln)
+            seen_paths.append(self.path)
+            if self.path == "/lease":
+                body = json.dumps({"ok": True, "lease_id": "lk-fb-1", "proxies": ["http://u:p@127.0.0.1:25099"], "expires_at": time.time() + 420.0}).encode()
+            else:
+                body = json.dumps({"ok": True}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), _MockGw)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    try:
+        monkeypatch.setenv("INDUK_GATEWAY_URL", f"http://127.0.0.1:{srv.server_port}")
+        monkeypatch.setenv("INDUK_GATEWAY_TOKEN", "gw-tok")
+        app = create_app(db_path=str(data_dir / "h.db"), data_dir=str(data_dir / "h"), repo_dir=str(tmp_path), password="OwnerPass123!")
+        with TestClient(app) as cl:
+            oh, ah = _setup_owner_and_nodes(cl, ["lkh1"])
+            assert cl.post(
+                "/api/v1/vpn/hybrid",
+                json={"enabled": True, "proxies_text": "gw.dataimpulse.com:823:u1:p1\ngw.dataimpulse.com:824:u2:p2", "quota_limit_gb": 5.0},
+                headers=oh,
+            ).status_code == 200
+            for _ in range(3):
+                r_lk = cl.post("/api/v1/agent/lookup-valid", json={"guid": 123, "session": "s1", "upas": "u:p"}, headers=ah["lkh1"])
+                assert r_lk.status_code == 200
+            assert seen_paths.count("/lease") == 0
+            assert "http://u1:p1@gw.dataimpulse.com:823" in seen_px
+            assert "http://u2:p2@gw.dataimpulse.com:824" in seen_px
+
+            # Over quota falls back to VPN Gateway /lease
+            app.state.hybrid_cfg["used_bytes_tx"] = 5_000_000_000
+            r_fb = cl.post("/api/v1/agent/lookup-valid", json={"guid": 123, "session": "s1", "upas": "u:p"}, headers=ah["lkh1"])
+            assert r_fb.status_code == 200
+            assert seen_paths.count("/lease") == 1
+            assert "http://u:p@127.0.0.1:25099" in seen_px
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=2.0)
+
+
 def test_agent_exit_reasons_promote_quota_and_stop_lease_release(tmp_path: Path, monkeypatch):
     _clear_gw_env(monkeypatch)
     ag = ag_mod.MuseAgent(vps_id="vps-p", induk_url="http://127.0.0.1:8000", token="tok", work_dir=str(tmp_path))

@@ -296,7 +296,7 @@ def test_nord_auth_cap_and_circuit_breaker_across_folders(tmp_path):
         public_ip="127.0.0.1",
         slot_manager=mgr,
     )
-    assert gw._auth_cap_for("/vpns-nord/auth.txt") == 5
+    assert gw._auth_cap_for("/vpns-nord/auth.txt") == 2
     assert gw._auth_cap_for("/vpns-surfshark/auth.txt") == 25
     assert gw.NORD_MAX_CONCURRENT_HANDSHAKES == 4
     assert gw.NORD_HANDSHAKE_SPACING_S == 0.5
