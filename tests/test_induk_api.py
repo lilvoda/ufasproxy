@@ -679,12 +679,13 @@ def test_replace_restore_barrier_monotonic_merge_and_skip_failed_start(tmp_path,
 def test_auto_idle_generates_and_restarts_with_previous_config(tmp_path, monkeypatch):
     import time
 
-    for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN"):
+    for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN", "INDUK_REPO_DIR"):
         monkeypatch.delenv(_k, raising=False)
 
     app = create_app(
         db_path=str(tmp_path / "ai.db"),
         data_dir=str(tmp_path / "ai_data"),
+        repo_dir=str(tmp_path),
         api_key="ai-key",
         auto_idle_poll_s=0.0,
     )
@@ -952,7 +953,7 @@ def test_auto_idle_resumes_incomplete_job_before_generating(tmp_path, monkeypatc
     import zipfile
     from induk.gen_service import GenQueueManager
 
-    for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN"):
+    for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN", "INDUK_REPO_DIR"):
         monkeypatch.delenv(_k, raising=False)
 
     enqueue_calls: list[str] = []
@@ -967,6 +968,7 @@ def test_auto_idle_resumes_incomplete_job_before_generating(tmp_path, monkeypatc
     app = create_app(
         db_path=str(tmp_path / "ai_res.db"),
         data_dir=str(tmp_path / "ai_res_data"),
+        repo_dir=str(tmp_path),
         api_key="ai-key",
         auto_idle_poll_s=0.0,
     )
@@ -1064,7 +1066,7 @@ def test_auto_idle_generates_new_batch_when_job_completed_or_recheck(tmp_path, m
     import zipfile
     from induk.gen_service import GenQueueManager
 
-    for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN"):
+    for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN", "INDUK_REPO_DIR"):
         monkeypatch.delenv(_k, raising=False)
 
     enqueue_calls: list[str] = []
@@ -1079,6 +1081,7 @@ def test_auto_idle_generates_new_batch_when_job_completed_or_recheck(tmp_path, m
     app = create_app(
         db_path=str(tmp_path / "ai_done.db"),
         data_dir=str(tmp_path / "ai_done_data"),
+        repo_dir=str(tmp_path),
         api_key="ai-key",
         auto_idle_poll_s=0.0,
     )
