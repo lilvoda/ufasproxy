@@ -66,7 +66,7 @@ PROXY_407_RESPONSE = (
 
 _REGION_TIERS: tuple[tuple[str, ...], ...] = (
     ("sg",),
-    ("my", "id", "th", "vn", "hk", "tw", "ph", "mo"),
+    ("my", "id", "th", "vn", "hk", "tw", "ph", "mo", "kh", "bn", "la", "mm"),
     ("jp", "kr", "in", "au", "nz"),
     ("us", "ca", "nl", "de", "uk", "gb", "fr", "ch"),
 )
@@ -74,8 +74,8 @@ _REGION_TIERS: tuple[tuple[str, ...], ...] = (
 
 _REGION_NAME_TIERS: tuple[tuple[str, ...], ...] = (
     ("singap", "sgp"),
-    ("malays", "indone", "thaila", "vietna", "hongko", "hong_k", "taiwan", "philip", "macau", "macao"),
-    ("japan", "korea", "southk", "south_k", "india", "austra", "newzea", "new_ze"),
+    ("malays", "indone", "thaila", "vietna", "hongko", "hong_k", "taiwan", "philip", "macau", "macao", "cambod", "brunei", "laos", "myanma"),
+    ("japan", "korea", "southk", "south_k", "republicofkorea", "republic_of_korea", "india", "austra", "newzea", "new_ze"),
     ("unitedstates", "unitedkingdom", "united_states", "united_kingdom", "united_", "usa", "canada", "nether", "german", "france", "switze"),
 )
 
@@ -260,6 +260,15 @@ async def _close_writer(writer: asyncio.StreamWriter | None) -> None:
         pass
 
 
+def _set_tcp_nodelay(writer: asyncio.StreamWriter | None) -> None:
+    if writer is None:
+        return
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        with contextlib.suppress(OSError, AttributeError):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
 async def _send_resp(writer: asyncio.StreamWriter, payload: bytes, timeout_s: float = 15.0) -> None:
     writer.write(payload)
     await asyncio.wait_for(writer.drain(), timeout=timeout_s)
@@ -275,11 +284,13 @@ async def _pipe(
     drain_to = min(30.0, max(5.0, idle_timeout_s))
     try:
         while True:
-            chunk = await asyncio.wait_for(src.read(16384), timeout=idle_timeout_s)
+            chunk = await asyncio.wait_for(src.read(65536), timeout=idle_timeout_s)
             if not chunk:
                 break
             dst.write(chunk)
-            await asyncio.wait_for(dst.drain(), timeout=drain_to)
+            tr = getattr(dst, "transport", None)
+            if tr is None or tr.get_write_buffer_size() >= 65536:
+                await asyncio.wait_for(dst.drain(), timeout=drain_to)
         if close_dst:
             dst.close()
         elif dst.can_write_eof():
@@ -307,6 +318,7 @@ async def _socks5_connect(
         asyncio.open_connection(socks_host, socks_port),
         timeout=timeout_s,
     )
+    _set_tcp_nodelay(writer)
     try:
         await _send_resp(writer, b"\x05\x01\x00")
         auth_rep = await asyncio.wait_for(reader.readexactly(2), timeout=timeout_s)
@@ -375,8 +387,8 @@ async def _upgrade_tls(
 async def probe_socks_mt_api(
     socks_host: str,
     socks_port: int,
-    timeout_s: float = 5.0,
-    max_rtt_ms: int = 4500,
+    timeout_s: float = 3.0,
+    max_rtt_ms: int = 2000,
 ) -> tuple[bool, int, str]:
     """Probe Moonton API over SOCKS5+TLS and enforce HTTP status + RTT budget."""
     t0 = time.monotonic()
@@ -477,7 +489,7 @@ class OvpnSlotManager:
     """Manage isolated ip netns OpenVPN slots with microsocks and kill-switch."""
 
     MAX_SLOTS = 200
-    HANDSHAKE_TIMEOUT_S = 8.0
+    HANDSHAKE_TIMEOUT_S = 6.0
     STOP_WAIT_S = 1.2
 
     def __init__(
@@ -588,9 +600,9 @@ class OvpnSlotManager:
             "--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC:AES-128-CBC",
             "--data-ciphers-fallback", "AES-256-CBC",
             "--script-security", "1",
-            "--ping", "15",
-            "--ping-exit", "90",
-            "--hand-window", "8",
+            "--ping", "10",
+            "--ping-exit", "40",
+            "--hand-window", "6",
             "--server-poll-timeout", "3",
             "--connect-retry", "1", "1",
             "--resolv-retry", "1",
@@ -604,15 +616,20 @@ class OvpnSlotManager:
             cmd.extend(["--auth-user-pass", abs_auth])
         return cmd
 
-    async def _run(self, *args: str, timeout_s: float = 15.0) -> tuple[int, str, str]:
+    async def _run(
+        self,
+        *args: str,
+        timeout_s: float = 15.0,
+        input_data: bytes | None = None,
+    ) -> tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
             *args,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE if input_data is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+            out_b, err_b = await asyncio.wait_for(proc.communicate(input_data), timeout=timeout_s)
             return (
                 proc.returncode or 0,
                 out_b.decode("utf-8", "replace"),
@@ -622,12 +639,20 @@ class OvpnSlotManager:
             if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError, OSError):
                     proc.kill()
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
+                wait_task = asyncio.create_task(proc.wait())
+                try:
+                    await asyncio.wait_for(asyncio.shield(wait_task), timeout=2.0)
+                except BaseException:
+                    if not wait_task.done():
+                        wait_task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await wait_task
             raise
 
-    async def _run_checked(self, *args: str) -> str:
-        rc, out, err = await self._run(*args)
+    async def _run_checked(self, *args: str, input_data: bytes | None = None) -> str:
+        rc, out, err = await (
+            self._run(*args, input_data=input_data) if input_data is not None else self._run(*args)
+        )
         if rc != 0:
             raise RuntimeError(f"Command failed ({rc}): {' '.join(args)} -> {err.strip() or out.strip()}")
         return out
@@ -681,64 +706,85 @@ class OvpnSlotManager:
             )
             self._wan_iface = wan_iface
 
+    @staticmethod
+    def _netns_exists(slot: int) -> bool:
+        return os.path.exists(f"/run/netns/ovns{slot}") or os.path.exists(f"/var/run/netns/ovns{slot}")
+
     async def _setup_slot_netns(self, slot: int) -> bool:
-        await self.stop_slot(slot)
         ns, vh, vw = f"ovns{slot}", f"ovh{slot}", f"ovw{slot}"
         ip_h, ip_w = f"198.18.{slot}.1", f"198.18.{slot}.2"
+        if (
+            slot in self._slots
+            or slot in self._watchers
+            or self._netns_exists(slot)
+            or os.path.exists(f"/sys/class/net/{vh}")
+        ):
+            await self.stop_slot(slot)
 
         self._ensure_private_state_dir()
         ns_etc = f"/etc/netns/{ns}"
         os.makedirs(ns_etc, exist_ok=True)
         with open(os.path.join(ns_etc, "resolv.conf"), "w", encoding="utf-8") as fh:
-            fh.write("options timeout:2 attempts:2\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+            fh.write("options timeout:1 attempts:2 single-request-reopen\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n")
         # Prefer IPv4 in glibc getaddrinfo inside IPv6-blocked netns (microsocks 1.0.1 lacks -b <ip>).
         with open(os.path.join(ns_etc, "gai.conf"), "w", encoding="utf-8") as fh:
             fh.write("precedence ::ffff:0:0/96  100\n")
 
-        for cmd in (
-            ("ip", "netns", "add", ns),
-            ("ip", "link", "add", vh, "type", "veth", "peer", "name", vw),
-            ("ip", "link", "set", vw, "netns", ns),
-        ):
-            await self._run_checked(*cmd)
+        host_ip_batch = (
+            f"netns add {ns}\n"
+            f"link add {vh} type veth peer name {vw}\n"
+            f"link set {vw} netns {ns}\n"
+            f"addr add {ip_h}/30 dev {vh}\n"
+            f"link set {vh} up\n"
+        ).encode("ascii")
+        await self._run_checked("ip", "-batch", "-", input_data=host_ip_batch)
 
-        # Disable IPv6 inside slot netns BEFORE bringing interfaces up to prevent SLAAC/IPv6 leak window.
+        # Disable IPv6 inside slot netns BEFORE bringing netns interfaces up to prevent SLAAC/IPv6 leak window.
         await self._run_checked(
             "ip", "netns", "exec", ns,
             "sysctl", "-w", "net.ipv6.conf.all.disable_ipv6=1", "net.ipv6.conf.default.disable_ipv6=1",
         )
-        if shutil.which("ip6tables"):
+        if shutil.which("ip6tables-restore"):
+            ip6_rules = b"*filter\n:INPUT DROP [0:0]\n:FORWARD DROP [0:0]\n:OUTPUT DROP [0:0]\nCOMMIT\n"
+            await self._run_checked("ip", "netns", "exec", ns, "ip6tables-restore", "-w", "5", input_data=ip6_rules)
+        elif shutil.which("ip6tables"):
             for ch_name in ("INPUT", "OUTPUT", "FORWARD"):
                 await self._run_checked("ip", "netns", "exec", ns, "ip6tables", "-w", "5", "-A", ch_name, "-j", "DROP")
 
-        for cmd in (
-            ("ip", "addr", "add", f"{ip_h}/30", "dev", vh),
-            ("ip", "link", "set", vh, "up"),
-            ("ip", "netns", "exec", ns, "ip", "link", "set", "lo", "up"),
-            ("ip", "netns", "exec", ns, "ip", "addr", "add", f"{ip_w}/30", "dev", vw),
-            ("ip", "netns", "exec", ns, "ip", "link", "set", vw, "up"),
-            ("ip", "netns", "exec", ns, "ip", "route", "add", "default", "via", ip_h, "dev", vw),
-        ):
-            await self._run_checked(*cmd)
+        ns_ip_batch = (
+            f"link set lo up\n"
+            f"addr add {ip_w}/30 dev {vw}\n"
+            f"link set {vw} up\n"
+            f"route add default via {ip_h} dev {vw}\n"
+        ).encode("ascii")
+        await self._run_checked("ip", "-n", ns, "-batch", "-", input_data=ns_ip_batch)
 
-        # Prevent microsocks inside netns from reaching host/RFC1918/metadata/cross-slot ranges.
-        for blk_net in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "198.18.0.0/15", "100.64.0.0/10"):
-            await self._run_checked("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-o", "tun+", "-d", blk_net, "-j", "REJECT")
-        await self._run_checked("ip", "netns", "exec", ns, "iptables", "-w", "5", "-A", "OUTPUT", "-o", "lo", "-j", "REJECT")
-
+        # Prevent microsocks inside netns from reaching host/RFC1918/metadata/cross-slot ranges + install kill-switch atomically.
+        base_ipt_lines = [
+            "*filter",
+            ":INPUT ACCEPT [0:0]",
+            ":FORWARD ACCEPT [0:0]",
+            ":OUTPUT ACCEPT [0:0]",
+            *(
+                f"-A OUTPUT -o tun+ -d {blk_net} -j REJECT"
+                for blk_net in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "198.18.0.0/15", "100.64.0.0/10")
+            ),
+            "-A OUTPUT -o lo -j REJECT",
+        ]
         uid, _ = _nobody_uid_gid()
-        ks_ok = True
-        ks_err = ""
-        for ks_cmd in self._primary_killswitch_cmds(slot, uid):
-            rc, _, err = await self._run(*ks_cmd)
-            if rc != 0:
-                ks_ok = False
-                ks_err = err.strip()
-                break
-        if not ks_ok:
-            LOG.warning("KILL-SWITCH FAILED in %s (%s); deferring microsocks until tun0 up", ns, ks_err)
-            return False
-        return True
+        ks_ipt_lines = [
+            f"-A OUTPUT -o {vw} -d {ip_h}/32 -p tcp --sport 1080 -j ACCEPT",
+            f"-A OUTPUT -o {vw} -m owner --uid-owner {uid} -j DROP",
+        ]
+        full_ipt = ("\n".join(base_ipt_lines + ks_ipt_lines + ["COMMIT"]) + "\n").encode("ascii")
+        rc, _, err = await self._run("ip", "netns", "exec", ns, "iptables-restore", "-w", "5", input_data=full_ipt)
+        if rc == 0:
+            return True
+        # Retry base anti-SSRF rules without xt_owner; fail-closed if base rules also fail.
+        base_ipt = ("\n".join(base_ipt_lines + ["COMMIT"]) + "\n").encode("ascii")
+        await self._run_checked("ip", "netns", "exec", ns, "iptables-restore", "-w", "5", input_data=base_ipt)
+        LOG.warning("KILL-SWITCH FAILED in %s (%s); deferring microsocks until tun0 up", ns, err.strip())
+        return False
 
     @staticmethod
     def _primary_killswitch_cmds(slot: int, uid: int) -> tuple[tuple[str, ...], ...]:
@@ -1017,12 +1063,17 @@ class OvpnSlotManager:
             return False
 
         ok, rtt_ms, detail = await probe_socks_mt_api(f"198.18.{slot}.2", 1080)
-        if not ok and ovpn_proc.returncode is None and not detail.startswith(("HTTP ", "RTT ")):
+        if (
+            not ok
+            and ovpn_proc.returncode is None
+            and rtt_ms < 2000
+            and not detail.startswith(("HTTP ", "RTT ", "TimeoutError"))
+        ):
             await asyncio.sleep(0.35)
             ok, rtt_ms, detail = await probe_socks_mt_api(f"198.18.{slot}.2", 1080)
         if not ok:
             self._last_rtt_ms[abs_cfg] = max(4500, rtt_ms)
-            self._last_fail_kind[abs_cfg] = "probe"
+            self._last_fail_kind[abs_cfg] = "probe_ban" if detail in ("HTTP 403", "HTTP 429") else "probe"
             LOG.warning("slot %d MT probe failed (%s, %dms) on %s", slot, detail, rtt_ms, abs_cfg)
             return False
         self._last_fail_kind.pop(abs_cfg, None)
@@ -1114,11 +1165,13 @@ class OvpnSlotManager:
 
         procs: list[asyncio.subprocess.Process] = []
         netns_pids: set[int] = set()
-        pids_lists = await asyncio.gather(*(self._netns_pids(s) for s in unique_slots))
-        for slot, pids in zip(unique_slots, pids_lists):
+        live_ns_slots = [s for s in unique_slots if self._netns_exists(s)]
+        pids_lists = await asyncio.gather(*(self._netns_pids(s) for s in live_ns_slots)) if live_ns_slots else []
+        for slot in unique_slots:
             entry = self._slots.get(slot)
             if entry is not None:
                 procs.extend(p for p in entry[1] if p.returncode is None)
+        for pids in pids_lists:
             netns_pids.update(pids)
 
         tracked_pids = {p.pid for p in procs}
@@ -1131,13 +1184,24 @@ class OvpnSlotManager:
 
         deadline = time.monotonic() + self.STOP_WAIT_S
         if procs:
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(
-                    asyncio.gather(*(p.wait() for p in procs), return_exceptions=True),
-                    timeout=self.STOP_WAIT_S,
-                )
-        while time.monotonic() < deadline:
-            cur_lists = await asyncio.gather(*(self._netns_pids(s) for s in unique_slots))
+            wait_tasks = [asyncio.create_task(p.wait()) for p in procs]
+            try:
+                done_w, pending_w = await asyncio.wait(wait_tasks, timeout=self.STOP_WAIT_S)
+                for wt in done_w:
+                    with contextlib.suppress(BaseException):
+                        wt.result()
+                for wt in pending_w:
+                    wt.cancel()
+                if pending_w:
+                    await asyncio.gather(*pending_w, return_exceptions=True)
+            except BaseException:
+                for wt in wait_tasks:
+                    if not wt.done():
+                        wt.cancel()
+                await asyncio.gather(*wait_tasks, return_exceptions=True)
+                raise
+        while live_ns_slots and time.monotonic() < deadline:
+            cur_lists = await asyncio.gather(*(self._netns_pids(s) for s in live_ns_slots))
             if not any(cur_lists):
                 break
             await asyncio.sleep(0.05)
@@ -1147,7 +1211,7 @@ class OvpnSlotManager:
             if p.returncode is None:
                 with contextlib.suppress(ProcessLookupError, OSError):
                     p.kill()
-        rem_lists = await asyncio.gather(*(self._netns_pids(s) for s in unique_slots))
+        rem_lists = await asyncio.gather(*(self._netns_pids(s) for s in live_ns_slots)) if live_ns_slots else []
         for pids in rem_lists:
             for pid in pids:
                 with contextlib.suppress(ProcessLookupError, OSError):
@@ -1157,13 +1221,15 @@ class OvpnSlotManager:
         if rem_lists and any(rem_lists):
             kill_dl = time.monotonic() + 0.3
             while time.monotonic() < kill_dl:
-                if not any(await asyncio.gather(*(self._netns_pids(s) for s in unique_slots))):
+                if not any(await asyncio.gather(*(self._netns_pids(s) for s in live_ns_slots))):
                     break
                 await asyncio.sleep(0.03)
 
         async def _cleanup_one(s: int) -> None:
-            await self._run("ip", "netns", "del", f"ovns{s}")
-            await self._run("ip", "link", "del", f"ovh{s}")
+            if self._netns_exists(s):
+                await self._run("ip", "netns", "del", f"ovns{s}")
+            if os.path.exists(f"/sys/class/net/ovh{s}"):
+                await self._run("ip", "link", "del", f"ovh{s}")
             shutil.rmtree(f"/etc/netns/ovns{s}", ignore_errors=True)
             with contextlib.suppress(FileNotFoundError):
                 os.remove(self._log_path(s))
@@ -1292,6 +1358,9 @@ class HttpToSocksBridge:
     """Authenticated HTTP CONNECT to SOCKS5 bridge."""
 
     MAX_PER_IP_CONNS = 64
+    _DNS_CACHE: dict[str, tuple[str, float]] = {}
+    _DNS_TTL_S = 60.0
+    _DNS_CACHE_MAX = 2048
 
     def __init__(self, host: str = "0.0.0.0", idle_timeout_s: float = 180.0, allow_private_targets: bool = False) -> None:
         self.host = host
@@ -1391,6 +1460,37 @@ class HttpToSocksBridge:
             return True
         return False
 
+    @classmethod
+    async def _resolve_ipv4(cls, host: str, timeout_s: float = 2.0) -> str | None:
+        key = host.strip().rstrip(".").lower()
+        if not key:
+            return None
+        now = time.monotonic()
+        hit = cls._DNS_CACHE.get(key)
+        if hit is not None:
+            if now < hit[1]:
+                return hit[0]
+            cls._DNS_CACHE.pop(key, None)
+        try:
+            loop = asyncio.get_running_loop()
+            infos = await asyncio.wait_for(
+                loop.getaddrinfo(key, None, family=socket.AF_INET, type=socket.SOCK_STREAM),
+                timeout=timeout_s,
+            )
+        except Exception:
+            return None
+        if not infos:
+            return None
+        ip_str = str(infos[0][4][0])
+        if key not in cls._DNS_CACHE and len(cls._DNS_CACHE) >= cls._DNS_CACHE_MAX:
+            expired = [k for k, (_, exp) in cls._DNS_CACHE.items() if exp <= now]
+            for k in expired[: max(1, cls._DNS_CACHE_MAX // 2)]:
+                cls._DNS_CACHE.pop(k, None)
+            if len(cls._DNS_CACHE) >= cls._DNS_CACHE_MAX:
+                cls._DNS_CACHE.pop(next(iter(cls._DNS_CACHE)), None)
+        cls._DNS_CACHE[key] = (ip_str, now + cls._DNS_TTL_S)
+        return ip_str
+
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         socks_writer: asyncio.StreamWriter | None = None
         t1: asyncio.Task[bool] | None = None
@@ -1404,6 +1504,7 @@ class HttpToSocksBridge:
             return
         self._per_ip_conns[peer_ip] = self._per_ip_conns.get(peer_ip, 0) + 1
         try:
+            _set_tcp_nodelay(writer)
             now_auth = time.monotonic()
             if self._auth_fails.is_limited(peer_ip, now_auth):
                 await _send_resp(writer, b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n")
@@ -1432,13 +1533,25 @@ class HttpToSocksBridge:
                 await _send_resp(writer, b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                 return
 
+            connect_host = parsed[0]
+            try:
+                ipaddress.ip_address(connect_host.strip("[]"))
+            except ValueError:
+                resolved_ip = await self._resolve_ipv4(connect_host)
+                if resolved_ip is not None:
+                    if (not self.allow_private_targets) and self._is_blocked_target_host(resolved_ip):
+                        await _send_resp(writer, b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                        return
+                    connect_host = resolved_ip
+
             try:
                 socks_reader, socks_writer = await _socks5_connect(
-                    self._socks_host, self._socks_port, parsed[0], parsed[1], timeout_s=10.0
+                    self._socks_host, self._socks_port, connect_host, parsed[1], timeout_s=10.0
                 )
             except Exception:
                 await _send_resp(writer, b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 return
+            _set_tcp_nodelay(socks_writer)
 
             await _send_resp(writer, b"HTTP/1.1 200 Connection Established\r\n\r\n")
             if trailing:
@@ -1712,7 +1825,7 @@ class GatewayServer:
     """HTTP Bearer-authenticated OpenVPN proxy lease gateway with TTL reaper."""
 
     COOLDOWN_S = 1800.0
-    FAIL_COOLDOWN_S = 1800.0
+    FAIL_COOLDOWN_S = 300.0
     MAX_FAIL_COOLDOWN_S = 7200.0
     MAX_BODY_BYTES = 65536
     REQUEST_TIMEOUT_S = 10.0
@@ -1820,6 +1933,7 @@ class GatewayServer:
         self._slot_owners: dict[int, str] = {}
         self._reserved_cfgs: dict[int, str] = {}
         self._cooldowns: dict[str, float] = {}
+        self._cooldown_started: dict[str, tuple[float, float]] = {}
         self._fail_streaks: dict[str, int] = {}
         self._auth_cooldowns: dict[str, float] = {}
         self._auth_fail_streaks: dict[str, int] = {}
@@ -1839,12 +1953,13 @@ class GatewayServer:
 
     def _build_config_index(
         self, configs: list[str], cfg_auth: dict[str, str], auth_file: str
-    ) -> tuple[list[str], dict[str, str], str, Counter[str], dict[str, dict[str, list[str]]], dict[str, int], dict[str, tuple[str, int, str, int, str, str]], dict[tuple[str, str], list[str]], int]:
+    ) -> tuple[list[str], dict[str, str], str, Counter[str], dict[str, dict[str, list[str]]], dict[str, int], dict[str, tuple[str, int, str, int, str, str]], dict[tuple[str, str], list[str]], dict[str, int], int]:
         pool_by_provider = Counter(_provider_label(c) for c in configs)
         prov_unique_cfgs: dict[str, dict[str, list[str]]] = {}
         prov_caps: dict[str, int] = {}
         cfg_meta: dict[str, tuple[str, int, str, int, str, str]] = {}
         prov_by_ip: dict[tuple[str, str], list[str]] = {}
+        prov_t02_ips: dict[str, set[str]] = {}
         seen_ak_prov: set[tuple[str, str]] = set()
         all_capped = bool(configs)
         for c in configs:
@@ -1864,12 +1979,15 @@ class GatewayServer:
             cfg_meta[c] = (prov, tier, ak, cap, bname, rip)
             if rip:
                 prov_by_ip.setdefault((prov, rip), []).append(c)
+            if tier <= 2:
+                prov_t02_ips.setdefault(prov, set()).add(rip or bname)
+        prov_t02_counts = {p: len(s) for p, s in prov_t02_ips.items()}
         eff_max_slots = self._configured_max_slots
         if all_capped:
             prov_cap_sum = sum(prov_caps.values())
             if prov_cap_sum > 0:
                 eff_max_slots = min(eff_max_slots, prov_cap_sum)
-        return configs, cfg_auth, auth_file, pool_by_provider, prov_unique_cfgs, prov_caps, cfg_meta, prov_by_ip, eff_max_slots
+        return configs, cfg_auth, auth_file, pool_by_provider, prov_unique_cfgs, prov_caps, cfg_meta, prov_by_ip, prov_t02_counts, eff_max_slots
 
     def _apply_config_index(
         self,
@@ -1881,6 +1999,7 @@ class GatewayServer:
         prov_caps: dict[str, int],
         cfg_meta: dict[str, tuple[str, int, str, int, str, str]],
         prov_by_ip: dict[tuple[str, str], list[str]],
+        prov_t02_counts: dict[str, int],
         eff_max_slots: int,
     ) -> None:
         self._configs = configs
@@ -1891,6 +2010,7 @@ class GatewayServer:
         self._prov_caps = prov_caps
         self._cfg_meta = cfg_meta
         self._prov_by_ip = prov_by_ip
+        self._prov_t02_counts = prov_t02_counts
         self.max_slots = eff_max_slots
 
     async def _api_reload(self) -> tuple[int, dict[str, Any]]:
@@ -1919,6 +2039,8 @@ class GatewayServer:
             valid_set = set(self._configs) | set(self._reserved_cfgs.values())
             for k in [k for k in self._cooldowns if k not in valid_set]:
                 self._cooldowns.pop(k, None)
+            for k in [k for k in self._cooldown_started if k not in valid_set]:
+                self._cooldown_started.pop(k, None)
             for k in [k for k in self._fail_streaks if k not in valid_set]:
                 self._fail_streaks.pop(k, None)
             self._rr_idx %= len(self._configs)
@@ -2015,10 +2137,22 @@ class GatewayServer:
             return False
         return hmac.compare_digest(parts[1].strip().encode("utf-8"), self._token_bytes)
 
+    def _clean_cooldown_for(self, cfg: str) -> float:
+        if not cfg:
+            return self.COOLDOWN_S
+        meta = self._cfg_meta.get(cfg)
+        prov = meta[0] if meta else _provider_label(cfg)
+        tier = meta[1] if meta else _ovpn_region_tier(cfg)
+        if tier <= 2:
+            t02_cnt = self._prov_t02_counts.get(prov, 0)
+            return min(self.COOLDOWN_S, max(360.0, min(600.0, t02_cnt * 4.0)))
+        return self.COOLDOWN_S
+
     def _mark_cooldown(self, cfg: str, duration_s: float | None = None) -> None:
         if cfg:
+            now = time.monotonic()
             dur = self.COOLDOWN_S if duration_s is None else duration_s
-            exp = max(self._cooldowns.get(cfg, 0.0), time.monotonic() + dur)
+            exp = max(self._cooldowns.get(cfg, 0.0), now + dur)
             meta = self._cfg_meta.get(cfg)
             if meta is not None:
                 targets = set(self._prov_unique_cfgs.get(meta[0], {}).get(meta[4], (cfg,)))
@@ -2027,7 +2161,9 @@ class GatewayServer:
             else:
                 targets = {cfg}
             for sib in targets:
-                self._cooldowns[sib] = max(self._cooldowns.get(sib, 0.0), exp)
+                if exp > self._cooldowns.get(sib, 0.0):
+                    self._cooldowns[sib] = exp
+                    self._cooldown_started[sib] = (now, exp)
 
     def _mark_failed(self, cfg: str) -> None:
         """Apply escalating cooldown to repeat-failing configs and trip auth-level backoff on bursts."""
@@ -2035,14 +2171,18 @@ class GatewayServer:
             return
         streak = self._fail_streaks.get(cfg, 0) + 1
         self._fail_streaks[cfg] = streak
-        dur = min(self.MAX_FAIL_COOLDOWN_S, self.FAIL_COOLDOWN_S * min(4, streak))
-        self._mark_cooldown(cfg, dur)
         meta = self._cfg_meta.get(cfg)
         prov = meta[0] if meta else _provider_label(cfg)
         ak = meta[2] if meta else (self._cfg_auth.get(cfg, self._auth_file) or os.path.dirname(os.path.abspath(cfg)))
         fail_kinds = getattr(self.slot_manager, "_last_fail_kind", None)
         fail_kind = fail_kinds.pop(os.path.abspath(cfg), "") if isinstance(fail_kinds, dict) else ""
-        if fail_kind == "probe":
+        if fail_kind == "probe_ban":
+            dur = min(self.MAX_FAIL_COOLDOWN_S, self.COOLDOWN_S * min(4, streak))
+        else:
+            steps = (self.FAIL_COOLDOWN_S, self.FAIL_COOLDOWN_S * 3.0, self.FAIL_COOLDOWN_S * 6.0, self.MAX_FAIL_COOLDOWN_S)
+            dur = min(self.MAX_FAIL_COOLDOWN_S, steps[min(len(steps) - 1, streak - 1)])
+        self._mark_cooldown(cfg, dur)
+        if fail_kind in ("probe", "probe_ban"):
             # OpenVPN auth succeeded; never ban a healthy account over a slow/blocked exit IP probe.
             return
         auth_ev = getattr(self.slot_manager, "_auth_failed_events", {})
@@ -2132,6 +2272,19 @@ class GatewayServer:
                 return cap
         return 0
 
+    @staticmethod
+    def _rtt_bucket_for(rtt_v: int | float | None) -> int:
+        if rtt_v is None:
+            return 1
+        rtt_i = int(rtt_v)
+        if rtt_i < 450:
+            return 0
+        if rtt_i < 800:
+            return 1
+        if rtt_i < 1200:
+            return 2
+        return 3
+
     def _pick_next_config(self, exclude: set[str], allow_cooldown_fallback: bool, avoid_auth: str = "") -> str | None:
         """Pick pre-indexed healthy configs respecting provider/auth caps, auth circuit-breakers, and optional avoid_auth."""
         now = time.monotonic()
@@ -2159,13 +2312,7 @@ class GatewayServer:
             rtt_map = {}
 
         def _rtt_bucket(cfg: str) -> int:
-            rtt_v = rtt_map.get(cfg)
-            if rtt_v is None:
-                return 0
-            rtt_i = int(rtt_v)
-            if rtt_i < 900:
-                return 0
-            return min(9, max(1, (rtt_i - 600) // 300))
+            return self._rtt_bucket_for(rtt_map.get(cfg))
 
         used_bnames = {self._cfg_meta[c][4] for c in used if c in self._cfg_meta}
         used_ips = {self._cfg_meta[c][5] for c in used if c in self._cfg_meta and self._cfg_meta[c][5]}
@@ -2174,20 +2321,37 @@ class GatewayServer:
             pcap = self._prov_caps.get(pr, 0) or self._pool_by_provider.get(pr, 1)
             return active_by_prov.get(pr, 0) / max(1, pcap)
 
+        def _region_band(tier: int) -> int:
+            return 0 if tier <= 2 else (1 if tier == 3 else 2)
+
+        def _rested_s(cfg: str, exp: float) -> float:
+            rec = self._cooldown_started.get(cfg)
+            if rec is not None and rec[1] == exp:
+                return max(0.0, now - rec[0])
+            return max(0.0, self._clean_cooldown_for(cfg) - max(0.0, exp - now))
+
         def _pick_from(cands: list[tuple[int, str, str, int, str, str, str]], balance_auth: bool = False, use_cooldown: bool = False) -> str | None:
-            fresh = [(idx, c, pr, tier, ak, bn, rip) for idx, c, pr, tier, ak, bn, rip in cands if self._cooldowns.get(c, 0.0) <= now]
-            if fresh:
-                chosen_i, chosen_c, _, _, _, _, _ = min(
-                    fresh,
-                    key=lambda ic: (
-                        1 if (ic[6] and ic[6] in used_ips) else 0,
-                        1 if ic[5] in used_bnames else 0,
-                        1 if (avoid_auth and ic[4] == avoid_auth) else 0,
-                        _prov_util(ic[2]),
-                        active_by_auth.get(ic[4], 0) if balance_auth else 0,
-                        ic[3],
-                        _rtt_bucket(ic[1]),
-                        self._PROVIDER_ORDER.get(ic[2], 99),
+            eligible: list[tuple[tuple[int, str, str, int, str, str, str], bool]] = []
+            for ic in cands:
+                cd_exp = self._cooldowns.get(ic[1], 0.0)
+                if cd_exp <= now:
+                    eligible.append((ic, False))
+                elif allow_cooldown_fallback and ic[3] <= 2 and self._fail_streaks.get(ic[1], 0) == 0 and _rested_s(ic[1], cd_exp) >= 300.0:
+                    eligible.append((ic, True))
+            if eligible:
+                (chosen_i, chosen_c, _, _, _, _, _), _ = min(
+                    eligible,
+                    key=lambda item: (
+                        1 if (item[0][6] and item[0][6] in used_ips) else 0,
+                        1 if item[0][5] in used_bnames else 0,
+                        1 if (avoid_auth and item[0][4] == avoid_auth) else 0,
+                        2 if item[1] else (0 if item[0][3] <= 2 else (1 if item[0][3] == 3 else 3)),
+                        int(max(0.0, self._cooldowns.get(item[0][1], 0.0) - now) // 5) if item[1] else 0,
+                        int(_prov_util(item[0][2]) * 5),
+                        active_by_auth.get(item[0][4], 0) if balance_auth else 0,
+                        item[0][3],
+                        _rtt_bucket(item[0][1]),
+                        self._PROVIDER_ORDER.get(item[0][2], 99),
                     ),
                 )
             elif use_cooldown:
@@ -2198,8 +2362,9 @@ class GatewayServer:
                         1 if ic[5] in used_bnames else 0,
                         1 if (avoid_auth and ic[4] == avoid_auth) else 0,
                         self._fail_streaks.get(ic[1], 0),
+                        _region_band(ic[3]),
                         int(max(0.0, self._cooldowns.get(ic[1], 0.0) - now) // 5),
-                        _prov_util(ic[2]),
+                        int(_prov_util(ic[2]) * 5),
                         active_by_auth.get(ic[4], 0) if balance_auth else 0,
                         ic[3],
                         _rtt_bucket(ic[1]),
@@ -2257,7 +2422,7 @@ class GatewayServer:
                 if active_crash:
                     self._mark_failed(cfg)
                 else:
-                    self._mark_cooldown(cfg, self.COOLDOWN_S)
+                    self._mark_cooldown(cfg, self._clean_cooldown_for(cfg))
                 if active_crash and entry is not None:
                     bridge = entry.bridge
                     entry.bridge = None
@@ -2601,12 +2766,23 @@ class GatewayServer:
                         if dev is not None:
                             pending_wait.append(dev)
             if pending_wait:
+                wait_tasks = [asyncio.create_task(d.wait()) for d in pending_wait]
                 try:
-                    await asyncio.wait_for(asyncio.gather(*(d.wait() for d in pending_wait)), timeout=15.0)
-                except asyncio.TimeoutError:
-                    return 503, {"ok": False, "error": "previous client lease teardown still finishing; retry"}
-                except Exception:
-                    pass
+                    done_w, pending_w = await asyncio.wait(wait_tasks, timeout=15.0)
+                    for wt in done_w:
+                        with contextlib.suppress(BaseException):
+                            wt.result()
+                    if pending_w:
+                        for wt in pending_w:
+                            wt.cancel()
+                        await asyncio.gather(*pending_w, return_exceptions=True)
+                        return 503, {"ok": False, "error": "previous client lease teardown still finishing; retry"}
+                except BaseException:
+                    for wt in wait_tasks:
+                        if not wt.done():
+                            wt.cancel()
+                    await asyncio.gather(*wait_tasks, return_exceptions=True)
+                    raise
             async with self._lock:
                 stale_lids = [
                     lid
@@ -2624,13 +2800,15 @@ class GatewayServer:
             if self._stopping:
                 return 503, {"ok": False, "error": "server shutting down"}
             free_slots = [s for s in range(1, self.max_slots + 1) if s not in self._slot_owners]
+            pending_unreserved = sum(1 for s in self._slot_owners if s not in self._reserved_cfgs)
+            avail_cfgs = max(0, len(set(self._configs) - set(self._reserved_cfgs.values())) - pending_unreserved)
+            if allow_partial and free_slots and avail_cfgs > 0:
+                count = min(count, len(free_slots), avail_cfgs)
             if count > len(free_slots):
                 return 409, {
                     "ok": False,
                     "error": f"insufficient capacity: requested {count}, available {len(free_slots)}",
                 }
-            pending_unreserved = sum(1 for s in self._slot_owners if s not in self._reserved_cfgs)
-            avail_cfgs = max(0, len(set(self._configs) - set(self._reserved_cfgs.values())) - pending_unreserved)
             if count > avail_cfgs:
                 return 409, {
                     "ok": False,
@@ -2748,18 +2926,21 @@ class GatewayServer:
         tasks = [asyncio.create_task(_start_one(e)) for e in entries]
         committed = False
         try:
-            gather_fut = asyncio.gather(*tasks, return_exceptions=True)
-            try:
-                results = await asyncio.wait_for(gather_fut, timeout=lease_budget_s)
-            except asyncio.TimeoutError:
+            _done_t, pending_t = await asyncio.wait(tasks, timeout=lease_budget_s)
+            if pending_t:
                 abort_event.set()
-                for t in tasks:
+                for t in pending_t:
                     t.cancel()
-                with contextlib.suppress(BaseException):
-                    await gather_fut
                 await asyncio.gather(*tasks, return_exceptions=True)
                 await self._rollback_reserved(entries, lease_id=lease_id)
                 return 503, {"ok": False, "error": f"lease timed out after {int(lease_budget_s)}s"}
+            results: list[Any] = []
+            for t in tasks:
+                if t.cancelled():
+                    results.append(asyncio.CancelledError())
+                else:
+                    exc = t.exception()
+                    results.append(exc if exc is not None else t.result())
 
             if self._stopping or abort_event.is_set():
                 await self._rollback_reserved(entries, lease_id=lease_id)
@@ -2814,6 +2995,7 @@ class GatewayServer:
             }
         except BaseException:
             if not committed:
+                abort_event.set()
                 for t in tasks:
                     if not t.done():
                         t.cancel()
@@ -2894,16 +3076,11 @@ class GatewayServer:
                 entry.alive = False
                 entry.cfg = ""
                 attempted: set[str] = {old_cfg} if old_cfg else set()
-                if old_cfg:
-                    prov_lbl = _provider_label(old_cfg)
-                    unique_cnt = len(self._prov_unique_cfgs.get(prov_lbl, {}))
-                    tier_cd = min(1800.0, self.COOLDOWN_S) if unique_cnt >= 400 else min(900.0, self.COOLDOWN_S)
-                    rot_cd = (
-                        tier_cd if _ovpn_region_tier(old_cfg) <= 2
-                        else min(self.COOLDOWN_S, max(600.0, self._pool_by_provider.get(prov_lbl, 0) * 10.0))
-                    )
-                else:
+                rot_reason = str(body.get("reason", "")).lower()
+                if old_cfg and any(tok in rot_reason for tok in ("403", "429")):
                     rot_cd = self.COOLDOWN_S
+                else:
+                    rot_cd = self._clean_cooldown_for(old_cfg)
                 self._mark_cooldown(old_cfg, rot_cd)
                 if not old_cfg or self._reserved_cfgs.get(entry.slot) == old_cfg:
                     self._reserved_cfgs.pop(entry.slot, None)
@@ -3438,8 +3615,9 @@ async def _selftest_async() -> None:
             ["--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC:AES-128-CBC"],
             ["--data-ciphers-fallback", "AES-256-CBC"],
             ["--script-security", "1"],
-            ["--ping-exit", "90"],
-            ["--hand-window", "8"],
+            ["--ping", "10"],
+            ["--ping-exit", "40"],
+            ["--hand-window", "6"],
             ["--server-poll-timeout", "3"],
             ["--connect-retry", "1", "1"],
             ["--resolv-retry", "1"],
@@ -4265,14 +4443,14 @@ async def _selftest_gateway_async() -> None:
                     least_rem = gw_rr._pick_next_config(set(), allow_cooldown_fallback=True)
                     assert least_rem == gw_rr._configs[-2], (least_rem, gw_rr._configs[-2])
 
-                    # Repeat-failure backoff places chronic bad configs behind cleanly-used 6h configs
+                    # Repeat-failure backoff escalates 300 -> 900 -> 1800 -> 7200s
                     gw_rr._cooldowns.clear()
                     gw_rr._fail_streaks.clear()
-                    gw_rr._mark_failed(gw_rr._configs[0])
-                    gw_rr._mark_failed(gw_rr._configs[0])
+                    for _ in range(4):
+                        gw_rr._mark_failed(gw_rr._configs[0])
                     gw_rr._mark_cooldown(gw_rr._configs[1])
                     assert gw_rr._cooldowns[gw_rr._configs[0]] > gw_rr._cooldowns[gw_rr._configs[1]] + 1000.0
-                    assert gw_rr._fail_streaks[gw_rr._configs[0]] == 2
+                    assert gw_rr._fail_streaks[gw_rr._configs[0]] == 4
 
                     # Proton Tor exits excluded while Toronto Surfshark node stays intact
                     with tempfile.TemporaryDirectory() as d_tor:
@@ -4558,6 +4736,17 @@ async def _serve_forever(gw: GatewayServer) -> None:
         await gw.stop()
 
 
+def _install_pidfd_child_watcher() -> bool:
+    """Use PidfdChildWatcher on Linux Python < 3.12 to avoid ThreadedChildWatcher ECHILD rc=255 races."""
+    if sys.platform.startswith("linux") and sys.version_info < (3, 12) and hasattr(os, "pidfd_open"):
+        watcher_cls = getattr(asyncio, "PidfdChildWatcher", None)
+        if watcher_cls is not None:
+            with contextlib.suppress(Exception):
+                asyncio.set_child_watcher(watcher_cls())
+                return True
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ufasproxy OpenVPN proxy gateway")
     parser.add_argument("--ovpn-dir", nargs="+", default=[], help="One or more dirs containing *.ovpn and auth.txt (or comma-separated)")
@@ -4648,6 +4837,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("[ufasproxy] Using configured Bearer token")
 
+    _install_pidfd_child_watcher()
     try:
         asyncio.run(_serve_forever(gw))
     except KeyboardInterrupt:

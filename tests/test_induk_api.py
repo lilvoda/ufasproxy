@@ -391,6 +391,7 @@ def test_agent_lookup_valid_endpoint(tmp_path, monkeypatch):
 
     for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN"):
         monkeypatch.delenv(_k, raising=False)
+    monkeypatch.setenv("INDUK_LOOKUP_ALLOW_DIRECT", "1")
 
     app = create_app(
         db_path=str(tmp_path / "induk.db"),
@@ -675,8 +676,11 @@ def test_replace_restore_barrier_monotonic_merge_and_skip_failed_start(tmp_path,
             assert m2["command"]["payload"]["job_id"] == jid1
 
 
-def test_auto_idle_generates_and_restarts_with_previous_config(tmp_path):
+def test_auto_idle_generates_and_restarts_with_previous_config(tmp_path, monkeypatch):
     import time
+
+    for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN"):
+        monkeypatch.delenv(_k, raising=False)
 
     app = create_app(
         db_path=str(tmp_path / "ai.db"),

@@ -1,0 +1,770 @@
+"""Unit tests for VPN-first routing, 1-node mixed Hybrid leasing, auto-promotion, monotonic metering, and lookup/agent lifecycle."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+import agent as ag_mod
+from induk.app import create_app
+
+
+def _clear_gw_env(monkeypatch) -> None:
+    for k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN", "INDUK_REPO_DIR", "INDUK_LOOKUP_ALLOW_DIRECT"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def _setup_owner_and_nodes(client: TestClient, vps_ids: list[str]) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    oh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+    hdrs: dict[str, dict[str, str]] = {}
+    for vid in vps_ids:
+        tok = client.post("/api/v1/vps", json={"vps_id": vid, "owner_user": "lilvoda"}, headers=oh).json()["agent_token"]
+        hdrs[vid] = {"Authorization": f"Bearer {tok}"}
+    return oh, hdrs
+
+
+def test_dynamic_vpn_first_default_lookup_reserve_and_mixed_hybrid_lease(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d1"
+    gw_calls: list[tuple[str, str, dict | None]] = []
+    seq = [0]
+    gw_leases: dict[str, list[str]] = {}
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        gw_calls.append((method, path, payload))
+        if method == "GET" and path.endswith("/status"):
+            act = sum(len(v) for v in gw_leases.values())
+            return 200, {"ok": True, "max_slots": 5, "active_slots": act, "providers": [], "leases": []}
+        if method == "POST" and path.endswith("/lease"):
+            req_n = int((payload or {}).get("count") or 1)
+            seq[0] += 1
+            lid = f"gw-lid-{seq[0]}"
+            proxies = [f"http://u{seq[0]}_{i}:p@10.0.0.1:{20000 + seq[0] * 10 + i}" for i in range(req_n)]
+            gw_leases[lid] = proxies
+            return 200, {"lease_id": lid, "proxies": proxies, "expires_at": time.time() + 420.0}
+        if method == "POST" and path.endswith("/release"):
+            gw_leases.pop(str((payload or {}).get("lease_id") or ""), None)
+            return 200, {"ok": True}
+        return 200, {"ok": True, "expires_at": time.time() + 420.0}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["n1", "n2", "n3"])
+        # Default max_vpn_slots must be 0 (Auto VPN-First)
+        h0 = client.get("/api/v1/vpn/hybrid", headers=oh).json()
+        assert h0["max_vpn_slots"] == 0
+
+        assert client.post(
+            "/api/v1/vpn/gateway/switch",
+            json={"gateway_url": "http://10.0.0.1:8080", "gateway_token": "tok1", "verify": True},
+            headers=oh,
+        ).status_code == 200
+        assert client.post(
+            "/api/v1/vpn/hybrid",
+            json={"enabled": True, "proxies_text": "gw.dataimpulse.com:823:u1:p1", "max_vpn_slots": 0, "quota_limit_gb": 5.0},
+            headers=oh,
+        ).status_code == 200
+
+        # Gateway max_slots=5 -> usable worker budget = 4 (1 reserved for induk:lookup)
+        # Case A: n1 gets 3 full VPN slots
+        r1 = client.post("/api/v1/agent/vpn/lease", json={"count": 3, "ttl_s": 300}, headers=ah["n1"])
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["mode"] == "vpn" and d1["metered"] is False
+        assert d1["slot_modes"] == ["vpn", "vpn", "vpn"]
+        assert len(d1["proxies"]) == 3
+
+        # Case B: n2 asks for 3 -> only 1 VPN slot left in budget -> 1 VPN + 2 DI mixed hybrid lease!
+        r2 = client.post("/api/v1/agent/vpn/lease", json={"count": 3, "ttl_s": 300}, headers=ah["n2"])
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["mode"] == "hybrid" and d2["metered"] is True
+        assert d2["slot_modes"] == ["vpn", "dataimpulse", "dataimpulse"]
+        assert len(d2["proxies"]) == 3
+        assert "__s." not in d2["proxies"][0]
+        assert "__s." in d2["proxies"][1] and "__s." in d2["proxies"][2]
+        # Verify gateway /lease was called with count=1 and allow_partial=True
+        last_lease_call = [c for c in gw_calls if c[1].endswith("/lease")][-1]
+        assert last_lease_call[2]["count"] == 1 and last_lease_call[2]["allow_partial"] is True
+
+        # Hybrid view counts ONLY the DI slots of the hybrid lease (2, not 3)
+        hv1 = client.get("/api/v1/vpn/hybrid", headers=oh).json()
+        assert hv1["active_hybrid_leases"] == 1 and hv1["active_hybrid_slots"] == 2
+
+        # Case C: n3 asks for 3 -> 4/4 usable VPN slots already used -> full DI with zero gateway calls
+        gw_calls.clear()
+        r3 = client.post("/api/v1/agent/vpn/lease", json={"count": 3, "ttl_s": 300}, headers=ah["n3"])
+        assert r3.status_code == 200
+        d3 = r3.json()
+        assert d3["mode"] == "dataimpulse" and d3["metered"] is True
+        assert d3["slot_modes"] == ["dataimpulse", "dataimpulse", "dataimpulse"]
+        assert d3["lease_id"].startswith("di_")
+        assert not gw_calls
+
+        hv2 = client.get("/api/v1/vpn/hybrid", headers=oh).json()
+        assert hv2["active_hybrid_leases"] == 2 and hv2["active_hybrid_slots"] == 5
+
+        # UI HTML/JS reflect Auto VPN-First default (0)
+        static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
+        html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
+        assert "0 = Auto VPN-First" in html_txt and 'id="hyb-max-vpn" type="number" value="0"' in html_txt
+
+
+def test_pending_vpn_slots_prevents_concurrent_toctou_race(tmp_path: Path, monkeypatch):
+    import httpx
+
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_race"
+    gate = asyncio.Event()
+    first_entered = asyncio.Event()
+    requested_counts: list[int] = []
+    seq = [0]
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, "max_slots": 5, "active_slots": 0, "providers": [], "leases": []}
+        if method == "POST" and path.endswith("/lease"):
+            cnt = int((payload or {}).get("count") or 1)
+            requested_counts.append(cnt)
+            if len(requested_counts) == 1:
+                first_entered.set()
+                await gate.wait()
+            seq[0] += 1
+            lid = f"race-lid-{seq[0]}"
+            return 200, {
+                "lease_id": lid,
+                "proxies": [f"http://u:p@10.0.0.1:{21000 + seq[0] * 10 + i}" for i in range(cnt)],
+                "expires_at": time.time() + 420.0,
+            }
+        return 200, {"ok": True}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+
+    async def _run():
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                tok_o = (await ac.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"})).json()["token"]
+                oh = {"X-UI-Token": tok_o}
+                t1 = (await ac.post("/api/v1/vps", json={"vps_id": "r1", "owner_user": "lilvoda"}, headers=oh)).json()["agent_token"]
+                t2 = (await ac.post("/api/v1/vps", json={"vps_id": "r2", "owner_user": "lilvoda"}, headers=oh)).json()["agent_token"]
+                await ac.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://10.0.0.1:8080", "gateway_token": "tok1", "verify": True}, headers=oh)
+                await ac.post("/api/v1/vpn/hybrid", json={"enabled": True, "proxies_text": "gw.dataimpulse.com:823:u1:p1", "max_vpn_slots": 0}, headers=oh)
+
+                task1 = asyncio.create_task(ac.post("/api/v1/agent/vpn/lease", json={"count": 3, "ttl_s": 300}, headers={"Authorization": f"Bearer {t1}"}))
+                await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+                task2 = asyncio.create_task(ac.post("/api/v1/agent/vpn/lease", json={"count": 3, "ttl_s": 300}, headers={"Authorization": f"Bearer {t2}"}))
+                # Allow task2 to read pending_vpn_slots and issue its bounded count=1 call
+                await asyncio.sleep(0.05)
+                gate.set()
+                res1, res2 = await asyncio.gather(task1, task2)
+                assert res1.status_code == 200 and res1.json()["mode"] == "vpn"
+                assert res2.status_code == 200 and res2.json()["mode"] == "hybrid"
+                assert res2.json()["slot_modes"] == ["vpn", "dataimpulse", "dataimpulse"]
+                assert requested_counts == [3, 1]
+
+    asyncio.run(_run())
+
+
+def test_transient_502_503_retry_before_di_overflow(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_retry"
+    attempts = [0]
+    sleeps = [0]
+    fail_forever = [False]
+
+    async def fake_sleep():
+        sleeps[0] += 1
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, "max_slots": 20, "active_slots": 0, "providers": [], "leases": []}
+        if method == "POST" and path.endswith("/lease"):
+            attempts[0] += 1
+            if fail_forever[0]:
+                return 502, {"ok": False, "error": "bad gateway"}
+            if attempts[0] == 1:
+                return 503, {"ok": False, "error": "transient startup timeout"}
+            return 200, {"lease_id": "gw-recovered", "proxies": ["http://u:p@10.0.0.1:20001", "http://u:p@10.0.0.1:20002"], "expires_at": time.time() + 420.0}
+        return 200, {"ok": True}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+    app.state.gw_retry_sleep_fn = fake_sleep
+
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["n1", "n2"])
+        client.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://10.0.0.1:8080", "gateway_token": "tok1", "verify": True}, headers=oh)
+        client.post("/api/v1/vpn/hybrid", json={"enabled": True, "proxies_text": "gw.dataimpulse.com:823:u1:p1", "max_vpn_slots": 0}, headers=oh)
+
+        # Transient 503 succeeds on 2nd attempt -> stays on VPN (no premature DI overflow)
+        r1 = client.post("/api/v1/agent/vpn/lease", json={"count": 2, "ttl_s": 300}, headers=ah["n1"])
+        assert r1.status_code == 200 and r1.json()["mode"] == "vpn" and r1.json()["lease_id"] == "gw-recovered"
+        assert attempts[0] == 2 and sleeps[0] == 1
+
+        # Persistent 502 retries once (2 attempts) then overflows cleanly to DataImpulse
+        attempts[0] = 0
+        sleeps[0] = 0
+        fail_forever[0] = True
+        r2 = client.post("/api/v1/agent/vpn/lease", json={"count": 2, "ttl_s": 300}, headers=ah["n2"])
+        assert r2.status_code == 200 and r2.json()["mode"] == "dataimpulse" and r2.json()["lease_id"].startswith("di_")
+        assert attempts[0] == 2 and sleeps[0] == 1
+
+
+def test_hybrid_rotate_heartbeat_release_quota_and_gateway_switch_preserve_di(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_hyb_ops"
+    gw_ops: list[tuple[str, str, dict | None]] = []
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        gw_ops.append((method, path, payload))
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, "max_slots": 3, "active_slots": 0, "providers": [], "leases": []}
+        if method == "POST" and path.endswith("/lease"):
+            cnt = int((payload or {}).get("count") or 1)
+            return 200, {
+                "lease_id": "gw-hyb-1",
+                "proxies": [f"http://vpn{i}:p@10.0.0.1:{22000 + i}" for i in range(cnt)],
+                "expires_at": time.time() + 420.0,
+            }
+        if method == "POST" and path.endswith("/rotate"):
+            if (payload or {}).get("proxy") == "http://stale-vpn:p@10.0.0.1:29999":
+                return 404, {"ok": False, "error": "unknown proxy in lease"}
+            return 200, {"ok": True, "proxy": "http://vpn_new:p@10.0.0.1:22099", "expires_at": time.time() + 420.0}
+        if method == "POST" and path.endswith("/heartbeat"):
+            return 200, {"ok": True, "expires_at": time.time() + 420.0}
+        if method == "POST" and path.endswith("/release"):
+            return 200, {"ok": True, "released": 2}
+        return 200, {"ok": True}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["h1", "d1"])
+        client.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://10.0.0.1:8080", "gateway_token": "tok1", "verify": True}, headers=oh)
+        client.post("/api/v1/vpn/hybrid", json={"enabled": True, "proxies_text": "gw.dataimpulse.com:823:u1:p1", "max_vpn_slots": 0, "quota_limit_gb": 0.001}, headers=oh)
+
+        # max_slots=3 -> usable=2 -> h1 requesting 3 gets 2 VPN + 1 DI hybrid lease
+        rh = client.post("/api/v1/agent/vpn/lease", json={"count": 3, "ttl_s": 300}, headers=ah["h1"]).json()
+        assert rh["mode"] == "hybrid" and rh["slot_modes"] == ["vpn", "vpn", "dataimpulse"]
+        lid_h = rh["lease_id"]
+        vpn_px0, di_px = rh["proxies"][0], rh["proxies"][2]
+
+        # d1 gets pure DI lease (0 VPN left)
+        rd = client.post("/api/v1/agent/vpn/lease", json={"count": 2, "ttl_s": 300}, headers=ah["d1"]).json()
+        assert rd["mode"] == "dataimpulse" and rd["lease_id"].startswith("di_")
+        lid_d = rd["lease_id"]
+
+        # 1) Rotate DI slot on hybrid lease -> 0ms local mint (zero gateway call) + records monotonic traffic
+        gw_ops.clear()
+        r_rot_di = client.post(
+            "/api/v1/agent/vpn/rotate",
+            json={"lease_id": lid_h, "proxy": di_px, "traffic_total": {"tx": 100_000, "rx": 150_000}},
+            headers=ah["h1"],
+        )
+        assert r_rot_di.status_code == 200
+        assert r_rot_di.json()["proxy"] != di_px and "__s." in r_rot_di.json()["proxy"]
+        assert not gw_ops
+
+        # 1b) Stale DI proxy rotate returns 404 unknown proxy in lease WITHOUT forwarding to gateway or popping live hybrid lease
+        r_stale_di = client.post(
+            "/api/v1/agent/vpn/rotate",
+            json={"lease_id": lid_h, "proxy": di_px},
+            headers=ah["h1"],
+        )
+        assert r_stale_di.status_code == 404 and "unknown proxy" in r_stale_di.json()["error"].lower()
+        assert not gw_ops
+        assert lid_h in app.state.active_broker_leases
+
+        # 2) Rotate VPN slot on hybrid lease -> forwards to gateway AND records attached traffic
+        r_rot_vpn = client.post(
+            "/api/v1/agent/vpn/rotate",
+            json={"lease_id": lid_h, "proxy": vpn_px0, "traffic_total": {"tx": 150_000, "rx": 200_000}},
+            headers=ah["h1"],
+        )
+        assert r_rot_vpn.status_code == 200 and r_rot_vpn.json()["proxy"] == "http://vpn_new:p@10.0.0.1:22099"
+        assert len(gw_ops) == 1 and gw_ops[0][1].endswith("/rotate")
+        assert "traffic_total" not in (gw_ops[0][2] or {})
+
+        # 3) Heartbeat on hybrid lease -> records DI traffic AND forwards to gateway
+        gw_ops.clear()
+        r_hb = client.post(
+            "/api/v1/agent/vpn/heartbeat",
+            json={"lease_id": lid_h, "traffic_total": {"tx": 200_000, "rx": 250_000}},
+            headers=ah["h1"],
+        )
+        assert r_hb.status_code == 200 and r_hb.json()["mode"] == "hybrid"
+        assert any(p.endswith("/heartbeat") for _, p, _ in gw_ops)
+        hv = client.get("/api/v1/vpn/hybrid", headers=oh).json()
+        assert hv["used_bytes_tx"] == 200_000 and hv["used_bytes_rx"] == 250_000
+
+        # 4) Gateway switch preserves mode=="dataimpulse" lease (lid_d) while clearing old-gateway lease (lid_h)
+        assert client.post(
+            "/api/v1/vpn/gateway/switch",
+            json={"gateway_url": "http://10.0.0.2:8080", "gateway_token": "tok2", "verify": True},
+            headers=oh,
+        ).status_code == 200
+        assert lid_d in app.state.active_broker_leases
+        assert lid_h not in app.state.active_broker_leases
+
+        # 5) Create new hybrid lease and push over quota on heartbeat -> 403 quota_exceeded + releases gateway lease!
+        rh2 = client.post("/api/v1/agent/vpn/lease", json={"count": 3, "ttl_s": 300}, headers=ah["h1"]).json()
+        assert rh2["mode"] == "hybrid"
+        gw_ops.clear()
+        r_q = client.post(
+            "/api/v1/agent/vpn/heartbeat",
+            json={"lease_id": rh2["lease_id"], "traffic_total": {"tx": 300_000, "rx": 400_000}},
+            headers=ah["h1"],
+        )
+        assert r_q.status_code == 403 and r_q.json()["error_code"] == "quota_exceeded"
+        assert any(p.endswith("/release") and (pl or {}).get("lease_id") == rh2["lease_id"] for _, p, pl in gw_ops)
+
+        # 6) Plain VPN lease receiving gateway 404 "unknown proxy in lease" is NOT popped
+        rv = client.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah["h1"]).json()
+        assert rv["mode"] == "vpn"
+        r_upx = client.post(
+            "/api/v1/agent/vpn/rotate",
+            json={"lease_id": rv["lease_id"], "proxy": "http://stale-vpn:p@10.0.0.1:29999"},
+            headers=ah["h1"],
+        )
+        assert r_upx.status_code == 404 and "unknown proxy" in r_upx.json()["error"].lower()
+        assert rv["lease_id"] in app.state.active_broker_leases
+
+
+def test_monotonic_traffic_no_double_count_closed_404_and_tg_alerts(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_meter"
+    tg_msgs: list[str] = []
+
+    async def fake_tg(text: str) -> bool:
+        tg_msgs.append(text)
+        return True
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, "max_slots": 1, "active_slots": 1, "providers": [], "leases": []}
+        return 409, {"ok": False, "error": "full"}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+    app.state.tg_send_html = fake_tg
+
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["m1"])
+        client.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://10.0.0.1:8080", "gateway_token": "tok1", "verify": True}, headers=oh)
+        # 0.001 GB = 1,000,000 bytes; 80% = 800,000 bytes
+        client.post("/api/v1/vpn/hybrid", json={"enabled": True, "proxies_text": "gw.dataimpulse.com:823:u1:p1", "max_vpn_slots": 0, "quota_limit_gb": 0.001}, headers=oh)
+
+        r_l = client.post("/api/v1/agent/vpn/lease", json={"count": 2, "ttl_s": 300}, headers=ah["m1"]).json()
+        lid = r_l["lease_id"]
+        assert r_l["mode"] == "dataimpulse"
+
+        # Overlapping traffic_total + traffic_delta -> monotonic high-water mark, zero double-count
+        assert client.post(
+            "/api/v1/agent/vpn/heartbeat",
+            json={"lease_id": lid, "traffic_total": {"tx": 300_000, "rx": 200_000}, "traffic_delta": {"tx": 300_000, "rx": 200_000}},
+            headers=ah["m1"],
+        ).status_code == 200
+        assert client.post(
+            "/api/v1/agent/vpn/rotate",
+            json={"lease_id": lid, "proxy": r_l["proxies"][0], "traffic_total": {"tx": 300_000, "rx": 200_000}, "traffic_delta": {"tx": 300_000, "rx": 200_000}},
+            headers=ah["m1"],
+        ).status_code == 200
+        hv0 = client.get("/api/v1/vpn/hybrid", headers=oh).json()
+        assert hv0["used_bytes_total"] == 500_000 and len(tg_msgs) == 0
+
+        # Cross 80% -> one-shot TG alert fires once
+        assert client.post(
+            "/api/v1/agent/vpn/heartbeat",
+            json={"lease_id": lid, "traffic_total": {"tx": 400_000, "rx": 450_000}},
+            headers=ah["m1"],
+        ).status_code == 200
+        assert len(tg_msgs) == 1 and "80%" in tg_msgs[0]
+
+        # Stay between 80% and 100% -> no duplicate 80% alert
+        assert client.post(
+            "/api/v1/agent/vpn/heartbeat",
+            json={"lease_id": lid, "traffic_total": {"tx": 450_000, "rx": 450_000}},
+            headers=ah["m1"],
+        ).status_code == 200
+        assert len(tg_msgs) == 1
+
+        # Cross 100% -> one-shot 100% TG alert + 403 quota_exceeded + lease closed
+        r_over = client.post(
+            "/api/v1/agent/vpn/heartbeat",
+            json={"lease_id": lid, "traffic_total": {"tx": 500_000, "rx": 550_000}},
+            headers=ah["m1"],
+        )
+        assert r_over.status_code == 403 and r_over.json()["error_code"] == "quota_exceeded"
+        assert len(tg_msgs) == 2 and "100%" in tg_msgs[1]
+
+        # Trailing /release on recently-closed lease records final bytes BEFORE returning 404!
+        r_fin = client.post(
+            "/api/v1/agent/vpn/release",
+            json={"lease_id": lid, "traffic_total": {"tx": 520_000, "rx": 600_000}},
+            headers=ah["m1"],
+        )
+        assert r_fin.status_code == 404
+        hv1 = client.get("/api/v1/vpn/hybrid", headers=oh).json()
+        assert hv1["used_bytes_tx"] == 520_000 and hv1["used_bytes_rx"] == 600_000 and hv1["used_bytes_total"] == 1_120_000
+
+        # Reset traffic resets one-shot alert flags
+        assert client.post(
+            "/api/v1/vpn/hybrid",
+            json={"enabled": True, "max_vpn_slots": 0, "quota_limit_gb": 0.001, "reset_traffic": True},
+            headers=oh,
+        ).status_code == 200
+        r_l2 = client.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah["m1"]).json()
+        assert client.post(
+            "/api/v1/agent/vpn/heartbeat",
+            json={"lease_id": r_l2["lease_id"], "traffic_total": {"tx": 400_000, "rx": 450_000}},
+            headers=ah["m1"],
+        ).status_code == 200
+        assert len(tg_msgs) == 3 and "80%" in tg_msgs[2]
+
+
+def test_auto_promote_di_and_hybrid_hysteresis_and_cooldown(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_prom"
+    gw_state = {"max_slots": 10, "active_slots": 10}
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, **gw_state, "providers": [], "leases": []}
+        if method == "POST" and path.endswith("/lease"):
+            if gw_state["active_slots"] >= gw_state["max_slots"]:
+                return 409, {"ok": False, "error": "full"}
+            return 200, {"lease_id": "gw-p1", "proxies": ["http://v:p@10.0.0.1:20001"], "expires_at": time.time() + 420.0}
+        if method == "POST" and path.endswith("/heartbeat"):
+            return 200, {"ok": True, "expires_at": time.time() + 420.0}
+        return 200, {"ok": True}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["p1", "p2"])
+        client.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://10.0.0.1:8080", "gateway_token": "tok1", "verify": True}, headers=oh)
+        client.post("/api/v1/vpn/hybrid", json={"enabled": True, "proxies_text": "gw.dataimpulse.com:823:u1:p1", "max_vpn_slots": 0}, headers=oh)
+
+        # Both nodes spill to DI while gateway is full (10/10)
+        d1 = client.post("/api/v1/agent/vpn/lease", json={"count": 2, "ttl_s": 420}, headers=ah["p1"]).json()
+        d2 = client.post("/api/v1/agent/vpn/lease", json={"count": 2, "ttl_s": 420}, headers=ah["p2"]).json()
+        lid1, lid2 = d1["lease_id"], d2["lease_id"]
+        assert d1["mode"] == "dataimpulse" and d2["mode"] == "dataimpulse"
+
+        # Free 4 VPN slots on gateway
+        gw_state["active_slots"] = 6
+        app.state.gw_cap_cache["updated_at"] = 0.0
+
+        # Lease too young (< 300s) -> no promote_to_vpn
+        hb0 = client.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": lid1}, headers=ah["p1"]).json()
+        assert not hb0.get("promote_to_vpn")
+
+        # Age >= 300s, but VPN free < 60s -> no promote_to_vpn
+        now_t = time.time()
+        app.state.active_broker_leases[lid1]["created_at"] = now_t - 320.0
+        app.state.active_broker_leases[lid2]["created_at"] = now_t - 320.0
+        app.state.vpn_free_state["since"] = now_t - 20.0
+        hb1 = client.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": lid1}, headers=ah["p1"]).json()
+        assert not hb1.get("promote_to_vpn")
+
+        # Age >= 300s AND VPN free >= 60s -> p1 gets promote_to_vpn=True!
+        app.state.vpn_free_state["since"] = now_t - 65.0
+        hb2 = client.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": lid1}, headers=ah["p1"]).json()
+        assert hb2.get("promote_to_vpn") is True
+
+        # Within 30s cooldown -> p2 does NOT get promoted yet (prevents thundering herd)
+        hb3 = client.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": lid2}, headers=ah["p2"]).json()
+        assert not hb3.get("promote_to_vpn")
+
+        # After 30s cooldown -> p2 promotes cleanly
+        app.state.vpn_free_state["last_promote_ts"] = now_t - 35.0
+        hb4 = client.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": lid2}, headers=ah["p2"]).json()
+        assert hb4.get("promote_to_vpn") is True
+
+
+def test_auto_idle_capacity_gate_and_stagger_cap_two(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_ai"
+    gw_state = {"max_slots": 5, "active_slots": 5}
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, **gw_state, "providers": [], "leases": []}
+        return 200, {"ok": True}
+
+    app = create_app(
+        db_path=str(data_dir / "induk.db"),
+        data_dir=str(data_dir),
+        repo_dir=str(tmp_path),
+        password="OwnerPass123!",
+        auto_idle_poll_s=0.0,
+    )
+    app.state.gw_http_call = fake_gw
+
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["ai1", "ai2", "ai3"])
+        client.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://10.0.0.1:8080", "gateway_token": "tok1", "verify": True}, headers=oh)
+        client.post("/api/v1/auto-idle", json={"enabled": True, "idle_minutes": 5, "count": 1000, "default_workers": 2, "default_tabs": 1, "default_browsers": 2, "skip_windows": True}, headers=oh)
+
+        with (
+            client.websocket_connect("/ws/agent", headers=ah["ai1"]) as w1,
+            client.websocket_connect("/ws/agent", headers=ah["ai2"]) as w2,
+            client.websocket_connect("/ws/agent", headers=ah["ai3"]) as w3,
+        ):
+            for w in (w1, w2, w3):
+                w.send_json({"type": "telemetry", "agent_state": "IDLE", "os_info": "ubuntu-22.04"})
+                w.send_json({"type": "ping"})
+                assert w.receive_json()["type"] == "pong"
+
+            old_t = time.time() - 400.0
+            for vid in ("ai1", "ai2", "ai3"):
+                app.state.auto_idle_idle_since[vid] = old_t
+
+            # 1) Gateway full (5/5) + Hybrid OFF -> pauses cleanly (0 triggered, 0 combos burned)
+            assert client.portal.call(app.state.run_auto_idle_tick) == []
+
+            # 2) Free VPN slots -> max 2 nodes per tick (not all 3!) with 12s stagger spacing
+            gw_state["active_slots"] = 1
+            seen_delays: list[float] = []
+            orig_sleep = asyncio.sleep
+
+            async def _spy_sleep(sec: float, *a, **kw):
+                if abs(float(sec) - 12.0) < 0.01:
+                    seen_delays.append(float(sec))
+                    await orig_sleep(0)
+                    return
+                await orig_sleep(sec, *a, **kw)
+
+            monkeypatch.setattr(asyncio, "sleep", _spy_sleep)
+            app.state.auto_idle_stagger_s = 12.0
+            trig = client.portal.call(app.state.run_auto_idle_tick)
+            assert len(trig) == 2 and set(trig).issubset({"ai1", "ai2", "ai3"})
+            # Wait briefly for background tasks to invoke staggered sleep on the 2nd node
+            for _ in range(40):
+                if seen_delays:
+                    break
+                time.sleep(0.05)
+            assert any(abs(d - 12.0) < 0.01 for d in seen_delays)
+
+
+def test_lookup_proxy_refuses_empty_pool_and_rotates_on_fail_streak(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_lk"
+
+    seen_px: list[str] = []
+
+    class _FakeDM:
+        def __init__(self, _path: str = ""):
+            self.devices = ["d1", "d2"]
+
+    fake_info = types.ModuleType("info")
+    fake_info.DeviceManager = _FakeDM  # type: ignore[attr-defined]
+    fake_info.set_lookup_proxy = lambda u: seen_px.append(u)  # type: ignore[attr-defined]
+    fake_info.get_full_upas_info = lambda *a, **kw: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "info", fake_info)
+
+    # 1) Empty gateway pool fails closed with 503 (no silent direct-IP fallback)
+    app_empty = create_app(db_path=str(data_dir / "e.db"), data_dir=str(data_dir / "e"), repo_dir=str(tmp_path), password="OwnerPass123!")
+    with TestClient(app_empty) as cl_e:
+        _, ah_e = _setup_owner_and_nodes(cl_e, ["lk0"])
+        r_err = cl_e.post("/api/v1/agent/lookup-valid", json={"guid": 123, "session": "s1", "upas": "u:p"}, headers=ah_e["lk0"])
+        assert r_err.status_code == 503
+
+    # 2) With gateway pool, fail_streak >= 2 calls POST /rotate on existing lease (instead of dropping & re-leasing)
+    seen_paths: list[str] = []
+
+    class _MockGw(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(ln)
+            seen_paths.append(self.path)
+            if self.path == "/lease":
+                body = json.dumps({"ok": True, "lease_id": "lk-pin-1", "proxies": ["http://u:p@127.0.0.1:25001"], "expires_at": time.time() + 420.0}).encode()
+            elif self.path == "/rotate":
+                body = json.dumps({"ok": True, "proxy": "http://u:p@127.0.0.1:25002", "expires_at": time.time() + 420.0}).encode()
+            else:
+                body = json.dumps({"ok": True}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), _MockGw)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    try:
+        monkeypatch.setenv("INDUK_GATEWAY_URL", f"http://127.0.0.1:{srv.server_port}")
+        monkeypatch.setenv("INDUK_GATEWAY_TOKEN", "gw-tok")
+        app_ok = create_app(db_path=str(data_dir / "ok.db"), data_dir=str(data_dir / "ok"), repo_dir=str(tmp_path), password="OwnerPass123!")
+        with TestClient(app_ok) as cl_ok:
+            _, ah_ok = _setup_owner_and_nodes(cl_ok, ["lk1"])
+            for _ in range(3):
+                r_lk = cl_ok.post("/api/v1/agent/lookup-valid", json={"guid": 123, "session": "s1", "upas": "u:p"}, headers=ah_ok["lk1"])
+                assert r_lk.status_code == 200
+        assert seen_paths.count("/lease") == 1
+        assert seen_paths.count("/rotate") == 1
+        assert "http://u:p@127.0.0.1:25002" in seen_px
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=2.0)
+
+
+def test_agent_exit_reasons_promote_quota_and_stop_lease_release(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    ag = ag_mod.MuseAgent(vps_id="vps-p", induk_url="http://127.0.0.1:8000", token="tok", work_dir=str(tmp_path))
+    jdir = tmp_path / ".agent_state" / "jobs" / "job_p"
+    odir = tmp_path / "output" / "p"
+    jdir.mkdir(parents=True)
+    odir.mkdir(parents=True)
+    (jdir / "combo.txt").write_text("u1:p1\nu2:p2\n", encoding="utf-8")
+    st_p = jdir / "status.json"
+
+    started_args: list[tuple[bool, int]] = []
+    rel_calls: list[tuple[str, str, dict | None]] = []
+
+    def fake_start(payload, upload_prev=True, auto_resumes=0):
+        started_args.append((upload_prev, auto_resumes))
+        ag.active_job = {
+            **ag.active_job,
+            "auto_resumes": auto_resumes,
+            "lifetime_resumes": ag.active_job.get("lifetime_resumes", 0),
+        }
+        return "ok"
+
+    ag._start_checker = fake_start
+    ag._http_request = lambda m, p, body=None, timeout=15.0: (rel_calls.append((m, p, body)) or b'{"ok":true}')
+    ag._http_request_raw = lambda *a, **kw: b"{}"
+
+    # 1) exit_reason == "promote_to_vpn": resumes immediately WITHOUT burning lifetime_resumes (even at cap 5!)
+    st_p.write_text(json.dumps({"exit_reason": "promote_to_vpn", "stats": {"status": "VPN_LEASE_LOST", "checked": 1, "total": 100}}), encoding="utf-8")
+    ag.save_active_job({
+        "pid": 9999999,
+        "job_id": "job_p",
+        "output_dir": str(odir),
+        "status_json": str(st_p),
+        "offsets": {},
+        "payload": {"job_id": "job_p"},
+        "auto_resumes": 2,
+        "lifetime_resumes": 5,
+        "started_at": time.time(),
+    })
+    assert ag._maybe_auto_resume_dead_job() is True
+    assert started_args == [(False, 2)]
+    assert ag.active_job["lifetime_resumes"] == 5  # NOT incremented!
+    # Stale exit_reason cleared from status.json so immediate crash cannot loop
+    assert "exit_reason" not in json.loads(st_p.read_text(encoding="utf-8"))
+
+    # 2) exit_reason == "quota_exceeded": suppresses auto-resume and reports IDLE + QUOTA_EXCEEDED
+    started_args.clear()
+    st_p.write_text(json.dumps({"stats": {"status": "ABORTED", "exit_reason": "quota_exceeded", "checked": 10, "total": 100}}), encoding="utf-8")
+    ag.save_active_job({
+        "pid": 9999999,
+        "job_id": "job_p",
+        "output_dir": str(odir),
+        "status_json": str(st_p),
+        "offsets": {},
+        "payload": {"job_id": "job_p"},
+        "auto_resumes": 0,
+        "lifetime_resumes": 0,
+        "started_at": time.time(),
+    })
+    assert ag._can_auto_resume(ag.active_job)[0] is False
+    assert ag._maybe_auto_resume_dead_job() is False
+    assert started_args == []
+    tel = ag.build_telemetry()
+    assert tel["agent_state"] == "IDLE"
+    assert tel["progress"]["status"] == "QUOTA_EXCEEDED"
+    assert any("quota" in ln.lower() for ln in tel["log_tail"])
+
+    # 3) STOP command calls /api/v1/agent/vpn/release {"all": True}
+    rel_calls.clear()
+    ok_stop, _ = ag.execute_command({"type": "STOP", "payload": {}})
+    assert ok_stop is True
+    assert ("POST", "/api/v1/agent/vpn/release", {"all": True}) in rel_calls
+
+    # 3a) Real _start_checker clears stale exit_reason in status.json on START/RESTART before spawning process
+    import sys as _sys
+
+    ag_st = ag_mod.MuseAgent(vps_id="vps-rst", induk_url="http://127.0.0.1:8000", token="tok", work_dir=str(tmp_path / "rst_ws"))
+    rst_jdir = tmp_path / "rst_ws" / ".agent_state" / "jobs" / "job_rst"
+    rst_jdir.mkdir(parents=True)
+    (rst_jdir / "combo.txt").write_text("u1:p1\n", encoding="utf-8")
+    rst_st = rst_jdir / "status.json"
+    rst_st.write_text(json.dumps({"exit_reason": "quota_exceeded", "stats": {"status": "QUOTA_EXCEEDED", "exit_reason": "quota_exceeded"}}), encoding="utf-8")
+    ag_st._build_checker_cmd = lambda cp, od, sj, rt, pl: [_sys.executable, "-c", "pass"]
+    ag_st._http_request = lambda *a, **kw: b"u1:p1\n"
+    ag_st._http_request_raw = lambda *a, **kw: b"{}"
+    ag_st._start_checker({"job_id": "job_rst"}, upload_prev=False)
+    try:
+        cleared = json.loads(rst_st.read_text(encoding="utf-8"))
+        assert "exit_reason" not in cleared and "exit_reason" not in (cleared.get("stats") or {})
+    finally:
+        ag_st._stop_checker_proc()
+
+    # 3b) Post-SIGKILL cleanup in _stop_checker_proc also calls /api/v1/agent/vpn/release {"all": True}
+    rel_calls.clear()
+    ag.active_job = {"pid": 424242, "job_id": "job_kill", "cmd_marker": ""}
+    t_fake = [100.0]
+    with monkeypatch.context() as mp:
+        mp.setattr(ag_mod, "_is_checker_pid_alive", lambda pid, marker="": True)
+        mp.setattr(ag_mod.time, "monotonic", lambda: (t_fake.__setitem__(0, t_fake[0] + 10.0) or t_fake[0]))
+        mp.setattr(ag_mod.time, "sleep", lambda _s: None)
+        mp.setattr(ag_mod.subprocess, "run", lambda *a, **kw: None)
+        mp.setattr(ag_mod.os, "kill", lambda *a, **kw: None)
+        ag._stop_checker_proc()
+    assert ("POST", "/api/v1/agent/vpn/release", {"all": True}) in rel_calls
+
+    # 4) Induk endpoint /api/v1/agent/vpn/release {"all": True} and WS STOP cmd_ack release broker leases on gateway
+    data_dir = tmp_path / "d_stop_rel"
+    released_lids: list[str] = []
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "POST" and path.endswith("/lease"):
+            return 200, {"lease_id": "gw-stop-1", "proxies": ["http://u:p@10.0.0.1:20001"], "expires_at": time.time() + 420.0}
+        if method == "POST" and path.endswith("/release"):
+            released_lids.append(str((payload or {}).get("lease_id") or ""))
+            return 200, {"ok": True, "released": 1}
+        return 200, {"ok": True}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["s1", "s2"])
+        assert client.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah["s1"]).status_code == 200
+        assert "gw-stop-1" in app.state.active_broker_leases
+        r_rel_all = client.post("/api/v1/agent/vpn/release", json={"all": True}, headers=ah["s1"])
+        assert r_rel_all.status_code == 200 and r_rel_all.json()["released"] == 1
+        assert "gw-stop-1" not in app.state.active_broker_leases and "gw-stop-1" in released_lids
+
+        # WS STOP cmd_ack also releases active broker leases for that vps_id
+        released_lids.clear()
+        assert client.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah["s2"]).status_code == 200
+        with client.websocket_connect("/ws/agent", headers=ah["s2"]) as ws_s2:
+            assert client.post("/api/v1/commands/bulk", json={"vps_ids": ["s2"], "type": "STOP"}, headers=oh).status_code == 200
+            msg = ws_s2.receive_json()
+            assert msg["command"]["type"] == "STOP"
+            ws_s2.send_json({"type": "cmd_ack", "cmd_id": msg["command"]["cmd_id"], "ok": True, "message": "stopped"})
+            ws_s2.send_json({"type": "ping"})
+            assert ws_s2.receive_json()["type"] == "pong"
+        assert "gw-stop-1" in released_lids
+        assert "gw-stop-1" not in app.state.active_broker_leases

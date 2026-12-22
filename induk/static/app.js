@@ -1166,7 +1166,7 @@ function renderGateway() {
     });
   }
   $("gw-leases").innerHTML = ls.length
-    ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · ${x.mode === "dataimpulse" ? "<b>DataImpulse</b>" : `slot ${x.slots && x.slots.length ? `${num(x.slots[0])}-${num(x.slots[x.slots.length - 1])}` : "-"}`} · exp ${_fmtSec(x.rem_ttl_s)} <button type="button" class="gw-rel-btn" data-lease-id="${esc(x.lease_id)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Release</button>`).join("<br>")
+    ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · ${x.mode === "dataimpulse" ? "<b>DataImpulse</b>" : x.mode === "hybrid" ? `<b>Hybrid (${num(x.vpn_count)} VPN + ${num(x.di_count)} DI)</b>` : `slot ${x.slots && x.slots.length ? `${num(x.slots[0])}-${num(x.slots[x.slots.length - 1])}` : "-"}`} · exp ${_fmtSec(x.rem_ttl_s)} <button type="button" class="gw-rel-btn" data-lease-id="${esc(x.lease_id)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Release</button>`).join("<br>")
     : "Leases: empty";
   document.querySelectorAll(".gw-rel-btn").forEach((b) => {
     b.onclick = () => window.releaseGwLease(b.dataset.leaseId);
@@ -1191,7 +1191,7 @@ function renderHybridBox(h) {
   if (!_hybHydrated) {
     _hybHydrated = true;
     if ($("hyb-enabled")) $("hyb-enabled").checked = !!h.enabled;
-    if ($("hyb-max-vpn")) $("hyb-max-vpn").value = String(num(h.max_vpn_slots, 40));
+    if ($("hyb-max-vpn")) $("hyb-max-vpn").value = String(num(h.max_vpn_slots, 0));
     if ($("hyb-quota-gb")) $("hyb-quota-gb").value = String(limGb);
   }
 }
@@ -1340,7 +1340,7 @@ if ($("hyb-save-btn")) {
     try {
       const payload = {
         enabled: !!($("hyb-enabled") && $("hyb-enabled").checked),
-        max_vpn_slots: Math.max(0, parseInt(($("hyb-max-vpn") && $("hyb-max-vpn").value) || "40", 10) || 0),
+        max_vpn_slots: Math.max(0, parseInt(($("hyb-max-vpn") && $("hyb-max-vpn").value) || "0", 10) || 0),
         quota_limit_gb: Math.max(0, parseFloat(($("hyb-quota-gb") && $("hyb-quota-gb").value) || "0") || 0),
       };
       const rawP = ($("hyb-proxies") && $("hyb-proxies").value || "").trim();
@@ -1372,7 +1372,7 @@ if ($("hyb-reset-btn")) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           enabled: !!($("hyb-enabled") && $("hyb-enabled").checked),
-          max_vpn_slots: Math.max(0, parseInt(($("hyb-max-vpn") && $("hyb-max-vpn").value) || "40", 10) || 0),
+          max_vpn_slots: Math.max(0, parseInt(($("hyb-max-vpn") && $("hyb-max-vpn").value) || "0", 10) || 0),
           quota_limit_gb: Math.max(0, parseFloat(($("hyb-quota-gb") && $("hyb-quota-gb").value) || "0") || 0),
           reset_traffic: true,
         }),

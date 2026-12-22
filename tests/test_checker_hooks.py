@@ -1078,19 +1078,26 @@ def test_parallel_cdp_drag_waf_streak_and_graceful_signal(monkeypatch):
         dyn_u = "https://cf.aliyun.com/nocaptcha/initialize.js"
         awsc_u = "https://g.alicdn.com/AWSC/AWSC/awsc.js"
         obv._STATIC_CACHE.pop(app_u, None)
+        obv._STATIC_CACHE.pop(awsc_u, None)
+        obv._UNCACHEABLE_URLS.discard(app_u)
+        obv._UNCACHEABLE_URLS.discard(awsc_u)
         r1 = _FakeRoute(app_u)
         r2 = _FakeRoute(app_u)
         rdyn = _FakeRoute(dyn_u)
-        rawsc = _FakeRoute(awsc_u)
+        rawsc1 = _FakeRoute(awsc_u)
+        rawsc2 = _FakeRoute(awsc_u)
         await obv._route_filter(r1)
         await obv._route_filter(r2)
         await obv._route_filter(rdyn)
-        await obv._route_filter(rawsc)
+        await obv._route_filter(rawsc1)
+        await obv._route_filter(rawsc2)
         assert r1.fetches == 1 and r1.fulfills == 1
         assert r2.fetches == 0 and r2.fulfills == 1
         assert rdyn.fetches == 0 and rdyn.continues == 1
-        assert rawsc.fetches == 0 and rawsc.continues == 1
+        assert rawsc1.fetches == 1 and rawsc1.fulfills == 1
+        assert rawsc2.fetches == 0 and rawsc2.fulfills == 1
         obv._STATIC_CACHE.pop(app_u, None)
+        obv._STATIC_CACHE.pop(awsc_u, None)
 
     _asyncio.run(_run_route())
 

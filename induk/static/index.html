@@ -651,8 +651,8 @@
               </label>
             </div>
             <div class="field">
-              <label for="hyb-max-vpn">Max VPN Slots Sebelum Overflow (0 = full cap)</label>
-              <input id="hyb-max-vpn" type="number" value="40" min="0" max="1000" />
+              <label for="hyb-max-vpn">Max VPN Slots Sebelum Overflow (0 = Auto VPN-First)</label>
+              <input id="hyb-max-vpn" type="number" value="0" min="0" max="1000" placeholder="0 = Auto VPN-First" />
             </div>
             <div class="field">
               <label for="hyb-quota-gb">Batas Kuota GB (0 = unlimited)</label>
@@ -887,6 +887,6 @@
   </footer>
 
   <script src="/static/traffic3d.js?v=3"></script>
-  <script src="/static/app.js?v=71"></script>
+  <script src="/static/app.js?v=72"></script>
 </body>
 </html>

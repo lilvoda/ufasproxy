@@ -503,6 +503,52 @@ class MuseAgent:
         except OSError:
             return []
 
+    @staticmethod
+    def _read_status_exit_reason(snap: dict) -> str:
+        if not isinstance(snap, dict):
+            return ""
+        st_s = snap.get("stats") if isinstance(snap.get("stats"), dict) else {}
+        return str(snap.get("exit_reason") or st_s.get("exit_reason") or "").strip().lower()
+
+    @staticmethod
+    def _clear_status_exit_reason(status_path: str) -> None:
+        if not status_path or not os.path.isfile(status_path):
+            return
+        with contextlib.suppress(Exception):
+            snap = json.loads(open(status_path, "r", encoding="utf-8").read())
+            if not isinstance(snap, dict):
+                return
+            changed = snap.pop("exit_reason", None) is not None
+            st_s = snap.get("stats")
+            if isinstance(st_s, dict) and st_s.pop("exit_reason", None) is not None:
+                changed = True
+            if changed:
+                tmp_p = f"{status_path}.tmp.{os.getpid()}"
+                with open(tmp_p, "w", encoding="utf-8") as fh:
+                    json.dump(snap, fh)
+                os.replace(tmp_p, status_path)
+
+    def _release_broker_leases_best_effort(self) -> None:
+        if not self.induk_url or not self.token:
+            return
+        if "_http_request" in self.__dict__:
+            with contextlib.suppress(Exception):
+                self._http_request("POST", "/api/v1/agent/vpn/release", {"all": True}, timeout=3.0)
+            return
+        with contextlib.suppress(Exception):
+            req = urllib.request.Request(
+                f"{self.induk_url}/api/v1/agent/vpn/release",
+                data=b'{"all":true}',
+                headers={
+                    "Authorization": f"Bearer {self.token}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "ufasproxy-agent/1.0",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                resp.read(1024)
+
     def _can_auto_resume(self, job: dict) -> tuple[bool, dict, int]:
         payload = job.get("payload") if isinstance(job.get("payload"), dict) else None
         jid = str((payload or {}).get("job_id") or "").strip()
@@ -515,11 +561,19 @@ class MuseAgent:
                 snap = json.loads(open(st_p, "r", encoding="utf-8").read())
         st_s = snap.get("stats") or {}
         st_str = str(st_s.get("status") or "").upper()
+        exit_reason = self._read_status_exit_reason(snap)
+        if exit_reason == "quota_exceeded":
+            return False, {}, 0
         total = int(st_s.get("total") or 0)
         checked = int(st_s.get("checked") or 0)
         if st_str in ("DONE", "ABORTED") or (total > 0 and checked >= total):
             return False, {}, 0
         resumes = int(job.get("auto_resumes") or 0)
+        combo_p = os.path.join(self.state_dir, "jobs", jid, "combo.txt")
+        if exit_reason == "promote_to_vpn":
+            if not (os.path.isfile(combo_p) and os.path.getsize(combo_p) > 0) and not payload.get("local_combo_path"):
+                return False, {}, resumes
+            return True, payload, resumes
         lifetime_resumes = int(job.get("lifetime_resumes") or resumes)
         started_at = float(job.get("started_at") or 0.0)
         if resumes > 0 and started_at > 0 and (time.time() - started_at) >= 300.0:
@@ -528,7 +582,6 @@ class MuseAgent:
         max_life = 20 if st_str == "VPN_LEASE_LOST" else 5
         if resumes >= max_r or lifetime_resumes >= max_life:
             return False, {}, resumes
-        combo_p = os.path.join(self.state_dir, "jobs", jid, "combo.txt")
         if not (os.path.isfile(combo_p) and os.path.getsize(combo_p) > 0) and not payload.get("local_combo_path"):
             return False, {}, resumes
         return True, payload, resumes
@@ -551,19 +604,31 @@ class MuseAgent:
                         os.waitpid(pid, os.WNOHANG)
                 if pid and _is_checker_pid_alive(pid, str(job.get("cmd_marker") or "")):
                     return False
-                can_res, payload, prev_resumes = self._can_auto_resume(job)
-                if not can_res:
-                    return False
-                is_lease_lost = False
+                snap = {}
                 st_p = str(job.get("status_json") or "")
                 if st_p and os.path.isfile(st_p):
                     with contextlib.suppress(Exception):
-                        is_lease_lost = str(((json.loads(open(st_p, "r", encoding="utf-8").read()).get("stats") or {}).get("status") or "")).upper() == "VPN_LEASE_LOST"
-                next_life = int(job.get("lifetime_resumes") or prev_resumes) + 1
+                        snap = json.loads(open(st_p, "r", encoding="utf-8").read())
+                exit_reason = self._read_status_exit_reason(snap)
+                if exit_reason == "quota_exceeded":
+                    self._dead_crash_logs = ["[agent] Hybrid DataImpulse quota limit reached — paused (IDLE)"]
+                    return False
+                can_res, payload, prev_resumes = self._can_auto_resume(job)
+                if not can_res:
+                    return False
+                is_promote = exit_reason == "promote_to_vpn"
+                is_lease_lost = (not is_promote) and (
+                    str(((snap.get("stats") or {}).get("status") or "")).upper() == "VPN_LEASE_LOST"
+                )
                 orig_jid = str(job.get("job_id") or "")
-                self.active_job["auto_resumes"] = prev_resumes + 1
-                self.active_job["lifetime_resumes"] = next_life
-                self.save_active_job(self.active_job)
+                if is_promote:
+                    next_resumes = prev_resumes
+                else:
+                    next_resumes = prev_resumes + 1
+                    next_life = int(job.get("lifetime_resumes") or prev_resumes) + 1
+                    self.active_job["auto_resumes"] = next_resumes
+                    self.active_job["lifetime_resumes"] = next_life
+                    self.save_active_job(self.active_job)
             if is_lease_lost:
                 base_d = float(getattr(self, "_lease_resume_delay_s", self.LEASE_RESUME_DELAY_S))
                 delay_s = min(30.0, base_d * (2 ** min(4, prev_resumes)))
@@ -587,8 +652,10 @@ class MuseAgent:
                         if cur_pid and _is_checker_pid_alive(cur_pid, str(cur_job.get("cmd_marker") or "")):
                             return False
             try:
+                if is_promote:
+                    self._clear_status_exit_reason(st_p)
                 self._safe_flush_hits()
-                self._start_checker(payload, upload_prev=False, auto_resumes=prev_resumes + 1)
+                self._start_checker(payload, upload_prev=False, auto_resumes=next_resumes)
                 return True
             except Exception as exc:
                 self._dead_crash_logs = [f"[agent auto-resume failed: {str(exc)[:160]}]"]
@@ -896,11 +963,13 @@ class MuseAgent:
             else:
                 with contextlib.suppress(Exception):
                     os.kill(pid, signal.SIGTERM)
+        force_killed = False
         if pid and _is_checker_pid_alive(pid, cmd_marker):
             deadline = time.monotonic() + 8.5
             while time.monotonic() < deadline and _is_checker_pid_alive(pid, cmd_marker):
                 time.sleep(0.2)
             if _is_checker_pid_alive(pid, cmd_marker):
+                force_killed = True
                 if os.name == "nt":
                     with contextlib.suppress(Exception):
                         subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
@@ -916,6 +985,8 @@ class MuseAgent:
         elif pid and os.name != "nt":
             with contextlib.suppress(ChildProcessError, OSError):
                 os.waitpid(pid, os.WNOHANG)
+        if force_killed:
+            self._release_broker_leases_best_effort()
 
     def _sync_vpn_bundle(self) -> str:
         raw = self._http_request("GET", f"/api/v1/agent/vpn-bundle/{self.vps_id}", timeout=30.0)
@@ -1160,6 +1231,7 @@ class MuseAgent:
                     f.write(combo_raw)
 
             status_json = os.path.join(job_dir, "status.json")
+            self._clear_status_exit_reason(status_json)
             rotate_trig = os.path.join(job_dir, "rotate.trig")
             cmd = self._build_checker_cmd(combo_path, out_dir, status_json, rotate_trig, payload)
 
@@ -1223,10 +1295,13 @@ class MuseAgent:
             if ctype == "STOP":
                 with self._lifecycle_lock:
                     with self._job_lock:
+                        had_job = bool(self.active_job)
                         if self.active_job:
                             self.active_job["stop_requested"] = True
                             self.save_active_job(self.active_job)
                     self._stop_checker_proc()
+                    if had_job:
+                        self._release_broker_leases_best_effort()
                     self._safe_flush_hits()
                     up_ok = self._safe_upload_finished_output(force=True)
                     if not up_ok:
@@ -1699,14 +1774,22 @@ class MuseAgent:
             agent_state = "ROTATING" if (snap.get("vpn") or {}).get("rotating") else "RUNNING"
         elif job and not alive:
             st = str(stats_s.get("status") or "").upper()
-            agent_state = "ERROR" if st == "ABORTED" else "IDLE"
+            exit_reason = self._read_status_exit_reason(snap)
+            if exit_reason == "quota_exceeded":
+                agent_state = "IDLE"
+                stats_s["status"] = "QUOTA_EXCEEDED"
+                stats_s["exit_reason"] = "quota_exceeded"
+                if not (snap.get("log_tail") or []):
+                    snap["log_tail"] = ["[agent] Hybrid DataImpulse quota limit reached — paused (IDLE)"]
+            else:
+                agent_state = "ERROR" if st == "ABORTED" else "IDLE"
+                if st in ("", "RUNNING"):
+                    stats_s["status"] = "STOPPED"
+                if not (snap.get("log_tail") or []):
+                    crash_tail = self._read_checker_log_tail(str(job.get("job_id") or ""))
+                    if crash_tail:
+                        snap["log_tail"] = crash_tail
             stats_s["workers_live"] = 0
-            if st in ("", "RUNNING"):
-                stats_s["status"] = "STOPPED"
-            if not (snap.get("log_tail") or []):
-                crash_tail = self._read_checker_log_tail(str(job.get("job_id") or ""))
-                if crash_tail:
-                    snap["log_tail"] = crash_tail
         else:
             agent_state = "IDLE"
         log_tail_out = (snap.get("log_tail") or self._dead_crash_logs or [])[-50:]

@@ -545,3 +545,705 @@ def test_update_gluetun_skips_tcp_template_and_preserves_country_name(tmp_path, 
     assert names == ["pure_singapore_198-51-100-10.udp.ovpn", "pure_unitedstates_198-51-100-11.udp.ovpn"]
     assert "proto udp" in (d1 / names[0]).read_text(encoding="utf-8")
     assert "proto tcp" not in (d1 / names[0]).read_text(encoding="utf-8")
+
+
+def test_region_tiers_include_missing_sea_and_republic_of_korea():
+    for fn in (
+        "kh-01.protonvpn.udp.ovpn",
+        "pure_cambodia_1-2-3-4.udp.ovpn",
+        "ss_cambod_1-2-3-4.udp.ovpn",
+        "bn-01.protonvpn.udp.ovpn",
+        "pure_brunei_1-2-3-4.udp.ovpn",
+        "la-01.protonvpn.udp.ovpn",
+        "pure_laos_1-2-3-4.udp.ovpn",
+        "mm-01.protonvpn.udp.ovpn",
+        "pure_myanmar_1-2-3-4.udp.ovpn",
+        "ss_myanma_1-2-3-4.udp.ovpn",
+    ):
+        assert _srv._ovpn_region_tier(fn) == 1, fn
+    for fn in ("pure_republicofkorea_1-2-3-4.udp.ovpn", "republic_of_korea.ovpn"):
+        assert _srv._ovpn_region_tier(fn) == 2, fn
+
+
+def test_tier02_clean_rotation_cooldown_scaling_and_fail_escalation(tmp_path):
+    pure_dir = tmp_path / "vpns-purevpn"
+    ss_dir = tmp_path / "vpns-surfshark"
+    pr_dir = tmp_path / "vpns-proton"
+    for d in (pure_dir, ss_dir, pr_dir):
+        d.mkdir()
+        (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
+
+    # PureVPN: 60 Tier 0-2 unique IPs -> 360s; Surfshark: 120 -> 480s; Proton: 160 -> 600s
+    for i in range(60):
+        (pure_dir / f"pure_sg_{i:03d}.udp.ovpn").write_text(f"client\nproto udp\nremote 198.51.1.{i + 1} 1194\n", encoding="utf-8")
+    (pure_dir / "pure_us_001.udp.ovpn").write_text("client\nproto udp\nremote 198.51.10.1 1194\n", encoding="utf-8")
+    (pure_dir / "pure_br_001.udp.ovpn").write_text("client\nproto udp\nremote 198.51.10.2 1194\n", encoding="utf-8")
+
+    for i in range(120):
+        (ss_dir / f"ss_sg_{i:03d}.udp.ovpn").write_text(f"client\nproto udp\nremote 198.51.2.{i + 1} 1194\n", encoding="utf-8")
+    for i in range(160):
+        (pr_dir / f"sg-{i:03d}.protonvpn.udp.ovpn").write_text(f"client\nproto udp\nremote 198.51.3.{i + 1} 1194\n", encoding="utf-8")
+
+    class _FakeRotMgr:
+        def __init__(self):
+            self._last_fail_kind: dict[str, str] = {}
+            self._auth_failed_events: dict[str, float] = {}
+
+        async def rotate_slot(self, slot: int, cfg: str) -> bool:
+            return True
+
+        async def stop_slot(self, slot: int) -> None:
+            pass
+
+        async def stop_all(self) -> None:
+            pass
+
+    class _NoopBridge:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def start(self, *a, **kw):
+            pass
+
+        async def stop(self):
+            pass
+
+    mgr = _FakeRotMgr()
+    gw = _srv.GatewayServer(
+        ovpn_dir=[str(pure_dir), str(ss_dir), str(pr_dir)],
+        max_slots=6,
+        public_ip="127.0.0.1",
+        slot_manager=mgr,
+    )
+    pure_sg = str((pure_dir / "pure_sg_000.udp.ovpn").resolve())
+    pure_us = str((pure_dir / "pure_us_001.udp.ovpn").resolve())
+    pure_br = str((pure_dir / "pure_br_001.udp.ovpn").resolve())
+    ss_sg = str((ss_dir / "ss_sg_000.udp.ovpn").resolve())
+    pr_sg = str((pr_dir / "sg-000.protonvpn.udp.ovpn").resolve())
+
+    assert gw._clean_cooldown_for(pure_sg) == 360.0
+    assert gw._clean_cooldown_for(ss_sg) == 480.0
+    assert gw._clean_cooldown_for(pr_sg) == 600.0
+    assert gw._clean_cooldown_for(pure_us) == 1800.0
+    assert gw._clean_cooldown_for(pure_br) == 1800.0
+
+    orig_br = _srv.HttpToSocksBridge
+    _srv.HttpToSocksBridge = _NoopBridge  # type: ignore[misc]
+    try:
+        async def _run_rot():
+            for slot_i, cfg_path, exp_cd, reason in (
+                (1, pure_sg, 360.0, ""),
+                (2, pr_sg, 600.0, ""),
+                (3, pure_br, 1800.0, ""),
+                (4, ss_sg, 1800.0, "HTTP 429"),
+            ):
+                lid = f"L{slot_i}"
+                ent = _srv._SlotEntry(
+                    slot=slot_i,
+                    port=20000 + slot_i,
+                    user="u",
+                    passwd="p",
+                    proxy_url=f"http://u:p@127.0.0.1:{20000 + slot_i}",
+                    cfg=cfg_path,
+                    alive=True,
+                )
+                gw._leases[lid] = _srv._Lease(lid, "c", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {slot_i: ent})
+                gw._slot_owners[slot_i] = lid
+                gw._reserved_cfgs[slot_i] = cfg_path
+                body = {"lease_id": lid, "proxy": ent.proxy_url}
+                if reason:
+                    body["reason"] = reason
+                st, _ = await gw._api_rotate(body)
+                assert st == 200
+                rem = gw._cooldowns[cfg_path] - time.monotonic()
+                assert exp_cd - 5.0 <= rem <= exp_cd + 2.0, (cfg_path, exp_cd, rem)
+
+        asyncio.run(_run_rot())
+    finally:
+        _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+    # Transient handshake/probe failure escalation: 300 -> 900 -> 1800 -> 7200s
+    fail_cfg = str((pure_dir / "pure_sg_010.udp.ovpn").resolve())
+    for expected in (300.0, 900.0, 1800.0, 7200.0, 7200.0):
+        gw._cooldowns.pop(fail_cfg, None)
+        mgr._last_fail_kind[fail_cfg] = "probe"
+        gw._mark_failed(fail_cfg)
+        rem = gw._cooldowns[fail_cfg] - time.monotonic()
+        assert expected - 3.0 <= rem <= expected + 2.0, (expected, rem)
+    assert gw._auth_cooldowns == {}
+
+    # HTTP 403/429 probe_ban keeps 1800s base without banning VPN auth account
+    ban_cfg = str((pure_dir / "pure_sg_011.udp.ovpn").resolve())
+    mgr._last_fail_kind[ban_cfg] = "probe_ban"
+    gw._mark_failed(ban_cfg)
+    rem_ban = gw._cooldowns[ban_cfg] - time.monotonic()
+    assert 1795.0 <= rem_ban <= 1802.0, rem_ban
+    assert gw._auth_cooldowns == {}
+
+
+def test_pick_next_config_region_first_strict_cap_and_rested_tier02(tmp_path):
+    p_dir = tmp_path / "vpns-proton"
+    pure_dir = tmp_path / "vpns-purevpn"
+    p_dir.mkdir()
+    pure_dir.mkdir()
+    (p_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (pure_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+
+    p_sgs = []
+    for i in range(11):
+        f = p_dir / f"sg-{i:02d}.protonvpn.udp.ovpn"
+        f.write_text(f"client\nproto udp\nremote 198.51.10.{i + 1} 1194\n", encoding="utf-8")
+        p_sgs.append(str(f.resolve()))
+    pure_br = pure_dir / "pure_br_01.udp.ovpn"
+    pure_us = pure_dir / "pure_us_01.udp.ovpn"
+    pure_br.write_text("client\nproto udp\nremote 198.51.20.1 1194\n", encoding="utf-8")
+    pure_us.write_text("client\nproto udp\nremote 198.51.20.2 1194\n", encoding="utf-8")
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(p_dir), auth_file=str(p_dir / "auth.txt"), state_dir=str(tmp_path / "st"))
+    gw = _srv.GatewayServer(ovpn_dir=[str(p_dir), str(pure_dir)], max_slots=12, public_ip="127.0.0.1", slot_manager=mgr)
+
+    # Proton already at 3/9 (33% util) vs PureVPN at 0/9 (0% util): coarse region band 0 beats Tier 3/4
+    for s in range(1, 4):
+        gw._reserved_cfgs[s] = p_sgs[s - 1]
+    picked = gw._pick_next_config(set(), allow_cooldown_fallback=False)
+    assert picked in p_sgs[3:], f"expected Tier 0 proton over 0%-util PureVPN Tier 3/4, got {picked}"
+
+    # Fill Proton to strict cap 9/9: enforce_cap=True must pick PureVPN Tier 3 (before Tier 4) instead of breaching cap
+    for s in range(1, 10):
+        gw._reserved_cfgs[s] = p_sgs[s - 1]
+    picked_cap = gw._pick_next_config(set(), allow_cooldown_fallback=False)
+    assert picked_cap == str(pure_us.resolve())
+
+    # Rested Tier 0-2 (>= 300s, fail_streak == 0) beats fresh Tier 4 when no fresh Tier 0-3 exist
+    gw._reserved_cfgs.clear()
+    now = time.monotonic()
+    gw._cooldowns[str(pure_us.resolve())] = now + 1800.0
+    for c in p_sgs:
+        gw._cooldowns[c] = now + 350.0
+        gw._cooldown_started[c] = (now - 50.0, now + 350.0)
+    # Only rested 50s (< 300s) -> falls back to fresh Tier 4
+    assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == str(pure_br.resolve())
+
+    # Mark p_sgs[0] rested 320s (>= 300s) with fail_streak == 0 -> beats fresh Tier 4
+    exp_rested = now + 280.0
+    gw._cooldowns[p_sgs[0]] = exp_rested
+    gw._cooldown_started[p_sgs[0]] = (now - 320.0, exp_rested)
+    assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == p_sgs[0]
+    # allow_cooldown_fallback=False must NOT pick cooled-down Tier 0-2
+    assert gw._pick_next_config(set(), allow_cooldown_fallback=False) == str(pure_br.resolve())
+    # Active fail_streak disqualifies early reuse -> falls back to fresh Tier 4
+    gw._fail_streaks[p_sgs[0]] = 1
+    assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == str(pure_br.resolve())
+
+
+def test_probe_defaults_rtt_buckets_and_ovpn_timeouts(tmp_path):
+    import inspect
+
+    sig = inspect.signature(_srv.probe_socks_mt_api)
+    assert sig.parameters["timeout_s"].default == 3.0
+    assert sig.parameters["max_rtt_ms"].default == 2000
+    assert _srv.OvpnSlotManager.HANDSHAKE_TIMEOUT_S == 6.0
+
+    # _rtt_bucket_for thresholds
+    assert _srv.GatewayServer._rtt_bucket_for(200) == 0
+    assert _srv.GatewayServer._rtt_bucket_for(449) == 0
+    assert _srv.GatewayServer._rtt_bucket_for(450) == 1
+    assert _srv.GatewayServer._rtt_bucket_for(799) == 1
+    assert _srv.GatewayServer._rtt_bucket_for(None) == 1
+    assert _srv.GatewayServer._rtt_bucket_for(800) == 2
+    assert _srv.GatewayServer._rtt_bucket_for(1199) == 2
+    assert _srv.GatewayServer._rtt_bucket_for(1200) == 3
+    assert _srv.GatewayServer._rtt_bucket_for(4500) == 3
+
+    p_dir = tmp_path / "vpns-proton"
+    p_dir.mkdir()
+    (p_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    c_fast = p_dir / "sg-01.protonvpn.udp.ovpn"
+    c_none = p_dir / "sg-02.protonvpn.udp.ovpn"
+    c_slow = p_dir / "sg-03.protonvpn.udp.ovpn"
+    for idx, f in enumerate((c_fast, c_none, c_slow), 1):
+        f.write_text(f"client\nproto udp\nremote 198.51.30.{idx} 1194\n", encoding="utf-8")
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(p_dir), auth_file=str(p_dir / "auth.txt"), state_dir=str(tmp_path / "st"))
+    cmd = mgr._build_ovpn_cmd(1, str(c_fast), is_tcp=False)
+    assert cmd[cmd.index("--ping") + 1] == "10"
+    assert cmd[cmd.index("--ping-exit") + 1] == "40"
+    assert cmd[cmd.index("--hand-window") + 1] == "6"
+
+    gw = _srv.GatewayServer(ovpn_dir=str(p_dir), max_slots=3, public_ip="127.0.0.1", slot_manager=mgr)
+    mgr._last_rtt_ms[str(c_fast.resolve())] = 300
+    mgr._last_rtt_ms[str(c_slow.resolve())] = 950
+    # Proven fast (<450ms -> 0) beats untested (None -> 1) which beats 950ms (2)
+    assert gw._pick_next_config(set(), allow_cooldown_fallback=False) == str(c_fast.resolve())
+    assert gw._pick_next_config({str(c_fast.resolve())}, allow_cooldown_fallback=False) == str(c_none.resolve())
+
+
+def test_launch_ovpn_probe_retry_rules_and_ban_kind(tmp_path, monkeypatch):
+    auth_f = tmp_path / "auth.txt"
+    auth_f.write_text("u\np\n", encoding="utf-8")
+    cfg = tmp_path / "sg-01.protonvpn.udp.ovpn"
+    cfg_txt = "client\nproto udp\nremote 198.51.40.1 1194\n"
+    cfg.write_text(cfg_txt, encoding="utf-8")
+    abs_cfg = str(cfg.resolve())
+
+    class _FakeProc:
+        def __init__(self, pid: int = 1234):
+            self.pid = pid
+            self.returncode = None
+
+        async def wait(self) -> int:
+            await asyncio.sleep(10)
+            return 0
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(tmp_path), auth_file=str(auth_f), state_dir=str(tmp_path / "st"))
+    async def _fake_exec(*args, **kw):
+        stdout_fh = kw.get("stdout")
+        if stdout_fh is not None and hasattr(stdout_fh, "write"):
+            stdout_fh.write("Initialization Sequence Completed\n")
+            stdout_fh.flush()
+        return _FakeProc(pid=4321)
+
+    async def _fake_pids(_slot: int) -> list[int]:
+        return [4321]
+
+    async def _fake_tun(_slot: int) -> bool:
+        return True
+
+    async def _fake_tcp(_h: str, _p: int, _proc, timeout_s: float = 1.0) -> bool:
+        return True
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    mgr._netns_pids = _fake_pids  # type: ignore[method-assign]
+    mgr._tun_is_up = _fake_tun  # type: ignore[method-assign]
+    mgr._wait_tcp_ready = _fake_tcp  # type: ignore[method-assign]
+
+    async def _run_case(probe_seq: list[tuple[bool, int, str]]) -> tuple[bool, int, str]:
+        calls = 0
+
+        async def _fake_probe(_h: str, _p: int, **_kw):
+            nonlocal calls
+            res = probe_seq[min(calls, len(probe_seq) - 1)]
+            calls += 1
+            return res
+
+        monkeypatch.setattr(_srv, "probe_socks_mt_api", _fake_probe)
+        ms = _FakeProc(pid=4322)
+        ok = await mgr._launch_ovpn_and_probe(1, abs_cfg, cfg_txt, ms, True)  # type: ignore[arg-type]
+        w = mgr._watchers.pop(1, None)
+        if w is not None:
+            w.cancel()
+            await asyncio.gather(w, return_exceptions=True)
+        return ok, calls, mgr._last_fail_kind.get(abs_cfg, "")
+
+    # 1. TimeoutError -> no retry (1 call)
+    ok1, c1, k1 = asyncio.run(_run_case([(False, 3000, "TimeoutError")]))
+    assert (ok1, c1, k1) == (False, 1, "probe")
+
+    # 2. Slow non-HTTP error (>= 2000ms) -> no retry (1 call)
+    ok2, c2, k2 = asyncio.run(_run_case([(False, 2050, "OSError: reset")]))
+    assert (ok2, c2, k2) == (False, 1, "probe")
+
+    # 3. Fast transient reset (< 2000ms) -> retries once and succeeds
+    ok3, c3, k3 = asyncio.run(_run_case([(False, 120, "ConnectionResetError: reset"), (True, 240, "HTTP 200")]))
+    assert (ok3, c3, k3) == (True, 2, "")
+
+    # 4. HTTP 403/429 -> no retry, classified as probe_ban
+    ok4, c4, k4 = asyncio.run(_run_case([(False, 220, "HTTP 403")]))
+    assert (ok4, c4, k4) == (False, 1, "probe_ban")
+
+
+def test_bridge_dns_cache_atyp1_ssrf_block_nodelay_and_pipe_drain_guard(monkeypatch):
+    import base64
+    import ipaddress
+    import socket
+    import struct
+
+    async def _run():
+        _srv.HttpToSocksBridge._DNS_CACHE.clear()
+        orig_max = _srv.HttpToSocksBridge._DNS_CACHE_MAX
+        socks_reqs: list[tuple[int, str, int]] = []
+        nodelay_seen: list[int] = []
+
+        async def _mock_socks(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            try:
+                g = await r.readexactly(2)
+                await r.readexactly(g[1])
+                await _srv._send_resp(w, b"\x05\x00")
+                hdr = await r.readexactly(4)
+                atyp = hdr[3]
+                if atyp == 1:
+                    host = str(ipaddress.IPv4Address(await r.readexactly(4)))
+                elif atyp == 3:
+                    ln = (await r.readexactly(1))[0]
+                    host = (await r.readexactly(ln)).decode("ascii")
+                else:
+                    host = str(ipaddress.IPv6Address(await r.readexactly(16)))
+                port = struct.unpack("!H", await r.readexactly(2))[0]
+                socks_reqs.append((atyp, host, port))
+                await _srv._send_resp(w, b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+                await r.read(16)
+            except Exception:
+                pass
+            finally:
+                await _srv._close_writer(w)
+
+        socks_srv = await asyncio.start_server(_mock_socks, "127.0.0.1", 0)
+        socks_port = socks_srv.sockets[0].getsockname()[1]
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_br:
+            s_br.bind(("127.0.0.1", 0))
+            br_port = s_br.getsockname()[1]
+
+        orig_set_nd = _srv._set_tcp_nodelay
+
+        def _spy_nodelay(writer):
+            orig_set_nd(writer)
+            sock = writer.get_extra_info("socket") if writer is not None else None
+            if sock is not None:
+                nodelay_seen.append(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+
+        monkeypatch.setattr(_srv, "_set_tcp_nodelay", _spy_nodelay)
+
+        loop = asyncio.get_running_loop()
+        orig_gai = loop.getaddrinfo
+        gai_calls: list[str] = []
+
+        async def _fake_gai(host, port, **kw):
+            gai_calls.append(str(host))
+            if host == "public.test":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+            if host == "rebind.test":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+            if host == "fallback.test":
+                raise socket.gaierror("not found locally")
+            return await orig_gai(host, port, **kw)
+
+        monkeypatch.setattr(loop, "getaddrinfo", _fake_gai)
+
+        bridge = _srv.HttpToSocksBridge(host="127.0.0.1", allow_private_targets=False)
+        await bridge.start(br_port, "127.0.0.1", socks_port, _srv.make_basic_auth_fn("u1", "p1"))
+        tok = base64.b64encode(b"u1:p1").decode("ascii")
+        try:
+            async def _connect_req(target: str) -> bytes:
+                r, w = await asyncio.open_connection("127.0.0.1", br_port)
+                await _srv._send_resp(
+                    w,
+                    f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {tok}\r\n\r\n".encode(),
+                )
+                resp = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), timeout=2.0)
+                await _srv._close_writer(w)
+                return resp
+
+            # 1. Public domain resolved once -> cached 60s -> sent as ATYP=1 IPv4 both times
+            assert b"200 Connection Established" in await _connect_req("public.test:443")
+            assert b"200 Connection Established" in await _connect_req("public.test:443")
+            assert gai_calls == ["public.test"]
+            assert socks_reqs[-2:] == [(1, "93.184.216.34", 443), (1, "93.184.216.34", 443)]
+            assert nodelay_seen and all(v != 0 for v in nodelay_seen)
+
+            # 2. DNS-rebinding to 127.0.0.1 -> 403 Forbidden, never touches SOCKS5
+            before_n = len(socks_reqs)
+            assert b"403 Forbidden" in await _connect_req("rebind.test:80")
+            assert len(socks_reqs) == before_n
+
+            # 3. DNS lookup failure -> falls back to ATYP=3 domain
+            assert b"200 Connection Established" in await _connect_req("fallback.test:443")
+            assert socks_reqs[-1] == (3, "fallback.test", 443)
+
+            # 4. Bounded cache size eviction
+            _srv.HttpToSocksBridge._DNS_CACHE.clear()
+            _srv.HttpToSocksBridge._DNS_CACHE_MAX = 2
+            for h in ("a.test", "b.test", "c.test"):
+                async def _g(host, port, **kw):
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+                monkeypatch.setattr(loop, "getaddrinfo", _g)
+                await _srv.HttpToSocksBridge._resolve_ipv4(h)
+            assert len(_srv.HttpToSocksBridge._DNS_CACHE) <= 2
+        finally:
+            _srv.HttpToSocksBridge._DNS_CACHE_MAX = orig_max
+            _srv.HttpToSocksBridge._DNS_CACHE.clear()
+            await bridge.stop()
+            socks_srv.close()
+            await socks_srv.wait_closed()
+
+        # 5. _pipe uses 65536 read chunks and guards dst.drain() on write buffer >= 65536
+        read_sizes: list[int] = []
+
+        class _FakeReader:
+            def __init__(self, chunks: list[bytes]):
+                self._chunks = list(chunks)
+
+            async def read(self, n: int) -> bytes:
+                read_sizes.append(n)
+                return self._chunks.pop(0) if self._chunks else b""
+
+        class _FakeTransport:
+            def __init__(self, buf_sz: int):
+                self._buf_sz = buf_sz
+
+            def get_write_buffer_size(self) -> int:
+                return self._buf_sz
+
+        class _FakeWriter:
+            def __init__(self, buf_sz: int):
+                self.transport = _FakeTransport(buf_sz)
+                self.written: list[bytes] = []
+                self.drain_calls = 0
+
+            def write(self, data: bytes) -> None:
+                self.written.append(data)
+
+            async def drain(self) -> None:
+                self.drain_calls += 1
+
+            def can_write_eof(self) -> bool:
+                return False
+
+            def close(self) -> None:
+                pass
+
+        w_small = _FakeWriter(buf_sz=1024)
+        assert await _srv._pipe(_FakeReader([b"abc"]), w_small) is True  # type: ignore[arg-type]
+        assert read_sizes[0] == 65536 and w_small.drain_calls == 0
+
+        w_full = _FakeWriter(buf_sz=65536)
+        assert await _srv._pipe(_FakeReader([b"xyz"]), w_full) is True  # type: ignore[arg-type]
+        assert w_full.drain_calls == 1
+
+    asyncio.run(_run())
+
+
+def test_setup_slot_netns_batched_resolv_and_skip_missing_stop(tmp_path, monkeypatch):
+    import io
+    import os
+    import shutil
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(tmp_path), auth_file="", state_dir=str(tmp_path / "st"))
+    written_files: dict[str, str] = {}
+    orig_open = open
+    orig_makedirs = os.makedirs
+
+    def _fake_makedirs(path, *a, **kw):
+        if str(path).replace("\\", "/").startswith("/etc/netns/"):
+            return
+        return orig_makedirs(path, *a, **kw)
+
+    class _CaptureFile(io.StringIO):
+        def __init__(self, key: str):
+            super().__init__()
+            self._key = key
+
+        def __exit__(self, *a):
+            written_files[self._key] = self.getvalue()
+            super().__exit__(*a)
+
+    def _fake_open(path, mode="r", *a, **kw):
+        norm = str(path).replace("\\", "/")
+        if norm.startswith("/etc/netns/") and "w" in mode:
+            return _CaptureFile(norm)
+        return orig_open(path, mode, *a, **kw)
+
+    monkeypatch.setattr(os, "makedirs", _fake_makedirs)
+    monkeypatch.setattr("builtins.open", _fake_open)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/sbin/{name}" if "ip6tables" in name else None)
+    monkeypatch.setattr(mgr, "_netns_exists", lambda _s: False)
+
+    calls: list[tuple[tuple[str, ...], bytes | None]] = []
+    fail_first_ipt = {"val": False}
+
+    async def _fake_run(*args: str, timeout_s: float = 15.0, input_data: bytes | None = None):
+        calls.append((args, input_data))
+        if "iptables-restore" in args and fail_first_ipt["val"]:
+            fail_first_ipt["val"] = False
+            return 1, "", "xt_owner missing"
+        return 0, "", ""
+
+    mgr._run = _fake_run  # type: ignore[method-assign]
+
+    # 1. stop_slots_batch skips all subprocess calls when netns doesn't exist
+    asyncio.run(mgr.stop_slots_batch([9]))
+    assert calls == []
+
+    # 2. _setup_slot_netns uses 5 batched calls (ip -batch -, sysctl, ip6tables-restore, ip -n -batch -, iptables-restore)
+    ok = asyncio.run(mgr._setup_slot_netns(7))
+    assert ok is True
+    assert len(calls) == 5, calls
+    assert calls[0][0] == ("ip", "-batch", "-") and b"netns add ovns7" in (calls[0][1] or b"")
+    assert calls[1][0][:4] == ("ip", "netns", "exec", "ovns7") and "sysctl" in calls[1][0]
+    assert calls[2][0] == ("ip", "netns", "exec", "ovns7", "ip6tables-restore", "-w", "5")
+    assert calls[3][0] == ("ip", "-n", "ovns7", "-batch", "-") and b"route add default" in (calls[3][1] or b"")
+    assert calls[4][0] == ("ip", "netns", "exec", "ovns7", "iptables-restore", "-w", "5")
+    assert b"--uid-owner" in (calls[4][1] or b"") and b"169.254.0.0/16" in (calls[4][1] or b"")
+    assert "options timeout:1 attempts:2 single-request-reopen" in written_files["/etc/netns/ovns7/resolv.conf"]
+
+    # 3. xt_owner failure retries base anti-SSRF rules cleanly and returns False
+    calls.clear()
+    fail_first_ipt["val"] = True
+    ok_fb = asyncio.run(mgr._setup_slot_netns(7))
+    assert ok_fb is False
+    ipt_calls = [c for c in calls if "iptables-restore" in c[0]]
+    assert len(ipt_calls) == 2
+    assert b"--uid-owner" in (ipt_calls[0][1] or b"")
+    assert b"--uid-owner" not in (ipt_calls[1][1] or b"") and b"169.254.0.0/16" in (ipt_calls[1][1] or b"")
+
+
+def test_pidfd_child_watcher_and_clean_timeout_cancellation(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    installed = []
+
+    class _DummyWatcher:
+        pass
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "version_info", (3, 11, 9, "final", 0))
+    monkeypatch.setattr(os, "pidfd_open", lambda pid: 0, raising=False)
+    monkeypatch.setattr(asyncio, "PidfdChildWatcher", _DummyWatcher, raising=False)
+    monkeypatch.setattr(asyncio, "set_child_watcher", lambda w: installed.append(w), raising=False)
+    assert _srv._install_pidfd_child_watcher() is True
+    assert len(installed) == 1 and isinstance(installed[0], _DummyWatcher)
+
+    installed.clear()
+    monkeypatch.setattr(sys, "version_info", (3, 12, 0, "final", 0))
+    assert _srv._install_pidfd_child_watcher() is False and installed == []
+
+    # Verify stop_slots_batch timeout + _api_lease timeout/cancellation emit zero unretrieved future warnings
+    (tmp_path / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (tmp_path / "sg-01.protonvpn.udp.ovpn").write_text("client\nproto udp\nremote 198.51.50.1 1194\n", encoding="utf-8")
+
+    async def _run_clean():
+        loop = asyncio.get_running_loop()
+        loop_errors: list[dict] = []
+        loop.set_exception_handler(lambda _l, ctx: loop_errors.append(ctx))
+
+        class _SlowProc:
+            def __init__(self):
+                self.pid = 99999
+                self.returncode = None
+                self.killed = False
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+            async def wait(self):
+                if not self.killed:
+                    await asyncio.sleep(5.0)
+                return self.returncode or 0
+
+        mgr = _srv.OvpnSlotManager(ovpn_dir=str(tmp_path), auth_file="", state_dir=str(tmp_path / "st"))
+        mgr.STOP_WAIT_S = 0.05
+        monkeypatch.setattr(mgr, "_netns_exists", lambda _s: False)
+        sp = _SlowProc()
+        mgr._slots[1] = ("x.ovpn", [sp])  # type: ignore[list-item]
+        await mgr.stop_slots_batch([1])
+        assert sp.killed is True
+
+        # _api_lease cancellation while _start_one is awaiting must not leak _GatheringFuture
+        class _HangingMgr:
+            async def start_slot(self, slot: int, cfg: str) -> bool:
+                await asyncio.sleep(5.0)
+                return True
+
+            async def stop_slot(self, slot: int) -> None:
+                pass
+
+            async def stop_slots_batch(self, slots: list[int]) -> None:
+                pass
+
+            async def stop_all(self) -> None:
+                pass
+
+        gw = _srv.GatewayServer(ovpn_dir=str(tmp_path), max_slots=1, public_ip="127.0.0.1", slot_manager=_HangingMgr())
+        lease_task = asyncio.create_task(gw._api_lease({"count": 1, "client": "c1"}))
+        await asyncio.sleep(0.05)
+        lease_task.cancel()
+        try:
+            await lease_task
+        except asyncio.CancelledError:
+            pass
+        assert gw._slot_owners == {} and gw._pending_leases == {}
+
+        # _run timeout kills and reaps child cleanly
+        import pytest
+        mgr_real = _srv.OvpnSlotManager(ovpn_dir=str(tmp_path), auth_file="", state_dir=str(tmp_path / "st"))
+        with pytest.raises(asyncio.TimeoutError):
+            await mgr_real._run(sys.executable, "-c", "import time; time.sleep(5)", timeout_s=0.1)
+
+        await asyncio.sleep(0.02)
+        import gc
+        gc.collect()
+        assert loop_errors == [], loop_errors
+
+    asyncio.run(_run_clean())
+
+
+def test_api_lease_allow_partial_clamps_available_slots_and_configs(tmp_path):
+    for i in range(4):
+        (tmp_path / f"sg-{i:02d}.protonvpn.udp.ovpn").write_text(
+            f"client\nproto udp\nremote 198.51.60.{i + 1} 1194\n", encoding="utf-8"
+        )
+
+    class _FastMgr:
+        async def start_slot(self, slot: int, cfg: str) -> bool:
+            return True
+
+        async def stop_slot(self, slot: int) -> None:
+            pass
+
+        async def stop_slots_batch(self, slots: list[int]) -> None:
+            pass
+
+        async def stop_all(self) -> None:
+            pass
+
+    class _NoopBridge:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def start(self, *a, **kw):
+            pass
+
+        async def stop(self):
+            pass
+
+    gw = _srv.GatewayServer(ovpn_dir=str(tmp_path), max_slots=3, public_ip="127.0.0.1", slot_manager=_FastMgr())
+    orig_br = _srv.HttpToSocksBridge
+    _srv.HttpToSocksBridge = _NoopBridge  # type: ignore[misc]
+    try:
+        async def _run():
+            # Take 1 of 3 slots -> 2 free slots left
+            st1, d1 = await gw._api_lease({"count": 1, "client": "a"})
+            assert st1 == 200 and len(d1["proxies"]) == 1
+
+            # allow_partial=False still returns 409 when requesting 5 > 2 free slots
+            st_409, _ = await gw._api_lease({"count": 5, "client": "b", "allow_partial": False})
+            assert st_409 == 409
+
+            # allow_partial=True clamps count to min(5, 2, 3) = 2 instead of returning 409
+            st2, d2 = await gw._api_lease({"count": 5, "client": "b", "allow_partial": True})
+            assert st2 == 200 and len(d2["proxies"]) == 2
+
+            # Now 0 free slots remain -> allow_partial=True MUST return 409
+            st_zero, _ = await gw._api_lease({"count": 2, "client": "c", "allow_partial": True})
+            assert st_zero == 409
+
+            await gw._release_lease(d1["lease_id"])
+            await gw._release_lease(d2["lease_id"])
+
+            # Clamp by avail_cfgs when configs < free_slots
+            gw_cfg = _srv.GatewayServer(ovpn_dir=str(tmp_path), max_slots=6, public_ip="127.0.0.1", slot_manager=_FastMgr())
+            st3, d3 = await gw_cfg._api_lease({"count": 6, "client": "d", "allow_partial": True})
+            assert st3 == 200 and len(d3["proxies"]) == 4
+            # 0 unused configs left -> 409
+            st_nocfg, _ = await gw_cfg._api_lease({"count": 1, "client": "e", "allow_partial": True})
+            assert st_nocfg == 409
+            await gw_cfg._release_lease(d3["lease_id"])
+
+        asyncio.run(_run())
+    finally:
+        _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]

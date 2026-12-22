@@ -364,7 +364,7 @@ class HybridProxyBody(BaseModel):
     enabled: bool = False
     proxies_text: str | None = None
     clear_proxies: bool = False
-    max_vpn_slots: int = Field(default=40, ge=0, le=1000)
+    max_vpn_slots: int = Field(default=0, ge=0, le=1000)
     quota_limit_gb: float = Field(default=0.0, ge=0.0, le=100000.0)
     api_token: str | None = None
     reset_traffic: bool = False
@@ -1004,13 +1004,15 @@ def create_app(
         default = {
             "enabled": False,
             "proxies": [],
-            "max_vpn_slots": 40,
+            "max_vpn_slots": 0,
             "quota_limit_gb": 0.0,
             "api_token": "",
             "used_bytes_tx": 0,
             "used_bytes_rx": 0,
             "reset_at": 0.0,
             "per_vps_bytes": {},
+            "alert_80_sent": False,
+            "alert_100_sent": False,
         }
         if not os.path.isfile(_hybrid_cfg_path):
             return default
@@ -1021,7 +1023,7 @@ def create_app(
             out = dict(default)
             out["enabled"] = bool(raw.get("enabled", False))
             out["proxies"] = [x for x in (raw.get("proxies") or []) if isinstance(x, str) and x.strip()]
-            out["max_vpn_slots"] = max(0, min(1000, int(raw.get("max_vpn_slots") if raw.get("max_vpn_slots") is not None else 40)))
+            out["max_vpn_slots"] = max(0, min(1000, int(raw.get("max_vpn_slots") if raw.get("max_vpn_slots") is not None else 0)))
             out["quota_limit_gb"] = max(0.0, float(raw.get("quota_limit_gb") or 0.0))
             out["api_token"] = str(raw.get("api_token") or "").strip()
             out["used_bytes_tx"] = max(0, int(raw.get("used_bytes_tx") or 0))
@@ -1029,6 +1031,8 @@ def create_app(
             out["reset_at"] = float(raw.get("reset_at") or 0.0)
             pvb = raw.get("per_vps_bytes")
             out["per_vps_bytes"] = {str(k): max(0, int(v or 0)) for k, v in pvb.items()} if isinstance(pvb, dict) else {}
+            out["alert_80_sent"] = bool(raw.get("alert_80_sent", False))
+            out["alert_100_sent"] = bool(raw.get("alert_100_sent", False))
             return out
         except Exception:
             return default
@@ -1046,6 +1050,58 @@ def create_app(
                     os.chmod(tmp_p, 0o600)
             os.replace(tmp_p, _hybrid_cfg_path)
 
+    def _lease_vpn_count(rec: dict) -> int:
+        if rec.get("mode") == "dataimpulse":
+            return 0
+        if rec.get("vpn_count") is not None:
+            return max(0, int(rec["vpn_count"]))
+        return max(0, int(rec.get("count") or 0))
+
+    def _lease_di_count(rec: dict) -> int:
+        mode = str(rec.get("mode") or "vpn")
+        if mode == "dataimpulse":
+            return max(0, int(rec.get("count") or 0))
+        if mode == "hybrid":
+            di_s = rec.get("di_slots")
+            if isinstance(di_s, list):
+                return len(di_s)
+            return max(0, int(rec.get("count") or 0) - _lease_vpn_count(rec))
+        return 0
+
+    def _apply_hybrid_traffic_bytes_locked(vps_id: str, d_tx: int, d_rx: int) -> list[str]:
+        if d_tx <= 0 and d_rx <= 0:
+            return []
+        hybrid_cfg["used_bytes_tx"] = int(hybrid_cfg.get("used_bytes_tx") or 0) + d_tx
+        hybrid_cfg["used_bytes_rx"] = int(hybrid_cfg.get("used_bytes_rx") or 0) + d_rx
+        if vps_id:
+            pvb = hybrid_cfg.setdefault("per_vps_bytes", {})
+            pvb[vps_id] = int(pvb.get(vps_id) or 0) + d_tx + d_rx
+        alerts: list[str] = []
+        lim_gb = float(hybrid_cfg.get("quota_limit_gb") or 0.0)
+        if lim_gb > 0:
+            lim_b = int(lim_gb * 1_000_000_000)
+            tot_b = int(hybrid_cfg.get("used_bytes_tx") or 0) + int(hybrid_cfg.get("used_bytes_rx") or 0)
+            used_gb = tot_b / 1_000_000_000.0
+            pct = (tot_b / lim_b) * 100.0 if lim_b > 0 else 0.0
+            vps_lbl = html.escape(vps_id or "unknown")
+            if tot_b >= lim_b and not hybrid_cfg.get("alert_100_sent"):
+                hybrid_cfg["alert_100_sent"] = True
+                hybrid_cfg["alert_80_sent"] = True
+                alerts.append(
+                    f"<b>HYBRID QUOTA 100% REACHED</b>\n"
+                    f"Usage: <code>{used_gb:.3f} / {lim_gb:.3f} GB</code> ({pct:.1f}%)\n"
+                    f"Last VPS: <code>{vps_lbl}</code> — DataImpulse overflow paused."
+                )
+            elif tot_b >= int(lim_b * 0.8) and not hybrid_cfg.get("alert_80_sent"):
+                hybrid_cfg["alert_80_sent"] = True
+                alerts.append(
+                    f"<b>HYBRID QUOTA WARNING (80%)</b>\n"
+                    f"Usage: <code>{used_gb:.3f} / {lim_gb:.3f} GB</code> ({pct:.1f}%)\n"
+                    f"Last VPS: <code>{vps_lbl}</code>"
+                )
+        _save_hybrid_cfg_locked()
+        return alerts
+
     def _record_hybrid_traffic_locked(vps_id: str, delta: object) -> bool:
         if not isinstance(delta, dict):
             return False
@@ -1056,13 +1112,55 @@ def create_app(
             return False
         if d_tx <= 0 and d_rx <= 0:
             return False
-        hybrid_cfg["used_bytes_tx"] = int(hybrid_cfg.get("used_bytes_tx") or 0) + d_tx
-        hybrid_cfg["used_bytes_rx"] = int(hybrid_cfg.get("used_bytes_rx") or 0) + d_rx
-        if vps_id:
-            pvb = hybrid_cfg.setdefault("per_vps_bytes", {})
-            pvb[vps_id] = int(pvb.get(vps_id) or 0) + d_tx + d_rx
-        _save_hybrid_cfg_locked()
+        _apply_hybrid_traffic_bytes_locked(vps_id, d_tx, d_rx)
         return True
+
+    def _record_lease_traffic_locked(lid: str, vps_id: str, body: dict, *, rec: dict | None = None) -> list[str]:
+        if not isinstance(body, dict):
+            return []
+        tot_obj = body.get("traffic_total")
+        closed_ent = _recent_closed_leases.get(lid) if rec is None else None
+        if closed_ent is not None and closed_ent[3] and vps_id and closed_ent[3] != vps_id:
+            closed_ent = None
+        if isinstance(tot_obj, dict) and (rec is not None or closed_ent is not None):
+            try:
+                tot_tx = max(0, min(10_000_000_000_000, int(tot_obj.get("tx") or 0)))
+                tot_rx = max(0, min(10_000_000_000_000, int(tot_obj.get("rx") or 0)))
+            except (TypeError, ValueError):
+                return []
+            if rec is not None:
+                last_tx = max(0, int(rec.get("last_tx") or 0))
+                last_rx = max(0, int(rec.get("last_rx") or 0))
+                d_tx = max(0, tot_tx - last_tx)
+                d_rx = max(0, tot_rx - last_rx)
+                rec["last_tx"] = max(last_tx, tot_tx)
+                rec["last_rx"] = max(last_rx, tot_rx)
+            else:
+                assert closed_ent is not None
+                last_tx, last_rx, _, c_vid = closed_ent
+                d_tx = max(0, tot_tx - last_tx)
+                d_rx = max(0, tot_rx - last_rx)
+                _recent_closed_leases[lid] = (max(last_tx, tot_tx), max(last_rx, tot_rx), time.time(), c_vid or vps_id)
+            return _apply_hybrid_traffic_bytes_locked(vps_id, d_tx, d_rx)
+        delta_obj = body.get("traffic_delta")
+        if not isinstance(delta_obj, dict):
+            return []
+        if rec is None and closed_ent is None and not lid.startswith("di_"):
+            return []
+        try:
+            d_tx = max(0, min(10_000_000_000, int(delta_obj.get("tx") or 0)))
+            d_rx = max(0, min(10_000_000_000, int(delta_obj.get("rx") or 0)))
+        except (TypeError, ValueError):
+            return []
+        if d_tx <= 0 and d_rx <= 0:
+            return []
+        if rec is not None:
+            rec["last_tx"] = max(0, int(rec.get("last_tx") or 0)) + d_tx
+            rec["last_rx"] = max(0, int(rec.get("last_rx") or 0)) + d_rx
+        elif closed_ent is not None:
+            last_tx, last_rx, _, c_vid = closed_ent
+            _recent_closed_leases[lid] = (last_tx + d_tx, last_rx + d_rx, time.time(), c_vid or vps_id)
+        return _apply_hybrid_traffic_bytes_locked(vps_id, d_tx, d_rx)
 
     def _hybrid_quota_exceeded_locked() -> bool:
         lim_gb = float(hybrid_cfg.get("quota_limit_gb") or 0.0)
@@ -1073,7 +1171,10 @@ def create_app(
 
     def _hybrid_public_view_locked() -> dict:
         now_w = time.time()
-        h_leases = [v for v in active_broker_leases.values() if v.get("mode") == "dataimpulse" and float(v.get("expires_at") or 0.0) > now_w]
+        h_leases = [
+            v for v in active_broker_leases.values()
+            if v.get("mode") in ("dataimpulse", "hybrid") and float(v.get("expires_at") or 0.0) > now_w
+        ]
         tx_b = int(hybrid_cfg.get("used_bytes_tx") or 0)
         rx_b = int(hybrid_cfg.get("used_bytes_rx") or 0)
         return {
@@ -1088,7 +1189,7 @@ def create_app(
             "used_bytes_total": tx_b + rx_b,
             "quota_exceeded": _hybrid_quota_exceeded_locked(),
             "active_hybrid_leases": len(h_leases),
-            "active_hybrid_slots": sum(int(v.get("count") or 0) for v in h_leases),
+            "active_hybrid_slots": sum(_lease_di_count(v) for v in h_leases),
             "reset_at": float(hybrid_cfg.get("reset_at") or 0.0),
             "per_vps_bytes": dict(hybrid_cfg.get("per_vps_bytes") or {}),
         }
@@ -1124,8 +1225,16 @@ def create_app(
                 }
                 if rec.get("mode"):
                     item["mode"] = str(rec.get("mode"))
+                if rec.get("vpn_count") is not None:
+                    item["vpn_count"] = max(0, int(rec.get("vpn_count") or 0))
+                if isinstance(rec.get("di_slots"), list):
+                    item["di_slots"] = [str(x) for x in rec["di_slots"] if isinstance(x, str)]
                 if isinstance(rec.get("slots"), list):
                     item["slots"] = [str(x) for x in rec["slots"] if isinstance(x, str)]
+                if rec.get("last_tx") is not None:
+                    item["last_tx"] = max(0, int(rec.get("last_tx") or 0))
+                if rec.get("last_rx") is not None:
+                    item["last_rx"] = max(0, int(rec.get("last_rx") or 0))
                 loaded[lid] = item
         return loaded
 
@@ -1141,10 +1250,32 @@ def create_app(
             os.replace(tmp_p, _broker_leases_path)
 
     active_broker_leases: dict[str, dict] = _load_broker_leases()
+    _recent_closed_leases: dict[str, tuple[int, int, float, str]] = {}
     pending_broker_slots: dict[str, int] = {}
+    pending_vpn_slots: list[int] = [0]
+    _gw_cap_cache: dict[str, float] = {"max_slots": 0.0, "active_slots": 0.0, "updated_at": 0.0}
+    _vpn_free_since: dict[str, float] = {"since": 0.0, "free_slots": 0.0, "last_promote_ts": 0.0}
     broker_lock = asyncio.Lock()
     broker_reconcile_lock = asyncio.Lock()
     broker_reconcile_state: dict[str, float] = {"last_t": 0.0}
+
+    def _pop_broker_lease_locked(lid: str) -> dict | None:
+        rec = active_broker_leases.pop(lid, None)
+        if rec is not None and (rec.get("mode") in ("dataimpulse", "hybrid") or lid.startswith("di_")):
+            now_c = time.time()
+            _recent_closed_leases[lid] = (
+                max(0, int(rec.get("last_tx") or 0)),
+                max(0, int(rec.get("last_rx") or 0)),
+                now_c,
+                str(rec.get("vps_id") or ""),
+            )
+            if len(_recent_closed_leases) > 256:
+                cutoff = now_c - 600.0
+                for k in [k for k, v in _recent_closed_leases.items() if v[2] < cutoff]:
+                    _recent_closed_leases.pop(k, None)
+                while len(_recent_closed_leases) > 256:
+                    _recent_closed_leases.pop(next(iter(_recent_closed_leases)), None)
+        return rec
     _PROVIDER_NAME_PAT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
     _vpn_expiry_path = os.path.join(base_data, "vpn_expiry.json")
 
@@ -1387,7 +1518,9 @@ def create_app(
     def _acquire_lookup_proxy_sync() -> tuple[bool, str]:
         pool = _resolve_gw_pool()
         if not pool:
-            return False, ""
+            if os.environ.get("INDUK_LOOKUP_ALLOW_DIRECT") == "1":
+                return False, ""
+            raise RuntimeError("VPN gateway pool not configured for lookup")
         pool_by_url = {g["url"]: g["token"] for g in pool}
         with _lookup_proxy_lock:
             now = time.time()
@@ -1396,8 +1529,22 @@ def create_app(
             px = str(_lookup_proxy_state.get("proxy_url") or "")
             exp_at = float(_lookup_proxy_state.get("expires_at") or 0.0)
             last_hb = float(_lookup_proxy_state.get("last_hb") or 0.0)
+            needs_rot = bool(_lookup_proxy_state.get("needs_rotate")) or int(_lookup_proxy_state.get("fail_streak") or 0) >= 2
             if cur_gw in pool_by_url and lid and px and exp_at - 90.0 > now:
-                if now - last_hb >= 150.0:
+                if needs_rot:
+                    st_r, d_r = _gw_sync_post(
+                        cur_gw, pool_by_url[cur_gw], "/rotate",
+                        {"lease_id": lid, "proxy": px}, timeout_s=20.0,
+                    )
+                    rot_px = str(d_r.get("proxy") or "").strip() if (200 <= st_r < 300 and isinstance(d_r, dict)) else ""
+                    if rot_px:
+                        _lookup_proxy_state["proxy_url"] = rot_px
+                        _lookup_proxy_state["expires_at"] = float(d_r.get("expires_at") or (now + 420.0))
+                        _lookup_proxy_state["last_hb"] = now
+                        _lookup_proxy_state["fail_streak"] = 0
+                        _lookup_proxy_state["needs_rotate"] = False
+                        return True, rot_px
+                elif now - last_hb >= 150.0:
                     st_hb, d_hb = _gw_sync_post(cur_gw, pool_by_url[cur_gw], "/heartbeat", {"lease_id": lid, "ttl_s": 420}, timeout_s=8.0)
                     if 200 <= st_hb < 300 and d_hb.get("ok"):
                         _lookup_proxy_state["expires_at"] = float(d_hb.get("expires_at") or (now + 420.0))
@@ -1427,6 +1574,7 @@ def create_app(
                             "expires_at": float(d_l.get("expires_at") or (now + 420.0)),
                             "last_hb": now,
                             "fail_streak": 0,
+                            "needs_rotate": False,
                         })
                         return True, new_px
         raise RuntimeError("VPN lookup proxy unavailable")
@@ -1474,7 +1622,7 @@ def create_app(
                 LOG.warning("server lookup_valid transport err (guid=%s): %s", guid, exc)
                 if use_px:
                     with _lookup_proxy_lock:
-                        _lookup_proxy_state["expires_at"] = 0.0
+                        _lookup_proxy_state["needs_rotate"] = True
             except Exception as exc:
                 LOG.warning("server lookup_valid err (guid=%s): %s", guid, exc)
             # get_full_upas_info already checks account ban internally; run standalone ban check only when gfui wasn't available
@@ -1496,7 +1644,7 @@ def create_app(
                     _lookup_proxy_state["fail_streak"] = streak
                     rotated = bool(use_px and streak >= 2)
                     if rotated:
-                        _lookup_proxy_state["expires_at"] = 0.0
+                        _lookup_proxy_state["needs_rotate"] = True
                         _lookup_proxy_state["fail_streak"] = 0
                 px_host = px_url.rsplit("@", 1)[-1] if px_url else "direct"
                 LOG.warning(
@@ -4007,6 +4155,69 @@ def create_app(
 
         return list(await asyncio.gather(*(_one(g) for g in pool)))
 
+    def _update_gw_cap_locked(gw_max: int, gw_active: int, now_w: float | None = None) -> int:
+        nw = time.time() if now_w is None else float(now_w)
+        _gw_cap_cache["max_slots"] = float(max(0, int(gw_max)))
+        _gw_cap_cache["active_slots"] = float(max(0, int(gw_active)))
+        _gw_cap_cache["updated_at"] = nw
+        if gw_max <= 0:
+            _vpn_free_since["since"] = 0.0
+            _vpn_free_since["free_slots"] = 0.0
+            return 0
+        gw_usable = max(0, int(gw_max) - 1)
+        hyb_max_vpn = int(hybrid_cfg.get("max_vpn_slots") or 0)
+        eff_cap = min(gw_usable, hyb_max_vpn) if hyb_max_vpn > 0 else gw_usable
+        _prune_expired_broker_leases_locked(nw)
+        vpn_used_broker = sum(
+            _lease_vpn_count(v)
+            for v in active_broker_leases.values()
+            if v.get("mode") != "dataimpulse"
+        ) + pending_vpn_slots[0]
+        free_s = max(0, min(int(gw_max) - int(gw_active), eff_cap - vpn_used_broker))
+        if free_s > 0:
+            if float(_vpn_free_since.get("since") or 0.0) <= 0.0:
+                _vpn_free_since["since"] = nw
+            _vpn_free_since["free_slots"] = float(free_s)
+        else:
+            _vpn_free_since["since"] = 0.0
+            _vpn_free_since["free_slots"] = 0.0
+        return free_s
+
+    async def _refresh_gw_cap(pool: list[dict[str, str]], timeout_s: float = 3.0) -> tuple[bool, int, int, int]:
+        if not pool:
+            return False, 0, 0, 0
+        gw_ok = False
+        gw_max = 0
+        gw_active = 0
+        if len(pool) > 1:
+            results = await _fetch_pool_statuses(pool, timeout_s=timeout_s)
+            ok_rows = [st for _, sc, st in results if 200 <= sc < 300 and isinstance(st, dict) and st.get("ok", True)]
+            if ok_rows:
+                gw_ok = True
+                gw_max = sum(int(st.get("max_slots") or 0) for st in ok_rows)
+                gw_active = sum(int(st.get("active_slots") or 0) for st in ok_rows)
+        else:
+            try:
+                sc, st = await _gw_http_call("GET", "/status", None, timeout_s=timeout_s, retries=1)
+                if 200 <= sc < 300 and isinstance(st, dict) and st.get("ok", True):
+                    gw_ok = True
+                    gw_max = int(st.get("max_slots") or 0)
+                    gw_active = int(st.get("active_slots") or 0)
+            except Exception:
+                gw_ok = False
+        async with broker_lock:
+            if not gw_ok:
+                _vpn_free_since["since"] = 0.0
+                _vpn_free_since["free_slots"] = 0.0
+                return False, 0, 0, 0
+            free_s = _update_gw_cap_locked(gw_max, gw_active)
+        return True, gw_max, gw_active, free_s
+
+    async def _fire_tg_alerts(alerts: list[str]) -> None:
+        for txt in alerts:
+            with contextlib.suppress(Exception):
+                await _send_tg_html(txt)
+
     async def _release_broker_leases(*, owner_user: str | None = None, vps_id: str | None = None) -> int:
         async with broker_lock:
             to_rel = [
@@ -4016,7 +4227,7 @@ def create_app(
                 and (vps_id is None or rec.get("vps_id") == vps_id)
             ]
             for lid, _ in to_rel:
-                active_broker_leases.pop(lid, None)
+                _pop_broker_lease_locked(lid)
             if to_rel:
                 _save_broker_leases_locked()
         multi = len(_resolve_gw_pool()) > 1
@@ -4037,10 +4248,14 @@ def create_app(
             now_w = time.time()
             async with broker_lock:
                 _prune_expired_broker_leases_locked(now_w)
+                if payload.get("ok") and int(payload.get("max_slots") or 0) > 0:
+                    _update_gw_cap_locked(int(payload.get("max_slots") or 0), int(payload.get("active_slots") or 0), now_w)
                 payload["hybrid"] = _hybrid_public_view_locked()
                 ls_list = list(payload.get("leases") or [])
+                by_lid = {str(x.get("lease_id") or ""): x for x in ls_list if isinstance(x, dict) and x.get("lease_id")}
                 for hlid, hrec in active_broker_leases.items():
-                    if hrec.get("mode") == "dataimpulse":
+                    hmode = str(hrec.get("mode") or "vpn")
+                    if hmode == "dataimpulse":
                         ls_list.append({
                             "lease_id": hlid,
                             "client": f"[DI] {hrec.get('owner')}:{hrec.get('vps_id')}",
@@ -4052,6 +4267,29 @@ def create_app(
                             "mode": "dataimpulse",
                             "gateway_url": "hybrid:dataimpulse",
                         })
+                    elif hmode == "hybrid":
+                        vcnt = _lease_vpn_count(hrec)
+                        dcnt = _lease_di_count(hrec)
+                        if hlid in by_lid:
+                            by_lid[hlid]["mode"] = "hybrid"
+                            by_lid[hlid]["vpn_count"] = vcnt
+                            by_lid[hlid]["di_count"] = dcnt
+                            by_lid[hlid]["count"] = vcnt + dcnt
+                            by_lid[hlid]["active_proxies"] = vcnt + dcnt
+                        else:
+                            ls_list.append({
+                                "lease_id": hlid,
+                                "client": f"[HYB] {hrec.get('owner')}:{hrec.get('vps_id')}",
+                                "tenant": hrec.get("owner"),
+                                "count": vcnt + dcnt,
+                                "vpn_count": vcnt,
+                                "di_count": dcnt,
+                                "active_proxies": vcnt + dcnt,
+                                "slots": [],
+                                "rem_ttl_s": max(0, int(float(hrec.get("expires_at") or 0.0) - now_w)),
+                                "mode": "hybrid",
+                                "gateway_url": str(hrec.get("gw_url") or ""),
+                            })
                 payload["leases"] = ls_list
             return payload
 
@@ -4198,6 +4436,15 @@ def create_app(
                 hybrid_cfg["used_bytes_rx"] = 0
                 hybrid_cfg["per_vps_bytes"] = {}
                 hybrid_cfg["reset_at"] = time.time()
+                hybrid_cfg["alert_80_sent"] = False
+                hybrid_cfg["alert_100_sent"] = False
+            else:
+                lim_b = int(float(hybrid_cfg.get("quota_limit_gb") or 0.0) * 1_000_000_000)
+                tot_b = int(hybrid_cfg.get("used_bytes_tx") or 0) + int(hybrid_cfg.get("used_bytes_rx") or 0)
+                if lim_b <= 0 or tot_b < lim_b:
+                    hybrid_cfg["alert_100_sent"] = False
+                if lim_b <= 0 or tot_b < int(lim_b * 0.8):
+                    hybrid_cfg["alert_80_sent"] = False
             _save_hybrid_cfg_locked()
             return {"ok": True, **_hybrid_public_view_locked()}
 
@@ -4330,7 +4577,9 @@ def create_app(
             await _probe_gw_status(clean_url, eff_tok)
         _persist_gw_cfg(clean_url, eff_tok)
         async with broker_lock:
-            active_broker_leases.clear()
+            for drop_lid in [k for k, v in active_broker_leases.items() if v.get("mode") != "dataimpulse"]:
+                _pop_broker_lease_locked(drop_lid)
+            _gw_cap_cache["updated_at"] = 0.0
             _save_broker_leases_locked()
         broker_reconcile_state["last_t"] = 0.0
         old_status = await _decommission_old_gateway(prev_url, prev_tok, clean_url)
@@ -4459,7 +4708,9 @@ def create_app(
                     await _probe_gw_status(new_url, new_tok)
                     _persist_gw_cfg(new_url, new_tok)
                     async with broker_lock:
-                        active_broker_leases.clear()
+                        for drop_lid in [k for k, v in active_broker_leases.items() if v.get("mode") != "dataimpulse"]:
+                            _pop_broker_lease_locked(drop_lid)
+                        _gw_cap_cache["updated_at"] = 0.0
                         _save_broker_leases_locked()
                     broker_reconcile_state["last_t"] = 0.0
                     await _emit(f"[vpn-gateway] Auto-switched Induk gateway -> {new_url} ✓")
@@ -4489,7 +4740,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"Invalid lease_id: {lid!r}")
         if lid and (lid.startswith("di_") or (active_broker_leases.get(lid) or {}).get("mode") == "dataimpulse"):
             async with broker_lock:
-                rec_di = active_broker_leases.pop(lid, None)
+                rec_di = _pop_broker_lease_locked(lid)
                 if rec_di is not None:
                     _save_broker_leases_locked()
             if rec_di is None:
@@ -4500,7 +4751,7 @@ def create_app(
             if body.all:
                 async with broker_lock:
                     di_lids = [k for k, v in active_broker_leases.items() if v.get("mode") == "dataimpulse"]
-                    rel_s = sum(int((active_broker_leases.pop(dl, None) or {}).get("count") or 0) for dl in di_lids)
+                    rel_s = sum(int((_pop_broker_lease_locked(dl) or {}).get("count") or 0) for dl in di_lids)
                     if di_lids:
                         _save_broker_leases_locked()
                 return {"ok": True, "released_leases": di_lids, "released_slots": rel_s, "errors": []}
@@ -4587,11 +4838,11 @@ def create_app(
             async with broker_lock:
                 changed = False
                 for rlid in res_rel.get("released_leases") or []:
-                    if active_broker_leases.pop(rlid, None) is not None:
+                    if _pop_broker_lease_locked(rlid) is not None:
                         changed = True
                 if body.all:
                     for dl in [k for k, v in active_broker_leases.items() if v.get("mode") == "dataimpulse"]:
-                        drec = active_broker_leases.pop(dl, None)
+                        drec = _pop_broker_lease_locked(dl)
                         res_rel["released_leases"].append(dl)
                         res_rel["released_slots"] += int((drec or {}).get("count") or 0)
                         changed = True
@@ -5133,6 +5384,8 @@ def create_app(
             raise HTTPException(status_code=403, detail="Forbidden")
         return {"job": job}
 
+    _auto_idle_last_trigger_ts: list[float] = [0.0]
+
     async def _auto_idle_gen_and_start(
         vid: str,
         n_owner: str,
@@ -5141,8 +5394,13 @@ def create_app(
         default_workers: int,
         default_tabs: int,
         default_browsers: int,
+        start_delay_s: float = 0.0,
     ) -> None:
         try:
+            if start_delay_s > 0.0:
+                await asyncio.sleep(float(start_delay_s))
+                if app_closing[0] or vid not in hub.agent_sockets or vid in manual_stopped_vids:
+                    return
             safe_lbl = re.sub(r"[^A-Za-z0-9_-]+", "_", vid)[:32].strip("_-") or "vps"
             try:
                 job = gen_mgr.enqueue(n_owner, vps_label=safe_lbl, count=count, is_owner=True)
@@ -5271,16 +5529,35 @@ def create_app(
 
         if not bool(auto_idle_cfg.get("enabled")):
             return []
+        pool_ai = _resolve_gw_pool()
+        async with broker_lock:
+            hyb_cfg_on = bool(hybrid_cfg.get("enabled"))
+            hyb_ready = bool(hyb_cfg_on and hybrid_cfg.get("proxies") and not _hybrid_quota_exceeded_locked())
+        if pool_ai or hyb_cfg_on:
+            vpn_free = 0
+            if pool_ai:
+                _gw_ok_ai, _gmax_ai, _gact_ai, vpn_free = await _refresh_gw_cap(pool_ai, timeout_s=3.0)
+            if vpn_free <= 0 and not hyb_ready:
+                return []
         override_d = getattr(app.state, "auto_idle_delay_override_s", None)
         delay_s = float(override_d) if override_d is not None else max(60.0, float(auto_idle_cfg.get("idle_minutes") or 5) * 60.0)
+        stagger_override = getattr(app.state, "auto_idle_stagger_s", None)
+        stagger_s = float(stagger_override) if stagger_override is not None else (12.0 if auto_idle_poll_s > 0 else 0.0)
         skip_win = bool(auto_idle_cfg.get("skip_windows", True))
         gen_cnt = max(1000, min(200000, int(auto_idle_cfg.get("count") or 50000)))
         def_workers = max(1, min(30, int(auto_idle_cfg.get("default_workers") or 4)))
         def_tabs = max(1, min(3, int(auto_idle_cfg.get("default_tabs") or 2)))
         def_browsers = max(0, min(8, int(auto_idle_cfg.get("default_browsers") if auto_idle_cfg.get("default_browsers") is not None else 4)))
+        base_wait = (
+            max(0.0, (_auto_idle_last_trigger_ts[0] + stagger_s) - now)
+            if (stagger_s > 0.0 and _auto_idle_last_trigger_ts[0] > 0.0)
+            else 0.0
+        )
         triggered: list[str] = []
 
         for n in nodes:
+            if len(triggered) >= 2:
+                break
             vid = str(n.get("vps_id") or "")
             if not vid or vid not in hub.agent_sockets:
                 continue
@@ -5299,16 +5576,27 @@ def create_app(
             last_start = await db.get_last_start_payload(vid)
             n_owner = str(n.get("owner_user") or resolved_user)
             auto_idle_in_flight.add(vid)
-            t = asyncio.create_task(_auto_idle_gen_and_start(vid, n_owner, last_start or {}, gen_cnt, def_workers, def_tabs, def_browsers))
+            node_delay = base_wait + stagger_s * len(triggered)
+            t = asyncio.create_task(
+                _auto_idle_gen_and_start(
+                    vid, n_owner, last_start or {}, gen_cnt, def_workers, def_tabs, def_browsers, start_delay_s=node_delay
+                )
+            )
             ssh_tasks.add(t)
             t.add_done_callback(ssh_tasks.discard)
             triggered.append(vid)
+        if triggered and stagger_s > 0.0:
+            _auto_idle_last_trigger_ts[0] = now + base_wait + stagger_s * (len(triggered) - 1)
         return triggered
 
     app.state.run_auto_idle_tick = _auto_idle_tick_once
     app.state.auto_idle_idle_since = idle_since
     app.state.auto_idle_manual_stopped = manual_stopped_vids
     app.state.auto_idle_manual_stopped_at = manual_stopped_at
+    app.state.active_broker_leases = active_broker_leases
+    app.state.vpn_free_state = _vpn_free_since
+    app.state.gw_cap_cache = _gw_cap_cache
+    app.state.hybrid_cfg = hybrid_cfg
 
     @app.get("/api/v1/auto-idle", dependencies=[Depends(require_owner_auth)])
     async def get_auto_idle_status():
@@ -6594,7 +6882,7 @@ def create_app(
     def _prune_expired_broker_leases_locked(now_wall: float) -> bool:
         expired = [k for k, v in active_broker_leases.items() if float(v.get("expires_at") or 0.0) <= now_wall]
         for xlid in expired:
-            active_broker_leases.pop(xlid, None)
+            _pop_broker_lease_locked(xlid)
         return bool(expired)
 
     async def _reconcile_broker_leases_from_gw() -> None:
@@ -6618,11 +6906,15 @@ def create_app(
             now_w = time.time()
             ok_gws: set[str] = set()
             rebuilt: dict[str, dict] = {}
+            tot_gw_max = 0
+            tot_gw_act = 0
             for g_info, st, gw_st in results:
                 if st != 200 or not isinstance(gw_st, dict) or not isinstance(gw_st.get("leases"), list):
                     continue
                 g_url = str(g_info.get("url") or "").rstrip("/")
                 ok_gws.add(g_url)
+                tot_gw_max += int(gw_st.get("max_slots") or 0)
+                tot_gw_act += int(gw_st.get("active_slots") or 0)
                 for x in gw_st["leases"]:
                     if not isinstance(x, dict):
                         continue
@@ -6642,12 +6934,15 @@ def create_app(
                     else:
                         exp_p = now_w + 120.0
                     if exp_p > now_w:
+                        vcnt = int(x.get("count") or 0)
                         rebuilt[xlid] = {
                             "owner": own_p,
                             "vps_id": vid_p,
-                            "count": int(x.get("count") or 0),
+                            "count": vcnt,
+                            "vpn_count": vcnt,
                             "expires_at": exp_p,
                             "gw_url": g_url,
+                            "mode": "vpn",
                         }
             if not ok_gws:
                 return
@@ -6656,6 +6951,21 @@ def create_app(
                 merged: dict[str, dict] = {}
                 for xlid, cur_rec in active_broker_leases.items():
                     if xlid in rebuilt:
+                        if cur_rec.get("mode") == "hybrid":
+                            di_old = list(cur_rec.get("di_slots") or [])
+                            vcnt_n = int(rebuilt[xlid].get("count") or cur_rec.get("vpn_count") or 0)
+                            rebuilt[xlid].update({
+                                "mode": "hybrid",
+                                "vpn_count": vcnt_n,
+                                "di_slots": di_old,
+                                "count": vcnt_n + len(di_old),
+                                "slots": list(cur_rec.get("slots") or []),
+                                "created_at": float(cur_rec.get("created_at") or now_w),
+                                "last_tx": max(0, int(cur_rec.get("last_tx") or 0)),
+                                "last_rx": max(0, int(cur_rec.get("last_rx") or 0)),
+                            })
+                        elif cur_rec.get("created_at"):
+                            rebuilt[xlid]["created_at"] = float(cur_rec["created_at"])
                         continue
                     if cur_rec.get("mode") == "dataimpulse":
                         merged[xlid] = cur_rec
@@ -6664,9 +6974,18 @@ def create_app(
                     eff_gw = rec_gw or primary_url
                     if float(cur_rec.get("created_at") or 0.0) >= snap_started or (len(pool) > 1 and eff_gw not in ok_gws):
                         merged[xlid] = cur_rec
+                    elif cur_rec.get("mode") == "hybrid":
+                        _recent_closed_leases[xlid] = (
+                            max(0, int(cur_rec.get("last_tx") or 0)),
+                            max(0, int(cur_rec.get("last_rx") or 0)),
+                            now_w,
+                            str(cur_rec.get("vps_id") or ""),
+                        )
                 merged.update(rebuilt)
                 active_broker_leases.clear()
                 active_broker_leases.update(merged)
+                if tot_gw_max > 0:
+                    _update_gw_cap_locked(tot_gw_max, tot_gw_act, now_w)
                 _save_broker_leases_locked()
 
     async def _verify_or_reconcile_broker_lease(lid: str, eff_owner: str, vps_id: str, *, pop: bool = False) -> JSONResponse | None:
@@ -6687,7 +7006,7 @@ def create_app(
                 if rec.get("owner") != eff_owner or rec.get("vps_id") != vps_id:
                     raise HTTPException(status_code=403, detail="Lease ownership mismatch")
                 if pop:
-                    active_broker_leases.pop(lid, None)
+                    _pop_broker_lease_locked(lid)
                     _save_broker_leases_locked()
                 return None
         async with broker_lock:
@@ -6700,9 +7019,31 @@ def create_app(
             if rec2.get("owner") != eff_owner or rec2.get("vps_id") != vps_id:
                 raise HTTPException(status_code=403, detail="Lease ownership mismatch")
             if pop:
-                active_broker_leases.pop(lid, None)
+                _pop_broker_lease_locked(lid)
                 _save_broker_leases_locked()
         return None
+
+    async def _gw_retry_sleep() -> None:
+        fn = getattr(app.state, "gw_retry_sleep_fn", None)
+        if fn is not None:
+            await fn()
+            return
+        await asyncio.sleep(random.uniform(0.5, 1.5))
+
+    def _should_promote_to_vpn_locked(rec: dict, now_w: float) -> bool:
+        di_cnt = _lease_di_count(rec)
+        if di_cnt <= 0:
+            return False
+        created_at = float(rec.get("created_at") or 0.0)
+        if created_at <= 0.0 or (now_w - created_at) < 300.0:
+            return False
+        free_since = float(_vpn_free_since.get("since") or 0.0)
+        free_now = int(_vpn_free_since.get("free_slots") or 0)
+        last_prom = float(_vpn_free_since.get("last_promote_ts") or 0.0)
+        if free_since > 0.0 and (now_w - free_since) >= 60.0 and free_now >= di_cnt and (now_w - last_prom) >= 30.0:
+            _vpn_free_since["last_promote_ts"] = now_w
+            return True
+        return False
 
     @app.get("/api/v1/agent/vpn/status")
     async def agent_vpn_status(vps_id: str = Depends(require_agent_auth)):
@@ -6733,6 +7074,9 @@ def create_app(
             else:
                 gw_max = int(gw_resp.get("max_slots") or 0)
                 gw_active = int(gw_resp.get("active_slots") or 0)
+        if gw_ok and gw_max > 0:
+            async with broker_lock:
+                _update_gw_cap_locked(gw_max, gw_active)
         gw_avail = max(0, gw_max - gw_active)
         if hyb_ready:
             gw_avail = max(gw_avail, 128)
@@ -6767,6 +7111,7 @@ def create_app(
         is_own = bool(u_rec and str(u_rec.get("role") or "") == "owner") or (eff_owner == resolved_user)
         replace_flag = bool(body.get("replace_client"))
         reserved_pending = False
+        reserved_vpn = 0
         try:
             async with broker_lock:
                 _prune_expired_broker_leases_locked(time.time())
@@ -6785,6 +7130,11 @@ def create_app(
                         )
                 pending_broker_slots[eff_owner] = pend + count
                 reserved_pending = True
+                hyb_enabled_pre = bool(hybrid_cfg.get("enabled") and hybrid_cfg.get("proxies"))
+                hyb_max_vpn_pre = int(hybrid_cfg.get("max_vpn_slots") or 0)
+                cap_stale = (int(_gw_cap_cache.get("max_slots") or 0) <= 0) or (
+                    abs(time.time() - float(_gw_cap_cache.get("updated_at") or 0.0)) >= 15.0
+                )
 
             raw_ttl = body.get("ttl_s", 600)
             try:
@@ -6793,106 +7143,120 @@ def create_app(
                 ttl_s = 600
             max_ttl = 3600 if is_own else 600
             ttl_s = max(30, min(max_ttl, ttl_s))
+            pool = _resolve_gw_pool()
+            chosen_gw_url = pool[0]["url"] if pool else ""
+            chosen_gw_tok = pool[0]["token"] if pool else ""
+
+            if hyb_enabled_pre and hyb_max_vpn_pre == 0 and pool and cap_stale:
+                await _refresh_gw_cap(pool, timeout_s=3.0)
+
+            async with broker_lock:
+                _prune_expired_broker_leases_locked(time.time())
+                hyb_enabled = bool(hybrid_cfg.get("enabled") and hybrid_cfg.get("proxies"))
+                hyb_max_vpn = int(hybrid_cfg.get("max_vpn_slots") or 0)
+                vpn_used_now = sum(
+                    _lease_vpn_count(v)
+                    for v in active_broker_leases.values()
+                    if v.get("mode") != "dataimpulse"
+                    and not (replace_flag and v.get("owner") == eff_owner and v.get("vps_id") == vps_id)
+                ) + pending_vpn_slots[0]
+                gw_max_known = int(_gw_cap_cache.get("max_slots") or 0)
+                if hyb_max_vpn > 0:
+                    vpn_budget: int | None = hyb_max_vpn
+                elif gw_max_known > 0:
+                    vpn_budget = max(0, gw_max_known - 1)
+                else:
+                    vpn_budget = None
+                if hyb_enabled:
+                    vpn_req = min(count, max(0, vpn_budget - vpn_used_now)) if vpn_budget is not None else count
+                else:
+                    if gw_max_known > 1 and (vpn_used_now + count) > (gw_max_known - 1):
+                        if body.get("allow_partial"):
+                            vpn_req = max(0, (gw_max_known - 1) - vpn_used_now)
+                        else:
+                            vpn_req = 0
+                    else:
+                        vpn_req = count
+                if vpn_req > 0:
+                    reserved_vpn = vpn_req
+                    pending_vpn_slots[0] += reserved_vpn
+
             fwd: dict[str, object] = {
-                "count": count,
+                "count": max(1, vpn_req),
                 "ttl_s": ttl_s,
                 "replace_client": replace_flag,
                 "client": f"{eff_owner}:{vps_id}",
                 "tenant": eff_owner,
             }
+            if hyb_enabled or body.get("allow_partial"):
+                fwd["allow_partial"] = True
             for opt_k in ("providers", "region"):
                 if opt_k in body and body[opt_k] is not None:
                     fwd[opt_k] = body[opt_k]
-            pool = _resolve_gw_pool()
-            chosen_gw_url = pool[0]["url"] if pool else ""
-            chosen_gw_tok = pool[0]["token"] if pool else ""
-            async with broker_lock:
-                hyb_enabled = bool(hybrid_cfg.get("enabled") and hybrid_cfg.get("proxies"))
-                hyb_max_vpn = int(hybrid_cfg.get("max_vpn_slots") or 0)
-                vpn_used_now = sum(
-                    int(v.get("count") or 0)
-                    for v in active_broker_leases.values()
-                    if v.get("mode") != "dataimpulse" and not (replace_flag and v.get("owner") == eff_owner and v.get("vps_id") == vps_id)
-                )
-            skip_vpn_for_hybrid = bool(hyb_enabled and hyb_max_vpn > 0 and (vpn_used_now + count) > hyb_max_vpn)
-            if skip_vpn_for_hybrid:
-                status, gw_resp = 409, {"ok": False, "error": "VPN threshold reached; overflowing to hybrid"}
+
+            if vpn_req <= 0:
+                if hyb_enabled:
+                    status, gw_resp = 409, {"ok": False, "error": "VPN threshold reached; overflowing to hybrid"}
+                else:
+                    status, gw_resp = 409, {"ok": False, "error": "VPN capacity full (1 slot reserved for lookup)"}
             elif len(pool) > 1:
-                p_stats = await _fetch_pool_statuses(pool, timeout_s=3.0)
-                ranked: list[tuple[int, int, dict[str, str]]] = []
-                for g, sc, st in p_stats:
-                    if 200 <= sc < 300 and isinstance(st, dict) and st.get("ok", True):
-                        free_s = max(0, int(st.get("max_slots") or 0) - int(st.get("active_slots") or 0))
-                        ranked.append((1 if free_s >= count else 0, free_s, g))
-                ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                candidates = [g for _, _, g in ranked] or list(pool)
                 status, gw_resp = 502, {"ok": False, "error": "VPN gateway unreachable"}
-                for cand in candidates:
-                    status, gw_resp = await _gw_http_call(
-                        "POST", "/lease", fwd, timeout_s=180.0, retries=1,
-                        gw_url_override=cand["url"], gw_tok_override=cand["token"],
-                    )
-                    if 200 <= status < 300 and isinstance(gw_resp, dict) and gw_resp.get("lease_id"):
-                        chosen_gw_url, chosen_gw_tok = cand["url"], cand["token"]
+                for _att in range(2):
+                    if _att > 0:
+                        if await request.is_disconnected():
+                            return JSONResponse(status_code=499, content={"ok": False, "error": "client disconnected"})
+                        await _gw_retry_sleep()
+                    p_stats = await _fetch_pool_statuses(pool, timeout_s=3.0)
+                    ranked: list[tuple[int, int, dict[str, str]]] = []
+                    ok_max = ok_act = 0
+                    for g, sc, st in p_stats:
+                        if 200 <= sc < 300 and isinstance(st, dict) and st.get("ok", True):
+                            gm = int(st.get("max_slots") or 0)
+                            ga = int(st.get("active_slots") or 0)
+                            ok_max += gm
+                            ok_act += ga
+                            free_s = max(0, gm - ga)
+                            ranked.append((1 if free_s >= vpn_req else 0, free_s, g))
+                    if ok_max > 0:
+                        async with broker_lock:
+                            _update_gw_cap_locked(ok_max, ok_act)
+                    ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                    candidates = [g for _, _, g in ranked] or list(pool)
+                    status, gw_resp = 502, {"ok": False, "error": "VPN gateway unreachable"}
+                    for cand in candidates:
+                        status, gw_resp = await _gw_http_call(
+                            "POST", "/lease", fwd, timeout_s=180.0, retries=1,
+                            gw_url_override=cand["url"], gw_tok_override=cand["token"],
+                        )
+                        if 200 <= status < 300 and isinstance(gw_resp, dict) and gw_resp.get("lease_id"):
+                            chosen_gw_url, chosen_gw_tok = cand["url"], cand["token"]
+                            break
+                    if status not in (502, 503):
                         break
             else:
-                status, gw_resp = await _gw_http_call("POST", "/lease", fwd, timeout_s=180.0, retries=1)
+                status, gw_resp = 502, {"ok": False, "error": "VPN gateway unreachable"}
+                for _att in range(2):
+                    if _att > 0:
+                        if await request.is_disconnected():
+                            return JSONResponse(status_code=499, content={"ok": False, "error": "client disconnected"})
+                        await _gw_retry_sleep()
+                    status, gw_resp = await _gw_http_call("POST", "/lease", fwd, timeout_s=180.0, retries=1)
+                    if status not in (502, 503):
+                        break
+                if hyb_enabled and status == 409 and vpn_req > 1 and isinstance(gw_resp, dict):
+                    m_av = re.search(r"available\s+(\d+)", str(gw_resp.get("error") or ""))
+                    if m_av:
+                        av_n = int(m_av.group(1))
+                        if 1 <= av_n < vpn_req:
+                            fwd_p = dict(fwd)
+                            fwd_p["count"] = av_n
+                            status, gw_resp = await _gw_http_call("POST", "/lease", fwd_p, timeout_s=180.0, retries=1)
 
-            if hyb_enabled and status in (409, 502, 503):
-                if await request.is_disconnected():
-                    return JSONResponse(status_code=499, content={"ok": False, "error": "client disconnected"})
-                u_now_h = await db.get_user(eff_owner)
-                if eff_owner != resolved_user and not is_own:
-                    exp_now_h = float((u_now_h or {}).get("expires_at") or 0.0)
-                    if u_now_h is None or str(u_now_h.get("status") or "") != "active" or (exp_now_h > 0 and exp_now_h <= time.time()):
-                        raise HTTPException(status_code=403, detail="Account suspended or expired")
-                old_vpn_to_rel: list[tuple[str, str]] = []
-                async with broker_lock:
-                    if not hybrid_cfg.get("proxies"):
-                        return JSONResponse(status_code=status, content=gw_resp)
-                    if _hybrid_quota_exceeded_locked():
-                        return JSONResponse(status_code=403, content={"ok": False, "error": "Hybrid DataImpulse quota limit reached"})
-                    di_lid = f"di_{secrets.token_hex(10)}"
-                    di_proxies = [_mint_hybrid_slot_proxy(hybrid_cfg["proxies"], i) for i in range(count)]
-                    di_exp = time.time() + float(ttl_s)
-                    if replace_flag:
-                        for old_lid in [
-                            k for k, v in active_broker_leases.items()
-                            if v.get("owner") == eff_owner and v.get("vps_id") == vps_id
-                        ]:
-                            prev_rec = active_broker_leases.pop(old_lid, None)
-                            if prev_rec and prev_rec.get("mode") != "dataimpulse":
-                                old_vpn_to_rel.append((old_lid, str(prev_rec.get("gw_url") or "")))
-                    active_broker_leases[di_lid] = {
-                        "owner": eff_owner,
-                        "vps_id": vps_id,
-                        "count": len(di_proxies),
-                        "expires_at": di_exp,
-                        "created_at": time.time(),
-                        "gw_url": "hybrid:dataimpulse",
-                        "mode": "dataimpulse",
-                        "slots": di_proxies,
-                    }
-                    _save_broker_leases_locked()
-                for old_lid, prev_g in old_vpn_to_rel:
-                    tu, tt = _lookup_gw_creds(prev_g) if prev_g else ("", "")
-                    with contextlib.suppress(Exception):
-                        await _gw_http_call(
-                            "POST", "/release", {"lease_id": old_lid}, timeout_s=10.0, retries=1,
-                            gw_url_override=(tu if len(pool) > 1 and tu else ""),
-                            gw_tok_override=(tt if len(pool) > 1 and tu else ""),
-                        )
-                return JSONResponse(
-                    status_code=200,
-                    content={
-                        "lease_id": di_lid,
-                        "proxies": di_proxies,
-                        "expires_at": di_exp,
-                        "mode": "dataimpulse",
-                        "metered": True,
-                    },
-                )
-            if 200 <= status < 300 and gw_resp.get("lease_id"):
+            vpn_ok = bool(200 <= status < 300 and isinstance(gw_resp, dict) and gw_resp.get("lease_id"))
+            vpn_proxies = [str(p) for p in (gw_resp.get("proxies") or []) if p] if vpn_ok else []
+            got = len(vpn_proxies)
+
+            if vpn_ok and got > 0:
                 new_lid = str(gw_resp["lease_id"])
                 if await request.is_disconnected():
                     with contextlib.suppress(Exception):
@@ -6914,50 +7278,179 @@ def create_app(
                             )
                         raise HTTPException(status_code=403, detail="Account suspended or expired")
                 old_cross_gw: list[tuple[str, str]] = []
+                exp_at = float(gw_resp.get("expires_at") or (time.time() + float(ttl_s)))
+                now_c = time.time()
                 async with broker_lock:
+                    if reserved_vpn > 0:
+                        pending_vpn_slots[0] = max(0, pending_vpn_slots[0] - reserved_vpn)
+                        reserved_vpn = 0
                     if replace_flag:
                         for old_lid in [
                             k for k, v in active_broker_leases.items()
                             if v.get("owner") == eff_owner and v.get("vps_id") == vps_id
                         ]:
-                            prev_rec = active_broker_leases.pop(old_lid, None)
+                            prev_rec = _pop_broker_lease_locked(old_lid)
                             prev_g = str((prev_rec or {}).get("gw_url") or "")
                             if len(pool) > 1 and prev_g and prev_g != chosen_gw_url and (prev_rec or {}).get("mode") != "dataimpulse" and prev_g != "hybrid:dataimpulse":
                                 old_cross_gw.append((old_lid, prev_g))
-                    actual_cnt = len(gw_resp.get("proxies") or []) or count
-                    exp_at = float(gw_resp.get("expires_at") or (time.time() + float(ttl_s)))
-                    active_broker_leases[new_lid] = {
-                        "owner": eff_owner,
-                        "vps_id": vps_id,
-                        "count": actual_cnt,
-                        "expires_at": exp_at,
-                        "created_at": time.time(),
-                        "gw_url": chosen_gw_url,
-                    }
+                    need_di = max(0, count - got)
+                    do_mixed = bool(
+                        need_di > 0
+                        and hyb_enabled
+                        and hybrid_cfg.get("proxies")
+                        and not _hybrid_quota_exceeded_locked()
+                    )
+                    if do_mixed:
+                        di_proxies = [_mint_hybrid_slot_proxy(hybrid_cfg["proxies"], i) for i in range(need_di)]
+                        all_proxies = vpn_proxies + di_proxies
+                        active_broker_leases[new_lid] = {
+                            "owner": eff_owner,
+                            "vps_id": vps_id,
+                            "count": got + need_di,
+                            "vpn_count": got,
+                            "di_slots": di_proxies,
+                            "slots": all_proxies,
+                            "expires_at": exp_at,
+                            "created_at": now_c,
+                            "gw_url": chosen_gw_url,
+                            "mode": "hybrid",
+                            "last_tx": 0,
+                            "last_rx": 0,
+                        }
+                        resp_out: dict[str, object] = {
+                            "lease_id": new_lid,
+                            "proxies": all_proxies,
+                            "slot_modes": (["vpn"] * got) + (["dataimpulse"] * need_di),
+                            "mode": "hybrid",
+                            "metered": True,
+                            "expires_at": exp_at,
+                        }
+                    else:
+                        active_broker_leases[new_lid] = {
+                            "owner": eff_owner,
+                            "vps_id": vps_id,
+                            "count": got,
+                            "vpn_count": got,
+                            "expires_at": exp_at,
+                            "created_at": now_c,
+                            "gw_url": chosen_gw_url,
+                            "mode": "vpn",
+                        }
+                        resp_out = {
+                            **gw_resp,
+                            "lease_id": new_lid,
+                            "proxies": vpn_proxies,
+                            "slot_modes": ["vpn"] * got,
+                            "mode": "vpn",
+                            "metered": False,
+                            "expires_at": exp_at,
+                        }
+                    if int(_gw_cap_cache.get("max_slots") or 0) > 0:
+                        _update_gw_cap_locked(
+                            int(_gw_cap_cache["max_slots"]),
+                            max(int(_gw_cap_cache.get("active_slots") or 0), sum(_lease_vpn_count(v) for v in active_broker_leases.values() if v.get("mode") != "dataimpulse")),
+                            now_c,
+                        )
                     _save_broker_leases_locked()
                 for old_lid, prev_g in old_cross_gw:
                     tu, tt = _lookup_gw_creds(prev_g)
                     with contextlib.suppress(Exception):
                         await _gw_http_call("POST", "/release", {"lease_id": old_lid}, timeout_s=10.0, gw_url_override=tu, gw_tok_override=tt)
-            elif replace_flag and status in (404, 409, 503):
+                return JSONResponse(status_code=200, content=resp_out)
+
+            if hyb_enabled and status in (409, 502, 503):
+                if await request.is_disconnected():
+                    return JSONResponse(status_code=499, content={"ok": False, "error": "client disconnected"})
+                u_now_h = await db.get_user(eff_owner)
+                if eff_owner != resolved_user and not is_own:
+                    exp_now_h = float((u_now_h or {}).get("expires_at") or 0.0)
+                    if u_now_h is None or str(u_now_h.get("status") or "") != "active" or (exp_now_h > 0 and exp_now_h <= time.time()):
+                        raise HTTPException(status_code=403, detail="Account suspended or expired")
+                old_vpn_to_rel: list[tuple[str, str]] = []
+                async with broker_lock:
+                    if reserved_vpn > 0:
+                        pending_vpn_slots[0] = max(0, pending_vpn_slots[0] - reserved_vpn)
+                        reserved_vpn = 0
+                    if not hybrid_cfg.get("proxies"):
+                        return JSONResponse(status_code=status, content=gw_resp)
+                    if _hybrid_quota_exceeded_locked():
+                        return JSONResponse(
+                            status_code=403,
+                            content={
+                                "ok": False,
+                                "error": "Hybrid DataImpulse quota limit reached",
+                                "error_code": "quota_exceeded",
+                            },
+                        )
+                    di_lid = f"di_{secrets.token_hex(10)}"
+                    di_proxies = [_mint_hybrid_slot_proxy(hybrid_cfg["proxies"], i) for i in range(count)]
+                    now_c = time.time()
+                    di_exp = now_c + float(ttl_s)
+                    if replace_flag:
+                        for old_lid in [
+                            k for k, v in active_broker_leases.items()
+                            if v.get("owner") == eff_owner and v.get("vps_id") == vps_id
+                        ]:
+                            prev_rec = _pop_broker_lease_locked(old_lid)
+                            if prev_rec and prev_rec.get("mode") != "dataimpulse":
+                                old_vpn_to_rel.append((old_lid, str(prev_rec.get("gw_url") or "")))
+                    active_broker_leases[di_lid] = {
+                        "owner": eff_owner,
+                        "vps_id": vps_id,
+                        "count": len(di_proxies),
+                        "vpn_count": 0,
+                        "di_slots": di_proxies,
+                        "expires_at": di_exp,
+                        "created_at": now_c,
+                        "gw_url": "hybrid:dataimpulse",
+                        "mode": "dataimpulse",
+                        "slots": di_proxies,
+                        "last_tx": 0,
+                        "last_rx": 0,
+                    }
+                    _save_broker_leases_locked()
+                for old_lid, prev_g in old_vpn_to_rel:
+                    tu, tt = _lookup_gw_creds(prev_g) if prev_g else ("", "")
+                    with contextlib.suppress(Exception):
+                        await _gw_http_call(
+                            "POST", "/release", {"lease_id": old_lid}, timeout_s=10.0, retries=1,
+                            gw_url_override=(tu if len(pool) > 1 and tu else ""),
+                            gw_tok_override=(tt if len(pool) > 1 and tu else ""),
+                        )
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "lease_id": di_lid,
+                        "proxies": di_proxies,
+                        "slot_modes": ["dataimpulse"] * len(di_proxies),
+                        "expires_at": di_exp,
+                        "mode": "dataimpulse",
+                        "metered": True,
+                    },
+                )
+
+            if replace_flag and status in (404, 409, 503):
                 async with broker_lock:
                     stale_lids = [
                         k for k, v in active_broker_leases.items()
                         if v.get("owner") == eff_owner and v.get("vps_id") == vps_id
                     ]
                     for old_lid in stale_lids:
-                        active_broker_leases.pop(old_lid, None)
+                        _pop_broker_lease_locked(old_lid)
                     if stale_lids:
                         _save_broker_leases_locked()
             return JSONResponse(status_code=status, content=gw_resp)
         finally:
-            if reserved_pending:
+            if reserved_pending or reserved_vpn > 0:
                 async with broker_lock:
-                    cur_p = int(pending_broker_slots.get(eff_owner) or 0)
-                    if cur_p <= count:
-                        pending_broker_slots.pop(eff_owner, None)
-                    else:
-                        pending_broker_slots[eff_owner] = cur_p - count
+                    if reserved_vpn > 0:
+                        pending_vpn_slots[0] = max(0, pending_vpn_slots[0] - reserved_vpn)
+                    if reserved_pending:
+                        cur_p = int(pending_broker_slots.get(eff_owner) or 0)
+                        if cur_p <= count:
+                            pending_broker_slots.pop(eff_owner, None)
+                        else:
+                            pending_broker_slots[eff_owner] = cur_p - count
 
     @app.post("/api/v1/agent/vpn/heartbeat")
     async def agent_vpn_heartbeat(request: Request, vps_id: str = Depends(require_agent_auth)):
@@ -6971,27 +7464,131 @@ def create_app(
         eff_owner, _ = await _broker_owner_and_user(vps_id)
         err_resp = await _verify_or_reconcile_broker_lease(lid, eff_owner, vps_id)
         if err_resp is not None:
+            if err_resp.status_code == 404 and (body.get("traffic_total") or body.get("traffic_delta")):
+                async with broker_lock:
+                    alerts_404 = _record_lease_traffic_locked(lid, vps_id, body, rec=None)
+                await _fire_tg_alerts(alerts_404)
             return err_resp
         rec_cur = active_broker_leases.get(lid) or {}
-        if rec_cur.get("mode") == "dataimpulse" or lid.startswith("di_"):
+        mode_cur = str(rec_cur.get("mode") or "vpn")
+        if mode_cur == "dataimpulse" or lid.startswith("di_"):
+            alerts_hb: list[str] = []
             async with broker_lock:
-                _record_hybrid_traffic_locked(vps_id, body.get("traffic_delta"))
                 rec2 = active_broker_leases.get(lid)
+                alerts_hb = _record_lease_traffic_locked(lid, vps_id, body, rec=rec2)
                 if rec2 is None:
-                    return JSONResponse(status_code=404, content={"ok": False, "error": "lease closed"})
-                if _hybrid_quota_exceeded_locked():
-                    active_broker_leases.pop(lid, None)
+                    res_404 = JSONResponse(status_code=404, content={"ok": False, "error": "lease closed"})
+                    quota_hit = False
+                    new_exp = 0.0
+                elif _hybrid_quota_exceeded_locked():
+                    _pop_broker_lease_locked(lid)
                     _save_broker_leases_locked()
-                    return JSONResponse(status_code=403, content={"ok": False, "error": "Hybrid DataImpulse quota limit reached"})
-                raw_ttl = body.get("ttl_s", 420)
-                try:
-                    hb_ttl = max(30, min(3600, int(raw_ttl)))
-                except (TypeError, ValueError):
-                    hb_ttl = 420
-                new_exp = time.time() + float(hb_ttl)
-                rec2["expires_at"] = new_exp
-                _save_broker_leases_locked()
-            return JSONResponse(status_code=200, content={"ok": True, "expires_at": new_exp, "mode": "dataimpulse"})
+                    res_404 = None
+                    quota_hit = True
+                    new_exp = 0.0
+                else:
+                    res_404 = None
+                    quota_hit = False
+                    raw_ttl = body.get("ttl_s", 420)
+                    try:
+                        hb_ttl = max(30, min(3600, int(raw_ttl)))
+                    except (TypeError, ValueError):
+                        hb_ttl = 420
+                    new_exp = time.time() + float(hb_ttl)
+                    rec2["expires_at"] = new_exp
+                    _save_broker_leases_locked()
+            await _fire_tg_alerts(alerts_hb)
+            if res_404 is not None:
+                return res_404
+            if quota_hit:
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "ok": False,
+                        "error": "Hybrid DataImpulse quota limit reached",
+                        "error_code": "quota_exceeded",
+                    },
+                )
+            pool_hb = _resolve_gw_pool()
+            now_hb = time.time()
+            if pool_hb and abs(now_hb - float(_gw_cap_cache.get("updated_at") or 0.0)) >= 15.0:
+                await _refresh_gw_cap(pool_hb, timeout_s=3.0)
+            promote = False
+            async with broker_lock:
+                rec_p = active_broker_leases.get(lid)
+                if rec_p is not None and pool_hb:
+                    promote = _should_promote_to_vpn_locked(rec_p, time.time())
+            resp_di: dict[str, object] = {"ok": True, "expires_at": new_exp, "mode": "dataimpulse"}
+            if promote:
+                resp_di["promote_to_vpn"] = True
+            return JSONResponse(status_code=200, content=resp_di)
+
+        if mode_cur == "hybrid":
+            alerts_hyb: list[str] = []
+            rec_gw_hyb = ""
+            quota_hit_h = False
+            missing_h = False
+            async with broker_lock:
+                rec2 = active_broker_leases.get(lid)
+                alerts_hyb = _record_lease_traffic_locked(lid, vps_id, body, rec=rec2)
+                if rec2 is None:
+                    missing_h = True
+                elif _hybrid_quota_exceeded_locked():
+                    popped_h = _pop_broker_lease_locked(lid)
+                    rec_gw_hyb = str((popped_h or {}).get("gw_url") or "")
+                    _save_broker_leases_locked()
+                    quota_hit_h = True
+                else:
+                    rec_gw_hyb = str(rec2.get("gw_url") or "")
+            await _fire_tg_alerts(alerts_hyb)
+            if missing_h:
+                return JSONResponse(status_code=404, content={"ok": False, "error": "lease closed"})
+            if quota_hit_h:
+                with contextlib.suppress(Exception):
+                    if len(_resolve_gw_pool()) > 1 and rec_gw_hyb:
+                        tu, tt = _lookup_gw_creds(rec_gw_hyb)
+                        await _gw_http_call("POST", "/release", {"lease_id": lid}, timeout_s=10.0, gw_url_override=tu, gw_tok_override=tt)
+                    else:
+                        await _gw_http_call("POST", "/release", {"lease_id": lid}, timeout_s=10.0)
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "ok": False,
+                        "error": "Hybrid DataImpulse quota limit reached",
+                        "error_code": "quota_exceeded",
+                    },
+                )
+            gw_body = {k: v for k, v in body.items() if k not in ("traffic_total", "traffic_delta")}
+            pool_hb = _resolve_gw_pool()
+            if len(pool_hb) > 1 and rec_gw_hyb:
+                tu, tt = _lookup_gw_creds(rec_gw_hyb)
+                status, gw_resp = await _gw_http_call("POST", "/heartbeat", gw_body, timeout_s=30.0, gw_url_override=tu, gw_tok_override=tt)
+            else:
+                status, gw_resp = await _gw_http_call("POST", "/heartbeat", gw_body, timeout_s=30.0)
+            if status == 404:
+                async with broker_lock:
+                    _pop_broker_lease_locked(lid)
+                    _save_broker_leases_locked()
+                return JSONResponse(status_code=status, content=gw_resp)
+            if 200 <= status < 300:
+                now_hb = time.time()
+                if pool_hb and abs(now_hb - float(_gw_cap_cache.get("updated_at") or 0.0)) >= 15.0:
+                    await _refresh_gw_cap(pool_hb, timeout_s=3.0)
+                promote = False
+                async with broker_lock:
+                    rec2 = active_broker_leases.get(lid)
+                    if rec2 is not None:
+                        if isinstance(gw_resp, dict) and gw_resp.get("expires_at"):
+                            rec2["expires_at"] = float(gw_resp["expires_at"])
+                        _save_broker_leases_locked()
+                        if pool_hb:
+                            promote = _should_promote_to_vpn_locked(rec2, time.time())
+                out_h = {**(gw_resp if isinstance(gw_resp, dict) else {"ok": True}), "mode": "hybrid"}
+                if promote:
+                    out_h["promote_to_vpn"] = True
+                return JSONResponse(status_code=status, content=out_h)
+            return JSONResponse(status_code=status, content=gw_resp)
+
         rec_gw = str(rec_cur.get("gw_url") or "")
         if len(_resolve_gw_pool()) > 1 and rec_gw:
             tu, tt = _lookup_gw_creds(rec_gw)
@@ -7000,8 +7597,8 @@ def create_app(
             status, gw_resp = await _gw_http_call("POST", "/heartbeat", body, timeout_s=30.0)
         async with broker_lock:
             rec2 = active_broker_leases.get(lid)
-            if status == 404:
-                active_broker_leases.pop(lid, None)
+            if status == 404 and "unknown proxy" not in str((gw_resp or {}).get("error") or "").lower():
+                _pop_broker_lease_locked(lid)
                 _save_broker_leases_locked()
             elif rec2 is not None and 200 <= status < 300 and gw_resp.get("expires_at"):
                 rec2["expires_at"] = float(gw_resp["expires_at"])
@@ -7020,34 +7617,153 @@ def create_app(
         eff_owner, _ = await _broker_owner_and_user(vps_id)
         err_resp = await _verify_or_reconcile_broker_lease(lid, eff_owner, vps_id)
         if err_resp is not None:
+            if err_resp.status_code == 404 and (body.get("traffic_total") or body.get("traffic_delta")):
+                async with broker_lock:
+                    alerts_404 = _record_lease_traffic_locked(lid, vps_id, body, rec=None)
+                await _fire_tg_alerts(alerts_404)
             return err_resp
         rec_cur = active_broker_leases.get(lid) or {}
-        if rec_cur.get("mode") == "dataimpulse" or lid.startswith("di_"):
+        mode_cur = str(rec_cur.get("mode") or "vpn")
+        if mode_cur == "dataimpulse" or lid.startswith("di_"):
+            alerts_r: list[str] = []
+            resp_r: JSONResponse | None = None
             async with broker_lock:
-                _record_hybrid_traffic_locked(vps_id, body.get("traffic_delta"))
                 rec2 = active_broker_leases.get(lid)
+                alerts_r = _record_lease_traffic_locked(lid, vps_id, body, rec=rec2)
                 if rec2 is None:
-                    return JSONResponse(status_code=404, content={"ok": False, "error": "lease closed"})
-                if _hybrid_quota_exceeded_locked():
-                    active_broker_leases.pop(lid, None)
+                    resp_r = JSONResponse(status_code=404, content={"ok": False, "error": "lease closed"})
+                elif _hybrid_quota_exceeded_locked():
+                    _pop_broker_lease_locked(lid)
                     _save_broker_leases_locked()
-                    return JSONResponse(status_code=403, content={"ok": False, "error": "Hybrid DataImpulse quota limit reached"})
-                if not hybrid_cfg.get("proxies"):
-                    return JSONResponse(status_code=503, content={"ok": False, "error": "Hybrid DataImpulse proxies not configured"})
-                new_px = _mint_hybrid_slot_proxy(hybrid_cfg["proxies"])
-                old_px = str(body.get("proxy") or "").strip()
-                slots_l = list(rec2.get("slots") or [])
-                if old_px and old_px in slots_l:
-                    slots_l[slots_l.index(old_px)] = new_px
-                elif slots_l:
-                    slots_l[0] = new_px
+                    resp_r = JSONResponse(
+                        status_code=403,
+                        content={
+                            "ok": False,
+                            "error": "Hybrid DataImpulse quota limit reached",
+                            "error_code": "quota_exceeded",
+                        },
+                    )
+                elif not hybrid_cfg.get("proxies"):
+                    resp_r = JSONResponse(status_code=503, content={"ok": False, "error": "Hybrid DataImpulse proxies not configured"})
                 else:
-                    slots_l = [new_px]
-                rec2["slots"] = slots_l
-                new_exp = time.time() + 420.0
-                rec2["expires_at"] = new_exp
-                _save_broker_leases_locked()
-            return JSONResponse(status_code=200, content={"ok": True, "proxy": new_px, "expires_at": new_exp, "mode": "dataimpulse"})
+                    new_px = _mint_hybrid_slot_proxy(hybrid_cfg["proxies"])
+                    old_px = str(body.get("proxy") or "").strip()
+                    slots_l = list(rec2.get("slots") or [])
+                    if old_px and old_px in slots_l:
+                        slots_l[slots_l.index(old_px)] = new_px
+                    elif slots_l:
+                        slots_l[0] = new_px
+                    else:
+                        slots_l = [new_px]
+                    rec2["slots"] = slots_l
+                    rec2["di_slots"] = list(slots_l)
+                    new_exp = time.time() + 420.0
+                    rec2["expires_at"] = new_exp
+                    _save_broker_leases_locked()
+                    resp_r = JSONResponse(status_code=200, content={"ok": True, "proxy": new_px, "expires_at": new_exp, "mode": "dataimpulse"})
+            await _fire_tg_alerts(alerts_r)
+            return resp_r
+
+        if mode_cur == "hybrid":
+            old_px = str(body.get("proxy") or "").strip()
+            alerts_hr: list[str] = []
+            resp_hr: JSONResponse | None = None
+            rel_gw_url = ""
+            rec_gw_h = ""
+            async with broker_lock:
+                rec2 = active_broker_leases.get(lid)
+                alerts_hr = _record_lease_traffic_locked(lid, vps_id, body, rec=rec2)
+                if rec2 is None:
+                    resp_hr = JSONResponse(status_code=404, content={"ok": False, "error": "lease closed"})
+                else:
+                    rec_gw_h = str(rec2.get("gw_url") or "")
+                    di_slots = list(rec2.get("di_slots") or [])
+                    if old_px and old_px in di_slots:
+                        if _hybrid_quota_exceeded_locked():
+                            _pop_broker_lease_locked(lid)
+                            _save_broker_leases_locked()
+                            rel_gw_url = rec_gw_h
+                            resp_hr = JSONResponse(
+                                status_code=403,
+                                content={
+                                    "ok": False,
+                                    "error": "Hybrid DataImpulse quota limit reached",
+                                    "error_code": "quota_exceeded",
+                                },
+                            )
+                        elif not hybrid_cfg.get("proxies"):
+                            resp_hr = JSONResponse(status_code=503, content={"ok": False, "error": "Hybrid DataImpulse proxies not configured"})
+                        else:
+                            new_px = _mint_hybrid_slot_proxy(hybrid_cfg["proxies"])
+                            di_slots[di_slots.index(old_px)] = new_px
+                            slots_l = list(rec2.get("slots") or [])
+                            if old_px in slots_l:
+                                slots_l[slots_l.index(old_px)] = new_px
+                            rec2["di_slots"] = di_slots
+                            rec2["slots"] = slots_l
+                            exp_h = float(rec2.get("expires_at") or (time.time() + 420.0))
+                            _save_broker_leases_locked()
+                            resp_hr = JSONResponse(
+                                status_code=200,
+                                content={"ok": True, "proxy": new_px, "expires_at": exp_h, "mode": "hybrid", "slot_mode": "dataimpulse"},
+                            )
+                    else:
+                        di_set = set(di_slots)
+                        tracked_slots = [s for s in (rec2.get("slots") or []) if isinstance(s, str) and s]
+                        vpn_slots = [s for s in tracked_slots if s not in di_set]
+                        looks_like_di = "__s." in old_px
+                        if not looks_like_di and old_px:
+                            try:
+                                op = urlparse(old_px)
+                                o_hp = ((op.hostname or "").lower(), op.port)
+                            except Exception:
+                                o_hp = ("", None)
+                            if o_hp[0]:
+                                for hp_u in (hybrid_cfg.get("proxies") or []):
+                                    try:
+                                        hp = urlparse(hp_u)
+                                        if (hp.hostname or "").lower() == o_hp[0] and hp.port == o_hp[1]:
+                                            looks_like_di = True
+                                            break
+                                    except Exception:
+                                        continue
+                        if (not old_px) or looks_like_di or (tracked_slots and old_px not in vpn_slots):
+                            resp_hr = JSONResponse(
+                                status_code=404,
+                                content={"ok": False, "error": "unknown proxy in lease"},
+                            )
+            await _fire_tg_alerts(alerts_hr)
+            if rel_gw_url or (resp_hr is not None and resp_hr.status_code == 403):
+                with contextlib.suppress(Exception):
+                    if len(_resolve_gw_pool()) > 1 and rel_gw_url:
+                        tu, tt = _lookup_gw_creds(rel_gw_url)
+                        await _gw_http_call("POST", "/release", {"lease_id": lid}, timeout_s=10.0, gw_url_override=tu, gw_tok_override=tt)
+                    else:
+                        await _gw_http_call("POST", "/release", {"lease_id": lid}, timeout_s=10.0)
+            if resp_hr is not None:
+                return resp_hr
+            gw_body = {k: v for k, v in body.items() if k not in ("traffic_total", "traffic_delta")}
+            if len(_resolve_gw_pool()) > 1 and rec_gw_h:
+                tu, tt = _lookup_gw_creds(rec_gw_h)
+                status, gw_resp = await _gw_http_call("POST", "/rotate", gw_body, timeout_s=120.0, retries=1, gw_url_override=tu, gw_tok_override=tt)
+            else:
+                status, gw_resp = await _gw_http_call("POST", "/rotate", gw_body, timeout_s=120.0, retries=1)
+            async with broker_lock:
+                rec2 = active_broker_leases.get(lid)
+                if status == 404 and "unknown proxy" not in str((gw_resp or {}).get("error") or "").lower():
+                    _pop_broker_lease_locked(lid)
+                    _save_broker_leases_locked()
+                elif rec2 is not None and 200 <= status < 300 and isinstance(gw_resp, dict):
+                    if gw_resp.get("expires_at"):
+                        rec2["expires_at"] = float(gw_resp["expires_at"])
+                    new_vpn_px = str(gw_resp.get("proxy") or "").strip()
+                    if old_px and new_vpn_px and isinstance(rec2.get("slots"), list) and old_px in rec2["slots"]:
+                        slots_l = list(rec2["slots"])
+                        slots_l[slots_l.index(old_px)] = new_vpn_px
+                        rec2["slots"] = slots_l
+                    _save_broker_leases_locked()
+            return JSONResponse(status_code=status, content=gw_resp)
+
         rec_gw = str(rec_cur.get("gw_url") or "")
         if len(_resolve_gw_pool()) > 1 and rec_gw:
             tu, tt = _lookup_gw_creds(rec_gw)
@@ -7056,8 +7772,8 @@ def create_app(
             status, gw_resp = await _gw_http_call("POST", "/rotate", body, timeout_s=120.0, retries=1)
         async with broker_lock:
             rec2 = active_broker_leases.get(lid)
-            if status == 404:
-                active_broker_leases.pop(lid, None)
+            if status == 404 and "unknown proxy" not in str((gw_resp or {}).get("error") or "").lower():
+                _pop_broker_lease_locked(lid)
                 _save_broker_leases_locked()
             elif rec2 is not None and 200 <= status < 300 and gw_resp.get("expires_at"):
                 rec2["expires_at"] = float(gw_resp["expires_at"])
@@ -7070,31 +7786,54 @@ def create_app(
             body = await request.json()
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
-        if not isinstance(body, dict) or not str(body.get("lease_id") or "").strip():
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON object required")
+        lid = str(body.get("lease_id") or "").strip()
+        if not lid:
+            if body.get("all"):
+                rel_n = await _release_broker_leases(vps_id=vps_id)
+                async with broker_lock:
+                    _gw_cap_cache["updated_at"] = 0.0
+                return JSONResponse(status_code=200, content={"ok": True, "released": rel_n})
             raise HTTPException(status_code=400, detail="lease_id required")
-        lid = str(body["lease_id"]).strip()
         eff_owner = await db.get_node_owner(vps_id) or resolved_user
         err_resp = await _verify_or_reconcile_broker_lease(lid, eff_owner, vps_id, pop=False)
         if err_resp is not None:
+            if err_resp.status_code == 404 and (body.get("traffic_total") or body.get("traffic_delta")):
+                async with broker_lock:
+                    alerts_404 = _record_lease_traffic_locked(lid, vps_id, body, rec=None)
+                await _fire_tg_alerts(alerts_404)
             return err_resp
         rec_cur = active_broker_leases.get(lid) or {}
-        if rec_cur.get("mode") == "dataimpulse" or lid.startswith("di_"):
+        mode_cur = str(rec_cur.get("mode") or "vpn")
+        if mode_cur == "dataimpulse" or lid.startswith("di_"):
             async with broker_lock:
-                _record_hybrid_traffic_locked(vps_id, body.get("traffic_delta"))
-                popped = active_broker_leases.pop(lid, None)
+                rec2 = active_broker_leases.get(lid)
+                alerts_rel = _record_lease_traffic_locked(lid, vps_id, body, rec=rec2)
+                popped = _pop_broker_lease_locked(lid)
                 if popped is not None:
                     _save_broker_leases_locked()
+            await _fire_tg_alerts(alerts_rel)
             return JSONResponse(status_code=200, content={"ok": True, "released": int((popped or {}).get("count") or 0), "mode": "dataimpulse"})
+        alerts_hrel: list[str] = []
+        if mode_cur == "hybrid":
+            async with broker_lock:
+                alerts_hrel = _record_lease_traffic_locked(lid, vps_id, body, rec=active_broker_leases.get(lid))
+            await _fire_tg_alerts(alerts_hrel)
         rec_gw = str(rec_cur.get("gw_url") or "")
+        gw_body = {"lease_id": lid} if mode_cur == "hybrid" else body
         if len(_resolve_gw_pool()) > 1 and rec_gw:
             tu, tt = _lookup_gw_creds(rec_gw)
-            status, gw_resp = await _gw_http_call("POST", "/release", body, timeout_s=30.0, gw_url_override=tu, gw_tok_override=tt)
+            status, gw_resp = await _gw_http_call("POST", "/release", gw_body, timeout_s=30.0, gw_url_override=tu, gw_tok_override=tt)
         else:
-            status, gw_resp = await _gw_http_call("POST", "/release", body, timeout_s=30.0)
+            status, gw_resp = await _gw_http_call("POST", "/release", gw_body, timeout_s=30.0)
         if 200 <= status < 300 or status == 404:
             async with broker_lock:
-                if active_broker_leases.pop(lid, None) is not None:
+                if _pop_broker_lease_locked(lid) is not None:
+                    _gw_cap_cache["updated_at"] = 0.0
                     _save_broker_leases_locked()
+        if mode_cur == "hybrid" and 200 <= status < 300 and isinstance(gw_resp, dict):
+            return JSONResponse(status_code=status, content={**gw_resp, "mode": "hybrid"})
         return JSONResponse(status_code=status, content=gw_resp)
 
     async def _send_tg_html(text: str) -> bool:
@@ -8553,6 +9292,9 @@ def create_app(
                         ack_entry[1].set()
                     if cmd_type == "RESTORE_OUTPUTS":
                         await _flush_ws_commands(vps_id, ws, only_pending=True)
+                    elif cmd_type == "STOP" and ok:
+                        with contextlib.suppress(Exception):
+                            await _release_broker_leases(vps_id=vps_id)
                     await _touch_seen_throttled(vps_id)
                     ack_owner = await db.get_node_owner(vps_id) or resolved_user
                     await hub.broadcast_ui(
