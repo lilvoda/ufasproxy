@@ -629,7 +629,7 @@ def test_lookup_proxy_refuses_empty_pool_and_rotates_on_fail_streak(tmp_path: Pa
         thr.join(timeout=2.0)
 
 
-def test_lookup_uses_hybrid_proxy_without_gateway_lease_and_rotates(tmp_path: Path, monkeypatch):
+def test_lookup_uses_vpn_gateway_even_when_hybrid_proxy_configured(tmp_path: Path, monkeypatch):
     import sys
     import types
 
@@ -645,7 +645,7 @@ def test_lookup_uses_hybrid_proxy_without_gateway_lease_and_rotates(tmp_path: Pa
     fake_info = types.ModuleType("info")
     fake_info.DeviceManager = _FakeDM  # type: ignore[attr-defined]
     fake_info.set_lookup_proxy = lambda u: seen_px.append(u)  # type: ignore[attr-defined]
-    fake_info.get_full_upas_info = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_info.get_full_upas_info = lambda *a, **kw: {"status": "success"}  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "info", fake_info)
 
     class _MockGw(BaseHTTPRequestHandler):
@@ -657,7 +657,7 @@ def test_lookup_uses_hybrid_proxy_without_gateway_lease_and_rotates(tmp_path: Pa
             _ = self.rfile.read(ln)
             seen_paths.append(self.path)
             if self.path == "/lease":
-                body = json.dumps({"ok": True, "lease_id": "lk-fb-1", "proxies": ["http://u:p@127.0.0.1:25099"], "expires_at": time.time() + 420.0}).encode()
+                body = json.dumps({"ok": True, "lease_id": "lk-vpn-1", "proxies": ["http://u:p@127.0.0.1:25099"], "expires_at": time.time() + 420.0}).encode()
             else:
                 body = json.dumps({"ok": True}).encode()
             self.send_response(200)
@@ -677,22 +677,14 @@ def test_lookup_uses_hybrid_proxy_without_gateway_lease_and_rotates(tmp_path: Pa
             oh, ah = _setup_owner_and_nodes(cl, ["lkh1"])
             assert cl.post(
                 "/api/v1/vpn/hybrid",
-                json={"enabled": True, "proxies_text": "gw.dataimpulse.com:823:u1:p1\ngw.dataimpulse.com:824:u2:p2", "quota_limit_gb": 5.0},
+                json={"enabled": True, "proxies_text": "gw.dataimpulse.com:823:u1:p1", "quota_limit_gb": 5.0},
                 headers=oh,
             ).status_code == 200
-            for _ in range(3):
-                r_lk = cl.post("/api/v1/agent/lookup-valid", json={"guid": 123, "session": "s1", "upas": "u:p"}, headers=ah["lkh1"])
-                assert r_lk.status_code == 200
-            assert seen_paths.count("/lease") == 0
-            assert "http://u1:p1@gw.dataimpulse.com:823" in seen_px
-            assert "http://u2:p2@gw.dataimpulse.com:824" in seen_px
-
-            # Over quota falls back to VPN Gateway /lease
-            app.state.hybrid_cfg["used_bytes_tx"] = 5_000_000_000
-            r_fb = cl.post("/api/v1/agent/lookup-valid", json={"guid": 123, "session": "s1", "upas": "u:p"}, headers=ah["lkh1"])
-            assert r_fb.status_code == 200
+            r_lk = cl.post("/api/v1/agent/lookup-valid", json={"guid": 123, "session": "s1", "upas": "u:p"}, headers=ah["lkh1"])
+            assert r_lk.status_code == 200
             assert seen_paths.count("/lease") == 1
             assert "http://u:p@127.0.0.1:25099" in seen_px
+            assert not any("dataimpulse" in u for u in seen_px)
     finally:
         srv.shutdown()
         srv.server_close()

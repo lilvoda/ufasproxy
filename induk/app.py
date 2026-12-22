@@ -1399,7 +1399,7 @@ def create_app(
     gw_override: dict[str, str] = {"url": "", "tok": ""}
     gw_call_errors: deque[dict] = deque(maxlen=15)
     _lookup_state: dict[str, object] = {"exec": None, "dm": None, "dm_mtime": -1.0, "closing": False}
-    _lookup_proxy_state: dict[str, object] = {"gw_url": "", "lease_id": "", "proxy_url": "", "expires_at": 0.0, "last_hb": 0.0, "di_idx": 0}
+    _lookup_proxy_state: dict[str, object] = {"gw_url": "", "lease_id": "", "proxy_url": "", "expires_at": 0.0, "last_hb": 0.0}
     _lookup_init_lock = __import__("threading").Lock()
     _lookup_proxy_lock = __import__("threading").Lock()
 
@@ -1521,20 +1521,7 @@ def create_app(
             return 502, {}
 
     def _acquire_lookup_proxy_sync() -> tuple[bool, str]:
-        proxies = [p.strip() for p in (hybrid_cfg.get("proxies") or []) if isinstance(p, str) and p.strip()]
-        lim_gb = float(hybrid_cfg.get("quota_limit_gb") or 0.0)
-        used_b = int(hybrid_cfg.get("used_bytes_tx") or 0) + int(hybrid_cfg.get("used_bytes_rx") or 0)
-        over_quota = lim_gb > 0 and used_b >= int(lim_gb * 1_000_000_000)
-        if proxies and not over_quota:
-            with _lookup_proxy_lock:
-                idx = int(_lookup_proxy_state.get("di_idx") or 0)
-                if bool(_lookup_proxy_state.get("needs_rotate")) or int(_lookup_proxy_state.get("fail_streak") or 0) >= 2:
-                    idx = (idx + 1) % len(proxies)
-                    _lookup_proxy_state["di_idx"] = idx
-                    _lookup_proxy_state["fail_streak"] = 0
-                    _lookup_proxy_state["needs_rotate"] = False
-                px = proxies[idx % len(proxies)]
-                return True, px
+        # shortcut: DataImpulse HTTP proxies reject non-80/443 Moonton game ports (403 PORT_BLOCKED), so lookup must use VPN Gateway.
         pool = _resolve_gw_pool()
         if not pool:
             if os.environ.get("INDUK_LOOKUP_ALLOW_DIRECT") == "1":
