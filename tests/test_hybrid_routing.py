@@ -768,3 +768,62 @@ def test_agent_exit_reasons_promote_quota_and_stop_lease_release(tmp_path: Path,
             assert ws_s2.receive_json()["type"] == "pong"
         assert "gw-stop-1" in released_lids
         assert "gw-stop-1" not in app.state.active_broker_leases
+
+
+def test_per_node_vpn_pct_split_and_no_promote_loop(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_pn_split"
+    gw_reqs: list[int] = []
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, "max_slots": 88, "active_slots": 10, "leases": []}
+        if method == "POST" and path.endswith("/lease"):
+            cnt = int((payload or {}).get("count") or 1)
+            gw_reqs.append(cnt)
+            return 200, {
+                "lease_id": f"gw-pn-{len(gw_reqs)}",
+                "proxies": [f"http://u:p@10.0.0.1:{20000 + i}" for i in range(cnt)],
+                "expires_at": time.time() + 420.0,
+            }
+        if method == "POST" and path.endswith("/heartbeat"):
+            return 200, {"ok": True, "expires_at": time.time() + 420.0}
+        return 200, {"ok": True}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["pn1", "pn2"])
+        r_cfg = client.post(
+            "/api/v1/vpn/hybrid",
+            json={
+                "enabled": True,
+                "proxies_text": "http://u1:p1@gw.dataimpulse.com:823",
+                "max_vpn_slots": 0,
+                "per_node_vpn_pct": 50,
+                "quota_limit_gb": 10.0,
+            },
+            headers=oh,
+        )
+        assert r_cfg.status_code == 200 and r_cfg.json()["per_node_vpn_pct"] == 50
+
+        # count=3 with per_node_vpn_pct=50 -> 2 VPN + 1 DataImpulse
+        r1 = client.post("/api/v1/agent/vpn/lease", json={"count": 3, "ttl_s": 300}, headers=ah["pn1"])
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["mode"] == "hybrid" and d1["slot_modes"] == ["vpn", "vpn", "dataimpulse"]
+        assert gw_reqs == [2]
+
+        # Balanced 2 VPN + 1 DI node must NOT be promoted even when plenty of free VPN slots exist
+        rec1 = app.state.active_broker_leases[d1["lease_id"]]
+        rec1["created_at"] = time.time() - 600.0
+        app.state.vpn_free_state["since"] = time.time() - 120.0
+        app.state.vpn_free_state["free_slots"] = 40
+        r_hb = client.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": d1["lease_id"]}, headers=ah["pn1"])
+        assert r_hb.status_code == 200 and not r_hb.json().get("promote_to_vpn")
+
+        # When quota is exceeded, falls back to full 3 VPN slots cleanly
+        app.state.hybrid_cfg["used_bytes_rx"] = 10_500_000_000
+        r2 = client.post("/api/v1/agent/vpn/lease", json={"count": 3, "ttl_s": 300}, headers=ah["pn2"])
+        assert r2.status_code == 200
+        assert r2.json()["mode"] == "vpn" and gw_reqs == [2, 3]

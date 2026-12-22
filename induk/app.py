@@ -365,6 +365,7 @@ class HybridProxyBody(BaseModel):
     proxies_text: str | None = None
     clear_proxies: bool = False
     max_vpn_slots: int = Field(default=0, ge=0, le=1000)
+    per_node_vpn_pct: int = Field(default=0, ge=0, le=100)
     quota_limit_gb: float = Field(default=0.0, ge=0.0, le=100000.0)
     api_token: str | None = None
     reset_traffic: bool = False
@@ -1005,6 +1006,7 @@ def create_app(
             "enabled": False,
             "proxies": [],
             "max_vpn_slots": 0,
+            "per_node_vpn_pct": 0,
             "quota_limit_gb": 0.0,
             "api_token": "",
             "used_bytes_tx": 0,
@@ -1024,6 +1026,7 @@ def create_app(
             out["enabled"] = bool(raw.get("enabled", False))
             out["proxies"] = [x for x in (raw.get("proxies") or []) if isinstance(x, str) and x.strip()]
             out["max_vpn_slots"] = max(0, min(1000, int(raw.get("max_vpn_slots") if raw.get("max_vpn_slots") is not None else 0)))
+            out["per_node_vpn_pct"] = max(0, min(100, int(raw.get("per_node_vpn_pct") or 0)))
             out["quota_limit_gb"] = max(0.0, float(raw.get("quota_limit_gb") or 0.0))
             out["api_token"] = str(raw.get("api_token") or "").strip()
             out["used_bytes_tx"] = max(0, int(raw.get("used_bytes_tx") or 0))
@@ -1182,6 +1185,7 @@ def create_app(
             "proxy_count": len(hybrid_cfg.get("proxies") or []),
             "proxies_masked": [_mask_hybrid_proxy(u) for u in (hybrid_cfg.get("proxies") or [])[:20]],
             "max_vpn_slots": int(hybrid_cfg.get("max_vpn_slots") or 0),
+            "per_node_vpn_pct": int(hybrid_cfg.get("per_node_vpn_pct") or 0),
             "quota_limit_gb": float(hybrid_cfg.get("quota_limit_gb") or 0.0),
             "api_token_set": bool(hybrid_cfg.get("api_token")),
             "used_bytes_tx": tx_b,
@@ -4415,6 +4419,7 @@ def create_app(
         async with broker_lock:
             hybrid_cfg["enabled"] = bool(body.enabled)
             hybrid_cfg["max_vpn_slots"] = int(body.max_vpn_slots)
+            hybrid_cfg["per_node_vpn_pct"] = int(body.per_node_vpn_pct)
             hybrid_cfg["quota_limit_gb"] = round(float(body.quota_limit_gb), 4)
             if body.clear_proxies:
                 hybrid_cfg["proxies"] = []
@@ -7030,9 +7035,17 @@ def create_app(
             return
         await asyncio.sleep(random.uniform(0.5, 1.5))
 
+    def _per_node_vpn_target_locked(count: int) -> int:
+        pn_pct = int(hybrid_cfg.get("per_node_vpn_pct") or 0)
+        if 0 < pn_pct < 100 and count >= 2 and bool(hybrid_cfg.get("enabled") and hybrid_cfg.get("proxies")) and not _hybrid_quota_exceeded_locked():
+            return max(1, min(count - 1, (count * pn_pct + 99) // 100))
+        return count
+
     def _should_promote_to_vpn_locked(rec: dict, now_w: float) -> bool:
-        di_cnt = _lease_di_count(rec)
-        if di_cnt <= 0:
+        tot_cnt = max(1, int(rec.get("count") or 0))
+        want_vpn = _per_node_vpn_target_locked(tot_cnt)
+        need_more = max(0, want_vpn - _lease_vpn_count(rec))
+        if need_more <= 0:
             return False
         created_at = float(rec.get("created_at") or 0.0)
         if created_at <= 0.0 or (now_w - created_at) < 300.0:
@@ -7040,7 +7053,7 @@ def create_app(
         free_since = float(_vpn_free_since.get("since") or 0.0)
         free_now = int(_vpn_free_since.get("free_slots") or 0)
         last_prom = float(_vpn_free_since.get("last_promote_ts") or 0.0)
-        if free_since > 0.0 and (now_w - free_since) >= 60.0 and free_now >= di_cnt and (now_w - last_prom) >= 30.0:
+        if free_since > 0.0 and (now_w - free_since) >= 60.0 and free_now >= need_more and (now_w - last_prom) >= 30.0:
             _vpn_free_since["last_promote_ts"] = now_w
             return True
         return False
@@ -7168,7 +7181,8 @@ def create_app(
                 else:
                     vpn_budget = None
                 if hyb_enabled:
-                    vpn_req = min(count, max(0, vpn_budget - vpn_used_now)) if vpn_budget is not None else count
+                    node_vpn_cap = _per_node_vpn_target_locked(count)
+                    vpn_req = min(node_vpn_cap, max(0, vpn_budget - vpn_used_now)) if vpn_budget is not None else node_vpn_cap
                 else:
                     if gw_max_known > 1 and (vpn_used_now + count) > (gw_max_known - 1):
                         if body.get("allow_partial"):
