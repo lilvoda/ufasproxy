@@ -1397,6 +1397,7 @@ def create_app(
     restore_locks: dict[str, asyncio.Lock] = {}
     app_closing = [False]
     gw_override: dict[str, str] = {"url": "", "tok": ""}
+    gw_call_errors: deque[dict] = deque(maxlen=15)
     _lookup_state: dict[str, object] = {"exec": None, "dm": None, "dm_mtime": -1.0, "closing": False}
     _lookup_proxy_state: dict[str, object] = {"gw_url": "", "lease_id": "", "proxy_url": "", "expires_at": 0.0, "last_hb": 0.0}
     _lookup_init_lock = __import__("threading").Lock()
@@ -4071,6 +4072,34 @@ def create_app(
                     return item["url"], item["token"]
         return _resolve_gw_cfg()
 
+    def _record_gw_err(method: str, path: str, detail: str) -> None:
+        m = str(method or "GET").upper()
+        p = str(path or "")
+        if p.startswith(("http://", "https://")):
+            p = urlparse(p).path or "/"
+        p = p.split("?", 1)[0]
+        if not p.startswith("/"):
+            p = "/" + p
+        clean_detail = re.sub(r"Bearer\s+\S+", "Bearer ***", str(detail or "").strip(), flags=re.IGNORECASE)
+        clean_detail = re.sub(r"[^/\s:@]+:[^/\s@]+@", "***@", clean_detail)
+        msg = f"Induk->GW {m} {p}: {clean_detail}"[:140]
+        gw_call_errors.append({"ts": int(time.time()), "lvl": "ERR", "msg": msg})
+
+    def _merge_gw_logs(gw_logs: list) -> list[dict]:
+        merged: list[dict] = []
+        for item in gw_logs:
+            if not isinstance(item, dict) or not item.get("msg"):
+                continue
+            merged.append({
+                "ts": int(item.get("ts") or 0),
+                "lvl": str(item.get("lvl") or "INFO").upper()[:6],
+                "msg": str(item.get("msg") or "")[:180],
+            })
+        for err_item in list(gw_call_errors):
+            merged.append(dict(err_item))
+        merged.sort(key=lambda x: x["ts"])
+        return merged[-30:]
+
     async def _gw_http_call(
         method: str,
         path: str,
@@ -4086,7 +4115,16 @@ def create_app(
             eff_path = path
             if gw_url_override and len(_resolve_gw_pool()) > 1 and not path.startswith(("http://", "https://")):
                 eff_path = f"{gw_url_override.rstrip('/')}{path if path.startswith('/') else '/' + path}"
-            return await custom_fn(method, eff_path, payload, timeout_s=timeout_s)
+            try:
+                sc, res = await custom_fn(method, eff_path, payload, timeout_s=timeout_s)
+            except Exception as exc:
+                _record_gw_err(method, eff_path, str(exc) or type(exc).__name__)
+                raise
+            clean_p = (urlparse(eff_path).path if eff_path.startswith(("http://", "https://")) else eff_path).split("?", 1)[0]
+            if sc >= 500 and (clean_p.endswith("/rotate") or clean_p.endswith("/lease")):
+                err_d = (res.get("error") or res.get("detail") or f"HTTP {sc}") if isinstance(res, dict) else f"HTTP {sc}"
+                _record_gw_err(method, eff_path, str(err_d))
+            return sc, res
         if gw_url_override and gw_tok_override:
             gw_url, gw_tok = gw_url_override.rstrip("/"), gw_tok_override
         else:
@@ -4129,9 +4167,11 @@ def create_app(
                         time.sleep(0.4)
                         continue
                     LOG.warning("Gateway call %s %s failed: %s", method.upper(), path, exc)
+                    _record_gw_err(method, path, str(getattr(exc, "reason", None) or exc) or type(exc).__name__)
                     return 502, {"ok": False, "error": "VPN gateway unreachable"}
                 except Exception as exc:
                     LOG.warning("Gateway call %s %s failed: %s", method.upper(), path, exc)
+                    _record_gw_err(method, path, str(exc) or type(exc).__name__)
                     return 502, {"ok": False, "error": "VPN gateway unreachable"}
             try:
                 parsed = _json.loads(raw) if raw.strip() else {}
@@ -4139,6 +4179,10 @@ def create_app(
                 parsed = {"ok": 200 <= code < 300, "error": raw[:200]}
             if not isinstance(parsed, dict):
                 parsed = {"ok": 200 <= code < 300, "data": parsed}
+            clean_p = (urlparse(path).path if path.startswith(("http://", "https://")) else path).split("?", 1)[0]
+            if code >= 500 and (clean_p.endswith("/rotate") or clean_p.endswith("/lease")):
+                err_d = parsed.get("error") or parsed.get("detail") or f"HTTP {code}"
+                _record_gw_err(method, path, str(err_d))
             return code, parsed
 
         ge = gw_exec_ref[0]
@@ -4300,7 +4344,7 @@ def create_app(
         pool = _resolve_gw_pool()
         if not pool:
             gw_url, _ = _resolve_gw_cfg()
-            return await _attach_hybrid({"ok": False, "configured": False, "gateway_url": gw_url, "gateways": [], "leases": []})
+            return await _attach_hybrid({"ok": False, "configured": False, "gateway_url": gw_url, "gateways": [], "leases": [], "logs": _merge_gw_logs([])})
 
         def _apply_expiry(payload: dict) -> None:
             now_w = time.time()
@@ -4337,15 +4381,22 @@ def create_app(
                 data["configured"] = True
                 data["gateway_url"] = gw_url
                 data["gateways"] = [{"url": gw_url, "ok": bool(data.get("ok")), "active_slots": int(data.get("active_slots") or 0), "max_slots": int(data.get("max_slots") or 0)}]
+                data["logs"] = _merge_gw_logs(data.get("logs") or [])
                 _apply_expiry(data)
                 return await _attach_hybrid(data)
             except Exception as exc:
-                return await _attach_hybrid({"ok": False, "configured": True, "gateway_url": gw_url, "error": str(exc)[:120], "gateways": [{"url": gw_url, "ok": False, "active_slots": 0, "max_slots": 0, "error": str(exc)[:120]}], "leases": []})
+                err_txt = re.sub(r"Bearer\s+\S+", "Bearer ***", str(exc)[:110], flags=re.IGNORECASE)
+                err_txt = re.sub(r"[^/\s:@]+:[^/\s@]+@", "***@", err_txt)
+                cur_err = [{"ts": int(time.time()), "lvl": "ERR", "msg": f"Induk->GW GET /status: {err_txt}"}]
+                if gw_call_errors and "GET /status:" in str(gw_call_errors[-1].get("msg") or ""):
+                    cur_err = []
+                return await _attach_hybrid({"ok": False, "configured": True, "gateway_url": gw_url, "error": str(exc)[:120], "gateways": [{"url": gw_url, "ok": False, "active_slots": 0, "max_slots": 0, "error": str(exc)[:120]}], "leases": [], "logs": _merge_gw_logs(cur_err)})
 
         results = await _fetch_pool_statuses(pool, timeout_s=2.5)
         gw_rows: list[dict] = []
         prov_map: dict[str, dict] = {}
         leases_all: list[dict] = []
+        logs_all: list[dict] = []
         act_tot = max_tot = cfg_tot = uniq_tot = fresh_tot = cd_tot = 0
         uptimes: list[float] = []
         any_ok = False
@@ -4390,6 +4441,12 @@ def create_app(
                     lcopy = dict(ls)
                     lcopy["gateway_url"] = g["url"]
                     leases_all.append(lcopy)
+            netloc = urlparse(g["url"]).netloc or g["url"]
+            for lg in st.get("logs") or []:
+                if isinstance(lg, dict) and lg.get("msg"):
+                    lcopy = dict(lg)
+                    lcopy["msg"] = f"[{netloc}] {lcopy['msg']}"
+                    logs_all.append(lcopy)
         out = {
             "ok": any_ok,
             "configured": True,
@@ -4404,6 +4461,7 @@ def create_app(
             "uptime_s": min(uptimes) if uptimes else 0.0,
             "providers": [prov_map[k] for k in sorted(prov_map)],
             "leases": leases_all,
+            "logs": _merge_gw_logs(logs_all),
         }
         _apply_expiry(out)
         return await _attach_hybrid(out)

@@ -1094,6 +1094,25 @@ function _fmtSec(sec) {
   return `${s}s`;
 }
 
+function _renderGwLogs(logs) {
+  const el = $("gw-logs");
+  if (!el) return;
+  const arr = Array.isArray(logs) ? logs : [];
+  if (!arr.length) {
+    el.innerHTML = `<span class="muted">No gateway warnings yet.</span>`;
+    return;
+  }
+  const lvlColor = { ERR: "#f87171", WARN: "#fbbf24", INFO: "#38bdf8" };
+  el.innerHTML = arr.slice().reverse().map((item) => {
+    const ts = num(item && item.ts);
+    const dt = ts > 0 ? new Date(ts * 1000) : null;
+    const tStr = dt ? [dt.getHours(), dt.getMinutes(), dt.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":") : "--:--:--";
+    const lvl = String((item && item.lvl) || "INFO").toUpperCase();
+    const col = lvlColor[lvl] || "#94a3b8";
+    return `<div><span class="muted">${esc(tStr)}</span> <span style="color:${col};font-weight:600">[${esc(lvl)}]</span> ${esc(item && item.msg)}</div>`;
+  }).join("");
+}
+
 function renderGateway() {
   const d = state.gwData;
   const relAllBtn = $("gw-rel-all-btn");
@@ -1112,6 +1131,7 @@ function renderGateway() {
     });
     if (relAllBtn) relAllBtn.classList.toggle("hidden", !offLs.length);
     if (d && d.hybrid) renderHybridBox(d.hybrid);
+    _renderGwLogs(d && d.logs);
     return;
   }
   const act = num(d.active_slots);
@@ -1173,6 +1193,7 @@ function renderGateway() {
     b.onclick = () => window.releaseGwLease(b.dataset.leaseId);
   });
   renderHybridBox(d.hybrid);
+  _renderGwLogs(d.logs);
 }
 
 let _hybHydrated = false;

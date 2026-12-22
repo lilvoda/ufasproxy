@@ -1821,6 +1821,64 @@ class _Lease:
     tenant: str = ""
 
 
+class _GatewayLogBuffer(logging.Handler):
+    """Bounded ring buffer of gateway warnings/errors and key operational events."""
+
+    _INFO_EVENTS = ("Hot-reloaded", "auto-recovered", "circuit breaker", "Gateway listening")
+    _SKIP_NOISE = ("Unknown child process", "child watcher", "_do_waitpid")
+    _OVPN_PATH_RE = re.compile(r'(?:[A-Za-z]:)?[^\s"\'(),]+?\.ovpn\b')
+    _OVPN_SUFFIX_RE = re.compile(
+        r"(?:\.(?:protonvpn|nordvpn(?:\.com)?|prod\.surfshark\.com)(?:[._](?:udp|tcp))?|\.(?:udp|tcp))?\.ovpn$",
+        re.IGNORECASE,
+    )
+    _BEARER_RE = re.compile(r"\bBearer\s+\S+", re.IGNORECASE)
+    _CRED_RE = re.compile(r"[^\s/:@]+:[^\s/@]+@")
+
+    def __init__(self, maxlen: int = 35) -> None:
+        super().__init__(level=logging.INFO)
+        self._deque: deque[dict[str, Any]] = deque(maxlen=maxlen)
+
+    @classmethod
+    def _compact_msg(cls, raw: str) -> str:
+        msg = cls._BEARER_RE.sub("Bearer ***", raw)
+        msg = cls._CRED_RE.sub("***@", msg)
+
+        def _short_ovpn(m: re.Match[str]) -> str:
+            parts = [p for p in m.group(0).replace("\\", "/").split("/") if p]
+            name = cls._OVPN_SUFFIX_RE.sub("", parts[-1]) or parts[-1].removesuffix(".ovpn")
+            return f"{parts[-2]}/{name}" if len(parts) >= 2 else name
+
+        msg = " ".join(cls._OVPN_PATH_RE.sub(_short_ovpn, msg).split())
+        return msg[:137] + "..." if len(msg) > 140 else msg
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            raw = record.getMessage()
+            if any(s in raw for s in self._SKIP_NOISE):
+                return
+            if record.levelno >= logging.ERROR:
+                lvl = "ERR"
+            elif record.levelno >= logging.WARNING:
+                lvl = "WARN"
+            elif record.levelno >= logging.INFO and any(k in raw for k in self._INFO_EVENTS):
+                lvl = "INFO"
+            else:
+                return
+            msg = self._compact_msg(raw)
+            if "reap_expired" in msg and self._deque and self._deque[-1]["msg"] == msg:
+                return
+            self._deque.append({"ts": int(time.time()), "lvl": lvl, "msg": msg})
+        except Exception:
+            self.handleError(record)
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        self.acquire()
+        try:
+            return list(self._deque)
+        finally:
+            self.release()
+
+
 class GatewayServer:
     """HTTP Bearer-authenticated OpenVPN proxy lease gateway with TTL reaper."""
 
@@ -1953,6 +2011,10 @@ class GatewayServer:
         self._auth_tracker = _AuthFailTracker(self.AUTH_FAIL_MAX, self.AUTH_FAIL_WINDOW_S, self.AUTH_FAIL_MAX_IPS)
         self._api_auth_fails = self._auth_tracker._fails
         self._stopping = False
+        if LOG.level == logging.NOTSET and LOG.getEffectiveLevel() > logging.INFO:
+            LOG.setLevel(logging.INFO)
+        self._log_buf = _GatewayLogBuffer()
+        LOG.addHandler(self._log_buf)
 
     def _build_config_index(
         self, configs: list[str], cfg_auth: dict[str, str], auth_file: str
@@ -2050,6 +2112,7 @@ class GatewayServer:
             prov_counts = {p: len(v) for p, v in self._prov_unique_cfgs.items()}
             total_cfgs = len(self._configs)
             eff_max = self.max_slots
+        LOG.info("Hot-reloaded %d configs (max_slots=%d)", total_cfgs, eff_max)
         print(f"[ufasproxy] Hot-reloaded {total_cfgs} configs (max_slots={eff_max})", flush=True)
         return 200, {"ok": True, "total_configs": total_cfgs, "max_slots": eff_max, "providers": prov_counts}
 
@@ -2058,11 +2121,14 @@ class GatewayServer:
             return
         self._stopping = False
         self._started_mono = time.monotonic()
+        if self._log_buf not in LOG.handlers:
+            LOG.addHandler(self._log_buf)
         await self.slot_manager.stop_all()
         self._server = await asyncio.start_server(self._on_client, self.host, self.port)
         self._reaper_task = asyncio.create_task(self._reaper_loop())
         if self.tg_enabled:
             self._tg_task = asyncio.create_task(self._tg_loop())
+        LOG.info("Gateway listening on %s:%d (public_ip=%s)", self.host, self.port, self.public_ip)
 
     async def stop(self) -> None:
         self._stopping = True
@@ -2117,6 +2183,7 @@ class GatewayServer:
         if self.tg_enabled:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self._push_tg_status(offline=True), timeout=5.0)
+        LOG.removeHandler(self._log_buf)
 
     def _on_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
@@ -2822,6 +2889,7 @@ class GatewayServer:
             "fresh_configs": tot_ready,
             "providers": providers,
             "leases": leases,
+            "logs": self._log_buf.snapshot(),
         }
 
     async def _api_status(self) -> tuple[int, dict[str, Any]]:

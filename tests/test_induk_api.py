@@ -830,3 +830,117 @@ def test_auto_idle_generates_and_restarts_with_previous_config(tmp_path, monkeyp
             assert "vps-auto1" in app.state.auto_idle_manual_stopped
             app.state.auto_idle_idle_since["vps-auto1"] = time.time() - 400.0
             assert "vps-auto1" not in client.portal.call(app.state.run_auto_idle_tick)
+
+
+def test_vpn_gateway_logs_single_offline_and_pool(tmp_path, monkeypatch):
+    import http.server
+    import json
+    import threading
+    import time
+
+    for k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN", "INDUK_REPO_DIR"):
+        monkeypatch.delenv(k, raising=False)
+
+    # 1. Real HTTP _do() path: /rotate returns 503 (with secret in error), /status returns logs
+    class _MockSingleGw(http.server.BaseHTTPRequestHandler):
+        offline = False
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.offline:
+                self.send_response(502)
+                self.end_headers()
+                return
+            logs = [{"ts": 100 + i, "lvl": "INFO" if i % 2 == 0 else "WARN", "msg": f"ev-{i}"} for i in range(32)]
+            body = json.dumps({"ok": True, "active_slots": 1, "max_slots": 10, "leases": [], "logs": logs}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(ln).decode()) if ln else {}
+            if self.path == "/lease":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"lease_id": "lid-1", "proxies": ["http://u:p@127.0.0.1:20001"], "expires_at": time.time() + 300}).encode())
+                return
+            if self.path == "/rotate":
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "error": "timed out Bearer secret123"}).encode())
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockSingleGw)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        gw_url = f"http://127.0.0.1:{srv.server_port}"
+        monkeypatch.setenv("INDUK_GATEWAY_URL", gw_url)
+        monkeypatch.setenv("INDUK_GATEWAY_TOKEN", "gw-tok-1")
+        app = create_app(db_path=str(tmp_path / "gwlog1.db"), data_dir=str(tmp_path / "d1"), password="OwnerPass123!")
+        with TestClient(app) as client:
+            oh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+            ah = {"Authorization": f"Bearer {client.post('/api/v1/vps', json={'vps_id': 'n1', 'owner_user': 'lilvoda'}, headers=oh).json()['agent_token']}"}
+            assert client.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah).status_code == 200
+            assert client.post("/api/v1/agent/vpn/rotate", json={"lease_id": "lid-1", "proxy": "http://u:p@127.0.0.1:20001"}, headers=ah).status_code == 503
+
+            # Single gateway merges logs, caps at 30, preserves ts order, masks Bearer secret
+            rg = client.get("/api/v1/vpn/gateway", headers=oh)
+            assert rg.status_code == 200
+            d = rg.json()
+            assert d["ok"] is True and len(d["logs"]) == 30
+            assert [x["ts"] for x in d["logs"]] == sorted(x["ts"] for x in d["logs"])
+            assert any("Induk->GW POST /rotate: timed out" in x["msg"] and "secret123" not in x["msg"] for x in d["logs"])
+            assert not any(x["msg"].startswith("[127.0.0.1:") for x in d["logs"])
+
+            # Offline single gateway still surfaces Induk-side errors + /status failure
+            _MockSingleGw.offline = True
+            rg_off = client.get("/api/v1/vpn/gateway", headers=oh).json()
+            assert rg_off["ok"] is False
+            assert any("POST /rotate" in x["msg"] for x in rg_off["logs"])
+            assert any("GET /status" in x["msg"] for x in rg_off["logs"])
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. Multi-gateway pool merges logs prefixed with [host:port] + Induk-side errors
+    async def fake_pool_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            if "10.0.0.1" in path or path == "/status":
+                return 200, {"ok": True, "active_slots": 2, "max_slots": 80, "logs": [{"ts": 200, "lvl": "WARN", "msg": "auth failed"}]}
+            if "10.0.0.2" in path:
+                return 200, {"ok": True, "active_slots": 3, "max_slots": 80, "logs": [{"ts": 250, "lvl": "INFO", "msg": "auto-recovered slot 1"}]}
+        if method == "POST" and path.endswith("/lease"):
+            return 502, {"ok": False, "error": "pool node unreachable"}
+        return 200, {"ok": True}
+
+    async def _noop_sleep():
+        return None
+
+    app2 = create_app(db_path=str(tmp_path / "gwlog2.db"), data_dir=str(tmp_path / "d2"), password="OwnerPass123!")
+    app2.state.gw_http_call = fake_pool_gw
+    app2.state.gw_retry_sleep_fn = _noop_sleep
+    with TestClient(app2) as c2:
+        oh2 = {"X-UI-Token": c2.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        ah2 = {"Authorization": f"Bearer {c2.post('/api/v1/vps', json={'vps_id': 'n2', 'owner_user': 'lilvoda'}, headers=oh2).json()['agent_token']}"}
+        assert c2.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://10.0.0.1:8080", "gateway_token": "t1", "verify": True}, headers=oh2).status_code == 200
+        assert c2.post("/api/v1/vpn/gateway/add", json={"gateway_url": "http://10.0.0.2:8080", "gateway_token": "t2", "verify": True}, headers=oh2).status_code == 200
+        assert c2.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah2).status_code == 502
+
+        rp = c2.get("/api/v1/vpn/gateway", headers=oh2)
+        assert rp.status_code == 200
+        plogs = rp.json()["logs"]
+        msgs = [x["msg"] for x in plogs]
+        assert "[10.0.0.1:8080] auth failed" in msgs
+        assert "[10.0.0.2:8080] auto-recovered slot 1" in msgs
+        assert any("Induk->GW POST /lease: pool node unreachable" in m for m in msgs)
+        assert [x["ts"] for x in plogs] == sorted(x["ts"] for x in plogs)

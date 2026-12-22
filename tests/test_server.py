@@ -1432,3 +1432,63 @@ def test_unexpected_exit_auto_recovers_dead_slot_and_stop_cancels_tasks(tmp_path
         asyncio.run(_run())
     finally:
         _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+
+def test_status_logs_buffer_compacts_redacts_caps_and_cleans_handler(tmp_path):
+    vpns = tmp_path / "vpns-proton-3"
+    vpns.mkdir()
+    (vpns / "nl-701.protonvpn.udp.ovpn").write_text("client\nproto udp\nremote 198.51.73.1 1194\n", encoding="utf-8")
+
+    class _NoopMgr:
+        async def stop_all(self) -> None:
+            pass
+
+    async def _run():
+        before_n = len(_srv.LOG.handlers)
+        gw = _srv.GatewayServer(ovpn_dir=str(vpns), max_slots=1, public_ip="127.0.0.1", slot_manager=_NoopMgr())
+        assert gw._log_buf in _srv.LOG.handlers
+        assert len(_srv.LOG.handlers) == before_n + 1
+
+        try:
+            _srv.LOG.info("unrelated noise should be ignored")
+            _srv.LOG.warning("Unknown child process 999")
+            _srv.LOG.warning("slot 1 auth failed for /root/ufasvpn/vpns-proton-3/nl-701.protonvpn.udp.ovpn")
+            _srv.LOG.error(
+                "bridge error http://u1:secretpass@127.0.0.1:20001 Bearer tok_abc123 "
+                "on /root/ufasvpn/vpns-pia/us_chicago.ovpn " + ("x" * 160)
+            )
+            await gw._api_reload()
+            _srv.LOG.info("slot 1 auto-recovered lease L1 with nl-701.protonvpn.udp.ovpn")
+
+            st, payload = await gw._api_status()
+            assert st == 200 and isinstance(payload.get("logs"), list)
+            logs = payload["logs"]
+            msgs = [e["msg"] for e in logs]
+            assert all(set(e.keys()) == {"ts", "lvl", "msg"} and isinstance(e["ts"], int) for e in logs)
+            assert not any("unrelated noise" in m or "Unknown child process" in m for m in msgs)
+            assert any(e["lvl"] == "WARN" and "vpns-proton-3/nl-701" in e["msg"] and ".ovpn" not in e["msg"] for e in logs)
+            err_e = next(e for e in logs if e["lvl"] == "ERR")
+            assert "secretpass" not in err_e["msg"] and "tok_abc123" not in err_e["msg"]
+            assert "vpns-pia/us_chicago" in err_e["msg"] and len(err_e["msg"]) <= 140
+            assert any(e["lvl"] == "INFO" and "Hot-reloaded" in e["msg"] for e in logs)
+            assert any(e["lvl"] == "INFO" and "auto-recovered" in e["msg"] and "nl-701" in e["msg"] for e in logs)
+
+            # Cap history at maxlen=35
+            for i in range(40):
+                _srv.LOG.warning("burst warning #%d", i)
+            _, payload2 = await gw._api_status()
+            assert len(payload2["logs"]) == 35
+            assert payload2["logs"][0]["msg"] == "burst warning #5"
+            assert payload2["logs"][-1]["msg"] == "burst warning #39"
+        finally:
+            await gw.stop()
+
+        assert gw._log_buf not in _srv.LOG.handlers
+        assert len(_srv.LOG.handlers) == before_n
+
+        # Verify zero handler leak across multiple instances
+        gw2 = _srv.GatewayServer(ovpn_dir=str(vpns), max_slots=1, public_ip="127.0.0.1", slot_manager=_NoopMgr())
+        await gw2.stop()
+        assert len(_srv.LOG.handlers) == before_n
+
+    asyncio.run(_run())
