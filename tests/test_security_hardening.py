@@ -375,7 +375,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "app.js?v=70"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "gw-hybrid-box", "hyb-save-btn", "app.js?v=71"):
             assert eid in html_txt
 
 
@@ -444,7 +444,7 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=25", "app.js?v=70"):
+    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=25", "app.js?v=71"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
     t3d_js = (static_dir / "traffic3d.js").read_text(encoding="utf-8")
@@ -1433,3 +1433,176 @@ def test_agent_auto_resume_start_failure_does_not_lock_stop_requested(tmp_path):
     assert not (a.active_job or {}).get("stop_requested")
     can_res, _, _ = a._can_auto_resume(a.active_job)
     assert can_res is True
+
+
+def test_hybrid_dataimpulse_overflow_rotate_quota_and_traffic_accounting(tmp_path, monkeypatch):
+    """Split-pool hybrid routes up to max_vpn_slots to VPN, overflows to DataImpulse, rotates in 0ms, and enforces exact GB cap."""
+    import time
+
+    for env_k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN", "INDUK_REPO_DIR"):
+        monkeypatch.delenv(env_k, raising=False)
+    data_dir = tmp_path / "hyb_data"
+    gw_calls: list[tuple[str, str]] = []
+
+    async def _fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        gw_calls.append((method, path))
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, "active_slots": 4, "max_slots": 80, "providers": [], "leases": []}
+        if method == "POST" and path.endswith("/lease"):
+            return 200, {"lease_id": "lid-vpn1", "proxies": ["http://u:p@10.0.0.1:20001"] * 4, "expires_at": time.time() + 420}
+        return 200, {"ok": True, "expires_at": time.time() + 420}
+
+    app1 = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app1.state.gw_http_call = _fake_gw
+    with TestClient(app1) as c1:
+        oh = {"X-UI-Token": c1.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        tok1 = c1.post("/api/v1/vps", json={"vps_id": "vps-h1", "owner_user": "lilvoda"}, headers=oh).json()["agent_token"]
+        tok2 = c1.post("/api/v1/vps", json={"vps_id": "vps-h2", "owner_user": "lilvoda"}, headers=oh).json()["agent_token"]
+        ah1 = {"Authorization": f"Bearer {tok1}"}
+        ah2 = {"Authorization": f"Bearer {tok2}"}
+
+        assert c1.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://10.0.0.1:8080", "gateway_token": "tok1", "verify": True}, headers=oh).status_code == 200
+        rh = c1.post(
+            "/api/v1/vpn/hybrid",
+            json={"enabled": True, "proxies_text": "gw.dataimpulse.com:823:user1:pass1", "max_vpn_slots": 4, "quota_limit_gb": 0.001},
+            headers=oh,
+        )
+        assert rh.status_code == 200
+        hdata = rh.json()
+        assert hdata["enabled"] is True and hdata["proxy_count"] == 1
+        assert hdata["proxies_masked"] == ["http://user1:***@gw.dataimpulse.com:823"]
+
+        # VPS 1 fits inside max_vpn_slots=4 -> gets FREE VPN lease
+        r1 = c1.post("/api/v1/agent/vpn/lease", json={"count": 4, "ttl_s": 300}, headers=ah1)
+        assert r1.status_code == 200 and r1.json()["lease_id"] == "lid-vpn1"
+
+        # VPS 2 exceeds max_vpn_slots=4 -> overflows directly to DataImpulse with sticky sessions
+        gw_calls.clear()
+        r2 = c1.post("/api/v1/agent/vpn/lease", json={"count": 4, "ttl_s": 300}, headers=ah2)
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["mode"] == "dataimpulse" and d2["metered"] is True and d2["lease_id"].startswith("di_")
+        assert len(d2["proxies"]) == 4 and len(set(d2["proxies"])) == 4
+        assert all("__s." in p for p in d2["proxies"])
+        assert not gw_calls  # zero calls to VPN gateway on overflow!
+
+        # Single-gateway GET /api/v1/vpn/gateway MUST also return hybrid state and [DI] leases
+        rg = c1.get("/api/v1/vpn/gateway", headers=oh).json()
+        assert rg.get("hybrid", {}).get("enabled") is True and rg["hybrid"]["active_hybrid_slots"] == 4
+        assert any(ls.get("lease_id") == d2["lease_id"] for ls in (rg.get("leases") or []))
+
+        # Rotate slot 0 + report traffic delta (500 KB)
+        r_rot = c1.post(
+            "/api/v1/agent/vpn/rotate",
+            json={"lease_id": d2["lease_id"], "proxy": d2["proxies"][0], "traffic_delta": {"tx": 200000, "rx": 300000}},
+            headers=ah2,
+        )
+        assert r_rot.status_code == 200 and r_rot.json()["proxy"] != d2["proxies"][0] and "__s." in r_rot.json()["proxy"]
+
+        # Heartbeat pushes cumulative bytes over 0.001 GB (1,000,000 B) -> 403 quota limit
+        r_hb = c1.post(
+            "/api/v1/agent/vpn/heartbeat",
+            json={"lease_id": d2["lease_id"], "traffic_delta": {"tx": 200000, "rx": 400000}},
+            headers=ah2,
+        )
+        assert r_hb.status_code == 403 and "quota" in r_hb.json()["error"].lower()
+
+    # Restart Induk: traffic totals & quota_exceeded persist on disk
+    app2 = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app2.state.gw_http_call = _fake_gw
+    with TestClient(app2) as c2:
+        oh2 = {"X-UI-Token": c2.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        hv = c2.get("/api/v1/vpn/hybrid", headers=oh2).json()
+        assert hv["used_bytes_tx"] == 400000 and hv["used_bytes_rx"] == 700000 and hv["used_bytes_total"] == 1100000
+        assert hv["per_vps_bytes"]["vps-h2"] == 1100000 and hv["quota_exceeded"] is True
+
+
+def test_local_metering_proxy_exact_wire_bytes_and_host_block(monkeypatch):
+    """_LocalMeteringProxy blocks telemetry hosts at TCP level (0 upstream bytes) and counts exact TX+RX bytes."""
+    import asyncio
+    import base64
+    import sys
+    import types
+
+    if "playwright.async_api" not in sys.modules:
+        pw_mod = types.ModuleType("playwright")
+        pw_async = types.ModuleType("playwright.async_api")
+        pw_async.async_playwright = None  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "playwright", pw_mod)
+        monkeypatch.setitem(sys.modules, "playwright.async_api", pw_async)
+    if "Crypto.Cipher" not in sys.modules:
+        c_mod = types.ModuleType("Crypto")
+        c_cip = types.ModuleType("Crypto.Cipher")
+        c_cip.AES = object  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "Crypto", c_mod)
+        monkeypatch.setitem(sys.modules, "Crypto.Cipher", c_cip)
+    import old_browser_vpn as obv
+
+    async def _run():
+        upstream_seen = []
+
+        async def _mock_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                upstream_seen.append(head)
+                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await writer.drain()
+                payload = await reader.read(1024)
+                if payload:
+                    writer.write(b"RESP:" + payload)
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        up_srv = await asyncio.start_server(_mock_upstream, "127.0.0.1", 0)
+        up_port = up_srv.sockets[0].getsockname()[1]
+        mp = obv._LocalMeteringProxy()
+        await mp.start()
+        try:
+            local_url = mp.register_slot(f"http://di_u:di_p@127.0.0.1:{up_port}")
+            parsed = obv.parse_proxy(local_url)
+            assert parsed and parsed["username"] == "m1"
+            auth_b64 = base64.b64encode(f"{parsed['username']}:{parsed['password']}".encode()).decode()
+
+            # 1. Blocked host rejected locally with 403 and 0 upstream bytes
+            r1, w1 = await asyncio.open_connection("127.0.0.1", mp.port)
+            w1.write(f"CONNECT google-analytics.com:443 HTTP/1.1\r\nHost: google-analytics.com:443\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n".encode())
+            await w1.drain()
+            resp1 = await r1.read(512)
+            w1.close()
+            assert b"403 Forbidden" in resp1
+            assert mp.tx_bytes == 0 and mp.rx_bytes == 0 and not upstream_seen
+
+            # 2. Allowed host relays & counts exact TX (CONNECT + body) and RX (200 head + body)
+            r2, w2 = await asyncio.open_connection("127.0.0.1", mp.port)
+            w2.write(f"CONNECT accountmtapi.mobilelegends.com:443 HTTP/1.1\r\nHost: accountmtapi.mobilelegends.com:443\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n".encode())
+            await w2.drain()
+            est = await r2.readuntil(b"\r\n\r\n")
+            assert b"200 Connection Established" in est
+            body_tx = b"HELLO-METER-12345"
+            w2.write(body_tx)
+            await w2.drain()
+            w2.write_eof()
+            echo = await r2.read(1024)
+            w2.close()
+            assert echo == b"RESP:" + body_tx
+            await asyncio.sleep(0.05)
+
+            exp_tx = len(upstream_seen[0]) + len(body_tx)
+            exp_rx = len(b"HTTP/1.1 200 Connection Established\r\n\r\n") + len(echo)
+            assert mp.tx_bytes == exp_tx and mp.rx_bytes == exp_rx
+            d1 = mp.take_delta()
+            assert d1 == {"tx": exp_tx, "rx": exp_rx}
+            assert mp.take_delta() == {"tx": 0, "rx": 0}
+
+            # 3. Static HTML cache helper accepts clean LOGIN_PAGE SPA HTML, rejects Set-Cookie & WAF pages
+            good_html = b"<!DOCTYPE html><html><body><div id=\"app\"></div>" + (b"x" * 1100) + b"</body></html>"
+            waf_html = b"<!DOCTYPE html><html><body><div id=\"app\">aliyun waf captcha</div>" + (b"x" * 1100) + b"</body></html>"
+            assert obv._is_cacheable_static(200, {"content-type": "text/html"}, good_html, allow_html=True) is True
+            assert obv._is_cacheable_static(200, {"content-type": "text/html"}, waf_html, allow_html=True) is False
+            assert obv._is_cacheable_static(200, {"content-type": "text/html", "set-cookie": "sid=1"}, good_html, allow_html=True) is False
+        finally:
+            await mp.stop()
+            up_srv.close()
+
+    asyncio.run(_run())

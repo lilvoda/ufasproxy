@@ -640,6 +640,35 @@
           </div>
           <pre id="gw-prov-log" class="logbox"></pre>
         </details>
+        <details id="gw-hybrid-box">
+          <summary>Hybrid Overflow (DataImpulse Datacenter &amp; Traffic Meter)</summary>
+          <div id="hyb-stats" class="muted" style="margin:6px 0;font-size:12px">Loading hybrid status...</div>
+          <div class="grid">
+            <div class="field">
+              <label class="inline-chk" for="hyb-enabled">
+                <input type="checkbox" id="hyb-enabled" />
+                <span>Aktifkan Hybrid Overflow (DataImpulse)</span>
+              </label>
+            </div>
+            <div class="field">
+              <label for="hyb-max-vpn">Max VPN Slots Sebelum Overflow (0 = full cap)</label>
+              <input id="hyb-max-vpn" type="number" value="40" min="0" max="1000" />
+            </div>
+            <div class="field">
+              <label for="hyb-quota-gb">Batas Kuota GB (0 = unlimited)</label>
+              <input id="hyb-quota-gb" type="number" step="0.1" value="0" min="0" max="100000" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="hyb-proxies">Proxy DataImpulse (<code>host:port:user:pass</code> atau <code>http://user:pass@host:port</code>, kosong = keep)</label>
+            <textarea id="hyb-proxies" rows="2" placeholder="gw.dataimpulse.com:823:login:password"></textarea>
+          </div>
+          <div class="row">
+            <button type="button" id="hyb-save-btn" class="primary">Save Hybrid</button>
+            <button type="button" id="hyb-reset-btn" class="danger">Reset Traffic Meter</button>
+          </div>
+          <div id="hyb-msg" class="muted" aria-live="polite"></div>
+        </details>
         <div class="kpis tier-kpis" id="gw-providers"></div>
         <div id="gw-leases" class="muted"></div>
       </section>
@@ -858,6 +887,6 @@
   </footer>
 
   <script src="/static/traffic3d.js?v=3"></script>
-  <script src="/static/app.js?v=70"></script>
+  <script src="/static/app.js?v=71"></script>
 </body>
 </html>
