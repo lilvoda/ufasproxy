@@ -215,7 +215,7 @@ def test_gateway_asia_rotate_cooldown_shorter_than_distant(tmp_path):
             gw._leases["L1"] = _srv._Lease("L1", "c1", 420.0, time_val := _t.time() + 420.0, _t.monotonic() + 420.0, {1: e})
             gw._slot_owners[1] = "L1"
             gw._reserved_cfgs[1] = str(sg_cfg)
-            st, _ = await gw._api_rotate({"lease_id": "L1", "proxy": e.proxy_url})
+            st, _ = await gw._api_rotate({"lease_id": "L1", "proxy": e.proxy_url, "reason": "clean"})
             assert st == 200
             rem = gw._cooldowns[str(sg_cfg)] - _t.monotonic()
             assert 0.0 < rem <= 1205.0, rem

@@ -662,13 +662,13 @@ def test_metered_churn_controls_waf_decay_single_tab_refresh_and_rotation(monkey
             base_proxy_info=di_px, proxy_pool=[di_px],
             tabs_per_ctx=2, err_retry_map=err_map,
         )
-        # Metered slot caps _max_ret=3 (so 4 total attempts: retry 1, 2, 3, then exhausted on 4th),
-        # uses service_workers="block", registers ctx.route("**/*"), rotates metered slot, and skips err_retry_map
-        assert len(login_calls) == 4
-        assert err_map == {}
+        # Metered slot allows cap=8 for timeout_waiting_response (9 total attempts: initial + 8 retries),
+        # uses service_workers="block", registers ctx.route("**/*"), rotates metered slot, and records in err_retry_map
+        assert len(login_calls) == 9
+        assert obv._norm_combo_key("u_fail", "p_fail") in err_map
         assert ctx_opts_seen and ctx_opts_seen[0].get("service_workers") == "block"
         assert "**/*" in ctx_routes_seen
-        assert len(rot_calls_in_worker) >= 1
+        assert len(rot_calls_in_worker) >= 8
 
     async def _run_rot_clean():
         try:
@@ -863,3 +863,310 @@ def test_monotonic_traffic_rollback_and_broker_exit_signals(tmp_path, monkeypatc
         obv._VPNPOOL_CFG.update(saved_cfg)
         obv.stats.clear()
         obv.stats.update(saved_stats)
+
+
+def test_immediate_rotation_split_retry_budgets_requeue_and_waf_classification(monkeypatch):
+    # 1. _should_rotate_waf_ctx rotates on hard_waf even with pool_len == 1 (DI single-slot)
+    assert obv._should_rotate_waf_ctx(False, True, 1, 1, 1) is True
+    assert obv._should_rotate_waf_ctx(False, False, 1, 1, 1) is False
+
+    # 2. _classify_retry_policy splits __px: (cap 12) vs WAF/timeout (cap 8) vs unknown (cap 4)
+    assert obv._classify_retry_policy("WAF", "waf_challenge_unsolved") == ("", 8, True)
+    assert obv._classify_retry_policy("RATE", "rate_limited") == ("", 8, True)
+    assert obv._classify_retry_policy("ERR", "timeout_waiting_response") == ("", 8, True)
+    assert obv._classify_retry_policy("ERR", "PROXY_HTTP_ERR") == ("__px:", 12, True)
+    assert obv._classify_retry_policy("ERR", "407_TRAFFIC_EXHAUSTED", {"proxy_407": True}) == ("__px:", 12, True)
+    assert obv._classify_retry_policy("ERR", "net::ERR_TUNNEL_CONNECTION_FAILED") == ("__px:", 12, True)
+    assert obv._classify_retry_policy("ERR", "net::ERR_SOCKS_CONNECTION_FAILED") == ("__px:", 12, True)
+    assert obv._classify_retry_policy("ERR", "login_form_not_loaded") == ("", 4, False)
+
+    # 3. _next_err_recheck_count allows up to 3 passes and stops early when pass reduces 0 errors
+    err_map_test = {"a:1": ("a", "1"), "b:2": ("b", "2"), "c:3": ("c", "3")}
+    assert obv._next_err_recheck_count(err_map_test, set(), err_retry_pass=0, prev_recheck_n=0, max_passes=3) == 3
+    assert obv._next_err_recheck_count(err_map_test, set(), err_retry_pass=1, prev_recheck_n=3, max_passes=3) == 0
+    assert obv._next_err_recheck_count(err_map_test, {"a:1"}, err_retry_pass=1, prev_recheck_n=3, max_passes=3) == 2
+    assert obv._next_err_recheck_count(err_map_test, {"a:1"}, err_retry_pass=2, prev_recheck_n=3, max_passes=3) == 2
+    assert obv._next_err_recheck_count(err_map_test, {"a:1"}, err_retry_pass=3, prev_recheck_n=3, max_passes=3) == 0
+
+    # 4. _maybe_rotate_vpnpool_slot(force=True) bypasses 12s cooldown and clamps new cooldown <= 2.0s
+    saved_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
+    saved_fails = dict(obv._PROXY_FAILS)
+    saved_streak = dict(obv._PROXY_WAF_STREAK)
+    saved_mp = obv._METER_PROXY
+
+    async def _run_all():
+        obv._METER_PROXY = None
+        pk = ("http://10.0.0.1:20001", "u1")
+        px = {"server": "http://10.0.0.1:20001", "username": "u1", "password": "p1"}
+        rot_calls = []
+
+        async def _fake_gw(url, tok, meth, path, body=None, timeout_s=20.0):
+            rot_calls.append(dict(body or {}))
+            return 200, {"ok": True, "proxy": "http://u2:p2@10.0.0.1:20001"}
+
+        monkeypatch.setattr(obv, "_gw_api_call", _fake_gw)
+        obv._VPNPOOL_CFG.update({
+            "api_url": "http://induk.local:8000/api/v1/agent/vpn",
+            "api_token": "tok",
+            "api_lease_id": "l-force",
+            "api_lease_dead": False,
+            "proxy_urls": {pk: "http://u1:p1@10.0.0.1:20001"},
+            "dead_proxies": set(),
+            "rotating": set(),
+            "cooldown": {pk: time.monotonic() + 10.0},
+            "tasks": set(),
+        })
+        # Non-forced call skips during active cooldown
+        obv._maybe_rotate_vpnpool_slot(px, force=False)
+        assert len(obv._VPNPOOL_CFG["tasks"]) == 0 and len(rot_calls) == 0
+
+        # Forced call bypasses cooldown and clamps resulting post-rotation cooldown to <= 2.0s
+        obv._maybe_rotate_vpnpool_slot(px, force=True)
+        await asyncio.gather(*list(obv._VPNPOOL_CFG["tasks"]), return_exceptions=True)
+        assert len(rot_calls) == 1
+        assert px["username"] == "u2"
+        new_pk = (px["server"], px["username"])
+        cd_rem = obv._VPNPOOL_CFG["cooldown"][new_pk] - time.monotonic()
+        assert 0.0 < cd_rem <= 2.05, cd_rem
+
+        # 5. on_resp classifies 429/502 WAF HTML as WAF (not PROXY_HTTP_ERR) and genuine 502 as PROXY_HTTP_ERR with HTTP_502 detail
+        import hashlib
+
+        class _FakeReq:
+            def __init__(self, url, body):
+                self.method = "POST"
+                self.url = url
+                self.post_data = body
+                self.failure = ""
+
+        class _FakeResp:
+            def __init__(self, req, status, body):
+                self.request = req
+                self.url = req.url
+                self.status = status
+                self._body = body
+
+            async def text(self):
+                return self._body
+
+        class _FakePage:
+            def __init__(self, status, body):
+                self.listeners = {}
+                self.url = obv.LOGIN_PAGE
+                self._status = status
+                self._body = body
+                self._u = "user_cls"
+                self._pw = "Pass1234!"
+
+            def on(self, ev, fn):
+                self.listeners.setdefault(ev, []).append(fn)
+
+            def remove_listener(self, ev, fn):
+                if ev in self.listeners and fn in self.listeners[ev]:
+                    self.listeners[ev].remove(fn)
+
+            async def _emit(self, ev, obj):
+                for fn in list(self.listeners.get(ev, [])):
+                    res = fn(obj)
+                    if asyncio.iscoroutine(res):
+                        await res
+
+            async def evaluate(self, js, *args):
+                if "formComp.submit()" in js:
+                    pbody = json.dumps({
+                        "op": "new_login_pwd",
+                        "params": {"account": self._u, "md5pwd": hashlib.md5(self._pw.encode()).hexdigest()},
+                    })
+                    req = _FakeReq("https://accountmtapi.mobilelegends.com/login", pbody)
+                    await self._emit("request", req)
+                    await self._emit("response", _FakeResp(req, self._status, self._body))
+                    return "OK"
+                if "vis" in js and "failed" in js:
+                    return {"vis": False, "failed": False}
+                return False
+
+            async def wait_for_selector(self, *a, **kw):
+                return None
+
+        p_waf502 = _FakePage(502, "<html><body>aliyun waf_nc_block</body></html>")
+        k_waf, r_waf = await obv.do_login_via_browser(p_waf502, None, p_waf502._u, p_waf502._pw, wid=0)
+        assert k_waf == "WAF" and r_waf.get("message") == "waf_challenge_unsolved"
+
+        p_bad502 = _FakePage(502, "Bad Gateway")
+        k_502, r_502 = await obv.do_login_via_browser(p_bad502, None, p_bad502._u, p_bad502._pw, wid=0)
+        assert k_502 == "ERR" and r_502.get("message") == "PROXY_HTTP_ERR" and r_502.get("detail") == "HTTP_502"
+
+        # 6. Split retry budget + re-queue handoff across hybrid workers (DI transport/WAF errors never exhaust before cap and re-queue to healthy VPN worker)
+        class _Q(asyncio.Queue):
+            def __init__(self):
+                super().__init__()
+                self.pending = 0
+
+            def put_nowait(self, item):
+                super().put_nowait(item)
+                self.pending += 1
+
+            def task_done(self):
+                self.pending = max(0, self.pending - 1)
+                super().task_done()
+
+        class _WPage:
+            def set_default_timeout(self, ms): pass
+            async def goto(self, url, **kw): return None
+            async def wait_for_selector(self, *a, **kw): return None
+            async def evaluate(self, js, *a): return True if "input[type=\"password\"]" in js else False
+            async def unroute_all(self, **kw): pass
+            async def close(self): pass
+
+        class _WCtx:
+            async def route(self, pat, fn): pass
+            async def add_init_script(self, js): pass
+            async def new_page(self): return _WPage()
+            async def unroute_all(self, **kw): pass
+            async def close(self): pass
+
+        class _WBrowser:
+            def is_connected(self): return True
+            async def new_context(self, **opts): return _WCtx()
+
+        mp = obv._LocalMeteringProxy()
+        await mp.start()
+        try:
+            obv._METER_PROXY = mp
+            di_url = mp.register_slot("http://di_u:di_p@gw.dataimpulse.com:823")
+            di_px = obv.parse_proxy(di_url)
+            vpn_px = obv.parse_proxy("http://v1:vp1@10.0.0.2:20002")
+            obv._VPNPOOL_CFG.update({
+                "api_url": "http://induk.local:8000/api/v1/agent/vpn",
+                "api_token": "tok",
+                "api_lease_id": "l-hyb",
+                "api_lease_dead": False,
+                "proxy_urls": {
+                    (di_px["server"], di_px["username"]): di_url,
+                    (vpn_px["server"], vpn_px["username"]): "http://v1:vp1@10.0.0.2:20002",
+                },
+                "dead_proxies": set(),
+                "rotating": set(),
+                "cooldown": {},
+                "tasks": set(),
+            })
+
+            # 6a. Interleaved 10 PROXY_HTTP_ERR + 6 waf_challenge_unsolved on single DI worker then INVALID -> succeeds and cleans both retry keys!
+            seq_outcomes = (
+                [("ERR", {"message": "PROXY_HTTP_ERR"})] * 10
+                + [("WAF", {"message": "waf_challenge_unsolved"})] * 6
+                + [("INVALID", {"code": 1001, "message": "Error_PasswdError"})]
+            )
+            di_rot_attempts = [0]
+
+            async def _fake_rot_retry_once(px):
+                di_rot_attempts[0] += 1
+                # First call returns False -> open_context_and_page must sleep 1.0s and retry once
+                return di_rot_attempts[0] != 1
+
+            async def _seq_login(p, ctx, u, pw, wid, **kw):
+                return seq_outcomes.pop(0)
+
+            async def _fast_sleep(_s):
+                return None
+
+            handled = []
+
+            async def _rec_handle(kind, res_data, u, pw, dec_d, info_res=None):
+                handled.append((kind, u, res_data.get("message")))
+                return None
+
+            monkeypatch.setattr(obv, "do_login_via_browser", _seq_login)
+            monkeypatch.setattr(obv, "_rotate_metered_slot_now", _fake_rot_retry_once)
+            monkeypatch.setattr(obv, "handle_result", _rec_handle)
+            monkeypatch.setattr(obv, "print_progress", lambda: None)
+
+            orig_sleep = asyncio.sleep
+            sleep_calls = []
+
+            async def _spy_sleep(sec):
+                sleep_calls.append(sec)
+                await orig_sleep(0)
+
+            monkeypatch.setattr(obv.asyncio, "sleep", _spy_sleep)
+            q1 = _Q()
+            q1.put_nowait(("u_split", "p_split"))
+            acct_ret = {}
+            err_map = {}
+            obv._PERF.configure_workers(min_w=1, start_w=1, max_w=1, auto_scale=False)
+            await obv.run_worker(
+                0, [], q1, _WBrowser(), None,
+                base_proxy_info=di_px, proxy_pool=[di_px],
+                tabs_per_ctx=1, acct_retries=acct_ret, err_retry_map=err_map,
+            )
+            assert handled == [("INVALID", "u_split", "Error_PasswdError")]
+            assert acct_ret == {} and err_map == {}
+            assert 1.0 in sleep_calls  # retried _rotate_metered_slot_now after 1.0s when first attempt returned False
+
+            # 6b. Multi-worker re-queue handoff: w0 (DI) hits PROXY_HTTP_ERR -> re-queues to combo_q BEFORE rotating -> w1 (VPN) picks up and solves!
+            w_seen = []
+
+            async def _handoff_login(p, ctx, u, pw, wid, **kw):
+                w_seen.append(wid)
+                if wid == 0:
+                    return "ERR", {"message": "PROXY_HTTP_ERR"}
+                return "INVALID", {"code": 1001}
+
+            async def _slow_di_rot(px):
+                await orig_sleep(0.12)
+                return True
+
+            handled.clear()
+            monkeypatch.setattr(obv, "do_login_via_browser", _handoff_login)
+            monkeypatch.setattr(obv, "_rotate_metered_slot_now", _slow_di_rot)
+            q2 = _Q()
+            q2.put_nowait(("u_handoff", "p_handoff"))
+            obv._PERF.configure_workers(min_w=2, start_w=2, max_w=2, auto_scale=False)
+            await asyncio.gather(
+                obv.run_worker(0, [], q2, _WBrowser(), None, base_proxy_info=di_px, proxy_pool=[di_px], tabs_per_ctx=1, acct_retries={}),
+                obv.run_worker(1, [], q2, _WBrowser(), None, base_proxy_info=vpn_px, proxy_pool=[vpn_px], tabs_per_ctx=1, acct_retries={}),
+            )
+            assert 0 in w_seen and 1 in w_seen
+            assert handled == [("INVALID", "u_handoff", None)]
+
+            # 7. _LocalMeteringProxy logs/counts upstream CONNECT 407 while preserving status_ln + Connection: close
+            async def _up_407(reader, writer):
+                try:
+                    await reader.readuntil(b"\r\n\r\n")
+                    writer.write(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                    await writer.drain()
+                finally:
+                    writer.close()
+
+            up_srv = await asyncio.start_server(_up_407, "127.0.0.1", 0)
+            up_port = up_srv.sockets[0].getsockname()[1]
+            try:
+                loc_407 = mp.register_slot(f"http://u:p@127.0.0.1:{up_port}")
+                p_407 = obv.parse_proxy(loc_407)
+                auth_b = base64.b64encode(f"{p_407['username']}:{p_407['password']}".encode()).decode()
+                r, w = await asyncio.open_connection("127.0.0.1", mp.port)
+                w.write(
+                    f"CONNECT mtacc.mobilelegends.com:443 HTTP/1.1\r\nHost: mtacc.mobilelegends.com:443\r\n"
+                    f"Proxy-Authorization: Basic {auth_b}\r\n\r\n".encode()
+                )
+                await w.drain()
+                raw_407 = await r.read(256)
+                w.close()
+                assert b"407 Proxy Authentication Required" in raw_407
+                assert b"Connection: close" in raw_407
+                assert getattr(mp, "upstream_407s", 0) >= 1
+            finally:
+                up_srv.close()
+        finally:
+            await mp.stop()
+
+    try:
+        asyncio.run(_run_all())
+    finally:
+        obv._METER_PROXY = saved_mp
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(saved_cfg)
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_FAILS.update(saved_fails)
+        obv._PROXY_WAF_STREAK.clear()
+        obv._PROXY_WAF_STREAK.update(saved_streak)

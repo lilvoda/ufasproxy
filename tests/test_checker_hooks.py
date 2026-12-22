@@ -1214,7 +1214,7 @@ def test_post_slider_callback_waits_for_req_sent_without_double_submit(monkeypat
         assert kind == "INVALID" and res.get("message") == "Error_PasswdError", (kind, res)
         assert page.submit_calls == 1, f"unexpected double-submit: {page.submit_calls}"
 
-        # 3. _solve_waf_impl passes stuckRight=True on try 2 when knob moved right with no verdict
+        # 3. _solve_waf_impl passes stuckRight=True on retries when knob moved right with no verdict
         stuck_flags = []
         class _StuckPage:
             def __init__(self):
@@ -1239,7 +1239,7 @@ def test_post_slider_callback_waits_for_req_sent_without_double_submit(monkeypat
         sp = _StuckPage()
         monkeypatch.setattr(obv, "_human_drag", _no_drag)
         assert await obv._solve_waf_impl(sp, None) is False
-        assert stuck_flags == [True]
+        assert stuck_flags == [True, True]
 
     _asyncio.run(_run())
 
