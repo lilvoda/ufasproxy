@@ -5450,6 +5450,78 @@ def create_app(
 
     _auto_idle_last_trigger_ts: list[float] = [0.0]
 
+    async def _compute_remaining_combo_for_vps(vid: str, node_owner: str, job_id: str = "") -> dict:
+        req_jid = _validate_safe_id(job_id, "job_id") if job_id.strip() else ""
+        jobs = await db.list_jobs(limit=100, owner_user=node_owner)
+        jobs_dir = _tenant_subdir(node_owner, "jobs")
+        target_jid = ""
+        if req_jid:
+            if os.path.isfile(os.path.join(jobs_dir, req_jid, f"{vid}.txt")):
+                target_jid = req_jid
+        else:
+            for j in jobs:
+                cand_jid = str(j.get("job_id") or "")
+                assigned = j.get("vps_ids") or []
+                has_txt = bool(cand_jid and os.path.isfile(os.path.join(jobs_dir, cand_jid, f"{vid}.txt")))
+                if has_txt:
+                    target_jid = cand_jid
+                    break
+                if vid in assigned:
+                    return {
+                        "ok": False,
+                        "status_code": 404,
+                        "detail": f"Latest job for {vid} ({cand_jid}) uses {j.get('mode') or 'local'} mode without an Induk combo file",
+                    }
+        if not target_jid:
+            return {"ok": False, "status_code": 404, "detail": f"No uploaded job combo found for {vid}"}
+
+        valid_rows = [r for r in await db.export_hits(target_jid, hit_type="VALID", dedup="none") if r.get("vps_id") == vid]
+        otp_rows = [r for r in await db.export_hits(target_jid, hit_type="OTP", dedup="none") if r.get("vps_id") == vid]
+
+        ozip = os.path.join(jobs_dir, target_jid, "outputs", f"{vid}.zip")
+        done_marker = os.path.join(jobs_dir, target_jid, "outputs", f"{vid}.done")
+        async with _get_job_lock(target_jid):
+            def _read_inputs() -> tuple[str, bytes | None, bool]:
+                with open(os.path.join(jobs_dir, target_jid, f"{vid}.txt"), "r", encoding="utf-8", errors="ignore") as fh:
+                    c_raw = fh.read()
+                z_raw = open(ozip, "rb").read() if os.path.isfile(ozip) else None
+                return c_raw, z_raw, os.path.isfile(done_marker)
+
+            combo_raw, zip_raw, has_done = await asyncio.to_thread(_read_inputs)
+
+        def _compute() -> dict:
+            done_texts: dict[str, str] = {}
+            if zip_raw is not None:
+                parsed = _validate_and_read_output_zip(zip_raw, entry_checker=_is_allowed_output_entry)
+                for rel, txt in parsed.items():
+                    if rel in ("hit_valid.txt", "hit_2fa.txt", "invalid.txt", ".done_valid.txt"):
+                        done_texts[rel] = txt
+            if valid_rows:
+                db_v = "\n".join(str(r.get("raw_line") or "") for r in valid_rows if r.get("raw_line"))
+                done_texts["hit_valid.txt"] = (done_texts.get("hit_valid.txt", "") + "\n" + db_v).strip()
+            if otp_rows:
+                db_o = "\n".join(str(r.get("raw_line") or "") for r in otp_rows if r.get("raw_line"))
+                done_texts["hit_2fa.txt"] = (done_texts.get("hit_2fa.txt", "") + "\n" + db_o).strip()
+
+            done_keys = extract_done_keys_from_texts(done_texts)
+            all_lines, remaining = filter_remaining_combos(combo_raw, done_keys)
+            return {
+                "ok": True,
+                "vps_id": vid,
+                "job_id": target_jid,
+                "filename": f"remaining_{vid}.txt",
+                "total": len(all_lines),
+                "checked_known": len(all_lines) - len(remaining),
+                "remaining_count": len(remaining),
+                "combo_text": ("\n".join(remaining) + "\n") if remaining else "",
+                "has_done": has_done,
+            }
+
+        try:
+            return await asyncio.to_thread(_compute)
+        except Exception as exc:
+            return {"ok": False, "status_code": 500, "detail": f"Failed to read output {target_jid}/{vid}: {exc}"}
+
     async def _auto_idle_gen_and_start(
         vid: str,
         n_owner: str,
@@ -5465,28 +5537,6 @@ def create_app(
                 await asyncio.sleep(float(start_delay_s))
                 if app_closing[0] or vid not in hub.agent_sockets or vid in manual_stopped_vids:
                     return
-            safe_lbl = re.sub(r"[^A-Za-z0-9_-]+", "_", vid)[:32].strip("_-") or "vps"
-            try:
-                job = gen_mgr.enqueue(n_owner, vps_label=safe_lbl, count=count, is_owner=True)
-            except Exception as exc:
-                auto_idle_cooldown[vid] = time.time() + 120.0
-                LOG.warning("Auto-idle gen enqueue failed for %s: %s", vid, exc)
-                return
-            jid = str(job.get("job_id") or "")
-            await hub.broadcast_ui({"type": "gen_updated"}, owner_user=n_owner, include_owner=True)
-
-            deadline = time.monotonic() + 300.0
-            cur_job: dict | None = None
-            while time.monotonic() < deadline and not app_closing[0]:
-                cur_job = gen_mgr.get_job(jid)
-                if cur_job and str(cur_job.get("status") or "") in ("done", "failed"):
-                    break
-                await asyncio.sleep(0.5)
-            if not cur_job or str(cur_job.get("status") or "") != "done" or not cur_job.get("filename"):
-                auto_idle_cooldown[vid] = time.time() + 120.0
-                LOG.warning("Auto-idle gen failed/timed out for %s (job=%s)", vid, jid)
-                return
-
             if vid not in hub.agent_sockets or vid in manual_stopped_vids:
                 return
             nodes_now, _ = await _list_nodes_live()
@@ -5494,15 +5544,97 @@ def create_app(
             if node_now is None or str(node_now.get("effective_state") or "").upper() != "IDLE":
                 return
 
-            fname = str(cur_job["filename"])
-            fpath = os.path.join(_tenant_subdir(n_owner, "files"), fname)
-            if not os.path.isfile(fpath):
+            tel_now = node_now.get("telemetry") or {}
+            tel_jid = str(tel_now.get("job_id") or node_now.get("job_id") or "")
+            prog = tel_now.get("progress") or {}
+            prog_jid = str(prog.get("job_id") or tel_jid or "")
+            prog_total = int(prog.get("total") or 0)
+            prog_checked = int(prog.get("checked") or 0)
+            prog_status = str(prog.get("status") or "").upper()
+
+            rem = await _compute_remaining_combo_for_vps(vid, n_owner)
+            if not rem.get("ok") and int(rem.get("status_code") or 0) >= 500:
                 auto_idle_cooldown[vid] = time.time() + 120.0
+                LOG.warning("Auto-idle remaining-combo check failed for %s: %s", vid, rem.get("detail"))
                 return
-            combo_text = await asyncio.to_thread(lambda: open(fpath, "r", encoding="utf-8", errors="ignore").read())
-            if not combo_text.strip():
-                auto_idle_cooldown[vid] = time.time() + 120.0
-                return
+
+            resumed = False
+            resume_jid = ""
+            combo_text = ""
+            fname = ""
+            out_override = ""
+            dispatch_count = count
+
+            if rem.get("ok"):
+                cand_jid = str(rem.get("job_id") or "")
+                rem_cnt = int(rem.get("remaining_count") or 0)
+                job_completed = (
+                    prog_jid == cand_jid
+                    and prog_total > 0
+                    and prog_checked >= prog_total
+                    and prog_status != "VPN_LEASE_LOST"
+                )
+                has_evidence = (
+                    (prog_jid == cand_jid)
+                    or (not tel_jid and bool(prog))
+                    or (int(rem.get("checked_known") or 0) > 0 and not bool(rem.get("has_done")))
+                )
+                if (
+                    cand_jid
+                    and not cand_jid.startswith(("rc_", "recheck_"))
+                    and rem_cnt > 0
+                    and not job_completed
+                    and has_evidence
+                ):
+                    resumed = True
+                    resume_jid = cand_jid
+                    combo_text = str(rem.get("combo_text") or "")
+                    fname = f"rem_{vid}.txt"
+                    ls_jid = str((last_start or {}).get("job_id") or "")
+                    ls_out = str((last_start or {}).get("output_name") or "").strip() if ls_jid == cand_jid else ""
+                    out_override = ls_out or cand_jid
+                    dispatch_count = rem_cnt
+
+            if not resumed:
+                safe_lbl = re.sub(r"[^A-Za-z0-9_-]+", "_", vid)[:32].strip("_-") or "vps"
+                try:
+                    job = gen_mgr.enqueue(n_owner, vps_label=safe_lbl, count=count, is_owner=True)
+                except Exception as exc:
+                    auto_idle_cooldown[vid] = time.time() + 120.0
+                    LOG.warning("Auto-idle gen enqueue failed for %s: %s", vid, exc)
+                    return
+                jid = str(job.get("job_id") or "")
+                await hub.broadcast_ui({"type": "gen_updated"}, owner_user=n_owner, include_owner=True)
+
+                deadline = time.monotonic() + 300.0
+                cur_job: dict | None = None
+                while time.monotonic() < deadline and not app_closing[0]:
+                    cur_job = gen_mgr.get_job(jid)
+                    if cur_job and str(cur_job.get("status") or "") in ("done", "failed"):
+                        break
+                    await asyncio.sleep(0.5)
+                if not cur_job or str(cur_job.get("status") or "") != "done" or not cur_job.get("filename"):
+                    auto_idle_cooldown[vid] = time.time() + 120.0
+                    LOG.warning("Auto-idle gen failed/timed out for %s (job=%s)", vid, jid)
+                    return
+
+                if vid not in hub.agent_sockets or vid in manual_stopped_vids:
+                    return
+                nodes_now, _ = await _list_nodes_live()
+                node_now = next((x for x in nodes_now if str(x.get("vps_id") or "") == vid), None)
+                if node_now is None or str(node_now.get("effective_state") or "").upper() != "IDLE":
+                    return
+
+                fname = str(cur_job["filename"])
+                fpath = os.path.join(_tenant_subdir(n_owner, "files"), fname)
+                if not os.path.isfile(fpath):
+                    auto_idle_cooldown[vid] = time.time() + 120.0
+                    return
+                combo_text = await asyncio.to_thread(lambda: open(fpath, "r", encoding="utf-8", errors="ignore").read())
+                if not combo_text.strip():
+                    auto_idle_cooldown[vid] = time.time() + 120.0
+                    return
+                dispatch_count = int(cur_job.get("generated") or count)
 
             eff_workers = max(1, min(30, int(default_workers)))
             eff_tabs = max(1, min(6, int(default_tabs)))
@@ -5533,6 +5665,7 @@ def create_app(
                     mode="split",
                     combo_text=combo_text,
                     filename=fname,
+                    output_name_override=out_override,
                     args=eff_args,
                     workers="auto",
                     two_tab=None,
@@ -5543,11 +5676,13 @@ def create_app(
             )
             now_d = time.time()
             auto_idle_cooldown[vid] = now_d + 120.0
+            gen_label = f"resume:{resume_jid}" if resumed else fname
             auto_idle_recent.append({
                 "vps_id": vid,
                 "job_id": disp["job_id"],
-                "gen_file": fname,
-                "count": int(cur_job.get("generated") or count),
+                "gen_file": gen_label,
+                "resumed": resumed,
+                "count": dispatch_count,
                 "workers": eff_workers,
                 "tabs": eff_tabs,
                 "browsers": eff_browsers,
@@ -5556,9 +5691,20 @@ def create_app(
             })
             if len(auto_idle_recent) > 20:
                 del auto_idle_recent[:-20]
-            LOG.info("Auto-idle started %s with %s (%d combos, %dw/%dt/%db, args=%s)", vid, fname, int(cur_job.get("generated") or count), eff_workers, eff_tabs, eff_browsers, eff_args)
+            LOG.info(
+                "Auto-idle %s %s with %s (%d combos, %dw/%dt/%db, args=%s)",
+                "resumed" if resumed else "started",
+                vid,
+                gen_label,
+                dispatch_count,
+                eff_workers,
+                eff_tabs,
+                eff_browsers,
+                eff_args,
+            )
             await hub.broadcast_ui({"type": "auto_idle_updated", "vps_id": vid}, owner_user=n_owner, include_owner=True)
-            await hub.broadcast_ui({"type": "gen_updated"}, owner_user=n_owner, include_owner=True)
+            if not resumed:
+                await hub.broadcast_ui({"type": "gen_updated"}, owner_user=n_owner, include_owner=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -9137,74 +9283,11 @@ def create_app(
         vid = _validate_safe_id(vps_id, "vps_id")
         matched = await _assert_vps_access(user, [vid])
         node_owner = str(matched[0].get("owner_user") or resolved_user)
-
-        req_jid = _validate_safe_id(job_id, "job_id") if job_id.strip() else ""
-        jobs = await db.list_jobs(limit=100, owner_user=node_owner)
-        jobs_dir = _tenant_subdir(node_owner, "jobs")
-        target_jid = ""
-        if req_jid:
-            if os.path.isfile(os.path.join(jobs_dir, req_jid, f"{vid}.txt")):
-                target_jid = req_jid
-        else:
-            for j in jobs:
-                cand_jid = str(j.get("job_id") or "")
-                assigned = j.get("vps_ids") or []
-                has_txt = bool(cand_jid and os.path.isfile(os.path.join(jobs_dir, cand_jid, f"{vid}.txt")))
-                if has_txt:
-                    target_jid = cand_jid
-                    break
-                if vid in assigned:
-                    raise HTTPException(
-                        status_code=404,
-                        detail=f"Latest job for {vid} ({cand_jid}) uses {j.get('mode') or 'local'} mode without an Induk combo file",
-                    )
-        if not target_jid:
-            raise HTTPException(status_code=404, detail=f"No uploaded job combo found for {vid}")
-
-        valid_rows = [r for r in await db.export_hits(target_jid, hit_type="VALID", dedup="none") if r.get("vps_id") == vid]
-        otp_rows = [r for r in await db.export_hits(target_jid, hit_type="OTP", dedup="none") if r.get("vps_id") == vid]
-
-        ozip = os.path.join(jobs_dir, target_jid, "outputs", f"{vid}.zip")
-        async with _get_job_lock(target_jid):
-            def _read_inputs() -> tuple[str, bytes | None]:
-                with open(os.path.join(jobs_dir, target_jid, f"{vid}.txt"), "r", encoding="utf-8", errors="ignore") as fh:
-                    c_raw = fh.read()
-                z_raw = open(ozip, "rb").read() if os.path.isfile(ozip) else None
-                return c_raw, z_raw
-
-            combo_raw, zip_raw = await asyncio.to_thread(_read_inputs)
-
-        def _compute() -> dict:
-            done_texts: dict[str, str] = {}
-            if zip_raw is not None:
-                parsed = _validate_and_read_output_zip(zip_raw, entry_checker=_is_allowed_output_entry)
-                for rel, txt in parsed.items():
-                    if rel in ("hit_valid.txt", "hit_2fa.txt", "invalid.txt", ".done_valid.txt"):
-                        done_texts[rel] = txt
-            if valid_rows:
-                db_v = "\n".join(str(r.get("raw_line") or "") for r in valid_rows if r.get("raw_line"))
-                done_texts["hit_valid.txt"] = (done_texts.get("hit_valid.txt", "") + "\n" + db_v).strip()
-            if otp_rows:
-                db_o = "\n".join(str(r.get("raw_line") or "") for r in otp_rows if r.get("raw_line"))
-                done_texts["hit_2fa.txt"] = (done_texts.get("hit_2fa.txt", "") + "\n" + db_o).strip()
-
-            done_keys = extract_done_keys_from_texts(done_texts)
-            all_lines, remaining = filter_remaining_combos(combo_raw, done_keys)
-            return {
-                "ok": True,
-                "vps_id": vid,
-                "job_id": target_jid,
-                "filename": f"remaining_{vid}.txt",
-                "total": len(all_lines),
-                "checked_known": len(all_lines) - len(remaining),
-                "remaining_count": len(remaining),
-                "combo_text": ("\n".join(remaining) + "\n") if remaining else "",
-            }
-
-        try:
-            return await asyncio.to_thread(_compute)
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to read output {target_jid}/{vid}: {exc}") from exc
+        res = await _compute_remaining_combo_for_vps(vid, node_owner, job_id)
+        if not res.get("ok"):
+            raise HTTPException(status_code=int(res.get("status_code") or 404), detail=str(res.get("detail") or "Failed"))
+        res.pop("has_done", None)
+        return res
 
     @app.post("/api/v1/system/migrate-induk", dependencies=[Depends(require_owner_auth)])
     async def migrate_induk(body: MigrateIndukBody):

@@ -944,3 +944,214 @@ def test_vpn_gateway_logs_single_offline_and_pool(tmp_path, monkeypatch):
         assert "[10.0.0.2:8080] auto-recovered slot 1" in msgs
         assert any("Induk->GW POST /lease: pool node unreachable" in m for m in msgs)
         assert [x["ts"] for x in plogs] == sorted(x["ts"] for x in plogs)
+
+
+def test_auto_idle_resumes_incomplete_job_before_generating(tmp_path, monkeypatch):
+    import io
+    import time
+    import zipfile
+    from induk.gen_service import GenQueueManager
+
+    for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN"):
+        monkeypatch.delenv(_k, raising=False)
+
+    enqueue_calls: list[str] = []
+    orig_enqueue = GenQueueManager.enqueue
+
+    def _spy_enqueue(self, *args, **kwargs):
+        enqueue_calls.append(str(kwargs.get("vps_label") or ""))
+        return orig_enqueue(self, *args, **kwargs)
+
+    monkeypatch.setattr(GenQueueManager, "enqueue", _spy_enqueue)
+
+    app = create_app(
+        db_path=str(tmp_path / "ai_res.db"),
+        data_dir=str(tmp_path / "ai_res_data"),
+        api_key="ai-key",
+        auto_idle_poll_s=0.0,
+    )
+    hdr = {"X-API-Key": "ai-key"}
+
+    with TestClient(app) as client:
+        client.post(
+            "/api/v1/auto-idle",
+            json={"enabled": True, "idle_minutes": 5, "count": 1000, "default_workers": 4, "default_tabs": 2, "default_browsers": 4, "skip_windows": True},
+            headers=hdr,
+        )
+        t0 = client.post("/api/v1/vps", json={"vps_id": "vps-lease0"}, headers=hdr).json()["agent_token"]
+        tp = client.post("/api/v1/vps", json={"vps_id": "vps-part"}, headers=hdr).json()["agent_token"]
+        ah0, ahp = {"Authorization": f"Bearer {t0}"}, {"Authorization": f"Bearer {tp}"}
+
+        r0 = client.post(
+            "/api/v1/jobs/dispatch",
+            json={"vps_ids": ["vps-lease0"], "mode": "split", "combo_text": "a1:p1\na2:p2\na3:p3\na4:p4", "filename": "batch_zero.txt"},
+            headers=hdr,
+        )
+        rp = client.post(
+            "/api/v1/jobs/dispatch",
+            json={"vps_ids": ["vps-part"], "mode": "split", "combo_text": "b1:p1\nb2:p2\nb3:p3\nb4:p4", "filename": "batch_part.txt"},
+            headers=hdr,
+        )
+        assert r0.status_code == 200 and rp.status_code == 200
+        jid0, jidp = r0.json()["job_id"], rp.json()["job_id"]
+
+        # Upload empty finished zip for vps-lease0 (like agent after VPN_LEASE_LOST max_r at 0/4)
+        z0 = io.BytesIO()
+        with zipfile.ZipFile(z0, "w"):
+            pass
+        assert client.post(f"/api/v1/agent/output/{jid0}", content=z0.getvalue(), headers=ah0).status_code == 200
+
+        # Upload 2/4 checked zip for vps-part (even with .done written on VPN_LEASE_LOST)
+        zp = io.BytesIO()
+        with zipfile.ZipFile(zp, "w") as zf:
+            zf.writestr("invalid.txt", "b1:p1|2026-12-22 01:00:00\n")
+            zf.writestr("hit_valid.txt", "b2:p2|x|1|Nick|2026-12-22 01:00:01\n")
+        assert client.post(f"/api/v1/agent/output/{jidp}", content=zp.getvalue(), headers=ahp).status_code == 200
+
+        with (
+            client.websocket_connect("/ws/agent", headers=ah0) as ws0,
+            client.websocket_connect("/ws/agent", headers=ahp) as wsp,
+        ):
+            for ws in (ws0, wsp):
+                m_init = ws.receive_json()
+                assert m_init["command"]["type"] == "START"
+                ws.send_json({"type": "cmd_ack", "cmd_id": m_init["command"]["cmd_id"], "ok": True, "message": "ok"})
+
+            ws0.send_json({
+                "type": "telemetry", "agent_state": "IDLE", "os_info": "ubuntu-22.04",
+                "job_id": jid0, "progress": {"status": "VPN_LEASE_LOST", "checked": 0, "total": 4},
+            })
+            wsp.send_json({
+                "type": "telemetry", "agent_state": "IDLE", "os_info": "ubuntu-22.04",
+                "job_id": jidp, "progress": {"status": "VPN_LEASE_LOST", "checked": 0, "total": 2},
+            })
+            for ws in (ws0, wsp):
+                ws.send_json({"type": "ping"})
+                assert ws.receive_json()["type"] == "pong"
+
+            old_t = time.time() - 310.0
+            app.state.auto_idle_idle_since["vps-lease0"] = old_t
+            app.state.auto_idle_idle_since["vps-part"] = old_t
+            trig = client.portal.call(app.state.run_auto_idle_tick)
+            assert set(trig) == {"vps-lease0", "vps-part"}
+
+            st_ai = None
+            for _ in range(100):
+                st_ai = client.get("/api/v1/auto-idle", headers=hdr).json()
+                if len(st_ai["recent"]) >= 2:
+                    break
+                time.sleep(0.05)
+            assert st_ai is not None and len(st_ai["recent"]) >= 2
+            assert enqueue_calls == []  # Did NOT call gen_mgr.enqueue!
+
+            m0, mp = ws0.receive_json(), wsp.receive_json()
+            assert m0["command"]["type"] == "START" and mp["command"]["type"] == "START"
+            pl0, plp = m0["command"]["payload"], mp["command"]["payload"]
+            assert pl0["output_name"] == "batch_zero"
+            assert plp["output_name"] == "batch_part"
+            assert client.get(pl0["combo_url"], headers=ah0).text.splitlines() == ["a1:p1", "a2:p2", "a3:p3", "a4:p4"]
+            assert client.get(plp["combo_url"], headers=ahp).text.splitlines() == ["b3:p3", "b4:p4"]
+
+            rec0 = next(r for r in st_ai["recent"] if r["vps_id"] == "vps-lease0")
+            recp = next(r for r in st_ai["recent"] if r["vps_id"] == "vps-part")
+            assert rec0["resumed"] is True and rec0["gen_file"] == f"resume:{jid0}" and rec0["count"] == 4
+            assert recp["resumed"] is True and recp["gen_file"] == f"resume:{jidp}" and recp["count"] == 2
+
+
+def test_auto_idle_generates_new_batch_when_job_completed_or_recheck(tmp_path, monkeypatch):
+    import io
+    import time
+    import zipfile
+    from induk.gen_service import GenQueueManager
+
+    for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN"):
+        monkeypatch.delenv(_k, raising=False)
+
+    enqueue_calls: list[str] = []
+    orig_enqueue = GenQueueManager.enqueue
+
+    def _spy_enqueue(self, *args, **kwargs):
+        enqueue_calls.append(str(kwargs.get("vps_label") or ""))
+        return orig_enqueue(self, *args, **kwargs)
+
+    monkeypatch.setattr(GenQueueManager, "enqueue", _spy_enqueue)
+
+    app = create_app(
+        db_path=str(tmp_path / "ai_done.db"),
+        data_dir=str(tmp_path / "ai_done_data"),
+        api_key="ai-key",
+        auto_idle_poll_s=0.0,
+    )
+    hdr = {"X-API-Key": "ai-key"}
+
+    with TestClient(app) as client:
+        client.post(
+            "/api/v1/auto-idle",
+            json={"enabled": True, "idle_minutes": 5, "count": 1000, "default_workers": 4, "default_tabs": 2, "default_browsers": 4, "skip_windows": True},
+            headers=hdr,
+        )
+        td = client.post("/api/v1/vps", json={"vps_id": "vps-done"}, headers=hdr).json()["agent_token"]
+        tr = client.post("/api/v1/vps", json={"vps_id": "vps-rc"}, headers=hdr).json()["agent_token"]
+        ahd, ahr = {"Authorization": f"Bearer {td}"}, {"Authorization": f"Bearer {tr}"}
+
+        rd = client.post(
+            "/api/v1/jobs/dispatch",
+            json={"vps_ids": ["vps-done"], "mode": "split", "combo_text": "d1:p1\nd2:p2\nd3:p3\nd4:p4", "filename": "done_batch.txt"},
+            headers=hdr,
+        )
+        rr = client.post(
+            "/api/v1/jobs/dispatch",
+            json={"vps_ids": ["vps-rc"], "mode": "split", "combo_text": "r1:p1\nr2:p2\nr3:p3", "output_name_override": "rc_valid_01"},
+            headers=hdr,
+        )
+        assert rd.status_code == 200 and rr.status_code == 200
+        jidd, jidr = rd.json()["job_id"], rr.json()["job_id"]
+        assert jidr.startswith("rc_")
+
+        # vps-done zip lagged 1 line, so remaining_count=1, but progress reports checked >= total (DONE)
+        zd = io.BytesIO()
+        with zipfile.ZipFile(zd, "w") as zf:
+            zf.writestr("invalid.txt", "d1:p1|x\nd2:p2|x\nd3:p3|x\n")
+        assert client.post(f"/api/v1/agent/output/{jidd}", content=zd.getvalue(), headers=ahd).status_code == 200
+
+        with (
+            client.websocket_connect("/ws/agent", headers=ahd) as wsd,
+            client.websocket_connect("/ws/agent", headers=ahr) as wsr,
+        ):
+            for ws in (wsd, wsr):
+                m_init = ws.receive_json()
+                assert m_init["command"]["type"] == "START"
+                ws.send_json({"type": "cmd_ack", "cmd_id": m_init["command"]["cmd_id"], "ok": True, "message": "ok"})
+
+            wsd.send_json({
+                "type": "telemetry", "agent_state": "IDLE", "os_info": "ubuntu-22.04",
+                "job_id": jidd, "progress": {"status": "DONE", "checked": 4, "total": 4},
+            })
+            wsr.send_json({
+                "type": "telemetry", "agent_state": "IDLE", "os_info": "ubuntu-22.04",
+                "job_id": jidr, "progress": {"status": "VPN_LEASE_LOST", "checked": 1, "total": 3},
+            })
+            for ws in (wsd, wsr):
+                ws.send_json({"type": "ping"})
+                assert ws.receive_json()["type"] == "pong"
+
+            old_t = time.time() - 310.0
+            app.state.auto_idle_idle_since["vps-done"] = old_t
+            app.state.auto_idle_idle_since["vps-rc"] = old_t
+            trig = client.portal.call(app.state.run_auto_idle_tick)
+            assert set(trig) == {"vps-done", "vps-rc"}
+
+            st_ai = None
+            for _ in range(150):
+                st_ai = client.get("/api/v1/auto-idle", headers=hdr).json()
+                if len(st_ai["recent"]) >= 2:
+                    break
+                time.sleep(0.05)
+            assert st_ai is not None and len(st_ai["recent"]) >= 2
+            assert set(enqueue_calls) == {"vps-done", "vps-rc"}
+
+            md, mr = wsd.receive_json(), wsr.receive_json()
+            assert md["command"]["type"] == "START" and mr["command"]["type"] == "START"
+            assert len(client.get(md["command"]["payload"]["combo_url"], headers=ahd).text.splitlines()) == 1000
+            assert len(client.get(mr["command"]["payload"]["combo_url"], headers=ahr).text.splitlines()) == 1000
+            assert all(r["resumed"] is False for r in st_ai["recent"])
