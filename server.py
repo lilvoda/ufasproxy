@@ -1654,7 +1654,7 @@ def _provider_label(cfg_path: str) -> str:
     if low.startswith(("vpns-", "vpns_")) and len(parent) > 5:
         parent = parent[5:]
         low = parent.lower()
-    for base in ("proton", "surfshark", "nord", "purevpn", "pia", "express"):
+    for base in ("proton", "surfshark", "nord", "purevpn", "pia", "express", "cyberghost"):
         if low == base or low.startswith((f"{base}-", f"{base}_")):
             return base
     return parent
@@ -2328,12 +2328,13 @@ class GatewayServer:
         ("purevpn", 9),
         ("pia", 10),
         ("express", 10),
+        ("cyberghost", 6),
     )
-    _PROVIDER_ORDER = {"proton": 0, "surfshark": 1, "nord": 2, "purevpn": 3, "pia": 4, "express": 5}
+    _PROVIDER_ORDER = {"proton": 0, "surfshark": 1, "nord": 2, "purevpn": 3, "pia": 4, "express": 5, "cyberghost": 6}
 
     @staticmethod
     def _auth_cap_for(auth_path: str, cfg_path: str = "") -> int:
-        """Concurrent tunnel caps per auth account/provider (surfshark=25, pia=10, express=10, proton=9, nord=1, purevpn=9, free=1)."""
+        """Concurrent tunnel caps per auth account/provider (surfshark=25, pia=10, express=10, proton=9, nord=1, purevpn=9, cyberghost=6, free=1)."""
         local_parts: list[str] = []
         for p in (auth_path, cfg_path):
             if not p:
@@ -4721,6 +4722,7 @@ async def _selftest_gateway_async() -> None:
                             assert gw_c2._auth_cap_for("/vpns-purevpn/auth.txt") == 9
                             assert gw_c2._auth_cap_for("/vpns-pia/auth.txt") == 10
                             assert gw_c2._auth_cap_for("/vpns-express/auth.txt") == 10
+                            assert gw_c2._auth_cap_for("/vpns-cyberghost/auth.txt") == 6
                             # Tripped auth must still be retried (within cap) before exceeding another provider's cap
                             pop_s = next(k for k, v in gw_c2._reserved_cfgs.items() if "vpns-surfshark" + os.sep in v)
                             gw_c2._reserved_cfgs.pop(pop_s)
@@ -4871,6 +4873,7 @@ async def _selftest_gateway_async() -> None:
                 assert _provider_label("/x/vpns-proton-free/us.ovpn") == "proton"
                 assert _provider_label("/x/vpns-nord-2/sg123.nordvpn.com.udp.ovpn") == "nord"
                 assert _provider_label("/x/vpns-purevpn-2/sg2-auto-udp-qr.ovpn") == "purevpn"
+                assert _provider_label("/x/vpns-cyberghost/sg_89_187_162_108.udp.ovpn") == "cyberghost"
 
                 # message is not modified -> no fallback sendMessage
                 gw_tg._tg_last_text = ""
