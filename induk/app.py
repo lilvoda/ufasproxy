@@ -273,7 +273,7 @@ class AutoIdleConfigBody(BaseModel):
     idle_minutes: int = Field(default=5, ge=1, le=120)
     count: int = Field(default=50000, ge=1000, le=200000)
     default_workers: int = Field(default=4, ge=1, le=30)
-    default_tabs: int = Field(default=2, ge=1, le=3)
+    default_tabs: int = Field(default=2, ge=1, le=6)
     default_browsers: int = Field(default=4, ge=0, le=8)
     skip_windows: bool = True
 
@@ -581,10 +581,10 @@ def _validate_flag_value(flag: str, val: str) -> None:
     elif flag == "--tabs":
         try:
             t_n = int(val)
-            if not (0 <= t_n <= 3):
+            if not (0 <= t_n <= 6):
                 raise ValueError
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail="--tabs must be 0..3") from exc
+            raise HTTPException(status_code=400, detail="--tabs must be 0..6") from exc
     elif flag == "--browsers":
         try:
             b_n = int(val)
@@ -1357,7 +1357,7 @@ def create_app(
             pass
         try:
             if raw.get("default_tabs") is not None:
-                cfg["default_tabs"] = max(1, min(3, int(raw["default_tabs"])))
+                cfg["default_tabs"] = max(1, min(6, int(raw["default_tabs"])))
         except (TypeError, ValueError):
             pass
         try:
@@ -5441,7 +5441,7 @@ def create_app(
                 return
 
             eff_workers = max(1, min(30, int(default_workers)))
-            eff_tabs = max(1, min(3, int(default_tabs)))
+            eff_tabs = max(1, min(6, int(default_tabs)))
             eff_browsers = max(0, min(8, int(default_browsers)))
             raw_args = [str(x) for x in ((last_start or {}).get("args") or [])]
             filtered_args: list[str] = []
@@ -5546,7 +5546,7 @@ def create_app(
         skip_win = bool(auto_idle_cfg.get("skip_windows", True))
         gen_cnt = max(1000, min(200000, int(auto_idle_cfg.get("count") or 50000)))
         def_workers = max(1, min(30, int(auto_idle_cfg.get("default_workers") or 4)))
-        def_tabs = max(1, min(3, int(auto_idle_cfg.get("default_tabs") or 2)))
+        def_tabs = max(1, min(6, int(auto_idle_cfg.get("default_tabs") or 2)))
         def_browsers = max(0, min(8, int(auto_idle_cfg.get("default_browsers") if auto_idle_cfg.get("default_browsers") is not None else 4)))
         base_wait = (
             max(0.0, (_auto_idle_last_trigger_ts[0] + stagger_s) - now)

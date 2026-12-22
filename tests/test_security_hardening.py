@@ -375,7 +375,7 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "gw-hybrid-box", "hyb-save-btn", "app.js?v=72"):
+        for eid in ("gw-prov-box", "gw-prov-host", "gw-prov-pass", "gw-prov-btn", "gw-prov-log", "gw-hybrid-box", "hyb-save-btn", "app.js?v=73"):
             assert eid in html_txt
 
 
@@ -444,7 +444,7 @@ def test_login_cloudflare_turnstile_enforcement(tmp_path: Path):
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
     js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
-    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=25", "app.js?v=72"):
+    for eid in ("turnstile-wrap", "turnstile-box", "sec-traffic3d", "t3d-canvas", "t3d-inspector", "traffic3d.js?v=3", "styles.css?v=25", "app.js?v=73"):
         assert eid in html_txt
     assert "/api/v1/auth/config" in js_txt and "turnstile_token" in js_txt
     t3d_js = (static_dir / "traffic3d.js").read_text(encoding="utf-8")

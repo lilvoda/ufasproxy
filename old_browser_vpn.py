@@ -5962,7 +5962,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
         _is_metered_slot_url(base_proxy_info)
         or (not base_proxy_info and pool and all(_is_metered_slot_url(p) for p in pool))
     )
-    n_tabs           = 1 if is_metered_slot else max(1, min(3, int(tabs_per_ctx or (2 if TWO_TAB else 1))))
+    n_tabs           = 1 if is_metered_slot else max(1, min(6, int(tabs_per_ctx or (2 if TWO_TAB else 1))))
     ctx              = None
     pages: list      = [None] * n_tabs
     cur_browser      = browser
@@ -7322,7 +7322,7 @@ async def async_main():
     pa.add_argument('--license-key', type=str, default='')
     pa.add_argument('--two-tab', dest='two_tab', action='store_true', default=None)
     pa.add_argument('--no-two-tab', dest='two_tab', action='store_false', default=None)
-    pa.add_argument('--tabs', type=int, default=0, help='Tabs per context (1-3, 0=auto/follow --two-tab)')
+    pa.add_argument('--tabs', type=int, default=0, help='Tabs per context (1-6, 0=auto/follow --two-tab)')
     pa.add_argument('--browsers', type=int, default=0, help='Chromium browser processes for sharding (0=auto, 1-8)')
     pa.add_argument('--ascii', action='store_true', help='Force pure ASCII UI (no Unicode box drawing)')
     pa.add_argument('--status-json', type=str, default='', help='Write periodic progress & Smart Controller snapshot to JSON file')
@@ -8030,7 +8030,7 @@ async def async_main():
             f"{vpn_coord.label()} (cmd)" if vpn_cmd else (f"{vpn_coord.label()} (manual-wait)" if vpn_wait else f"{vpn_coord.label()} (cooldown {int(waf_cooldown)}s)")
         )
     )
-    _tabs_arg_pre = max(0, min(3, int(getattr(args, 'tabs', 0) or 0)))
+    _tabs_arg_pre = max(0, min(6, int(getattr(args, 'tabs', 0) or 0)))
     _eff_tabs_pre = _tabs_arg_pre if _tabs_arg_pre > 0 else (2 if TWO_TAB else 1)
     _w_cfg_str = (
         f"AUTO (real CPU/RAM benchmark, {'auto' if auto_two_tab else _eff_tabs_pre}-tab)"
@@ -8263,7 +8263,7 @@ async def async_main():
         else:
             NUM_CONTEXTS = workers = spawn_w
 
-        tabs_arg = max(0, min(3, int(getattr(args, 'tabs', 0) or 0)))
+        tabs_arg = max(0, min(6, int(getattr(args, 'tabs', 0) or 0)))
         tabs_per_ctx = tabs_arg if tabs_arg > 0 else (2 if TWO_TAB else 1)
         _ACTIVE_TABS = tabs_per_ctx
         if tabs_arg >= 2:

@@ -428,9 +428,10 @@ function _readRunOpts() {
   const workers = ($("run-workers") && $("run-workers").value) || String(defW);
   const tabsVal = ($("run-two-tab") && $("run-two-tab").value) || String(defT);
   const browsersVal = ($("run-browsers") && $("run-browsers").value) || String(defB);
-  const two_tab = tabsVal === "auto" ? null : (tabsVal === "2" || tabsVal === "3" || tabsVal === "y");
+  const tNum = Number(tabsVal);
+  const two_tab = tabsVal === "auto" ? null : (tabsVal === "y" || (Number.isInteger(tNum) && tNum >= 2 && tNum <= 6));
   const args = [];
-  if (tabsVal === "1" || tabsVal === "2" || tabsVal === "3") args.push("--tabs", tabsVal);
+  if (Number.isInteger(tNum) && tNum >= 1 && tNum <= 6) args.push("--tabs", String(tNum));
   else if (tabsVal === "n") args.push("--tabs", "1");
   else if (tabsVal === "y") args.push("--tabs", "2");
   if (browsersVal !== "0") args.push("--browsers", browsersVal);
@@ -2540,7 +2541,7 @@ async function loadAutoIdle(forceInputs = false) {
     const kVal = Math.max(1, Math.round(num(cfg.count, 50000) / 1000));
     const minsVal = num(cfg.idle_minutes, 5);
     const defW = num(cfg.default_workers, 4);
-    const defT = Math.max(1, Math.min(3, num(cfg.default_tabs, 2)));
+    const defT = Math.max(1, Math.min(6, num(cfg.default_tabs, 2)));
     const defB = cfg.default_browsers !== undefined ? Math.max(0, Math.min(8, num(cfg.default_browsers, 4))) : 4;
     _setInputIfIdle("auto-idle-k", kVal, forceInputs);
     _setInputIfIdle("auto-idle-mins", minsVal, forceInputs);
@@ -2612,7 +2613,7 @@ if ($("auto-idle-save-btn")) {
     const kVal = Math.max(1, Math.min(200, Math.floor(num($("auto-idle-k") && $("auto-idle-k").value, 50))));
     const idle_minutes = Math.max(1, Math.min(120, Math.floor(num($("auto-idle-mins") && $("auto-idle-mins").value, 5))));
     const default_workers = Math.max(1, Math.min(30, Math.floor(num($("auto-idle-workers") && $("auto-idle-workers").value, 4))));
-    const default_tabs = Math.max(1, Math.min(3, Math.floor(num($("auto-idle-tabs") && $("auto-idle-tabs").value, 2))));
+    const default_tabs = Math.max(1, Math.min(6, Math.floor(num($("auto-idle-tabs") && $("auto-idle-tabs").value, 2))));
     const default_browsers = Math.max(0, Math.min(8, Math.floor(num($("auto-idle-browsers") && $("auto-idle-browsers").value, 4))));
     const skip_windows = !!($("auto-idle-skip-win") && $("auto-idle-skip-win").checked);
     try {

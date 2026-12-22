@@ -740,8 +740,8 @@ def test_probe_defaults_rtt_buckets_and_ovpn_timeouts(tmp_path):
     import inspect
 
     sig = inspect.signature(_srv.probe_socks_mt_api)
-    assert sig.parameters["timeout_s"].default == 3.0
-    assert sig.parameters["max_rtt_ms"].default == 2000
+    assert sig.parameters["timeout_s"].default == 3.5
+    assert sig.parameters["max_rtt_ms"].default == 2800
     assert _srv.OvpnSlotManager.HANDSHAKE_TIMEOUT_S == 6.0
 
     # _rtt_bucket_for thresholds

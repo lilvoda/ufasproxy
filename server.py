@@ -387,8 +387,8 @@ async def _upgrade_tls(
 async def probe_socks_mt_api(
     socks_host: str,
     socks_port: int,
-    timeout_s: float = 3.0,
-    max_rtt_ms: int = 2000,
+    timeout_s: float = 3.5,
+    max_rtt_ms: int = 2800,
 ) -> tuple[bool, int, str]:
     """Probe Moonton API over SOCKS5+TLS and enforce HTTP status + RTT budget."""
     t0 = time.monotonic()
