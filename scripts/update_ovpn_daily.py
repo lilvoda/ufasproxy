@@ -203,7 +203,15 @@ def update_gluetun_template(
     old_files = sorted(glob.glob(os.path.join(dpath, "*.ovpn")))
     if not old_files:
         raise RuntimeError(f"No existing .ovpn template in {dpath}")
-    tmpl = open(old_files[0], encoding="utf-8", errors="ignore").read().replace("\r\n", "\n")
+    tmpl = ""
+    for fp in old_files:
+        cand = open(fp, encoding="utf-8", errors="ignore").read().replace("\r\n", "\n")
+        if _IP_RE.search(cand) and not re.search(r"(?im)^\s*proto\s+tcp", cand):
+            tmpl = cand
+            break
+    if not tmpl:
+        tmpl = open(old_files[0], encoding="utf-8", errors="ignore").read().replace("\r\n", "\n")
+        tmpl = re.sub(r"(?im)^(\s*proto\s+)tcp\S*", r"\1udp", tmpl)
     if not _IP_RE.search(tmpl):
         raise RuntimeError(f"No remote line in {old_files[0]}")
     data = json.loads(_fetch(f"{GLUETUN_BASE}/{json_name}").decode("utf-8"))
@@ -211,7 +219,7 @@ def update_gluetun_template(
     for srv in data.get("servers") or []:
         if srv.get("vpn", "openvpn") != "openvpn" or not srv.get("udp"):
             continue
-        cc = re.sub(r"[^a-z0-9]", "", str(srv.get("country") or "xx").lower())[:6] or "xx"
+        cc = re.sub(r"[^a-z0-9]", "", str(srv.get("country") or "xx").lower())[:24] or "xx"
         for ip in srv.get("ips") or []:
             if _is_ipv4(ip) and ip not in by_ip:
                 by_ip[ip] = cc

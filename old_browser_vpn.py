@@ -4418,6 +4418,26 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
 
     def on_req_fail(req):
         if req.method == 'POST' and ('mpass' in req.url or 'accountmtapi' in req.url):
+            fail_txt = str(getattr(req, 'failure', '') or '')
+            if 'ERR_ABORTED' in fail_txt and not req_sent.is_set():
+                return
+            post_raw = getattr(req, 'post_data', None) or ''
+            if post_raw:
+                try:
+                    pd = json.loads(post_raw)
+                    if isinstance(pd, dict):
+                        sent_op = pd.get('op', '')
+                        if sent_op and sent_op != 'new_login_pwd':
+                            return
+                        p_obj = pd.get('params') if isinstance(pd.get('params'), dict) else {}
+                        sent_acct = p_obj.get('account') or pd.get('account') or pd.get('email') or ''
+                        if sent_acct and str(sent_acct).strip().lower() != user.strip().lower():
+                            return
+                        sent_md5 = p_obj.get('md5pwd') or pd.get('md5pwd') or ''
+                        if sent_md5 and str(sent_md5).lower() != expected_md5:
+                            return
+                except Exception:
+                    pass
             api_result["proxy_err"] = True
             req_sent.set()
             resp_event.set()
@@ -4927,6 +4947,10 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None):
                         _VPNPOOL_CFG['dead_proxies'].add(srv)
                     _VPNPOOL_CFG['proxy_urls'].pop(pk, None)
                     _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}API slot #{port_lbl} dead (503) — disabled{W}")
+                    if not _VPNPOOL_CFG['proxy_urls']:
+                        _VPNPOOL_CFG['api_lease_id'] = ''
+                        _VPNPOOL_CFG['api_lease_dead'] = True
+                        _LIVE_LOGS.append(f" {c(RED)}!{W}  {c(RED)}ufasproxy all slots dead (503) — stopping workers{W}")
                 else:
                     if code != 503:
                         rot_503.pop(pk, None)
@@ -5413,8 +5437,11 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     _ci = (pool_idx + _off) % _n_pool
                     cand = pool[_ci]
                     pk = (cand.get('server', ''), cand.get('username', '') or '')
-                    if (not _is_dead(cand)) and (not _is_rot(cand)) and _PROXY_FAILS.get(pk, 0) < 3:
-                        _cands.append((_ci, cand, pk))
+                    if (not _is_dead(cand)) and (not _is_rot(cand)):
+                        if _PROXY_FAILS.get(pk, 0) < 3:
+                            _cands.append((_ci, cand, pk))
+                        else:
+                            _maybe_rotate_vpnpool_slot(cand)
                 if _cands:
                     _pref = [x for x in _cands if not (prev_pk and (rotate_ip or attempt > 1) and x[2] == prev_pk)] or _cands
                     _sel = min(_pref, key=lambda x: (_PROXY_LOAD.get(x[2], 0), _PROXY_FAILS.get(x[2], 0)))
@@ -6121,7 +6148,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             pk = (cur_proxy_info.get('server', ''), cur_proxy_info.get('username', ''))
                             _bump = 2 if err_msg in ('PROXY_HTTP_ERR', '407_TRAFFIC_EXHAUSTED') else 1
                             _PROXY_FAILS[pk] = _PROXY_FAILS.get(pk, 0) + _bump
-                            _rot_thr = 3 if _bump >= 2 else 4
+                            _rot_thr = 3
                             if _PROXY_FAILS[pk] >= _rot_thr:
                                 _maybe_rotate_vpnpool_slot(cur_proxy_info)
                         if not await _recover_ctx(my_gen, 'rotate'):
@@ -7549,11 +7576,16 @@ async def async_main():
                             st_l, res_l = await _lease_with_retry(need_slots, lease_timeout)
             except Exception as e_l:
                 p_out(f"{c(RED)}[!] Failed to contact ufasproxy ({vpn_api_url}): {e_l}{W}")
+                _VPNPOOL_CFG['api_lease_dead'] = True
+                aborted_on_errors = True
                 return
             if st_l != 200 or not isinstance(res_l, dict) or not res_l.get('lease_id') or not res_l.get('proxies'):
                 err_l = (res_l.get('error') or res_l.get('detail') or f'HTTP {st_l}') if isinstance(res_l, dict) else f'HTTP {st_l}'
                 hint_l = " (slots full / capacity exhausted)" if st_l == 409 else ""
                 p_out(f"{c(RED)}[!] ufasproxy lease failed ({st_l}): {err_l}{hint_l}{W}")
+                if st_l not in (401, 403):
+                    _VPNPOOL_CFG['api_lease_dead'] = True
+                    aborted_on_errors = True
                 return
             api_lease_id = str(res_l['lease_id'])
             leased_raw = [str(x).strip() for x in res_l['proxies'] if str(x).strip()]
@@ -7681,6 +7713,9 @@ async def async_main():
         if PROXY_ENABLED:
             _, _px_ok = await asyncio.gather(_launch_extra_browsers(), _rank_and_assign_proxies())
             if not _px_ok:
+                if vpn_api_url:
+                    _VPNPOOL_CFG['api_lease_dead'] = True
+                    aborted_on_errors = True
                 return
         else:
             await _launch_extra_browsers()

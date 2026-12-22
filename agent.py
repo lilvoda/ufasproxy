@@ -223,6 +223,7 @@ class MuseAgent:
         self._lifecycle_lock = threading.Lock()
         self._archive_lock = threading.Lock()
         self._flush_lock = threading.Lock()
+        self._cmd_lock = threading.Lock()
         self.seen_cmds: deque[str] = self._load_seen_cmds()
         self.proc: subprocess.Popen | None = None
         self.active_job: dict | None = None
@@ -269,17 +270,20 @@ class MuseAgent:
         return deque(maxlen=200)
 
     def mark_cmd_seen(self, cmd_id: str) -> bool:
-        if not cmd_id or cmd_id in self.seen_cmds:
+        if not cmd_id:
             return False
-        self.seen_cmds.append(cmd_id)
-        try:
-            tmp = f"{self.seen_cmds_path}.tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(list(self.seen_cmds), f)
-            os.replace(tmp, self.seen_cmds_path)
-        except OSError:
-            pass
-        return True
+        with self._cmd_lock:
+            if cmd_id in self.seen_cmds:
+                return False
+            self.seen_cmds.append(cmd_id)
+            try:
+                tmp = f"{self.seen_cmds_path}.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(list(self.seen_cmds), f)
+                os.replace(tmp, self.seen_cmds_path)
+            except OSError:
+                pass
+            return True
 
     def _load_benchmark(self) -> dict | None:
         if os.path.isfile(self.bench_path):
@@ -556,14 +560,33 @@ class MuseAgent:
                     with contextlib.suppress(Exception):
                         is_lease_lost = str(((json.loads(open(st_p, "r", encoding="utf-8").read()).get("stats") or {}).get("status") or "")).upper() == "VPN_LEASE_LOST"
                 next_life = int(job.get("lifetime_resumes") or prev_resumes) + 1
+                orig_jid = str(job.get("job_id") or "")
                 self.active_job["auto_resumes"] = prev_resumes + 1
                 self.active_job["lifetime_resumes"] = next_life
                 self.save_active_job(self.active_job)
-            try:
-                if is_lease_lost:
-                    delay_s = float(getattr(self, "_lease_resume_delay_s", self.LEASE_RESUME_DELAY_S))
-                    if delay_s > 0:
+            if is_lease_lost:
+                base_d = float(getattr(self, "_lease_resume_delay_s", self.LEASE_RESUME_DELAY_S))
+                delay_s = min(30.0, base_d * (2 ** min(4, prev_resumes)))
+                if delay_s > 0:
+                    # Release lifecycle lock during backoff sleep so STOP/START commands are not blocked.
+                    self._lifecycle_lock.release()
+                    try:
                         time.sleep(delay_s)
+                    finally:
+                        self._lifecycle_lock.acquire()
+                    with self._job_lock:
+                        cur_job = dict(self.active_job) if self.active_job else None
+                        if (
+                            not cur_job
+                            or str(cur_job.get("job_id") or "") != orig_jid
+                            or cur_job.get("stop_requested")
+                            or cur_job.get("output_uploaded")
+                        ):
+                            return False
+                        cur_pid = int(cur_job.get("pid") or 0)
+                        if cur_pid and _is_checker_pid_alive(cur_pid, str(cur_job.get("cmd_marker") or "")):
+                            return False
+            try:
                 self._safe_flush_hits()
                 self._start_checker(payload, upload_prev=False, auto_resumes=prev_resumes + 1)
                 return True
@@ -1102,7 +1125,7 @@ class MuseAgent:
             had_prev = bool(self.active_job)
             prev_offsets = dict((self.active_job or {}).get("offsets") or {})
             prev_life = int((self.active_job or {}).get("lifetime_resumes") or 0)
-            if had_prev:
+            if had_prev and upload_prev:
                 self.active_job["stop_requested"] = True
                 self.save_active_job(self.active_job)
         if had_prev:
@@ -1850,28 +1873,39 @@ class MuseAgent:
                         if wait_tasks:
                             await asyncio.gather(*wait_tasks, return_exceptions=True)
                         cmd_id = str(cmd.get("cmd_id") or "")
-                        if cmd_id and cmd_id in self.seen_cmds:
-                            ok, detail = True, "duplicate ignored"
-                        elif cmd_id and cmd_id in self._inflight_cmds:
-                            rec = self._inflight_cmds[cmd_id]
-                            await asyncio.to_thread(rec["ev"].wait, 120.0)
-                            ok, detail = bool(rec["ok"]), str(rec["detail"])
-                        else:
-                            rec = None
-                            if cmd_id:
+                        rec = None
+                        dup_seen = False
+                        wait_rec = None
+                        with self._cmd_lock:
+                            if cmd_id and cmd_id in self.seen_cmds:
+                                dup_seen = True
+                            elif cmd_id and cmd_id in self._inflight_cmds:
+                                wait_rec = self._inflight_cmds[cmd_id]
+                            elif cmd_id:
                                 rec = {"ev": threading.Event(), "ok": False, "detail": "interrupted"}
                                 self._inflight_cmds[cmd_id] = rec
-                            try:
-                                ok, detail = await asyncio.to_thread(self.execute_command, cmd)
-                                if rec is not None:
-                                    rec["ok"] = ok
-                                    rec["detail"] = detail
-                            finally:
-                                if rec is not None:
-                                    rec["ev"].set()
-                                    self._inflight_cmds.pop(cmd_id, None)
-                            if ok and cmd_id:
-                                self.mark_cmd_seen(cmd_id)
+                        if dup_seen:
+                            ok, detail = True, "duplicate ignored"
+                        elif wait_rec is not None:
+                            await asyncio.to_thread(wait_rec["ev"].wait, 120.0)
+                            ok, detail = bool(wait_rec["ok"]), str(wait_rec["detail"])
+                        else:
+                            def _exec_and_track() -> tuple[bool, str]:
+                                try:
+                                    res_ok, res_det = self.execute_command(cmd)
+                                    if rec is not None:
+                                        rec["ok"] = res_ok
+                                        rec["detail"] = res_det
+                                    if res_ok and cmd_id:
+                                        self.mark_cmd_seen(cmd_id)
+                                    return res_ok, res_det
+                                finally:
+                                    if rec is not None:
+                                        rec["ev"].set()
+                                        with self._cmd_lock:
+                                            self._inflight_cmds.pop(cmd_id, None)
+
+                            ok, detail = await asyncio.to_thread(_exec_and_track)
                         with contextlib.suppress(Exception):
                             await ws.send(json.dumps({"type": "cmd_ack", "cmd_id": cmd_id, "ok": ok, "message": detail}))
                         if self._pending_reconnect:

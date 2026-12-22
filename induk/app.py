@@ -956,7 +956,14 @@ def create_app(
             own = str(rec.get("owner") or "").strip()
             vid = str(rec.get("vps_id") or "").strip()
             if own and vid:
-                loaded[lid] = {"owner": own, "vps_id": vid, "count": int(rec.get("count") or 0), "expires_at": exp_at}
+                loaded[lid] = {
+                    "owner": own,
+                    "vps_id": vid,
+                    "count": int(rec.get("count") or 0),
+                    "expires_at": exp_at,
+                    "created_at": float(rec.get("created_at") or 0.0),
+                    "gw_url": str(rec.get("gw_url") or "").strip().rstrip("/"),
+                }
         return loaded
 
     def _save_broker_leases_locked() -> None:
@@ -1215,47 +1222,50 @@ def create_app(
             return 502, {}
 
     def _acquire_lookup_proxy_sync() -> tuple[bool, str]:
-        gw_url, gw_tok = _resolve_gw_cfg()
-        if not gw_url or not gw_tok:
+        pool = _resolve_gw_pool()
+        if not pool:
             return False, ""
+        pool_by_url = {g["url"]: g["token"] for g in pool}
         with _lookup_proxy_lock:
             now = time.time()
+            cur_gw = str(_lookup_proxy_state.get("gw_url") or "").rstrip("/")
             lid = str(_lookup_proxy_state.get("lease_id") or "")
             px = str(_lookup_proxy_state.get("proxy_url") or "")
             exp_at = float(_lookup_proxy_state.get("expires_at") or 0.0)
             last_hb = float(_lookup_proxy_state.get("last_hb") or 0.0)
-            if _lookup_proxy_state.get("gw_url") == gw_url and lid and px and exp_at - 90.0 > now:
+            if cur_gw in pool_by_url and lid and px and exp_at - 90.0 > now:
                 if now - last_hb >= 150.0:
-                    st_hb, d_hb = _gw_sync_post(gw_url, gw_tok, "/heartbeat", {"lease_id": lid, "ttl_s": 420}, timeout_s=8.0)
+                    st_hb, d_hb = _gw_sync_post(cur_gw, pool_by_url[cur_gw], "/heartbeat", {"lease_id": lid, "ttl_s": 420}, timeout_s=8.0)
                     if 200 <= st_hb < 300 and d_hb.get("ok"):
                         _lookup_proxy_state["expires_at"] = float(d_hb.get("expires_at") or (now + 420.0))
                         _lookup_proxy_state["last_hb"] = now
                         return True, px
                 else:
                     return True, px
-            st_l, d_l = _gw_sync_post(
-                gw_url, gw_tok, "/lease",
-                {"count": 1, "ttl_s": 420, "client": "induk:lookup", "replace_client": True},
-                timeout_s=25.0,
-            )
-            proxies = d_l.get("proxies") if isinstance(d_l, dict) else None
-            if 200 <= st_l < 300 and d_l.get("lease_id") and isinstance(proxies, list) and proxies:
-                p0 = proxies[0]
-                new_px = (
-                    p0 if isinstance(p0, str)
-                    else (p0.get("proxy_url") or p0.get("http_url") or "") if isinstance(p0, dict)
-                    else ""
-                ).strip()
-                if new_px:
-                    _lookup_proxy_state.update({
-                        "gw_url": gw_url,
-                        "lease_id": str(d_l["lease_id"]),
-                        "proxy_url": new_px,
-                        "expires_at": float(d_l.get("expires_at") or (now + 420.0)),
-                        "last_hb": now,
-                        "fail_streak": 0,
-                    })
-                    return True, new_px
+            for g in pool:
+                st_l, d_l = _gw_sync_post(
+                    g["url"], g["token"], "/lease",
+                    {"count": 1, "ttl_s": 420, "client": "induk:lookup", "replace_client": True},
+                    timeout_s=25.0,
+                )
+                proxies = d_l.get("proxies") if isinstance(d_l, dict) else None
+                if 200 <= st_l < 300 and d_l.get("lease_id") and isinstance(proxies, list) and proxies:
+                    p0 = proxies[0]
+                    new_px = (
+                        p0 if isinstance(p0, str)
+                        else (p0.get("proxy_url") or p0.get("http_url") or "") if isinstance(p0, dict)
+                        else ""
+                    ).strip()
+                    if new_px:
+                        _lookup_proxy_state.update({
+                            "gw_url": g["url"],
+                            "lease_id": str(d_l["lease_id"]),
+                            "proxy_url": new_px,
+                            "expires_at": float(d_l.get("expires_at") or (now + 420.0)),
+                            "last_hb": now,
+                            "fail_streak": 0,
+                        })
+                        return True, new_px
         raise RuntimeError("VPN lookup proxy unavailable")
 
     def _run_server_valid_lookup(guid: int, sess: str, upas: str) -> dict | None:
@@ -1426,10 +1436,16 @@ def create_app(
                 _lookup_state["exec"] = None
             with _lookup_proxy_lock:
                 lk_lid = str(_lookup_proxy_state.get("lease_id") or "")
+                lk_gw = str(_lookup_proxy_state.get("gw_url") or "")
                 _lookup_proxy_state.update({"lease_id": "", "proxy_url": "", "expires_at": 0.0})
             if lk_lid:
+                tu, tt = _lookup_gw_creds(lk_gw) if lk_gw else ("", "")
                 with contextlib.suppress(Exception):
-                    await _gw_http_call("POST", "/release", {"lease_id": lk_lid}, timeout_s=2.0, retries=1)
+                    await _gw_http_call(
+                        "POST", "/release", {"lease_id": lk_lid}, timeout_s=2.0, retries=1,
+                        gw_url_override=(tu if len(_resolve_gw_pool()) > 1 and tu else ""),
+                        gw_tok_override=(tt if len(_resolve_gw_pool()) > 1 and tu else ""),
+                    )
             if isinstance(lexec, ThreadPoolExecutor):
                 lexec.shutdown(wait=False, cancel_futures=True)
             gw_exec_ref[0] = None
@@ -4269,6 +4285,8 @@ def create_app(
                     return he.code, _json.loads(txt)
                 except Exception:
                     return he.code, {"ok": False, "error": txt[:120]}
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                return 502, {"ok": False, "error": str(exc)[:120]}
 
         known_gw = str((active_broker_leases.get(lid) or {}).get("gw_url") or "").rstrip("/") if lid else ""
 
@@ -6336,46 +6354,66 @@ def create_app(
                 return
             broker_reconcile_state["last_t"] = now_m
             snap_started = time.time()
-            try:
-                st, gw_st = await _gw_http_call("GET", "/status", None, timeout_s=5.0)
-            except Exception as exc:
-                LOG.warning("Broker lease reconcile skipped: %s", exc)
-                return
-            if st != 200 or not isinstance(gw_st, dict) or not isinstance(gw_st.get("leases"), list):
-                return
+            pool = _resolve_gw_pool()
+            if len(pool) > 1:
+                results = await _fetch_pool_statuses(pool, timeout_s=5.0)
+            else:
+                g0_url = pool[0]["url"] if pool else ""
+                try:
+                    st, gw_st = await _gw_http_call("GET", "/status", None, timeout_s=5.0)
+                    results = [({"url": g0_url, "token": ""}, st, gw_st if isinstance(gw_st, dict) else {})]
+                except Exception as exc:
+                    LOG.warning("Broker lease reconcile skipped: %s", exc)
+                    return
             now_w = time.time()
+            ok_gws: set[str] = set()
             rebuilt: dict[str, dict] = {}
-            for x in gw_st["leases"]:
-                if not isinstance(x, dict):
+            for g_info, st, gw_st in results:
+                if st != 200 or not isinstance(gw_st, dict) or not isinstance(gw_st.get("leases"), list):
                     continue
-                xlid = str(x.get("lease_id") or "").strip()
-                cli = str(x.get("client") or "").strip()
-                if not xlid or ":" not in cli:
-                    continue
-                own_p, vid_p = cli.split(":", 1)
-                own_p, vid_p = own_p.strip(), vid_p.strip()
-                ten_p = str(x.get("tenant") or "").strip()
-                if not own_p or not vid_p or (ten_p and ten_p != own_p):
-                    continue
-                if x.get("expires_at") is not None:
-                    exp_p = float(x["expires_at"])
-                elif x.get("rem_ttl_s") is not None:
-                    exp_p = now_w + float(x["rem_ttl_s"])
-                else:
-                    exp_p = now_w + 120.0
-                if exp_p > now_w:
-                    rebuilt[xlid] = {
-                        "owner": own_p,
-                        "vps_id": vid_p,
-                        "count": int(x.get("count") or 0),
-                        "expires_at": exp_p,
-                    }
+                g_url = str(g_info.get("url") or "").rstrip("/")
+                ok_gws.add(g_url)
+                for x in gw_st["leases"]:
+                    if not isinstance(x, dict):
+                        continue
+                    xlid = str(x.get("lease_id") or "").strip()
+                    cli = str(x.get("client") or "").strip()
+                    if not xlid or ":" not in cli:
+                        continue
+                    own_p, vid_p = cli.split(":", 1)
+                    own_p, vid_p = own_p.strip(), vid_p.strip()
+                    ten_p = str(x.get("tenant") or "").strip()
+                    if not own_p or not vid_p or (ten_p and ten_p != own_p):
+                        continue
+                    if x.get("expires_at") is not None:
+                        exp_p = float(x["expires_at"])
+                    elif x.get("rem_ttl_s") is not None:
+                        exp_p = now_w + float(x["rem_ttl_s"])
+                    else:
+                        exp_p = now_w + 120.0
+                    if exp_p > now_w:
+                        rebuilt[xlid] = {
+                            "owner": own_p,
+                            "vps_id": vid_p,
+                            "count": int(x.get("count") or 0),
+                            "expires_at": exp_p,
+                            "gw_url": g_url,
+                        }
+            if not ok_gws:
+                return
+            primary_url = pool[0]["url"] if pool else ""
             async with broker_lock:
+                merged: dict[str, dict] = {}
                 for xlid, cur_rec in active_broker_leases.items():
-                    if xlid not in rebuilt and float(cur_rec.get("created_at") or 0.0) >= snap_started:
-                        rebuilt[xlid] = cur_rec
+                    if xlid in rebuilt:
+                        continue
+                    rec_gw = str(cur_rec.get("gw_url") or "").rstrip("/")
+                    eff_gw = rec_gw or primary_url
+                    if float(cur_rec.get("created_at") or 0.0) >= snap_started or (len(pool) > 1 and eff_gw not in ok_gws):
+                        merged[xlid] = cur_rec
+                merged.update(rebuilt)
                 active_broker_leases.clear()
-                active_broker_leases.update(rebuilt)
+                active_broker_leases.update(merged)
                 _save_broker_leases_locked()
 
     async def _verify_or_reconcile_broker_lease(lid: str, eff_owner: str, vps_id: str, *, pop: bool = False) -> JSONResponse | None:
@@ -6521,6 +6559,14 @@ def create_app(
                 status, gw_resp = await _gw_http_call("POST", "/lease", fwd, timeout_s=180.0, retries=1)
             if 200 <= status < 300 and gw_resp.get("lease_id"):
                 new_lid = str(gw_resp["lease_id"])
+                if await request.is_disconnected():
+                    with contextlib.suppress(Exception):
+                        await _gw_http_call(
+                            "POST", "/release", {"lease_id": new_lid}, timeout_s=10.0, retries=1,
+                            gw_url_override=(chosen_gw_url if len(pool) > 1 else ""),
+                            gw_tok_override=(chosen_gw_tok if len(pool) > 1 else ""),
+                        )
+                    return JSONResponse(status_code=499, content={"ok": False, "error": "client disconnected"})
                 u_now = await db.get_user(eff_owner)
                 if eff_owner != resolved_user and not is_own:
                     exp_now = float((u_now or {}).get("expires_at") or 0.0)
@@ -6623,9 +6669,9 @@ def create_app(
         rec_gw = str((active_broker_leases.get(lid) or {}).get("gw_url") or "")
         if len(_resolve_gw_pool()) > 1 and rec_gw:
             tu, tt = _lookup_gw_creds(rec_gw)
-            status, gw_resp = await _gw_http_call("POST", "/rotate", body, timeout_s=90.0, gw_url_override=tu, gw_tok_override=tt)
+            status, gw_resp = await _gw_http_call("POST", "/rotate", body, timeout_s=120.0, retries=1, gw_url_override=tu, gw_tok_override=tt)
         else:
-            status, gw_resp = await _gw_http_call("POST", "/rotate", body, timeout_s=90.0)
+            status, gw_resp = await _gw_http_call("POST", "/rotate", body, timeout_s=120.0, retries=1)
         async with broker_lock:
             rec2 = active_broker_leases.get(lid)
             if status == 404:

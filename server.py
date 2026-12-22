@@ -72,12 +72,24 @@ _REGION_TIERS: tuple[tuple[str, ...], ...] = (
 )
 
 
+_REGION_NAME_TIERS: tuple[tuple[str, ...], ...] = (
+    ("singap", "sgp"),
+    ("malays", "indone", "thaila", "vietna", "hongko", "hong_k", "taiwan", "philip", "macau", "macao"),
+    ("japan", "korea", "southk", "south_k", "india", "austra", "newzea", "new_ze"),
+    ("unitedstates", "unitedkingdom", "united_states", "united_kingdom", "united_", "usa", "canada", "nether", "german", "france", "switze"),
+)
+
+
 def _ovpn_region_tier(path: str) -> int:
     """Rank config by proximity to SEA/Singapore targets (0=SG .. 4=distant)."""
     bn = os.path.basename(path).lower()
+    stripped = re.sub(r"^(?:ss|pure)_", "", bn)
+    for tier, names in enumerate(_REGION_NAME_TIERS):
+        if any(stripped.startswith(k) for k in names):
+            return tier
     if any(k in bn for k in ("singapore", "sgp")):
         return 0
-    m = re.match(r"^([a-z]{2})(?:[-.]|(?=\d)|$)", bn)
+    m = re.match(r"^([a-z]{2})(?:[-._]|(?=\d)|$)", stripped)
     cc = m.group(1) if m else ""
     if not cc:
         return 4
@@ -491,6 +503,7 @@ class OvpnSlotManager:
         self._slot_killswitch: dict[int, bool] = {}
         self._last_rtt_ms: dict[str, int] = {}
         self._auth_failed_events: dict[str, float] = {}
+        self._last_fail_kind: dict[str, str] = {}
         self._watchers: dict[int, asyncio.Task[None]] = {}
         self._setup_lock = asyncio.Lock()
         self._wan_iface = ""
@@ -677,7 +690,10 @@ class OvpnSlotManager:
         ns_etc = f"/etc/netns/{ns}"
         os.makedirs(ns_etc, exist_ok=True)
         with open(os.path.join(ns_etc, "resolv.conf"), "w", encoding="utf-8") as fh:
-            fh.write("options timeout:1 attempts:1\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+            fh.write("options timeout:2 attempts:2\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+        # Prefer IPv4 in glibc getaddrinfo inside IPv6-blocked netns (microsocks 1.0.1 lacks -b <ip>).
+        with open(os.path.join(ns_etc, "gai.conf"), "w", encoding="utf-8") as fh:
+            fh.write("precedence ::ffff:0:0/96  100\n")
 
         for cmd in (
             ("ip", "netns", "add", ns),
@@ -940,11 +956,8 @@ class OvpnSlotManager:
         log_chunks: list[str] = []
         log_txt = ""
         auth_failed = False
-        while time.monotonic() < deadline:
-            if ovpn_proc.returncode is not None:
-                break
-            if ms_proc is not None and ms_proc.returncode is not None:
-                break
+        def _drain_log() -> None:
+            nonlocal last_sz, log_txt
             if os.path.isfile(log_path):
                 sz = os.path.getsize(log_path)
                 if sz > last_sz:
@@ -955,12 +968,18 @@ class OvpnSlotManager:
                     if delta:
                         log_chunks.append(delta)
                         log_txt = "".join(log_chunks[-4:])
+
+        while time.monotonic() < deadline:
+            exited = ovpn_proc.returncode is not None or (ms_proc is not None and ms_proc.returncode is not None)
+            _drain_log()
             if "AUTH_FAILED" in log_txt:
                 auth_failed = True
                 LOG.warning("slot %d auth failed for %s", slot, abs_cfg)
                 break
             if "network-unreachable" in log_txt or "Network unreachable" in log_txt:
                 LOG.warning("slot %d network unreachable for %s", slot, abs_cfg)
+                break
+            if exited:
                 break
             if "Initialization Sequence Completed" in log_txt:
                 pids, tun_up = await asyncio.gather(self._netns_pids(slot), self._tun_is_up(slot))
@@ -971,6 +990,7 @@ class OvpnSlotManager:
 
         if not ready:
             self._last_rtt_ms[abs_cfg] = 99999 if auth_failed else 9999
+            self._last_fail_kind[abs_cfg] = "auth" if auth_failed else "handshake"
             if auth_failed:
                 ak = self._cfg_auth.get(abs_cfg, self.auth_file) or os.path.dirname(abs_cfg)
                 self._auth_failed_events[ak] = time.monotonic()
@@ -993,16 +1013,19 @@ class OvpnSlotManager:
             ms_proc = await self._spawn_microsocks(slot)
             procs.append(ms_proc)
         if not await self._wait_tcp_ready(f"198.18.{slot}.2", 1080, ms_proc, timeout_s=1.0):
+            self._last_fail_kind[abs_cfg] = "probe"
             return False
 
         ok, rtt_ms, detail = await probe_socks_mt_api(f"198.18.{slot}.2", 1080)
-        if not ok and "TimeoutError" in detail and ovpn_proc.returncode is None:
-            await asyncio.sleep(0.25)
+        if not ok and ovpn_proc.returncode is None and not detail.startswith(("HTTP ", "RTT ")):
+            await asyncio.sleep(0.35)
             ok, rtt_ms, detail = await probe_socks_mt_api(f"198.18.{slot}.2", 1080)
         if not ok:
             self._last_rtt_ms[abs_cfg] = max(4500, rtt_ms)
+            self._last_fail_kind[abs_cfg] = "probe"
             LOG.warning("slot %d MT probe failed (%s, %dms) on %s", slot, detail, rtt_ms, abs_cfg)
             return False
+        self._last_fail_kind.pop(abs_cfg, None)
         self._last_rtt_ms[abs_cfg] = rtt_ms
 
         self._watchers[slot] = asyncio.create_task(self._watch_ovpn_exit(slot, ovpn_proc, ms_proc))
@@ -1884,7 +1907,11 @@ class GatewayServer:
         if built is None:
             return 400, {"ok": False, "error": "no .ovpn configs found"}
         async with self._lock:
+            prev_meta = self._cfg_meta
             self._apply_config_index(*built)
+            for rc in self._reserved_cfgs.values():
+                if rc and rc not in self._cfg_meta and rc in prev_meta:
+                    self._cfg_meta[rc] = prev_meta[rc]
             if hasattr(self.slot_manager, "_cfg_auth"):
                 self.slot_manager._cfg_auth = dict(self._cfg_auth)
             if hasattr(self.slot_manager, "auth_file"):
@@ -2013,8 +2040,16 @@ class GatewayServer:
         meta = self._cfg_meta.get(cfg)
         prov = meta[0] if meta else _provider_label(cfg)
         ak = meta[2] if meta else (self._cfg_auth.get(cfg, self._auth_file) or os.path.dirname(os.path.abspath(cfg)))
+        fail_kinds = getattr(self.slot_manager, "_last_fail_kind", None)
+        fail_kind = fail_kinds.pop(os.path.abspath(cfg), "") if isinstance(fail_kinds, dict) else ""
+        if fail_kind == "probe":
+            # OpenVPN auth succeeded; never ban a healthy account over a slow/blocked exit IP probe.
+            return
         auth_ev = getattr(self.slot_manager, "_auth_failed_events", {})
-        is_auth_fail = (time.monotonic() - auth_ev.get(ak, 0.0)) < 15.0
+        ev_ts = auth_ev.get(ak)
+        is_auth_fail = (fail_kind == "auth") or (
+            fail_kind == "" and ev_ts is not None and (time.monotonic() - ev_ts) < 15.0
+        )
         if prov == "nord" and is_auth_fail:
             self._nord_auth_fail_streak += 1
             if self._nord_auth_fail_streak >= self.NORD_AUTH_FAIL_TRIP:
@@ -2026,6 +2061,7 @@ class GatewayServer:
                     int(self.NORD_CIRCUIT_BREAKER_S),
                     self._nord_auth_fail_streak,
                 )
+                self._nord_auth_fail_streak = 0
         has_active_on_auth = any(
             (self._cfg_meta[rc][2] if rc in self._cfg_meta else (self._cfg_auth.get(rc, self._auth_file) or os.path.dirname(os.path.abspath(rc)))) == ak
             for rc in self._reserved_cfgs.values()
@@ -2162,7 +2198,7 @@ class GatewayServer:
                         1 if ic[5] in used_bnames else 0,
                         1 if (avoid_auth and ic[4] == avoid_auth) else 0,
                         self._fail_streaks.get(ic[1], 0),
-                        int(max(0.0, self._cooldowns.get(ic[1], 0.0) - now) // 60),
+                        int(max(0.0, self._cooldowns.get(ic[1], 0.0) - now) // 5),
                         _prov_util(ic[2]),
                         active_by_auth.get(ic[4], 0) if balance_auth else 0,
                         ic[3],
@@ -2503,28 +2539,35 @@ class GatewayServer:
             snap.pop("pending_slots", None)
             return 200, {"ok": True, **snap}
 
-    async def _rollback_reserved(self, entries: list[_SlotEntry], lease_id: str | None = None) -> None:
+    async def _rollback_reserved(
+        self, entries: list[_SlotEntry], lease_id: str | None = None, expected_owner: str | None = None
+    ) -> None:
+        owner_chk = expected_owner or lease_id
         slots = sorted(e.slot for e in entries)
         async with self._lock:
             if lease_id is not None:
                 self._pending_leases.pop(lease_id, None)
-        rel_cfgs: list[str] = []
         async with contextlib.AsyncExitStack() as stack:
             for s in slots:
                 await stack.enter_async_context(self._slot_locks[s])
-            bridges = [e.bridge for e in entries if e.bridge is not None]
-            for e in entries:
+            async with self._lock:
+                owned = [e for e in entries if not owner_chk or self._slot_owners.get(e.slot) == owner_chk]
+            owned_slots = sorted(e.slot for e in owned)
+            bridges = [e.bridge for e in owned if e.bridge is not None]
+            for e in owned:
                 e.bridge = None
                 e.alive = False
                 e.cfg = ""
             if bridges:
                 await asyncio.gather(*(b.stop() for b in bridges), return_exceptions=True)
-            with contextlib.suppress(Exception):
-                await self.slot_manager.stop_slots_batch(slots)
+            if owned_slots:
+                with contextlib.suppress(Exception):
+                    await self.slot_manager.stop_slots_batch(owned_slots)
             async with self._lock:
-                for s in slots:
-                    self._slot_owners.pop(s, None)
-                    self._reserved_cfgs.pop(s, None)
+                for s in owned_slots:
+                    if not owner_chk or self._slot_owners.get(s) == owner_chk:
+                        self._slot_owners.pop(s, None)
+                        self._reserved_cfgs.pop(s, None)
                 if lease_id is not None:
                     self._pending_clients.pop(lease_id, None)
                     self._pending_tenants.pop(lease_id, None)
@@ -2735,7 +2778,8 @@ class GatewayServer:
                 async with self._lock:
                     self._pending_leases[lease_id] = ok_entries
                 if bad_entries:
-                    await self._rollback_reserved(bad_entries, lease_id=None)
+                    await self._rollback_reserved(bad_entries, lease_id=None, expected_owner=lease_id)
+                entries = ok_entries
                 commit_entries = ok_entries
 
             now_wall = time.time()
@@ -2865,7 +2909,14 @@ class GatewayServer:
                     self._reserved_cfgs.pop(entry.slot, None)
 
             if old_bridge is not None:
-                await old_bridge.stop()
+                try:
+                    await old_bridge.stop()
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        await self.slot_manager.stop_slot(entry.slot)
+                    async with self._lock:
+                        self._reserved_cfgs.pop(entry.slot, None)
+                    raise
 
             stop_err: tuple[int, dict[str, Any]] | None = None
             rot_deadline = time.monotonic() + 75.0

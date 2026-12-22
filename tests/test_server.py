@@ -473,3 +473,75 @@ def test_pick_next_config_cooldown_prefers_longest_rested_across_providers(tmp_p
     gw._cooldowns[str(ss2)] = now + 30.0
 
     assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == str(ss2)
+
+
+def test_ovpn_region_tier_handles_surfshark_purevpn_and_pia():
+    assert _srv._ovpn_region_tier("ss_singap_1-2-3-4.udp.ovpn") == 0
+    assert _srv._ovpn_region_tier("pure_singap_1-2-3-4.udp.ovpn") == 0
+    assert _srv._ovpn_region_tier("singapore.ovpn") == 0
+    assert _srv._ovpn_region_tier("ss_malays_1-2-3-4.udp.ovpn") == 1
+    assert _srv._ovpn_region_tier("ss_indone_1-2-3-4.udp.ovpn") == 1
+    assert _srv._ovpn_region_tier("ss_hongko_1-2-3-4.udp.ovpn") == 1
+    assert _srv._ovpn_region_tier("hong_kong.ovpn") == 1
+    assert _srv._ovpn_region_tier("ss_japan_1-2-3-4.udp.ovpn") == 2
+    assert _srv._ovpn_region_tier("pure_korea_1-2-3-4.udp.ovpn") == 2
+    assert _srv._ovpn_region_tier("ss_austra_1-2-3-4.udp.ovpn") == 2
+    assert _srv._ovpn_region_tier("ss_austri_1-2-3-4.udp.ovpn") == 4
+    assert _srv._ovpn_region_tier("ss_southa_1-2-3-4.udp.ovpn") == 4
+    assert _srv._ovpn_region_tier("ss_united_1-2-3-4.udp.ovpn") == 3
+    assert _srv._ovpn_region_tier("ss_unitedstates_1-2-3-4.udp.ovpn") == 3
+    assert _srv._ovpn_region_tier("ss_unitedarabemirates_1-2-3-4.udp.ovpn") == 4
+    assert _srv._ovpn_region_tier("us_california.ovpn") == 3
+    assert _srv._ovpn_region_tier("uk_london.ovpn") == 3
+    assert _srv._ovpn_region_tier("ss_bhutan_1-2-3-4.udp.ovpn") == 4
+
+
+def test_probe_failure_does_not_ban_auth_and_nord_streak_resets_on_trip(tmp_path):
+    n_dir = tmp_path / "vpns-nord"
+    n_dir.mkdir()
+    auth_f = n_dir / "auth.txt"
+    auth_f.write_text("u\np\n", encoding="utf-8")
+    cfg = n_dir / "sg1.nordvpn.com.udp.ovpn"
+    cfg.write_text("client\nproto udp\nremote 198.51.100.10 1194\n", encoding="utf-8")
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(n_dir), auth_file=str(auth_f), state_dir=str(tmp_path / "st"))
+    gw = _srv.GatewayServer(ovpn_dir=str(n_dir), max_slots=5, public_ip="127.0.0.1", slot_manager=mgr)
+
+    abs_cfg = str(cfg.resolve())
+    for _ in range(5):
+        mgr._last_fail_kind[abs_cfg] = "probe"
+        gw._mark_failed(str(cfg))
+    assert gw._auth_fail_streaks.get(str(auth_f), 0) == 0
+    assert gw._auth_cooldowns.get(str(auth_f), 0.0) == 0.0
+    assert gw._nord_auth_fail_streak == 0
+
+    for _ in range(gw.NORD_AUTH_FAIL_TRIP):
+        mgr._last_fail_kind[abs_cfg] = "auth"
+        gw._mark_failed(str(cfg))
+    assert gw._nord_circuit_until > time.monotonic()
+    assert gw._nord_auth_fail_streak == 0
+
+
+def test_update_gluetun_skips_tcp_template_and_preserves_country_name(tmp_path, monkeypatch):
+    import json
+    from scripts import update_ovpn_daily as upd
+
+    d1 = tmp_path / "vpns-purevpn"
+    d1.mkdir()
+    (d1 / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (d1 / "aa_bad_tcp.ovpn").write_text("client\nproto tcp\nremote 198.51.100.1 443\n", encoding="utf-8")
+    (d1 / "zz_good_udp.ovpn").write_text("client\nproto udp\nremote 198.51.100.2 1194\n", encoding="utf-8")
+
+    payload = {
+        "servers": [
+            {"vpn": "openvpn", "udp": True, "country": "Singapore", "ips": ["198.51.100.10"]},
+            {"vpn": "openvpn", "udp": True, "country": "United States", "ips": ["198.51.100.11"]},
+        ]
+    }
+    monkeypatch.setattr(upd, "_fetch", lambda url, timeout=45: json.dumps(payload).encode("utf-8"))
+    upd.update_gluetun_template(str(tmp_path), "vpns-purevpn", "purevpn.json", "pure", 2)
+
+    names = sorted(p.name for p in d1.glob("*.ovpn"))
+    assert names == ["pure_singapore_198-51-100-10.udp.ovpn", "pure_unitedstates_198-51-100-11.udp.ovpn"]
+    assert "proto udp" in (d1 / names[0]).read_text(encoding="utf-8")
+    assert "proto tcp" not in (d1 / names[0]).read_text(encoding="utf-8")

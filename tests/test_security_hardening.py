@@ -1337,3 +1337,99 @@ def test_multi_gateway_pool_add_route_aggregate_and_remove(tmp_path: Path, monke
         r_rm = client.post("/api/v1/vpn/gateway/remove", json={"gateway_url": "http://10.0.0.2:8080"}, headers=oh)
         assert r_rm.status_code == 200 and r_rm.json()["count"] == 1
         assert client.post("/api/v1/vpn/gateway/remove", json={"gateway_url": "http://10.0.0.1:8080"}, headers=oh).status_code == 400
+
+
+def test_multi_gateway_reconcile_and_reload_preserve_secondary_leases(tmp_path, monkeypatch):
+    """Reconcile must poll all pool gateways without wiping gw2 leases, and restart reload must keep gw_url."""
+    import time
+
+    for env_k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN", "INDUK_REPO_DIR"):
+        monkeypatch.delenv(env_k, raising=False)
+    data_dir = tmp_path / "data"
+    calls: list[tuple[str, str]] = []
+    now_t = time.time()
+
+    async def _fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        calls.append((method, path))
+        if path.endswith("/status"):
+            if "10.0.0.2" in path:
+                return 200, {
+                    "ok": True,
+                    "active_slots": 4,
+                    "max_slots": 80,
+                    "leases": [{"lease_id": "lid-gw2", "client": "lilvoda:vps-r1", "tenant": "lilvoda", "count": 4, "expires_at": now_t + 300}],
+                    "providers": [],
+                }
+            return 200, {"ok": True, "active_slots": 70, "max_slots": 80, "leases": [], "providers": []}
+        if path == "http://10.0.0.2:8080/lease":
+            return 200, {"ok": True, "lease_id": "lid-gw2", "proxies": ["http://u:p@10.0.0.2:20001"], "expires_at": now_t + 300}
+        if path == "http://10.0.0.2:8080/heartbeat":
+            return 200, {"ok": True, "expires_at": now_t + 360}
+        return 404, {"ok": False, "error": "unknown lease"}
+
+    app1 = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app1.state.gw_http_call = _fake_gw
+    with TestClient(app1) as c1:
+        oh = {"X-UI-Token": c1.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        tok_a = c1.post("/api/v1/vps", json={"vps_id": "vps-r1", "owner_user": "lilvoda"}, headers=oh).json()["agent_token"]
+        ah = {"Authorization": f"Bearer {tok_a}"}
+        assert c1.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://10.0.0.1:8080", "gateway_token": "tok1", "verify": True}, headers=oh).status_code == 200
+        assert c1.post("/api/v1/vpn/gateway/add", json={"gateway_url": "http://10.0.0.2:8080", "gateway_token": "tok2", "verify": True}, headers=oh).status_code == 200
+        rl = c1.post("/api/v1/agent/vpn/lease", json={"count": 4, "ttl_s": 300}, headers=ah)
+        assert rl.status_code == 200 and rl.json()["lease_id"] == "lid-gw2"
+
+        # Trigger reconcile with an unknown lease id; gw2 lease must survive and still route to gw2
+        assert c1.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": "lid-missing"}, headers=ah).status_code == 404
+        calls.clear()
+        assert c1.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": "lid-gw2"}, headers=ah).status_code == 200
+        assert ("POST", "http://10.0.0.2:8080/heartbeat") in calls
+
+    # Simulate Induk restart: reload broker_leases.json and verify gw_url is preserved
+    app2 = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app2.state.gw_http_call = _fake_gw
+    with TestClient(app2) as c2:
+        calls.clear()
+        assert c2.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": "lid-gw2"}, headers=ah).status_code == 200
+        assert ("POST", "http://10.0.0.2:8080/heartbeat") in calls
+
+
+def test_agent_auto_resume_start_failure_does_not_lock_stop_requested(tmp_path):
+    """A transient failure inside _start_checker during auto-resume must not persist stop_requested=True."""
+    import json
+    import time
+    import agent as ag
+
+    work = tmp_path / "work"
+    work.mkdir()
+    st = work / ".agent_state"
+    jid = "job-resume-err"
+    jdir = st / "jobs" / jid
+    jdir.mkdir(parents=True)
+    (jdir / "combo.txt").write_text("a:b\n", encoding="utf-8")
+    out_dir = work / "output" / jid
+    out_dir.mkdir(parents=True)
+    st_json = out_dir / "status.json"
+    st_json.write_text(json.dumps({"stats": {"status": "VPN_LEASE_LOST", "total": 100, "checked": 10}}), encoding="utf-8")
+
+    a = ag.MuseAgent(vps_id="vps-1", induk_url="http://127.0.0.1:9", token="tok", work_dir=str(work))
+    payload = {"job_id": jid, "sync_vpn": True}
+    a.active_job = {
+        "job_id": jid,
+        "payload": payload,
+        "status_json": str(st_json),
+        "auto_resumes": 0,
+        "lifetime_resumes": 0,
+        "started_at": time.time(),
+    }
+    a.save_active_job(a.active_job)
+    a._http_request = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline"))  # type: ignore[method-assign]
+    a._sync_vpn_bundle = lambda: (_ for _ in ()).throw(RuntimeError("transient vpn sync err"))  # type: ignore[method-assign]
+
+    try:
+        a._start_checker(payload, upload_prev=False, auto_resumes=1)
+    except RuntimeError:
+        pass
+
+    assert not (a.active_job or {}).get("stop_requested")
+    can_res, _, _ = a._can_auto_resume(a.active_job)
+    assert can_res is True
