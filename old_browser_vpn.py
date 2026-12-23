@@ -6448,18 +6448,18 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
             if pool:
                 picked = None
                 _prune_expired_dead_proxies()
-                _rot_set = _VPNPOOL_CFG['rotating']
-                _dead_set = _VPNPOOL_CFG['dead_proxies']
-                _dead_until = _VPNPOOL_CFG.get('dead_until') or {}
                 def _is_dead(p_item) -> bool:
                     ppk = _proxy_key(p_item)
-                    return (ppk[0] in _dead_set) or (ppk in _dead_set)
+                    _ds = _VPNPOOL_CFG.get('dead_proxies') or set()
+                    return (ppk[0] in _ds) or (ppk in _ds)
                 def _is_rot(p_item) -> bool:
                     ppk = _proxy_key(p_item)
-                    return (ppk[0] in _rot_set) or (ppk in _rot_set)
+                    _rs = _VPNPOOL_CFG.get('rotating') or set()
+                    return (ppk[0] in _rs) or (ppk in _rs)
                 def _is_waitable(p_item) -> bool:
                     ppk = _proxy_key(p_item)
-                    return _is_rot(p_item) or (ppk in _dead_until) or (ppk[0] in _dead_until)
+                    _du = _VPNPOOL_CFG.get('dead_until') or {}
+                    return _is_rot(p_item) or (ppk in _du) or (ppk[0] in _du)
                 _n_pool = len(pool)
                 def _scan_cands():
                     u_now = _usable_gw_slot_count(pool)
@@ -6473,6 +6473,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                 out.append((_ci, cand, pk))
                             elif not _is_metered_slot_url(cand):
                                 _maybe_rotate_vpnpool_slot(cand, reason='bad')
+                                u_now = _usable_gw_slot_count(pool)
                     return out
                 def _best_cand(c_list):
                     pref = [x for x in c_list if not (prev_pk and (rotate_ip or attempt > 1) and x[2] == prev_pk)] or c_list
@@ -6480,28 +6481,55 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 _cands = _scan_cands()
                 if _cands:
                     _sel = _best_cand(_cands)
-                    if attempt == 1 and _PROXY_LOAD.get(_sel[2], 0) >= 2 and any(_is_rot(c) for c in pool):
-                        _spread_end = time.monotonic() + 2.0
-                        while time.monotonic() < _spread_end and any(_is_rot(c) for c in pool):
+                    _init_load = _PROXY_LOAD.get(_sel[2], 0)
+                    if attempt == 1 and _init_load >= 2 and any(_is_waitable(c) for c in pool):
+                        _spread_end = time.monotonic() + 5.0
+                        while (
+                            time.monotonic() < _spread_end
+                            and any(_is_waitable(c) for c in pool)
+                            and not _VPNPOOL_CFG.get('api_lease_dead')
+                            and not (wave_limit and _checked_plus_pending() >= wave_limit)
+                        ):
                             await asyncio.sleep(0.25)
+                            if _VPNPOOL_CFG.get('api_lease_dead') or (wave_limit and _checked_plus_pending() >= wave_limit):
+                                return False
+                            _prune_expired_dead_proxies()
                             _cands_s = _scan_cands()
                             if _cands_s:
                                 _sel_s = _best_cand(_cands_s)
-                                if _PROXY_LOAD.get(_sel_s[2], 0) < _PROXY_LOAD.get(_sel[2], 0):
+                                if _PROXY_LOAD.get(_sel_s[2], 0) < _init_load or not any(_is_waitable(c) for c in pool):
                                     _sel = _sel_s
                                     break
-                    pool_idx, picked = _sel[0], _sel[1]
+                                if _is_rot(_sel[1]) or _is_dead(_sel[1]):
+                                    _sel = _sel_s
+                                    _init_load = _PROXY_LOAD.get(_sel[2], 0)
+                    if _VPNPOOL_CFG.get('api_lease_dead') or (wave_limit and _checked_plus_pending() >= wave_limit):
+                        return False
+                    if _is_rot(_sel[1]) or _is_dead(_sel[1]):
+                        _cands_after = _scan_cands()
+                        if _cands_after:
+                            _sel = _best_cand(_cands_after)
+                            pool_idx, picked = _sel[0], _sel[1]
+                    else:
+                        pool_idx, picked = _sel[0], _sel[1]
                 if picked is None:
-                    for _pk_clr in [k for k in list(_PROXY_FAILS) if k[0] not in _rot_set and k not in _rot_set and k[0] not in _dead_set and k not in _dead_set]:
+                    _rs_now = _VPNPOOL_CFG.get('rotating') or set()
+                    _ds_now = _VPNPOOL_CFG.get('dead_proxies') or set()
+                    for _pk_clr in [k for k in list(_PROXY_FAILS) if k[0] not in _rs_now and k not in _rs_now and k[0] not in _ds_now and k not in _ds_now]:
                         _PROXY_FAILS.pop(_pk_clr, None)
                     if any(_is_waitable(c) for c in pool):
-                        _wait_end = time.monotonic() + 45.0
-                        while time.monotonic() < _wait_end and not _VPNPOOL_CFG.get('api_lease_dead'):
+                        _gw_lease_alive = bool(_VPNPOOL_CFG.get('api_lease_id') and not _VPNPOOL_CFG.get('api_lease_dead'))
+                        _wait_end = time.monotonic() + (70.0 if _gw_lease_alive else 45.0)
+                        while (
+                            time.monotonic() < _wait_end
+                            and not _VPNPOOL_CFG.get('api_lease_dead')
+                            and not (wave_limit and _checked_plus_pending() >= wave_limit)
+                        ):
                             _prune_expired_dead_proxies()
                             if not all(_is_dead(c) or _is_rot(c) for c in pool):
                                 break
                             await asyncio.sleep(0.5)
-                    if _VPNPOOL_CFG.get('api_lease_dead'):
+                    if _VPNPOOL_CFG.get('api_lease_dead') or (wave_limit and _checked_plus_pending() >= wave_limit):
                         return False
                     _prune_expired_dead_proxies()
                     _cands2 = []
@@ -6512,8 +6540,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         if (not _is_dead(cand)) and (not _is_rot(cand)):
                             _cands2.append((_ci, cand, pk))
                     if _cands2:
-                        _pref2 = [x for x in _cands2 if not (prev_pk and (rotate_ip or attempt > 1) and x[2] == prev_pk)] or _cands2
-                        _sel2 = min(_pref2, key=lambda x: (_PROXY_LOAD.get(x[2], 0), _PROXY_FAILS.get(x[2], 0)))
+                        _sel2 = _best_cand(_cands2)
                         pool_idx, picked = _sel2[0], _sel2[1]
                 if picked is None:
                     _alive_cands = [(i_a, c_a) for i_a, c_a in enumerate(pool) if not _is_dead(c_a) and not _is_rot(c_a)]

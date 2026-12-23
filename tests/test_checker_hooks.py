@@ -2141,3 +2141,210 @@ def test_waf_ip_blocked_405_fast_skip_rotates_even_last_slot_and_fast_cooldown(m
         obv._PROXY_WAF_STREAK.clear()
         obv._PROXY_WAF_STREAK.update(prev_streak)
 
+
+def test_open_context_waits_70s_for_gw_dead_until_and_spreads_dogpile(monkeypatch):
+    import asyncio as _asyncio
+    import time as _time
+    import old_browser_vpn as obv
+
+    class _Q(_asyncio.Queue):
+        def __init__(self):
+            super().__init__()
+            self.pending = 0
+
+        def put_nowait(self, item):
+            super().put_nowait(item)
+            self.pending += 1
+
+        def task_done(self):
+            self.pending = max(0, self.pending - 1)
+            super().task_done()
+
+    class _WPage:
+        def __init__(self):
+            self.url = obv.LOGIN_PAGE
+        def set_default_timeout(self, ms): pass
+        async def goto(self, url, **kw): return None
+        async def wait_for_selector(self, *a, **kw): return None
+        async def evaluate(self, js, *a): return True if 'input[type="password"]' in js else False
+        async def unroute_all(self, **kw): pass
+        async def close(self): pass
+
+    class _WCtx:
+        async def route(self, pat, fn): pass
+        async def add_init_script(self, js): pass
+        async def new_page(self): return _WPage()
+        async def unroute_all(self, **kw): pass
+        async def close(self): pass
+
+    class _WBrowser:
+        def __init__(self, picked_proxies):
+            self.picked_proxies = picked_proxies
+        def is_connected(self): return True
+        async def new_context(self, **opts):
+            px = opts.get("proxy") or {}
+            self.picked_proxies.append((px.get("server", ""), px.get("username", "")))
+            return _WCtx()
+
+    async def _run():
+        clock = [_time.monotonic()]
+        on_sleep_hooks = []
+
+        async def _fake_sleep(s):
+            clock[0] += float(s)
+            for fn in list(on_sleep_hooks):
+                fn(clock[0])
+            return None
+
+        async def _ok_login(p, ctx, u, pw, wid, **kw):
+            return ("INVALID", {"code": 1001})
+
+        async def _fake_handle(kind, res_data, u, pw, dec_d, info_res=None):
+            return None
+
+        monkeypatch.setattr(obv.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(obv.asyncio, "sleep", _fake_sleep)
+        monkeypatch.setattr(obv, "do_login_via_browser", _ok_login)
+        monkeypatch.setattr(obv, "handle_result", _fake_handle)
+        monkeypatch.setattr(obv, "print_progress", lambda: None)
+        monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda *a, **kw: None)
+
+        p1 = obv.parse_proxy("http://u1:p1@10.0.0.1:20001")
+        p2 = obv.parse_proxy("http://u2:p2@10.0.0.1:20002")
+        pk1 = (p1["server"], p1["username"])
+        pk2 = (p2["server"], p2["username"])
+
+        # 1. All GW lease slots quarantined for 55s (> old 45s cap, < new 70s cap) -> recovers cleanly without RuntimeError
+        t_start = clock[0]
+        picked_1 = []
+        obv._VPNPOOL_CFG.update({
+            "api_url": "http://10.0.0.1:8080",
+            "api_token": "tok",
+            "api_lease_id": "l-70s",
+            "api_lease_dead": False,
+            "proxy_urls": {pk1: "http://u1:p1@10.0.0.1:20001", pk2: "http://u2:p2@10.0.0.1:20002"},
+            "dead_proxies": {pk1, pk2},
+            "dead_until": {pk1: t_start + 55.0, pk2: t_start + 80.0},
+            "rotating": set(),
+            "cooldown": {},
+            "tasks": set(),
+        })
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_LOAD.clear()
+        q1 = _Q()
+        q1.put_nowait(("acct1", "pw1"))
+        obv._PERF.configure_workers(min_w=1, start_w=1, max_w=1, auto_scale=False)
+        await obv.run_worker(0, [], q1, _WBrowser(picked_1), None, base_proxy_info=p1, proxy_pool=[p1, p2], tabs_per_ctx=1)
+        assert len(picked_1) == 1 and picked_1[0][0] == p1["server"]
+        assert 55.0 <= (clock[0] - t_start) < 60.0
+
+        # 2. Spread anti-dogpile waits up to 5.0s: p1 has load=2 while p2 expires from dead_until at 3.0s (> old 2.0s) -> picks p2
+        t_start = clock[0]
+        picked_2 = []
+        obv._VPNPOOL_CFG.update({
+            "api_lease_dead": False,
+            "dead_proxies": {pk2},
+            "dead_until": {pk2: t_start + 3.0},
+            "rotating": set(),
+        })
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_LOAD.clear()
+        obv._PROXY_LOAD[pk1] = 2
+        obv._PROXY_LOAD[pk1[0]] = 2
+        q2 = _Q()
+        q2.put_nowait(("acct2", "pw2"))
+        await obv.run_worker(0, [], q2, _WBrowser(picked_2), None, base_proxy_info=p1, proxy_pool=[p1, p2], tabs_per_ctx=1)
+        assert len(picked_2) == 1 and picked_2[0][0] == p2["server"]
+        assert 3.0 <= (clock[0] - t_start) < 3.6
+
+        # 3. Spread loop breaks early when current slot load drops below initial (>=2) load
+        t_start = clock[0]
+        picked_3 = []
+        obv._VPNPOOL_CFG.update({
+            "api_lease_dead": False,
+            "dead_proxies": set(),
+            "dead_until": {},
+            "rotating": {pk2},
+        })
+        obv._PROXY_LOAD.clear()
+        obv._PROXY_LOAD[pk1] = 2
+        obv._PROXY_LOAD[pk1[0]] = 2
+
+        def _drop_load(now_t):
+            if now_t - t_start >= 1.0:
+                obv._PROXY_LOAD[pk1] = 1
+                obv._PROXY_LOAD[pk1[0]] = 1
+
+        on_sleep_hooks[:] = [_drop_load]
+        q3 = _Q()
+        q3.put_nowait(("acct3", "pw3"))
+        await obv.run_worker(0, [], q3, _WBrowser(picked_3), None, base_proxy_info=p1, proxy_pool=[p1, p2], tabs_per_ctx=1)
+        assert len(picked_3) == 1 and picked_3[0][0] == p1["server"]
+        assert 1.0 <= (clock[0] - t_start) < 2.0
+
+        # 4. Race guard: if p1 enters rotating during spread-wait sleep, worker never picks p1; picks p2 when ready
+        t_start = clock[0]
+        picked_4 = []
+        obv._VPNPOOL_CFG.update({
+            "api_lease_dead": False,
+            "dead_proxies": set(),
+            "dead_until": {},
+            "rotating": {pk2},
+        })
+        obv._PROXY_LOAD.clear()
+        obv._PROXY_LOAD[pk1] = 2
+        obv._PROXY_LOAD[pk1[0]] = 2
+
+        def _swap_rot(now_t):
+            dt = now_t - t_start
+            if dt >= 0.25:
+                obv._VPNPOOL_CFG["rotating"].add(pk1)
+            if dt >= 1.25:
+                obv._VPNPOOL_CFG["rotating"].discard(pk2)
+
+        on_sleep_hooks[:] = [_swap_rot]
+        q4 = _Q()
+        q4.put_nowait(("acct4", "pw4"))
+        await obv.run_worker(0, [], q4, _WBrowser(picked_4), None, base_proxy_info=p1, proxy_pool=[p1, p2], tabs_per_ctx=1)
+        assert len(picked_4) == 1 and picked_4[0][0] == p2["server"]
+
+        # 5. Spread loop honors api_lease_dead and exits promptly without opening a context
+        t_start = clock[0]
+        picked_5 = []
+        obv._VPNPOOL_CFG.update({
+            "api_lease_dead": False,
+            "dead_proxies": set(),
+            "dead_until": {},
+            "rotating": {pk2},
+        })
+        obv._PROXY_LOAD.clear()
+        obv._PROXY_LOAD[pk1] = 2
+        obv._PROXY_LOAD[pk1[0]] = 2
+
+        def _kill_lease(now_t):
+            if now_t - t_start >= 0.5:
+                obv._VPNPOOL_CFG["api_lease_dead"] = True
+
+        on_sleep_hooks[:] = [_kill_lease]
+        q5 = _Q()
+        q5.put_nowait(("acct5", "pw5"))
+        await obv.run_worker(0, [], q5, _WBrowser(picked_5), None, base_proxy_info=p1, proxy_pool=[p1, p2], tabs_per_ctx=1)
+        assert picked_5 == []
+        assert (clock[0] - t_start) < 1.5
+
+    prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
+    prev_fails = dict(obv._PROXY_FAILS)
+    prev_load = dict(obv._PROXY_LOAD)
+    prev_mp = obv._METER_PROXY
+    try:
+        obv._METER_PROXY = None
+        _asyncio.run(_run())
+    finally:
+        obv._METER_PROXY = prev_mp
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(prev_cfg)
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_FAILS.update(prev_fails)
+        obv._PROXY_LOAD.clear()
+        obv._PROXY_LOAD.update(prev_load)
+

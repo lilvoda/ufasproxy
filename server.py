@@ -963,20 +963,27 @@ class OvpnSlotManager:
         if ms_proc.returncode is not None:
             return None
 
-        if ovpn_proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                ovpn_proc.terminate()
-            try:
-                await asyncio.wait_for(ovpn_proc.wait(), timeout=self.STOP_WAIT_S)
-            except asyncio.TimeoutError:
+        try:
+            if ovpn_proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    ovpn_proc.terminate()
+                try:
+                    await asyncio.wait_for(ovpn_proc.wait(), timeout=self.STOP_WAIT_S)
+                except asyncio.TimeoutError:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        ovpn_proc.kill()
+                    try:
+                        await asyncio.wait_for(ovpn_proc.wait(), timeout=1.5)
+                    except asyncio.TimeoutError:
+                        self._schedule_reap(ovpn_proc)
+                    except Exception:
+                        pass
+        except BaseException:
+            if ovpn_proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError, OSError):
                     ovpn_proc.kill()
-                try:
-                    await asyncio.wait_for(ovpn_proc.wait(), timeout=1.5)
-                except asyncio.TimeoutError:
-                    self._schedule_reap(ovpn_proc)
-                except Exception:
-                    pass
+                self._schedule_reap(ovpn_proc)
+            raise
 
         # Wait briefly for old tun interface removal so the next OpenVPN binds cleanly.
         tun_deadline = time.monotonic() + 0.5
@@ -1234,8 +1241,15 @@ class OvpnSlotManager:
                     if not wt.done():
                         wt.cancel()
                 await asyncio.gather(*wait_tasks, return_exceptions=True)
+                sigkill_abort = getattr(signal, "SIGKILL", signal.SIGTERM)
                 for p in procs:
+                    if p.returncode is None:
+                        with contextlib.suppress(ProcessLookupError, OSError):
+                            p.kill()
                     self._schedule_reap(p)
+                for pid in netns_pids - tracked_pids:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        os.kill(pid, sigkill_abort)
                 raise
         while live_ns_slots and time.monotonic() < deadline:
             cur_lists = await asyncio.gather(*(self._netns_pids(s) for s in live_ns_slots))
@@ -1254,14 +1268,30 @@ class OvpnSlotManager:
                 with contextlib.suppress(ProcessLookupError, OSError):
                     os.kill(pid, sigkill)
         if procs:
+            wait_tasks2 = [asyncio.create_task(p.wait()) for p in procs]
             try:
-                await asyncio.wait_for(
-                    asyncio.gather(*(p.wait() for p in procs), return_exceptions=True),
-                    timeout=1.5,
-                )
-            except asyncio.TimeoutError:
+                done_w2, pending_w2 = await asyncio.wait(wait_tasks2, timeout=1.5)
+                for wt in done_w2:
+                    _consume_task_result(wt)
+                for wt in pending_w2:
+                    if not wt.done():
+                        wt.cancel()
+                        wt.add_done_callback(_consume_task_result)
+                    else:
+                        _consume_task_result(wt)
+                if pending_w2:
+                    for p in procs:
+                        self._schedule_reap(p)
+            except BaseException:
+                for wt in wait_tasks2:
+                    if not wt.done():
+                        wt.cancel()
+                        wt.add_done_callback(_consume_task_result)
+                    else:
+                        _consume_task_result(wt)
                 for p in procs:
                     self._schedule_reap(p)
+                raise
         if rem_lists and any(rem_lists):
             kill_dl = time.monotonic() + 0.3
             while time.monotonic() < kill_dl:
@@ -1347,6 +1377,13 @@ async def _read_http_head(
     return req_parts[0], req_parts[1], req_parts[2], headers, bytes(buf[idx + 4 :]), deadline
 
 
+def _consume_task_result(task: asyncio.Task[Any]) -> None:
+    """Retrieve a finished task's exception so asyncio never logs unretrieved-exception warnings."""
+    if not task.cancelled():
+        with contextlib.suppress(BaseException):
+            task.exception()
+
+
 async def _stop_server(
     srv: asyncio.AbstractServer | None,
     tasks: set[asyncio.Task[Any]],
@@ -1361,11 +1398,23 @@ async def _stop_server(
         t.cancel()
     if pending:
         try:
-            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=timeout_s)
-        except asyncio.TimeoutError:
+            done, still_pending = await asyncio.wait(pending, timeout=max(0.0, timeout_s))
+            for t in done:
+                _consume_task_result(t)
+            for t in still_pending:
+                if not t.done():
+                    t.cancel()
+                    t.add_done_callback(_consume_task_result)
+                else:
+                    _consume_task_result(t)
+        except BaseException:
             for t in pending:
                 if not t.done():
                     t.cancel()
+                    t.add_done_callback(_consume_task_result)
+                else:
+                    _consume_task_result(t)
+            raise
     if srv is not None and wait_closed:
         with contextlib.suppress(asyncio.TimeoutError, Exception):
             await asyncio.wait_for(srv.wait_closed(), timeout=min(0.5, max(0.05, timeout_s)))
@@ -1646,21 +1695,27 @@ class HttpToSocksBridge:
             else:
                 self._per_ip_conns[peer_ip] = cur_cnt
 
+    def _abort_active_writers(self) -> None:
+        if self._active_writers:
+            for w in list(self._active_writers):
+                tr = getattr(w, "transport", None)
+                if tr is not None:
+                    with contextlib.suppress(Exception):
+                        tr.abort()
+            self._active_writers.clear()
+
     async def stop(self) -> None:
         srv, self._server = self._server, None
+        if srv is not None:
+            srv.close()
+        self._abort_active_writers()
         try:
-            await _stop_server(srv, self._tasks, timeout_s=0.8, wait_closed=False)
+            await _stop_server(srv, self._tasks, timeout_s=0.4, wait_closed=False)
         finally:
-            if self._active_writers:
-                for w in list(self._active_writers):
-                    tr = getattr(w, "transport", None)
-                    if tr is not None:
-                        with contextlib.suppress(Exception):
-                            tr.abort()
-                self._active_writers.clear()
+            self._abort_active_writers()
         if srv is not None:
             with contextlib.suppress(asyncio.TimeoutError, Exception):
-                await asyncio.wait_for(srv.wait_closed(), timeout=0.2)
+                await asyncio.wait_for(srv.wait_closed(), timeout=0.15)
 
 
 def validate_gateway_config(
@@ -1968,7 +2023,7 @@ class GatewayServer:
     SYSTEMD_UNIT_PATH = "/etc/systemd/system/ufasproxy.service"
     AUTH_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,20}$")
     REQUEST_TIMEOUT_S = 10.0
-    LEASE_CONCURRENCY = 40
+    LEASE_CONCURRENCY = 64
     MAX_LEASE_ATTEMPTS_PER_SLOT = 8
     MAX_ROTATE_ATTEMPTS = 12
     ROTATE_TIMEOUT_S = 50.0
@@ -2476,7 +2531,7 @@ class GatewayServer:
         ("surfshark", 25),
         ("nord", 1),
         ("purevpn", 9),
-        ("pia", 10),
+        ("pia", 5),
         ("express", 10),
         ("cyberghost", 6),
         ("hma", 2),
@@ -2488,7 +2543,7 @@ class GatewayServer:
 
     @staticmethod
     def _auth_cap_for(auth_path: str, cfg_path: str = "") -> int:
-        """Concurrent tunnel caps per auth account/provider (surfshark=25, pia=10, express=10, proton=9, purevpn=9, cyberghost=6, hma=2, nord=1, free=1)."""
+        """Concurrent tunnel caps per auth account/provider (surfshark=25, express=10, proton=9, purevpn=9, cyberghost=6, pia=5, hma=2, nord=1, free=1)."""
         local_parts: list[str] = []
         for p in (auth_path, cfg_path):
             if not p:
@@ -2686,7 +2741,7 @@ class GatewayServer:
                 with contextlib.suppress(Exception, asyncio.TimeoutError):
                     await asyncio.wait_for(br.stop(), timeout=3.0)
             with contextlib.suppress(Exception, asyncio.TimeoutError):
-                await asyncio.wait_for(self.slot_manager.stop_slot(slot), timeout=3.0)
+                await asyncio.wait_for(self.slot_manager.stop_slot(slot), timeout=6.0)
             async with self._lock:
                 if self._reserved_cfgs.get(slot) == cfg_name:
                     self._reserved_cfgs.pop(slot, None)
@@ -3506,7 +3561,7 @@ class GatewayServer:
                 with contextlib.suppress(Exception, asyncio.TimeoutError):
                     await asyncio.wait_for(bridge_to_stop.stop(), timeout=3.0)
             with contextlib.suppress(Exception, asyncio.TimeoutError):
-                await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=3.0)
+                await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=6.0)
             msg = "server shutting down" if code == 503 else "lease closed"
             return code, {"ok": False, "error": msg}
 
@@ -3560,13 +3615,14 @@ class GatewayServer:
 
             if old_bridge is not None:
                 try:
-                    br_rem = min(3.0, max(0.05, (rot_deadline - time.monotonic()) * 0.2))
+                    rot_rem = max(0.0, rot_deadline - time.monotonic())
+                    br_rem = min(2.0, max(0.05, min(rot_rem * 0.5, max(0.6, rot_rem * 0.2))))
                     await asyncio.wait_for(old_bridge.stop(), timeout=br_rem)
                 except asyncio.TimeoutError:
                     LOG.warning("slot %d old_bridge.stop() timed out; continuing rotate", entry.slot)
                 except BaseException:
                     with contextlib.suppress(Exception, asyncio.TimeoutError):
-                        await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=3.0)
+                        await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=6.0)
                     async with self._lock:
                         self._reserved_cfgs.pop(entry.slot, None)
                     raise
@@ -3614,7 +3670,7 @@ class GatewayServer:
                     ok = False
                 except BaseException:
                     with contextlib.suppress(Exception, asyncio.TimeoutError):
-                        await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=3.0)
+                        await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=6.0)
                     async with self._lock:
                         if self._reserved_cfgs.get(entry.slot) == new_cfg:
                             self._reserved_cfgs.pop(entry.slot, None)
@@ -3634,7 +3690,7 @@ class GatewayServer:
                         with contextlib.suppress(Exception, asyncio.TimeoutError):
                             await asyncio.wait_for(new_bridge.stop(), timeout=3.0)
                         with contextlib.suppress(Exception, asyncio.TimeoutError):
-                            await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=3.0)
+                            await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=6.0)
                         async with self._lock:
                             if self._reserved_cfgs.get(entry.slot) == new_cfg:
                                 self._reserved_cfgs.pop(entry.slot, None)
@@ -3644,7 +3700,7 @@ class GatewayServer:
                         with contextlib.suppress(Exception, asyncio.TimeoutError):
                             await asyncio.wait_for(new_bridge.stop(), timeout=3.0)
                         with contextlib.suppress(Exception, asyncio.TimeoutError):
-                            await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=3.0)
+                            await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=6.0)
                         async with self._lock:
                             if self._reserved_cfgs.get(entry.slot) == new_cfg:
                                 self._reserved_cfgs.pop(entry.slot, None)
@@ -3655,7 +3711,7 @@ class GatewayServer:
                         with contextlib.suppress(Exception, asyncio.TimeoutError):
                             await asyncio.wait_for(new_bridge.stop(), timeout=3.0)
                         with contextlib.suppress(Exception, asyncio.TimeoutError):
-                            await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=3.0)
+                            await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=6.0)
                         async with self._lock:
                             if self._reserved_cfgs.get(entry.slot) == new_cfg:
                                 self._reserved_cfgs.pop(entry.slot, None)
@@ -3679,7 +3735,7 @@ class GatewayServer:
                     break
 
             with contextlib.suppress(Exception, asyncio.TimeoutError):
-                await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=3.0)
+                await asyncio.wait_for(self.slot_manager.stop_slot(entry.slot), timeout=6.0)
             if stop_err is not None:
                 if stop_err[0] == 503:
                     async with self._lock:
@@ -5580,7 +5636,7 @@ async def _selftest_gateway_async() -> None:
                             assert gw_c2._auth_cap_for("/vpns-proton-free/auth.txt") == 1
                             assert gw_c2._auth_cap_for("/vpns-nord/auth.txt") == 1
                             assert gw_c2._auth_cap_for("/vpns-purevpn/auth.txt") == 9
-                            assert gw_c2._auth_cap_for("/vpns-pia/auth.txt") == 10
+                            assert gw_c2._auth_cap_for("/vpns-pia/auth.txt") == 5
                             assert gw_c2._auth_cap_for("/vpns-express/auth.txt") == 10
                             assert gw_c2._auth_cap_for("/vpns-cyberghost/auth.txt") == 6
                             assert gw_c2._auth_cap_for("/vpns-hma/auth.txt") == 2
@@ -5725,11 +5781,11 @@ async def _selftest_gateway_async() -> None:
                 st_l, res_l = await gw_tg._api_lease({"count": 1, "client": "<bad&client>"})
                 assert st_l == 200, (st_l, res_l)
                 st_s, res_s = await gw_tg._api_status()
-                assert st_s == 200 and res_s["providers"] == [{"provider": "pia", "active": 1, "cap": 10, "ready": 1, "total": 1, "next_cd_s": 0.0}], res_s
+                assert st_s == 200 and res_s["providers"] == [{"provider": "pia", "active": 1, "cap": 5, "ready": 1, "total": 1, "next_cd_s": 0.0}], res_s
                 assert await gw_tg._push_tg_status() is True
                 assert tg_calls[-1][0] == "editMessageText", tg_calls[-1]
                 txt_edit = tg_calls[-1][1]["text"]
-                assert "&lt;bad&amp;client&gt;" in txt_edit and "<b>1/2</b>" in txt_edit and "pia" in txt_edit and "1/10" in txt_edit and "fresh 1/1" in txt_edit, txt_edit
+                assert "&lt;bad&amp;client&gt;" in txt_edit and "<b>1/2</b>" in txt_edit and "pia" in txt_edit and "1/5" in txt_edit and "fresh 1/1" in txt_edit, txt_edit
                 assert _provider_label("/x/vpns-proton-2/us.ovpn") == "proton"
                 assert _provider_label("/x/vpns-proton-free/us.ovpn") == "proton"
                 assert _provider_label("/x/vpns-nord-2/sg123.nordvpn.com.udp.ovpn") == "nord"

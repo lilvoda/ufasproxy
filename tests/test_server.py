@@ -2061,6 +2061,125 @@ def test_bridge_stop_aborts_lingering_tasks_and_heartbeat_heals_dead_slots(tmp_p
     asyncio.run(_run())
 
 
+def test_pia_cap_5_lease_concurrency_64_and_stop_never_leaks_gathering_future(tmp_path, monkeypatch):
+    assert _srv.GatewayServer._auth_cap_for("/vpns-pia/auth.txt") == 5
+    assert _srv.GatewayServer.LEASE_CONCURRENCY == 64
+
+    pia_dir = tmp_path / "vpns-pia"
+    pia_dir.mkdir()
+    (pia_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    for i in range(4):
+        (pia_dir / f"sg_pia_{i:02d}.ovpn").write_text(
+            f"client\nproto udp\nremote 198.51.96.{i + 1} 1194\n", encoding="utf-8"
+        )
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+        loop_errors: list[dict] = []
+        loop.set_exception_handler(lambda _lp, ctx: loop_errors.append(ctx))
+
+        # 1. Cancelling bridge.stop() while _stop_server awaits failing/stubborn tasks must not leak _GatheringFuture
+        br = _srv.HttpToSocksBridge(host="127.0.0.1")
+
+        async def _stubborn_err():
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.2)
+                raise RuntimeError("cleanup boom")
+
+        t1 = asyncio.create_task(_stubborn_err())
+        t2 = asyncio.create_task(_stubborn_err())
+        br._tasks.update({t1, t2})
+        t1.add_done_callback(br._tasks.discard)
+        t2.add_done_callback(br._tasks.discard)
+        try:
+            await asyncio.wait_for(br.stop(), timeout=0.05)
+        except asyncio.TimeoutError:
+            pass
+        await asyncio.sleep(0.3)
+
+        # 2. _api_rotate with near-expired rot_deadline still gives real HttpToSocksBridge.stop() >= 0.6s
+        class _SlowOkBridge(_srv.HttpToSocksBridge):
+            async def stop(self) -> None:
+                await asyncio.sleep(0.45)
+                await super().stop()
+
+        class _OkMgr:
+            def __init__(self):
+                self._last_fail_kind: dict[str, str] = {}
+                self._auth_failed_events: dict[str, float] = {}
+
+            async def rotate_slot(self, slot: int, cfg: str) -> bool:
+                return True
+
+            async def stop_slot(self, slot: int) -> None:
+                pass
+
+            async def stop_all(self) -> None:
+                pass
+
+        orig_br = _srv.HttpToSocksBridge
+        _srv.HttpToSocksBridge = _SlowOkBridge  # type: ignore[misc]
+        try:
+            gw = _srv.GatewayServer(ovpn_dir=str(pia_dir), max_slots=2, public_ip="127.0.0.1", slot_manager=_OkMgr())
+            gw.ROTATE_TIMEOUT_S = 1.5  # (rot_deadline - now) * 0.2 = 0.3s, raised to >= 0.6s when rot_rem allows
+            ent = _srv._SlotEntry(
+                slot=1, port=20001, user="u1", passwd="p1",
+                proxy_url="http://u1:p1@127.0.0.1:20001", cfg=str((pia_dir / "sg_pia_00.ovpn").resolve()),
+                bridge=_SlowOkBridge(host="127.0.0.1"),
+                alive=True,
+            )
+            gw._leases["L1"] = _srv._Lease(
+                "L1", "c1", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: ent}
+            )
+            gw._slot_owners[1] = "L1"
+            gw._reserved_cfgs[1] = ent.cfg
+            st, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url})
+            assert st == 200
+            await gw.stop()
+        finally:
+            _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+        # 3. Cancelling stop_slots_batch mid-STOP_WAIT_S still SIGKILLs live procs
+        class _UnkillableUntilKill:
+            def __init__(self):
+                self.pid = 99999
+                self.returncode = None
+                self.killed = False
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+            async def wait(self):
+                while not self.killed:
+                    await asyncio.sleep(0.05)
+                return -9
+
+        mgr = _srv.OvpnSlotManager(ovpn_dir=str(pia_dir), auth_file="", state_dir=str(tmp_path / "st"))
+        mgr.STOP_WAIT_S = 5.0
+        monkeypatch.setattr(mgr, "_netns_exists", lambda _s: False)
+        sp = _UnkillableUntilKill()
+        mgr._slots[1] = ("x.ovpn", [sp])  # type: ignore[list-item]
+        try:
+            await asyncio.wait_for(mgr.stop_slots_batch([1]), timeout=0.05)
+        except asyncio.TimeoutError:
+            pass
+        assert sp.killed is True
+        if mgr._reap_tasks:
+            await asyncio.gather(*list(mgr._reap_tasks), return_exceptions=True)
+
+        import gc
+        gc.collect()
+        assert loop_errors == [], loop_errors
+
+    asyncio.run(_run())
+
+
 def test_exhausted_pool_half_cooldown_fail_decay_and_slow_rtt_demotion(tmp_path):
     pia_dir = tmp_path / "vpns-pia"
     pr_dir = tmp_path / "vpns-proton"
@@ -2110,7 +2229,7 @@ def test_exhausted_pool_half_cooldown_fail_decay_and_slow_rtt_demotion(tmp_path)
     asyncio.run(gw._api_reload())
     assert gw._provider_low_ready("pia", time.monotonic()) is False
 
-    # 4. When all configs on cooldown, under-utilized provider (pia 1/10) + Tier 0 beats full proton (9/9) or Tier 4
+    # 4. When all configs on cooldown, under-utilized provider (pia 1/5) + Tier 0 beats full proton (9/9) or Tier 4
     now = time.monotonic()
     for s in range(1, 10):
         gw._reserved_cfgs[s] = str(pr_fast.resolve()) if s == 1 else str(pr_slow.resolve())
@@ -2124,12 +2243,12 @@ def test_exhausted_pool_half_cooldown_fail_decay_and_slow_rtt_demotion(tmp_path)
 
 
 def test_rotate_waf_blocked_quarantine_escalation_and_bridge_stop_timeout(tmp_path):
-    pia_dir = tmp_path / "vpns-pia"
-    pia_dir.mkdir()
-    (pia_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    exp_dir = tmp_path / "vpns-express"
+    exp_dir.mkdir()
+    (exp_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
     cfgs = []
     for i in range(4):
-        f = pia_dir / f"sg_pia_{i:02d}.ovpn"
+        f = exp_dir / f"sg_exp_{i:02d}.ovpn"
         f.write_text(f"client\nproto udp\nremote 198.51.95.{i + 1} 1194\n", encoding="utf-8")
         cfgs.append(str(f.resolve()))
 
@@ -2193,8 +2312,8 @@ def test_rotate_waf_blocked_quarantine_escalation_and_bridge_stop_timeout(tmp_pa
         orig_br = _srv.HttpToSocksBridge
         _srv.HttpToSocksBridge = _StubbornBridge  # type: ignore[misc]
         try:
-            gw = _srv.GatewayServer(ovpn_dir=str(pia_dir), max_slots=4, public_ip="127.0.0.1", slot_manager=_OkMgr())
-            assert gw._provider_low_ready("pia", time.monotonic()) is True
+            gw = _srv.GatewayServer(ovpn_dir=str(exp_dir), max_slots=4, public_ip="127.0.0.1", slot_manager=_OkMgr())
+            assert gw._provider_low_ready("express", time.monotonic()) is True
 
             ent = _srv._SlotEntry(
                 slot=1, port=20001, user="u1", passwd="p1",
@@ -2254,5 +2373,124 @@ def test_rotate_waf_blocked_quarantine_escalation_and_bridge_stop_timeout(tmp_pa
             await gw.stop()
         finally:
             _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+    asyncio.run(_run())
+
+
+def test_pia_cap_5_lease_concurrency_64_and_stop_never_leaks_gathering_future(tmp_path, monkeypatch):
+    assert _srv.GatewayServer._auth_cap_for("/vpns-pia/auth.txt") == 5
+    assert _srv.GatewayServer.LEASE_CONCURRENCY == 64
+
+    pia_dir = tmp_path / "vpns-pia"
+    pia_dir.mkdir()
+    (pia_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    for i in range(4):
+        (pia_dir / f"sg_pia_{i:02d}.ovpn").write_text(
+            f"client\nproto udp\nremote 198.51.96.{i + 1} 1194\n", encoding="utf-8"
+        )
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+        loop_errors: list[dict] = []
+        loop.set_exception_handler(lambda _lp, ctx: loop_errors.append(ctx))
+
+        # 1. Cancelling bridge.stop() while _stop_server awaits failing/stubborn tasks must not leak _GatheringFuture
+        br = _srv.HttpToSocksBridge(host="127.0.0.1")
+
+        async def _stubborn_err():
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.2)
+                raise RuntimeError("cleanup boom")
+
+        t1 = asyncio.create_task(_stubborn_err())
+        t2 = asyncio.create_task(_stubborn_err())
+        br._tasks.update({t1, t2})
+        t1.add_done_callback(br._tasks.discard)
+        t2.add_done_callback(br._tasks.discard)
+        try:
+            await asyncio.wait_for(br.stop(), timeout=0.05)
+        except asyncio.TimeoutError:
+            pass
+        await asyncio.sleep(0.3)
+
+        # 2. _api_rotate with near-expired rot_deadline still gives real HttpToSocksBridge.stop() >= 0.6s
+        class _SlowOkBridge(_srv.HttpToSocksBridge):
+            async def stop(self) -> None:
+                await asyncio.sleep(0.45)
+                await super().stop()
+
+        class _OkMgr:
+            def __init__(self):
+                self._last_fail_kind: dict[str, str] = {}
+                self._auth_failed_events: dict[str, float] = {}
+
+            async def rotate_slot(self, slot: int, cfg: str) -> bool:
+                return True
+
+            async def stop_slot(self, slot: int) -> None:
+                pass
+
+            async def stop_all(self) -> None:
+                pass
+
+        orig_br = _srv.HttpToSocksBridge
+        _srv.HttpToSocksBridge = _SlowOkBridge  # type: ignore[misc]
+        try:
+            gw = _srv.GatewayServer(ovpn_dir=str(pia_dir), max_slots=2, public_ip="127.0.0.1", slot_manager=_OkMgr())
+            gw.ROTATE_TIMEOUT_S = 1.5  # (rot_deadline - now) * 0.2 = 0.3s, raised to >= 0.6s when rot_rem allows
+            ent = _srv._SlotEntry(
+                slot=1, port=20001, user="u1", passwd="p1",
+                proxy_url="http://u1:p1@127.0.0.1:20001", cfg=str((pia_dir / "sg_pia_00.ovpn").resolve()),
+                bridge=_SlowOkBridge(host="127.0.0.1"),
+                alive=True,
+            )
+            gw._leases["L1"] = _srv._Lease(
+                "L1", "c1", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: ent}
+            )
+            gw._slot_owners[1] = "L1"
+            gw._reserved_cfgs[1] = ent.cfg
+            st, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url})
+            assert st == 200
+            await gw.stop()
+        finally:
+            _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+        # 3. Cancelling stop_slots_batch mid-STOP_WAIT_S still SIGKILLs live procs
+        class _UnkillableUntilKill:
+            def __init__(self):
+                self.pid = 99999
+                self.returncode = None
+                self.killed = False
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+            async def wait(self):
+                while not self.killed:
+                    await asyncio.sleep(0.05)
+                return -9
+
+        mgr = _srv.OvpnSlotManager(ovpn_dir=str(pia_dir), auth_file="", state_dir=str(tmp_path / "st"))
+        mgr.STOP_WAIT_S = 5.0
+        monkeypatch.setattr(mgr, "_netns_exists", lambda _s: False)
+        sp = _UnkillableUntilKill()
+        mgr._slots[1] = ("x.ovpn", [sp])  # type: ignore[list-item]
+        try:
+            await asyncio.wait_for(mgr.stop_slots_batch([1]), timeout=0.05)
+        except asyncio.TimeoutError:
+            pass
+        assert sp.killed is True
+        if mgr._reap_tasks:
+            await asyncio.gather(*list(mgr._reap_tasks), return_exceptions=True)
+
+        import gc
+        gc.collect()
+        assert loop_errors == [], loop_errors
 
     asyncio.run(_run())
