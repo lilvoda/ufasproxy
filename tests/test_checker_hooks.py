@@ -1320,7 +1320,7 @@ def test_api_rotate_retries_first_503_and_disables_on_second(monkeypatch):
         assert pk not in obv._VPNPOOL_CFG["dead_proxies"]
         assert proxy["username"] == "u2" and proxy["password"] == "p2"
 
-        # 2. Two consecutive 503s disable the proxy slot
+        # 2. Two consecutive 503s temporarily quarantine the proxy slot without popping proxy_urls or killing lease
         pk2 = ("http://188.166.183.155:20001", "u2")
         seq2 = iter([(503, {"error": "down1"}), (503, {"error": "down2"})])
 
@@ -1330,18 +1330,49 @@ def test_api_rotate_retries_first_503_and_disables_on_second(monkeypatch):
         monkeypatch.setattr(obv, "_gw_api_call", _gw2)
         obv._VPNPOOL_CFG["cooldown"].clear()
         obv._VPNPOOL_CFG["rot_503"].clear()
+        obv._VPNPOOL_CFG["dead_until"] = {}
+        obv._VPNPOOL_CFG["api_lease_dead"] = False
         obv._maybe_rotate_vpnpool_slot(proxy)
         for t in list(obv._VPNPOOL_CFG["tasks"]):
             await t
         assert pk2 in obv._VPNPOOL_CFG["dead_proxies"]
-        assert pk2 not in obv._VPNPOOL_CFG["proxy_urls"]
+        assert pk2 in obv._VPNPOOL_CFG["proxy_urls"]
+        assert pk2 in obv._VPNPOOL_CFG["dead_until"]
+        assert obv._VPNPOOL_CFG["api_lease_dead"] is False
 
-    prev_cfg = dict(obv._VPNPOOL_CFG)
+        # 3. Heartbeat sync quarantines dead_proxies and immediately recovers alive proxies
+        live_p = {"server": "http://188.166.183.155:20001", "username": "u2", "password": "p2"}
+        obv._PROXY_FAILS[pk2] = 4
+        rec_n, quar_n = obv._sync_vpnpool_heartbeat(
+            {"ok": True, "proxies": ["http://u2_new:p2_new@188.166.183.155:20001"], "dead_proxies": []},
+            live_pool=[live_p],
+        )
+        assert rec_n == 1 and quar_n == 0
+        assert pk2 not in obv._VPNPOOL_CFG["dead_proxies"]
+        assert obv._VPNPOOL_CFG["dead_until"] == {}
+        assert obv._VPNPOOL_CFG["rot_503"] == {}
+        assert live_p["username"] == "u2_new" and live_p["password"] == "p2_new"
+        new_pk2 = ("http://188.166.183.155:20001", "u2_new")
+        assert obv._PROXY_FAILS[new_pk2] == 0
+
+        rec_n2, quar_n2 = obv._sync_vpnpool_heartbeat(
+            {"ok": True, "proxies": [], "dead_proxies": ["http://u2_new:p2_new@188.166.183.155:20001"]},
+            live_pool=[live_p],
+        )
+        assert rec_n2 == 0 and quar_n2 == 1
+        assert new_pk2 in obv._VPNPOOL_CFG["dead_proxies"]
+        assert obv._prune_expired_dead_proxies(obv._VPNPOOL_CFG["dead_until"][new_pk2] + 1.0) == 1
+        assert new_pk2 not in obv._VPNPOOL_CFG["dead_proxies"]
+
+    prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
+    prev_fails = dict(obv._PROXY_FAILS)
     try:
         _asyncio.run(_run())
     finally:
         obv._VPNPOOL_CFG.clear()
         obv._VPNPOOL_CFG.update(prev_cfg)
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_FAILS.update(prev_fails)
 
 
 def test_api_rotate_retries_transient_502_504_and_network_err_with_short_cooldown(monkeypatch):
@@ -1437,5 +1468,79 @@ def test_api_rotate_retries_transient_502_504_and_network_err_with_short_cooldow
         obv._PROXY_FAILS.update(prev_fails)
 
 
+def test_heartbeat_sync_ignores_metered_di_slots_and_503_escalates_backoff(monkeypatch):
+    import asyncio as _asyncio
+    import time as _time
+    import old_browser_vpn as obv
 
+    vpn_px = {"server": "http://188.166.183.155:20001", "username": "v1", "password": "vp1"}
+    vpn_pk = ("http://188.166.183.155:20001", "v1")
+    di_px = {"server": "http://127.0.0.1:41234", "username": "di_u", "password": "di_p"}
+    di_pk = ("http://127.0.0.1:41234", "di_u")
+
+    async def _fast_sleep(_s):
+        return None
+
+    async def _gw_503(_url, _tok, _meth, _path, _body, timeout_s=0.0):
+        return 503, {"error": "busy"}
+
+    async def _run():
+        monkeypatch.setattr(obv, "_gw_api_call", _gw_503)
+        monkeypatch.setattr(obv.asyncio, "sleep", _fast_sleep)
+        obv._VPNPOOL_CFG.update({
+            "api_url": "http://188.166.183.155:8080",
+            "api_token": "tok",
+            "api_lease_id": "lease-hyb",
+            "api_lease_dead": False,
+            "proxy_urls": {
+                vpn_pk: "http://v1:vp1@188.166.183.155:20001",
+                di_pk: "http://di_u:di_p@127.0.0.1:41234",
+            },
+            "dead_proxies": set(),
+            "dead_until": {},
+            "rotating": set(),
+            "cooldown": {},
+            "rot_503": {},
+            "tasks": set(),
+        })
+        # Repeated 503 escalates quarantine 15s -> 30s without popping proxy_urls
+        obv._maybe_rotate_vpnpool_slot(vpn_px)
+        for t in list(obv._VPNPOOL_CFG["tasks"]):
+            await t
+        rem1 = obv._VPNPOOL_CFG["dead_until"][vpn_pk] - _time.monotonic()
+        assert 10.0 < rem1 <= 15.5
+        obv._VPNPOOL_CFG["cooldown"].clear()
+        obv._maybe_rotate_vpnpool_slot(vpn_px, force=True)
+        for t in list(obv._VPNPOOL_CFG["tasks"]):
+            await t
+        rem2 = obv._VPNPOOL_CFG["dead_until"][vpn_pk] - _time.monotonic()
+        assert 20.0 < rem2 <= 30.5
+        assert vpn_pk in obv._VPNPOOL_CFG["proxy_urls"]
+
+        # Heartbeat returning VPN + upstream DI URL must recover VPN slot and NOT add gw.dataimpulse.com to proxy_urls
+        rec_n, quar_n = obv._sync_vpnpool_heartbeat(
+            {
+                "ok": True,
+                "proxies": [
+                    "http://v1:vp1@188.166.183.155:20001",
+                    "http://u__s.abc:p@gw.dataimpulse.com:823",
+                ],
+                "dead_proxies": [],
+            },
+            live_pool=[vpn_px, di_px],
+        )
+        assert rec_n == 1 and quar_n == 0
+        assert vpn_pk not in obv._VPNPOOL_CFG["dead_proxies"]
+        assert all("gw.dataimpulse.com" not in k[0] for k in obv._VPNPOOL_CFG["proxy_urls"])
+        assert di_pk in obv._VPNPOOL_CFG["proxy_urls"]
+
+    prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
+    prev_fails = dict(obv._PROXY_FAILS)
+    try:
+        _asyncio.run(_run())
+    finally:
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(prev_cfg)
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_FAILS.update(prev_fails)
 

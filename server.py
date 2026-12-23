@@ -397,8 +397,8 @@ async def _upgrade_tls(
 async def probe_socks_mt_api(
     socks_host: str,
     socks_port: int,
-    timeout_s: float = 4.5,
-    max_rtt_ms: int = 4000,
+    timeout_s: float = 8.0,
+    max_rtt_ms: int = 7500,
 ) -> tuple[bool, int, str]:
     """Probe Moonton API over SOCKS5+TLS and enforce HTTP status + RTT budget."""
     t0 = time.monotonic()
@@ -407,7 +407,7 @@ async def probe_socks_mt_api(
         writer: asyncio.StreamWriter | None = None
         try:
             reader, writer = await _socks5_connect(
-                socks_host, socks_port, MT_API_HOST, MT_API_PORT, timeout_s
+                socks_host, socks_port, MT_API_HOST, MT_API_PORT, min(timeout_s, 5.0)
             )
             await _upgrade_tls(writer, _get_mt_ssl_ctx(), MT_API_HOST)
             req = (
@@ -1082,7 +1082,7 @@ class OvpnSlotManager:
             await asyncio.sleep(0.35)
             ok, rtt_ms, detail = await probe_socks_mt_api(f"198.18.{slot}.2", 1080)
         if not ok:
-            self._last_rtt_ms[abs_cfg] = max(4500, rtt_ms)
+            self._last_rtt_ms[abs_cfg] = max(7500, rtt_ms)
             self._last_fail_kind[abs_cfg] = "probe_ban" if detail in ("HTTP 403", "HTTP 429") else "probe"
             LOG.warning("slot %d MT probe failed (%s, %dms) on %s", slot, detail, rtt_ms, abs_cfg)
             return False
@@ -1901,11 +1901,11 @@ class GatewayServer:
     SYSTEMD_UNIT_PATH = "/etc/systemd/system/ufasproxy.service"
     AUTH_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,20}$")
     REQUEST_TIMEOUT_S = 10.0
-    LEASE_CONCURRENCY = 32
+    LEASE_CONCURRENCY = 40
     MAX_LEASE_ATTEMPTS_PER_SLOT = 8
     MAX_ROTATE_ATTEMPTS = 12
     ROTATE_TIMEOUT_S = 50.0
-    MAX_RECOVERY_ATTEMPTS = 3
+    MAX_RECOVERY_ATTEMPTS = 6
     MAX_API_CONNS = 256
     MAX_PER_IP_API_CONNS = 128
     AUTH_FAIL_MAX = 20
@@ -2032,6 +2032,7 @@ class GatewayServer:
         self._systemd_unit_path = self.SYSTEMD_UNIT_PATH
         self._client_tasks: set[asyncio.Task[None]] = set()
         self._recovery_tasks: set[asyncio.Task[None]] = set()
+        self._recovering_slots: set[int] = set()
         self._per_ip_api_conns: dict[str, int] = {}
         self._auth_tracker = _AuthFailTracker(self.AUTH_FAIL_MAX, self.AUTH_FAIL_WINDOW_S, self.AUTH_FAIL_MAX_IPS)
         self._api_auth_fails = self._auth_tracker._fails
@@ -2183,6 +2184,7 @@ class GatewayServer:
         if rec_tasks:
             await asyncio.gather(*rec_tasks, return_exceptions=True)
         self._recovery_tasks.clear()
+        self._recovering_slots.clear()
 
         async with self._lock:
             bridges = [
@@ -2300,7 +2302,10 @@ class GatewayServer:
         is_auth_fail = (fail_kind == "auth") or (
             fail_kind == "" and ev_ts is not None and (time.monotonic() - ev_ts) < 15.0
         )
-        if prov == "nord" and is_auth_fail:
+        if not is_auth_fail:
+            # Non-auth handshake/timeout failures are per-server, never an account-wide credential ban.
+            return
+        if prov == "nord":
             self._nord_auth_fail_streak += 1
             if self._nord_auth_fail_streak >= self.NORD_AUTH_FAIL_TRIP:
                 self._nord_circuit_until = max(
@@ -2317,11 +2322,11 @@ class GatewayServer:
             for rc in self._reserved_cfgs.values()
             if rc and rc != cfg
         )
-        if is_auth_fail and has_active_on_auth:
+        if has_active_on_auth:
             # Account is alive; transient session-cap collision after rotation only needs a brief pause.
             self._auth_cooldowns[ak] = max(self._auth_cooldowns.get(ak, 0.0), time.monotonic() + 18.0)
         else:
-            a_streak = self._auth_fail_streaks.get(ak, 0) + (3 if is_auth_fail else 1)
+            a_streak = self._auth_fail_streaks.get(ak, 0) + 3
             self._auth_fail_streaks[ak] = a_streak
             if a_streak >= 3:
                 cd_s = min(300.0, 45.0 * (2 ** min(3, a_streak - 3)))
@@ -2508,11 +2513,44 @@ class GatewayServer:
                         return picked
         return None
 
+    def _schedule_slot_recovery(self, lease_id: str, entry: _SlotEntry, failed_cfg: str) -> None:
+        """Queue background slot recovery if lease/slot are active, dead, and not already recovering. Caller holds self._lock."""
+        if self._stopping:
+            return
+        lease = self._leases.get(lease_id)
+        if (
+            lease is None
+            or lease.released
+            or entry.alive
+            or entry.cfg != ""
+            or self._slot_owners.get(entry.slot) != lease_id
+            or entry.slot in self._recovering_slots
+        ):
+            return
+        self._recovering_slots.add(entry.slot)
+        t = asyncio.create_task(self._recover_dead_slot(lease_id, entry, failed_cfg))
+        self._recovery_tasks.add(t)
+        t.add_done_callback(self._recovery_tasks.discard)
+
+    async def _maybe_schedule_rotate_recovery(self, body: dict[str, Any]) -> None:
+        lease_id = body.get("lease_id")
+        proxy_url = body.get("proxy")
+        if not isinstance(lease_id, str) or not lease_id or not isinstance(proxy_url, str) or not proxy_url:
+            return
+        async with self._lock:
+            lease = self._leases.get(lease_id)
+            if lease is None or lease.released:
+                return
+            entry = self._match_lease_entry(lease, proxy_url)
+            if entry is not None:
+                self._schedule_slot_recovery(lease_id, entry, "")
+
     async def _recover_dead_slot(self, lease_id: str, entry: _SlotEntry, failed_cfg: str) -> None:
         """Attempt bounded single-pass recovery for a slot whose tunnel exited unexpectedly."""
         slot = entry.slot
         lock = self._slot_locks.get(slot)
         if lock is None:
+            self._recovering_slots.discard(slot)
             return
 
         async def _cleanup_attempt(cfg_name: str, br: HttpToSocksBridge | None = None) -> None:
@@ -2525,103 +2563,106 @@ class GatewayServer:
                 if self._reserved_cfgs.get(slot) == cfg_name:
                     self._reserved_cfgs.pop(slot, None)
 
-        async with lock:
-            attempted: set[str] = {failed_cfg} if failed_cfg else set()
-            failed_ak = self._cfg_meta[failed_cfg][2] if failed_cfg in self._cfg_meta else ""
-            for _attempt in range(self.MAX_RECOVERY_ATTEMPTS):
-                async with self._lock:
-                    if self._stopping:
-                        return
-                    lease = self._leases.get(lease_id)
-                    if (
-                        lease is None
-                        or lease.released
-                        or entry.alive
-                        or entry.cfg != ""
-                        or self._slot_owners.get(slot) != lease_id
-                    ):
-                        return
-                    new_cfg = self._pick_next_config(attempted, allow_cooldown_fallback=True, avoid_auth=failed_ak)
-                    if new_cfg is None:
-                        return
-                    attempted.add(new_cfg)
-                    self._reserved_cfgs[slot] = new_cfg
-
-                ok = False
-                start_fn = getattr(self.slot_manager, "start_slot", None) or self.slot_manager.rotate_slot
-                try:
-                    async with self._handshake_gate(new_cfg):
-                        async with self._start_sem:
-                            ok = await start_fn(slot, new_cfg)
-                except Exception as exc:
-                    LOG.warning("slot %d auto-recovery error: %s", slot, exc)
-                    ok = False
-                except BaseException:
-                    await _cleanup_attempt(new_cfg)
-                    raise
-
-                if ok:
+        try:
+            async with lock:
+                attempted: set[str] = {failed_cfg} if failed_cfg else set()
+                failed_ak = self._cfg_meta[failed_cfg][2] if failed_cfg in self._cfg_meta else ""
+                for _attempt in range(self.MAX_RECOVERY_ATTEMPTS):
                     async with self._lock:
-                        cur_lease = self._leases.get(lease_id)
-                        still_valid = (
-                            not self._stopping
-                            and cur_lease is not None
-                            and not cur_lease.released
-                            and not entry.alive
-                            and entry.cfg == ""
-                            and self._slot_owners.get(slot) == lease_id
-                        )
-                        ttl_s = cur_lease.ttl_s if cur_lease is not None else self.default_ttl_s
-                    if not still_valid:
-                        await _cleanup_attempt(new_cfg)
-                        return
+                        if self._stopping:
+                            return
+                        lease = self._leases.get(lease_id)
+                        if (
+                            lease is None
+                            or lease.released
+                            or entry.alive
+                            or entry.cfg != ""
+                            or self._slot_owners.get(slot) != lease_id
+                        ):
+                            return
+                        new_cfg = self._pick_next_config(attempted, allow_cooldown_fallback=True, avoid_auth=failed_ak)
+                        if new_cfg is None:
+                            return
+                        attempted.add(new_cfg)
+                        self._reserved_cfgs[slot] = new_cfg
 
-                    new_bridge = HttpToSocksBridge(host=self.host, idle_timeout_s=min(180.0, max(60.0, ttl_s)))
+                    ok = False
+                    start_fn = getattr(self.slot_manager, "start_slot", None) or self.slot_manager.rotate_slot
                     try:
-                        await new_bridge.start(
-                            entry.port,
-                            f"198.18.{slot}.2",
-                            1080,
-                            make_basic_auth_fn(entry.user, entry.passwd),
-                        )
+                        async with self._handshake_gate(new_cfg):
+                            async with self._start_sem:
+                                ok = await start_fn(slot, new_cfg)
                     except Exception as exc:
-                        LOG.warning("slot %d auto-recovery bridge start failed: %s", slot, exc)
-                        await _cleanup_attempt(new_cfg, new_bridge)
-                        return
+                        LOG.warning("slot %d auto-recovery error: %s", slot, exc)
+                        ok = False
                     except BaseException:
-                        await _cleanup_attempt(new_cfg, new_bridge)
+                        await _cleanup_attempt(new_cfg)
                         raise
 
-                    commit_ok = False
-                    async with self._lock:
-                        cur_lease = self._leases.get(lease_id)
-                        if (
-                            not self._stopping
-                            and cur_lease is not None
-                            and not cur_lease.released
-                            and not entry.alive
-                            and entry.cfg == ""
-                            and self._slot_owners.get(slot) == lease_id
-                        ):
-                            entry.cfg = new_cfg
-                            entry.bridge = new_bridge
-                            entry.alive = True
-                            self._fail_streaks.pop(new_cfg, None)
-                            self._clear_auth_failures(new_cfg)
-                            commit_ok = True
-                        elif self._reserved_cfgs.get(slot) == new_cfg:
-                            self._reserved_cfgs.pop(slot, None)
-                    if not commit_ok:
-                        await _cleanup_attempt(new_cfg, new_bridge)
-                        return
-                    LOG.info("slot %d auto-recovered lease %s with %s", slot, lease_id, os.path.basename(new_cfg))
-                    self._notify_tg_dirty()
-                    return
+                    if ok:
+                        async with self._lock:
+                            cur_lease = self._leases.get(lease_id)
+                            still_valid = (
+                                not self._stopping
+                                and cur_lease is not None
+                                and not cur_lease.released
+                                and not entry.alive
+                                and entry.cfg == ""
+                                and self._slot_owners.get(slot) == lease_id
+                            )
+                            ttl_s = cur_lease.ttl_s if cur_lease is not None else self.default_ttl_s
+                        if not still_valid:
+                            await _cleanup_attempt(new_cfg)
+                            return
 
-                async with self._lock:
-                    if self._reserved_cfgs.get(slot) == new_cfg:
-                        self._reserved_cfgs.pop(slot, None)
-                    self._mark_failed(new_cfg)
+                        new_bridge = HttpToSocksBridge(host=self.host, idle_timeout_s=min(180.0, max(60.0, ttl_s)))
+                        try:
+                            await new_bridge.start(
+                                entry.port,
+                                f"198.18.{slot}.2",
+                                1080,
+                                make_basic_auth_fn(entry.user, entry.passwd),
+                            )
+                        except Exception as exc:
+                            LOG.warning("slot %d auto-recovery bridge start failed: %s", slot, exc)
+                            await _cleanup_attempt(new_cfg, new_bridge)
+                            return
+                        except BaseException:
+                            await _cleanup_attempt(new_cfg, new_bridge)
+                            raise
+
+                        commit_ok = False
+                        async with self._lock:
+                            cur_lease = self._leases.get(lease_id)
+                            if (
+                                not self._stopping
+                                and cur_lease is not None
+                                and not cur_lease.released
+                                and not entry.alive
+                                and entry.cfg == ""
+                                and self._slot_owners.get(slot) == lease_id
+                            ):
+                                entry.cfg = new_cfg
+                                entry.bridge = new_bridge
+                                entry.alive = True
+                                self._fail_streaks.pop(new_cfg, None)
+                                self._clear_auth_failures(new_cfg)
+                                commit_ok = True
+                            elif self._reserved_cfgs.get(slot) == new_cfg:
+                                self._reserved_cfgs.pop(slot, None)
+                        if not commit_ok:
+                            await _cleanup_attempt(new_cfg, new_bridge)
+                            return
+                        LOG.info("slot %d auto-recovered lease %s with %s", slot, lease_id, os.path.basename(new_cfg))
+                        self._notify_tg_dirty()
+                        return
+
+                    async with self._lock:
+                        if self._reserved_cfgs.get(slot) == new_cfg:
+                            self._reserved_cfgs.pop(slot, None)
+                        self._mark_failed(new_cfg)
+        finally:
+            self._recovering_slots.discard(slot)
 
     async def _handle_unexpected_exit(self, slot: int, cfg: str) -> None:
         lock = self._slot_locks.get(slot)
@@ -2662,9 +2703,8 @@ class GatewayServer:
                     await self.slot_manager.stop_slot(slot)
                 self._notify_tg_dirty()
                 if recover_args is not None and not self._stopping:
-                    t = asyncio.create_task(self._recover_dead_slot(*recover_args))
-                    self._recovery_tasks.add(t)
-                    t.add_done_callback(self._recovery_tasks.discard)
+                    async with self._lock:
+                        self._schedule_slot_recovery(*recover_args)
 
     async def _send_json(
         self,
@@ -2826,6 +2866,8 @@ class GatewayServer:
                                 op_task.cancel()
                                 with contextlib.suppress(BaseException):
                                     await op_task
+                                if path == "/rotate" and not self._stopping:
+                                    await self._maybe_schedule_rotate_recovery(body)
                                 return
                         if not op_task.done():
                             status_code, payload = await op_task
@@ -3317,7 +3359,22 @@ class GatewayServer:
             msg = "server shutting down" if code == 503 else "lease closed"
             return code, {"ok": False, "error": msg}
 
-        async with self._slot_locks[entry.slot]:
+        rot_deadline = time.monotonic() + self.ROTATE_TIMEOUT_S
+        slot_lock = self._slot_locks[entry.slot]
+        lock_rem = rot_deadline - time.monotonic()
+        if lock_rem <= 0:
+            async with self._lock:
+                self._schedule_slot_recovery(lease_id, entry, entry.cfg)
+            return 503, {"ok": False, "error": "rotate timed out"}
+        try:
+            await asyncio.wait_for(slot_lock.acquire(), timeout=lock_rem)
+        except (asyncio.TimeoutError, TimeoutError):
+            async with self._lock:
+                self._schedule_slot_recovery(lease_id, entry, entry.cfg)
+            return 503, {"ok": False, "error": "rotate timed out"}
+
+        old_cfg = ""
+        try:
             async with self._lock:
                 if self._stopping:
                     return 503, {"ok": False, "error": "server shutting down"}
@@ -3351,10 +3408,10 @@ class GatewayServer:
                     raise
 
             stop_err: tuple[int, dict[str, Any]] | None = None
-            rot_deadline = time.monotonic() + self.ROTATE_TIMEOUT_S
+            min_retry_rem = min(6.0, self.ROTATE_TIMEOUT_S * 0.25)
             for _attempt in range(self.MAX_ROTATE_ATTEMPTS):
                 rem = rot_deadline - time.monotonic()
-                if rem <= (2.0 if _attempt > 0 else 0.0):
+                if rem <= (min_retry_rem if _attempt > 0 else 0.0):
                     stop_err = (503, {"ok": False, "error": "rotate timed out"})
                     break
                 async with self._lock:
@@ -3416,6 +3473,7 @@ class GatewayServer:
                         async with self._lock:
                             if self._reserved_cfgs.get(entry.slot) == new_cfg:
                                 self._reserved_cfgs.pop(entry.slot, None)
+                            self._schedule_slot_recovery(lease_id, entry, old_cfg)
                         return 503, {"ok": False, "error": "bridge restart failed"}
                     except BaseException:
                         with contextlib.suppress(Exception):
@@ -3458,10 +3516,17 @@ class GatewayServer:
             with contextlib.suppress(Exception):
                 await self.slot_manager.stop_slot(entry.slot)
             if stop_err is not None:
+                if stop_err[0] == 503:
+                    async with self._lock:
+                        self._schedule_slot_recovery(lease_id, entry, old_cfg)
                 return stop_err
             if self._stopping:
                 return 503, {"ok": False, "error": "server shutting down"}
+            async with self._lock:
+                self._schedule_slot_recovery(lease_id, entry, old_cfg)
             return 503, {"ok": False, "error": "rotate failed after maximum attempts"}
+        finally:
+            slot_lock.release()
 
     async def _api_heartbeat(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         lease_id = body.get("lease_id")
@@ -3473,7 +3538,16 @@ class GatewayServer:
                 return 404, {"ok": False, "error": "unknown lease"}
             lease.deadline_mono = time.monotonic() + lease.ttl_s
             lease.expires_at = time.time() + lease.ttl_s
-            return 200, {"ok": True, "expires_at": lease.expires_at}
+            alive_proxies = [e.proxy_url for e in lease.slots.values() if e.alive]
+            dead_proxies = [e.proxy_url for e in lease.slots.values() if not e.alive]
+            return 200, {
+                "ok": True,
+                "expires_at": lease.expires_at,
+                "proxies": alive_proxies,
+                "dead_proxies": dead_proxies,
+                "active_proxies": len(alive_proxies),
+                "count": len(lease.slots),
+            }
 
     async def _release_lease(self, lease_id: str) -> int | None:
         async with self._lock:

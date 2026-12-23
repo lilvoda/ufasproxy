@@ -241,7 +241,14 @@ def test_hybrid_rotate_heartbeat_release_quota_and_gateway_switch_preserve_di(tm
                 return 404, {"ok": False, "error": "unknown proxy in lease"}
             return 200, {"ok": True, "proxy": "http://vpn_new:p@10.0.0.1:22099", "expires_at": time.time() + 420.0}
         if method == "POST" and path.endswith("/heartbeat"):
-            return 200, {"ok": True, "expires_at": time.time() + 420.0}
+            return 200, {
+                "ok": True,
+                "expires_at": time.time() + 420.0,
+                "proxies": ["http://vpn_new:p@10.0.0.1:22099"],
+                "dead_proxies": ["http://vpn1:p@10.0.0.1:22001"],
+                "active_proxies": 1,
+                "count": 2,
+            }
         if method == "POST" and path.endswith("/release"):
             return 200, {"ok": True, "released": 2}
         return 200, {"ok": True}
@@ -304,6 +311,11 @@ def test_hybrid_rotate_heartbeat_release_quota_and_gateway_switch_preserve_di(tm
             headers=ah["h1"],
         )
         assert r_hb.status_code == 200 and r_hb.json()["mode"] == "hybrid"
+        hb_j = r_hb.json()
+        assert len(hb_j["proxies"]) == 2 and "http://vpn_new:p@10.0.0.1:22099" in hb_j["proxies"]
+        assert any("__s." in p for p in hb_j["proxies"])
+        assert hb_j["dead_proxies"] == ["http://vpn1:p@10.0.0.1:22001"]
+        assert hb_j["active_proxies"] == 2 and hb_j["count"] == 3
         assert any(p.endswith("/heartbeat") for _, p, _ in gw_ops)
         hv = client.get("/api/v1/vpn/hybrid", headers=oh).json()
         assert hv["used_bytes_tx"] == 200_000 and hv["used_bytes_rx"] == 250_000
@@ -446,7 +458,14 @@ def test_auto_promote_di_and_hybrid_hysteresis_and_cooldown(tmp_path: Path, monk
                 return 409, {"ok": False, "error": "full"}
             return 200, {"lease_id": "gw-p1", "proxies": ["http://v:p@10.0.0.1:20001"], "expires_at": time.time() + 420.0}
         if method == "POST" and path.endswith("/heartbeat"):
-            return 200, {"ok": True, "expires_at": time.time() + 420.0}
+            return 200, {
+                "ok": True,
+                "expires_at": time.time() + 420.0,
+                "proxies": ["http://vpn_new:p@10.0.0.1:22099"],
+                "dead_proxies": ["http://vpn1:p@10.0.0.1:22001"],
+                "active_proxies": 1,
+                "count": 2,
+            }
         return 200, {"ok": True}
 
     app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
@@ -849,7 +868,14 @@ def test_per_node_vpn_pct_split_and_no_promote_loop(tmp_path: Path, monkeypatch)
                 "expires_at": time.time() + 420.0,
             }
         if method == "POST" and path.endswith("/heartbeat"):
-            return 200, {"ok": True, "expires_at": time.time() + 420.0}
+            return 200, {
+                "ok": True,
+                "expires_at": time.time() + 420.0,
+                "proxies": ["http://vpn_new:p@10.0.0.1:22099"],
+                "dead_proxies": ["http://vpn1:p@10.0.0.1:22001"],
+                "active_proxies": 1,
+                "count": 2,
+            }
         return 200, {"ok": True}
 
     app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")

@@ -734,8 +734,8 @@ def test_probe_defaults_rtt_buckets_and_ovpn_timeouts(tmp_path):
     import inspect
 
     sig = inspect.signature(_srv.probe_socks_mt_api)
-    assert sig.parameters["timeout_s"].default == 4.5
-    assert sig.parameters["max_rtt_ms"].default == 4000
+    assert sig.parameters["timeout_s"].default == 8.0
+    assert sig.parameters["max_rtt_ms"].default == 7500
     assert _srv.OvpnSlotManager.HANDSHAKE_TIMEOUT_S == 6.0
 
     # _rtt_bucket_for thresholds
@@ -1805,3 +1805,127 @@ def test_expire_vpn_auths_offline_fallback_supports_cyberghost_and_hma(tmp_path)
     assert (backup_root / "cyberghost" / "s1.udp.ovpn").is_file()
     assert "vpns-cyberghost" not in svc.read_text(encoding="utf-8")
     assert "vpns-hma" in svc.read_text(encoding="utf-8")
+
+
+def test_handshake_failures_do_not_ban_healthy_auth_account(tmp_path):
+    pure_dir = tmp_path / "vpns-purevpn"
+    pia_dir = tmp_path / "vpns-pia"
+    for d in (pure_dir, pia_dir):
+        d.mkdir()
+        (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
+
+    pure_cfgs = []
+    for i in range(6):
+        p = pure_dir / f"pure_sg_{i:02d}.udp.ovpn"
+        p.write_text(f"client\nproto udp\nremote 198.51.80.{i + 1} 1194\n", encoding="utf-8")
+        pure_cfgs.append(str(p.resolve()))
+    pia_cfg = pia_dir / "sg_pia.ovpn"
+    pia_cfg.write_text("client\nproto udp\nremote 198.51.81.1 1194\n", encoding="utf-8")
+    pia_abs = str(pia_cfg.resolve())
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(pure_dir), auth_file=str(pure_dir / "auth.txt"), state_dir=str(tmp_path / "st"))
+    gw = _srv.GatewayServer(ovpn_dir=[str(pure_dir), str(pia_dir)], max_slots=4, public_ip="127.0.0.1", slot_manager=mgr)
+
+    pure_ak = gw._cfg_meta[pure_cfgs[0]][2]
+    for cfg in pure_cfgs[:5]:
+        mgr._last_fail_kind[cfg] = "handshake"
+        gw._mark_failed(cfg)
+
+    assert gw._auth_fail_streaks.get(pure_ak, 0) == 0
+    assert gw._auth_cooldowns.get(pure_ak, 0.0) == 0.0
+
+    # Even with pia on cooldown, fresh purevpn config must still be selected over cooled-down pia.
+    gw._cooldowns[pia_abs] = time.monotonic() + 600.0
+    assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == pure_cfgs[5]
+
+
+def test_api_rotate_deadline_recovery_and_heartbeat_sync(tmp_path):
+    for i in range(4):
+        (tmp_path / f"sg-{i:02d}.protonvpn.udp.ovpn").write_text(
+            f"client\nproto udp\nremote 198.51.90.{i + 1} 1194\n", encoding="utf-8"
+        )
+
+    class _FlakyRotMgr:
+        def __init__(self):
+            self.fail_rot = True
+            self.fail_rec = False
+            self._last_fail_kind: dict[str, str] = {}
+            self._auth_failed_events: dict[str, float] = {}
+
+        async def rotate_slot(self, slot: int, cfg: str) -> bool:
+            return not self.fail_rot
+
+        async def start_slot(self, slot: int, cfg: str) -> bool:
+            return not self.fail_rec
+
+        async def stop_slot(self, slot: int) -> None:
+            pass
+
+        async def stop_all(self) -> None:
+            pass
+
+    class _FakeBridge:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def start(self, *a, **kw):
+            pass
+
+        async def stop(self):
+            pass
+
+    orig_br = _srv.HttpToSocksBridge
+    _srv.HttpToSocksBridge = _FakeBridge  # type: ignore[misc]
+    try:
+        async def _run():
+            mgr = _FlakyRotMgr()
+            gw = _srv.GatewayServer(ovpn_dir=str(tmp_path), max_slots=1, public_ip="127.0.0.1", slot_manager=mgr)
+            gw.ROTATE_TIMEOUT_S = 0.15
+
+            orig_cfg = gw._configs[0]
+            ent = _srv._SlotEntry(
+                slot=1,
+                port=20001,
+                user="u1",
+                passwd="p1",
+                proxy_url="http://u1:p1@127.0.0.1:20001",
+                cfg=orig_cfg,
+                bridge=_FakeBridge(),  # type: ignore[arg-type]
+                alive=True,
+            )
+            gw._leases["L1"] = _srv._Lease("L1", "c1", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: ent})
+            gw._slot_owners[1] = "L1"
+            gw._reserved_cfgs[1] = orig_cfg
+
+            # 1. Stacked /rotate while slot lock is held times out within ROTATE_TIMEOUT_S
+            await gw._slot_locks[1].acquire()
+            t0 = time.monotonic()
+            st_lk, res_lk = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url})
+            gw._slot_locks[1].release()
+            assert st_lk == 503 and res_lk == {"ok": False, "error": "rotate timed out"}
+            assert time.monotonic() - t0 < 0.6
+
+            # 2. Failed /rotate (503) schedules background recovery; /heartbeat reflects dead -> healed transition
+            mgr.fail_rec = True
+            st_rot, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url})
+            assert st_rot == 503
+            st_hb1, hb1 = await gw._api_heartbeat({"lease_id": "L1"})
+            assert st_hb1 == 200 and hb1["proxies"] == [] and hb1["dead_proxies"] == [ent.proxy_url]
+            assert hb1["active_proxies"] == 0 and hb1["count"] == 1
+            if gw._recovery_tasks:
+                await asyncio.gather(*list(gw._recovery_tasks), return_exceptions=True)
+
+            # Retry recovery with healthy start_slot (simulates peer-close cancel cleanup path too)
+            mgr.fail_rec = False
+            await gw._maybe_schedule_rotate_recovery({"lease_id": "L1", "proxy": ent.proxy_url})
+            if gw._recovery_tasks:
+                await asyncio.gather(*list(gw._recovery_tasks), return_exceptions=True)
+            assert ent.alive is True and ent.cfg != ""
+            st_hb2, hb2 = await gw._api_heartbeat({"lease_id": "L1"})
+            assert st_hb2 == 200 and hb2["proxies"] == [ent.proxy_url] and hb2["dead_proxies"] == []
+            assert hb2["active_proxies"] == 1 and hb2["count"] == 1
+            await gw.stop()
+
+        asyncio.run(_run())
+    finally:
+        _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]

@@ -8006,15 +8006,26 @@ def create_app(
                 if pool_hb and abs(now_hb - float(_gw_cap_cache.get("updated_at") or 0.0)) >= 15.0:
                     await _refresh_gw_cap(pool_hb, timeout_s=3.0)
                 promote = False
+                di_slots_h: list[str] = []
+                vpn_alive_h = [str(p) for p in gw_resp["proxies"] if p] if (isinstance(gw_resp, dict) and isinstance(gw_resp.get("proxies"), list)) else None
+                vpn_dead_h = [str(p) for p in (gw_resp.get("dead_proxies") or []) if p] if (isinstance(gw_resp, dict) and isinstance(gw_resp.get("dead_proxies"), list)) else []
                 async with broker_lock:
                     rec2 = active_broker_leases.get(lid)
                     if rec2 is not None:
                         if isinstance(gw_resp, dict) and gw_resp.get("expires_at"):
                             rec2["expires_at"] = float(gw_resp["expires_at"])
+                        di_slots_h = [str(p) for p in (rec2.get("di_slots") or []) if p]
+                        if vpn_alive_h is not None:
+                            rec2["slots"] = list(dict.fromkeys(vpn_alive_h + vpn_dead_h + di_slots_h))
                         _save_broker_leases_locked()
                         if pool_hb:
                             promote = _should_promote_to_vpn_locked(rec2, time.time())
                 out_h = {**(gw_resp if isinstance(gw_resp, dict) else {"ok": True}), "mode": "hybrid"}
+                if vpn_alive_h is not None:
+                    out_h["proxies"] = vpn_alive_h + di_slots_h
+                    out_h["dead_proxies"] = vpn_dead_h
+                    out_h["active_proxies"] = len(vpn_alive_h) + len(di_slots_h)
+                    out_h["count"] = int(gw_resp.get("count") or (len(vpn_alive_h) + len(vpn_dead_h))) + len(di_slots_h)
                 if promote:
                     out_h["promote_to_vpn"] = True
                 return JSONResponse(status_code=status, content=out_h)

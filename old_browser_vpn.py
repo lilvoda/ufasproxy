@@ -4806,8 +4806,105 @@ _VPNPOOL_CFG: dict = {
     'cooldown': {}, 'rotating': set(), 'tasks': set(),
     'api_url': '', 'api_token': '', 'api_lease_id': '', 'api_lease_dead': False,
     'exit_reason': '', 'lease_mode': 'vpn', 'slot_modes': [],
-    'proxy_urls': {}, 'dead_proxies': set(),
+    'proxy_urls': {}, 'dead_proxies': set(), 'dead_until': {}, 'rot_503': {},
 }
+
+def _prune_expired_dead_proxies(now_t: float | None = None) -> int:
+    """Release temporarily quarantined slots whose cooldown TTL has expired."""
+    dead_until = _VPNPOOL_CFG.get('dead_until')
+    dead_set = _VPNPOOL_CFG.get('dead_proxies')
+    if not isinstance(dead_until, dict) or not dead_until:
+        return 0
+    nw = time.monotonic() if now_t is None else float(now_t)
+    expired = [k for k, exp in list(dead_until.items()) if float(exp) <= nw]
+    for k in expired:
+        dead_until.pop(k, None)
+        if isinstance(dead_set, set):
+            dead_set.discard(k)
+    return len(expired)
+
+def _sync_vpnpool_heartbeat(hres: dict | None, live_pool: list | None = None) -> tuple[int, int]:
+    """Sync alive and dead gateway lease slots returned by /heartbeat without dropping DI metered slots."""
+    if not isinstance(hres, dict):
+        return 0, 0
+    alive_raw = hres.get('proxies')
+    dead_raw = hres.get('dead_proxies')
+    if not isinstance(alive_raw, list) and not isinstance(dead_raw, list):
+        return 0, 0
+    dead_set = _VPNPOOL_CFG.setdefault('dead_proxies', set())
+    dead_until = _VPNPOOL_CFG.setdefault('dead_until', {})
+    rot_503 = _VPNPOOL_CFG.setdefault('rot_503', {})
+    rot_set = _VPNPOOL_CFG.setdefault('rotating', set())
+    proxy_urls = _VPNPOOL_CFG.setdefault('proxy_urls', {})
+    known_srvs = {k[0] if isinstance(k, tuple) else k for k in proxy_urls}
+    known_srvs.update(k[0] if isinstance(k, tuple) else k for k in dead_set)
+    pool_by_srv: dict[str, list[dict]] = {}
+    for p_item in (live_pool or ()):
+        if isinstance(p_item, dict) and p_item.get('server') and not _is_metered_slot_url(p_item):
+            srv_p = str(p_item['server'])
+            known_srvs.add(srv_p)
+            pool_by_srv.setdefault(srv_p, []).append(p_item)
+    recovered = 0
+    quarantined = 0
+    for raw_u in (alive_raw or ()):
+        raw_s = str(raw_u or '').strip()
+        if not raw_s:
+            continue
+        pu = parse_proxy(raw_s)
+        if not pu:
+            continue
+        pk = _proxy_key(pu)
+        srv = pk[0]
+        if known_srvs and srv not in known_srvs:
+            continue
+        if _is_metered_slot_url(pu):
+            continue
+        was_dead = (pk in dead_set) or (srv in dead_set) or any(isinstance(dk, tuple) and dk[0] == srv for dk in dead_set)
+        for dk in [k for k in list(dead_set) if k == pk or k == srv or (isinstance(k, tuple) and k[0] == srv)]:
+            dead_set.discard(dk)
+        for dk in [k for k in list(dead_until) if k == pk or k == srv or (isinstance(k, tuple) and k[0] == srv)]:
+            dead_until.pop(dk, None)
+        for rk in [k for k in list(rot_503) if k == pk or k == srv or (isinstance(k, tuple) and k[0] == srv)]:
+            rot_503.pop(rk, None)
+        for old_k in [k for k in list(proxy_urls) if isinstance(k, tuple) and k[0] == srv and k != pk]:
+            proxy_urls.pop(old_k, None)
+        proxy_urls[pk] = raw_s
+        for p_item in pool_by_srv.get(srv, ()):
+            if pu.get('username'):
+                p_item['username'] = pu['username']
+            else:
+                p_item.pop('username', None)
+            p_item['password'] = pu.get('password') or ''
+        if was_dead:
+            for fk in [k for k in list(_PROXY_FAILS) if isinstance(k, tuple) and k[0] == srv]:
+                _PROXY_FAILS.pop(fk, None)
+            for wk in [k for k in list(_PROXY_WAF_STREAK) if isinstance(k, tuple) and k[0] == srv]:
+                _PROXY_WAF_STREAK.pop(wk, None)
+            _PROXY_FAILS[pk] = 0
+            recovered += 1
+            port_lbl = srv.rsplit(':', 1)[-1].split('/', 1)[0] if ':' in srv else srv
+            _LIVE_LOGS.append(f" {c(GREEN)}*{W}  {c(GREEN)}API slot #{port_lbl} recovered ✓{W}")
+    now_t = time.monotonic()
+    for raw_d in (dead_raw or ()):
+        raw_ds = str(raw_d or '').strip()
+        if not raw_ds:
+            continue
+        pd = parse_proxy(raw_ds)
+        if not pd:
+            continue
+        dk = _proxy_key(pd)
+        dsrv = dk[0]
+        if known_srvs and dsrv not in known_srvs:
+            continue
+        if _is_metered_slot_url(pd) or dk in rot_set or dsrv in rot_set:
+            continue
+        if dk not in dead_set and dsrv not in dead_set:
+            quarantined += 1
+        dead_set.add(dk)
+        dead_until[dk] = max(float(dead_until.get(dk, 0.0)), now_t + 25.0)
+        if dk not in proxy_urls:
+            proxy_urls[dk] = raw_ds
+    return recovered, quarantined
 
 def _is_metered_slot_url(px) -> bool:
     """Return True iff proxy URL string or proxy dict targets the active _LocalMeteringProxy."""
@@ -5134,6 +5231,11 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None, force: bool = False):
                     if code == 200 and isinstance(res, dict) and res.get('ok'):
                         ok_rot = True
                         rot_503.pop(pk, None)
+                        _VPNPOOL_CFG.get('dead_proxies', set()).discard(pk)
+                        _VPNPOOL_CFG.get('dead_proxies', set()).discard(srv)
+                        if isinstance(_VPNPOOL_CFG.get('dead_until'), dict):
+                            _VPNPOOL_CFG['dead_until'].pop(pk, None)
+                            _VPNPOOL_CFG['dead_until'].pop(srv, None)
                         _PROXY_FAILS[pk] = 0
                         _PROXY_WAF_STREAK.pop(pk, None)
                         new_raw = res.get('proxy')
@@ -5144,6 +5246,9 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None, force: bool = False):
                             if new_p:
                                 new_pk = (new_p.get('server', ''), new_p.get('username') or '')
                                 rot_503.pop(new_pk, None)
+                                _VPNPOOL_CFG.get('dead_proxies', set()).discard(new_pk)
+                                if isinstance(_VPNPOOL_CFG.get('dead_until'), dict):
+                                    _VPNPOOL_CFG['dead_until'].pop(new_pk, None)
                                 done_cd_key = new_pk
                                 if new_pk != pk:
                                     _VPNPOOL_CFG['proxy_urls'].pop(pk, None)
@@ -5179,16 +5284,16 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None, force: bool = False):
                     _VPNPOOL_CFG['api_lease_dead'] = True
                     _LIVE_LOGS.append(f" {c(RED)}!{W}  {c(RED)}ufasproxy lease dead ({code}) — stopping workers{W}")
                 elif code == 503 and rot_503.get(pk, 0) >= 2:
-                    rot_503.pop(pk, None)
-                    _VPNPOOL_CFG['dead_proxies'].add(pk)
+                    q_s = min(60.0, 15.0 * (2 ** min(max(0, rot_503.get(pk, 2) - 2), 2)))
+                    dead_set = _VPNPOOL_CFG.setdefault('dead_proxies', set())
+                    dead_until = _VPNPOOL_CFG.setdefault('dead_until', {})
+                    dead_set.add(pk)
+                    dead_until[pk] = time.monotonic() + q_s
                     if not usr:
-                        _VPNPOOL_CFG['dead_proxies'].add(srv)
-                    _VPNPOOL_CFG['proxy_urls'].pop(pk, None)
-                    _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}API slot #{port_lbl} dead (503) — disabled{W}")
-                    if not _VPNPOOL_CFG['proxy_urls']:
-                        _VPNPOOL_CFG['api_lease_id'] = ''
-                        _VPNPOOL_CFG['api_lease_dead'] = True
-                        _LIVE_LOGS.append(f" {c(RED)}!{W}  {c(RED)}ufasproxy all slots dead (503) — stopping workers{W}")
+                        dead_set.add(srv)
+                        dead_until[srv] = time.monotonic() + q_s
+                    _PROXY_FAILS[pk] = min(_PROXY_FAILS.get(pk, 0), 2)
+                    _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}API slot #{port_lbl} unavailable (503) — cooldown {int(q_s)}s{W}")
                 else:
                     if code != 503:
                         rot_503.pop(pk, None)
@@ -6277,14 +6382,19 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
             rot_user_info = None
             if pool:
                 picked = None
+                _prune_expired_dead_proxies()
                 _rot_set = _VPNPOOL_CFG['rotating']
                 _dead_set = _VPNPOOL_CFG['dead_proxies']
+                _dead_until = _VPNPOOL_CFG.get('dead_until') or {}
                 def _is_dead(p_item) -> bool:
                     ppk = _proxy_key(p_item)
                     return (ppk[0] in _dead_set) or (ppk in _dead_set)
                 def _is_rot(p_item) -> bool:
                     ppk = _proxy_key(p_item)
                     return (ppk[0] in _rot_set) or (ppk in _rot_set)
+                def _is_waitable(p_item) -> bool:
+                    ppk = _proxy_key(p_item)
+                    return _is_rot(p_item) or (ppk in _dead_until) or (ppk[0] in _dead_until)
                 _n_pool = len(pool)
                 _cands = []
                 for _off in range(1, _n_pool + 1):
@@ -6303,12 +6413,16 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 if picked is None:
                     for _pk_clr in [k for k in list(_PROXY_FAILS) if k[0] not in _rot_set and k not in _rot_set and k[0] not in _dead_set and k not in _dead_set]:
                         _PROXY_FAILS.pop(_pk_clr, None)
-                    if any(_is_rot(c) for c in pool):
+                    if any(_is_waitable(c) for c in pool):
                         _wait_end = time.monotonic() + 45.0
-                        while time.monotonic() < _wait_end and not _VPNPOOL_CFG.get('api_lease_dead') and all(_is_dead(c) or _is_rot(c) for c in pool):
+                        while time.monotonic() < _wait_end and not _VPNPOOL_CFG.get('api_lease_dead'):
+                            _prune_expired_dead_proxies()
+                            if not all(_is_dead(c) or _is_rot(c) for c in pool):
+                                break
                             await asyncio.sleep(0.5)
                     if _VPNPOOL_CFG.get('api_lease_dead'):
                         return False
+                    _prune_expired_dead_proxies()
                     _cands2 = []
                     for _off in range(1, _n_pool + 1):
                         _ci = (pool_idx + _off) % _n_pool
@@ -6324,7 +6438,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     _alive_cands = [(i_a, c_a) for i_a, c_a in enumerate(pool) if not _is_dead(c_a) and not _is_rot(c_a)]
                     if _VPNPOOL_CFG.get('api_lease_dead') or not _alive_cands:
                         _last_ctx_err = 'lease_dead' if _VPNPOOL_CFG.get('api_lease_dead') else 'all_proxies_rotating_or_dead'
-                        if attempt < max_attempts and not _VPNPOOL_CFG.get('api_lease_dead') and any(_is_rot(c_a) for c_a in pool):
+                        if attempt < max_attempts and not _VPNPOOL_CFG.get('api_lease_dead') and any(_is_waitable(c_a) for c_a in pool):
                             await asyncio.sleep(1.5)
                             continue
                         return False
@@ -7752,7 +7866,7 @@ async def async_main():
             _VPNPOOL_CFG['cooldown'].clear()
             # Probe HTTP status parity (405 WAF block must fail just like server.py)
             assert _probe_ok_http_code(200) is True and _probe_ok_http_code(405) is False and _probe_ok_http_code(429) is False
-            # 503 on /rotate retires closed slot permanently from _VPNPOOL_CFG['proxy_urls'] into dead_proxies (keyed per pk when username present)
+            # 503 on /rotate temporarily quarantines slot in dead_proxies/dead_until without popping proxy_urls or killing lease; heartbeat sync recovers it
             _dead_raw = d200['proxies'][1]
             _dead_p = parse_proxy(_dead_raw)
             assert _dead_p is not None
@@ -7762,7 +7876,10 @@ async def async_main():
             if _VPNPOOL_CFG['tasks']:
                 await asyncio.gather(*list(_VPNPOOL_CFG['tasks']), return_exceptions=True)
             assert _dead_pk in _VPNPOOL_CFG['dead_proxies'] and _dead_p['server'] not in _VPNPOOL_CFG['dead_proxies']
-            assert _dead_pk not in _VPNPOOL_CFG['proxy_urls']
+            assert _dead_pk in _VPNPOOL_CFG['proxy_urls'] and _dead_pk in _VPNPOOL_CFG.get('dead_until', {})
+            assert _VPNPOOL_CFG.get('api_lease_dead') is False
+            _rec_n, _ = _sync_vpnpool_heartbeat({'ok': True, 'proxies': [_dead_raw], 'dead_proxies': []}, live_pool=[_dead_p])
+            assert _rec_n == 1 and _dead_pk not in _VPNPOOL_CFG['dead_proxies'] and _dead_pk not in _VPNPOOL_CFG.get('dead_until', {})
             # Transient 502 on /rotate retries once without incrementing rot_503, and failed 502 keeps slot alive with short cooldown
             _raw_502_ok = 'http://u3:p3@127.0.0.1:20003'
             _p502_ok = parse_proxy(_raw_502_ok)
@@ -8525,6 +8642,9 @@ async def async_main():
                 'lease_mode': lease_mode,
                 'slot_modes': slot_modes,
                 'proxy_urls': _proxy_map,
+                'dead_proxies': set(),
+                'dead_until': {},
+                'rot_503': {},
             })
             if PROXY_ENABLED and _build_proxy_host_resolver_rules() != _init_resolver_rules:
                 await ensure_browser_slot(0, force_relaunch=True, stale_browser=browser_slots[0]['browser'])
@@ -8535,6 +8655,8 @@ async def async_main():
                 else ("DataImpulse metered" if _di_cnt else "MT-verified")
             )
             p_out(f"{c(GREEN)}[*] Lease {api_lease_id[:8]}.. active ({len(leased_raw)} {_mode_tag_l} proxies) ✓{W}")
+
+            live_pool = None
 
             async def _api_heartbeat_loop():
                 _hb_ok_wait = 30.0 if _METER_PROXY is not None else 45.0
@@ -8558,7 +8680,8 @@ async def async_main():
                         if _sig_hb in ('quota_exceeded', 'promote_to_vpn'):
                             break
                         if hc == 200:
-                            _hb_wait = _hb_ok_wait
+                            _sync_vpnpool_heartbeat(hres if isinstance(hres, dict) else None, live_pool=live_pool)
+                            _hb_wait = min(_hb_ok_wait, 15.0) if _VPNPOOL_CFG.get('dead_proxies') else _hb_ok_wait
                         elif hc in (401, 403, 404):
                             _VPNPOOL_CFG['api_lease_id'] = ''
                             _VPNPOOL_CFG['api_lease_dead'] = True
@@ -8614,7 +8737,7 @@ async def async_main():
                 vpn_good = []
                 if vpn_raw:
                     p_out(f"{c(CYAN)}[*] Ranking {len(vpn_raw)} VPN gateway proxies by Moonton RTT...{W}")
-                    v_ranked = await test_proxies(vpn_raw, concurrency=20, timeout_s=4.5, max_ping_ms=4500)
+                    v_ranked = await test_proxies(vpn_raw, concurrency=20, timeout_s=8.0, max_ping_ms=7500)
                     if v_ranked:
                         seen_vp = {rp for rp, _ in v_ranked}
                         v_extra = []
@@ -8643,9 +8766,9 @@ async def async_main():
                     else:
                         p_out(f"{c(GREEN)}[*] Using {len(vpn_good)} VPN gateway proxies ✓{W}")
             elif vpn_api_url and not getattr(args, 'retest_proxies', False):
-                # Quick latency sort (4.5s cap) ranks fastest first; rotate slow/405 slots in background instead of shrinking pool
+                # Quick latency sort (7.5s cap matching Gateway probe) ranks fastest first; rotate slow/405 slots in background instead of shrinking pool
                 p_out(f"{c(CYAN)}[*] Ranking {len(raw_p)} gateway proxies by Moonton RTT...{W}")
-                ranked = await test_proxies(raw_p, concurrency=20, timeout_s=4.5, max_ping_ms=4500)
+                ranked = await test_proxies(raw_p, concurrency=20, timeout_s=8.0, max_ping_ms=7500)
                 if ranked:
                     seen_rp = {rp for rp, _ in ranked}
                     extra_proxies = []
@@ -8661,7 +8784,7 @@ async def async_main():
                     good_proxies = list(ranked)
                 fast_cap = good_proxies[:max(45, NUM_CONTEXTS * 3)] if good_proxies else []
                 if fast_cap:
-                    p_out(f"{c(GREEN)}[*] Using {len(fast_cap)} gateway proxies ({len(ranked)} <4.5s) ✓{W}")
+                    p_out(f"{c(GREEN)}[*] Using {len(fast_cap)} gateway proxies ({len(ranked)} <7.5s) ✓{W}")
             else:
                 p_out(f"{c(CYAN)}[*] Testing proxy ping against Moonton API ({len(raw_p)} proxies)...{W}")
                 good_proxies = await test_proxies(raw_p, concurrency=16, timeout_s=(8 if vpn_api_url else 0), max_ping_ms=(8000 if vpn_api_url else 0))
@@ -8685,7 +8808,8 @@ async def async_main():
 
         # Proxy testing & multi-browser launch run concurrently in proxy mode
         proxy_assignments = [None] * NUM_CONTEXTS
-        live_pool = None
+        if not vpn_api_url:
+            live_pool = None
         if PROXY_ENABLED:
             _, _px_ok = await asyncio.gather(_launch_extra_browsers(), _rank_and_assign_proxies())
             if not _px_ok:
