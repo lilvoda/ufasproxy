@@ -296,7 +296,7 @@ function clearAuth(label = "Login required") {
   _lastLogRenderKey = "";
   if (typeof fmCloseViewer === "function") fmCloseViewer();
   if (typeof setReplaceMode === "function") setReplaceMode("");
-  for (const id of ["prov-log", "prov-queue-box", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "gw-msg", "gw-prov-log", "gw-auth-msg", "gw-auth-list", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-log", "do-result", "auto-idle-msg", "auto-idle-timers", "auto-idle-tbody"]) {
+  for (const id of ["prov-log", "prov-queue-box", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "gw-pool-list", "gw-logs", "gw-msg", "gw-prov-log", "gw-auth-msg", "gw-auth-list", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-log", "do-result", "auto-idle-msg", "auto-idle-timers", "auto-idle-tbody"]) {
     const el = $(id);
     if (el) el.innerHTML = "";
   }
@@ -1104,15 +1104,72 @@ function _renderGwLogs(logs) {
     el.innerHTML = `<span class="muted">No gateway warnings yet.</span>`;
     return;
   }
-  const lvlColor = { ERR: "#f87171", WARN: "#fbbf24", INFO: "#38bdf8" };
   el.innerHTML = arr.slice().reverse().map((item) => {
     const ts = num(item && item.ts);
     const dt = ts > 0 ? new Date(ts * 1000) : null;
     const tStr = dt ? [dt.getHours(), dt.getMinutes(), dt.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":") : "--:--:--";
     const lvl = String((item && item.lvl) || "INFO").toUpperCase();
-    const col = lvlColor[lvl] || "#94a3b8";
-    return `<div><span class="muted">${esc(tStr)}</span> <span style="color:${col};font-weight:600">[${esc(lvl)}]</span> ${esc(item && item.msg)}</div>`;
+    const lvlCls = (lvl === "ERR" || lvl === "WARN" || lvl === "INFO") ? lvl : "INFO";
+    return `<div><span class="muted">${esc(tStr)}</span> <span class="gw-log-lvl ${lvlCls}">[${esc(lvl)}]</span> ${esc(item && item.msg)}</div>`;
   }).join("");
+}
+
+function _renderGwPool(d) {
+  const poolEl = $("gw-pool-list");
+  if (!poolEl) return;
+  const gws = d && Array.isArray(d.gateways) ? d.gateways : [];
+  poolEl.innerHTML = gws.length > 1
+    ? gws.map((g) => `<div class="gw-pool-row">
+        <div class="gw-pool-info">
+          <code>${esc(g.url)}</code>
+          <span class="muted"><b>${num(g.active_slots)}/${num(g.max_slots)}</b> · ${g.ok ? `<span class="ok">ok</span>` : `<span class="err gw-fw">OFFLINE</span>`}</span>
+        </div>
+        <button type="button" class="gw-rm-btn btn-sm danger" data-gw-url="${esc(g.url)}">Remove</button>
+      </div>`).join("")
+    : "";
+  poolEl.querySelectorAll(".gw-rm-btn").forEach((b) => {
+    b.onclick = () => window.removeGwFromPool(b.dataset.gwUrl);
+  });
+}
+
+function _renderGwLeases(leases, emptyText) {
+  const el = $("gw-leases");
+  if (!el) return;
+  const ls = Array.isArray(leases) ? leases : [];
+  if (!ls.length) {
+    el.innerHTML = `<span class="muted">${esc(emptyText || "No active leases.")}</span>`;
+    return;
+  }
+  el.innerHTML = ls.map((x) => {
+    const modeTxt = x.mode === "dataimpulse"
+      ? "<b>DataImpulse</b>"
+      : x.mode === "hybrid"
+        ? `<b>Hybrid (${num(x.vpn_count)} VPN + ${num(x.di_count)} DI)</b>`
+        : `slot ${x.slots && x.slots.length ? `${num(x.slots[0])}-${num(x.slots[x.slots.length - 1])}` : "-"}`;
+    return `<div class="gw-lease-row">
+      <div class="gw-lease-main">
+        <code>${esc(x.client || x.lease_id)}</code>
+        <span class="gw-lease-meta"><b>${num(x.active_proxies)}/${num(x.count)}</b> ok · ${modeTxt}</span>
+      </div>
+      <div class="gw-lease-right">
+        <span class="al-seen-pill gw-ttl-chip">exp ${esc(_fmtSec(x.rem_ttl_s))}</span>
+        <button type="button" class="gw-rel-btn btn-sm danger" data-lease-id="${esc(x.lease_id)}">Release</button>
+      </div>
+    </div>`;
+  }).join("");
+  el.querySelectorAll(".gw-rel-btn").forEach((b) => {
+    b.onclick = () => window.releaseGwLease(b.dataset.leaseId);
+  });
+}
+
+function _setGwStatus(isOn, txt) {
+  const pill = $("gw-status-pill");
+  const pillTxt = $("gw-status-txt");
+  if (pill) {
+    pill.classList.toggle("on", Boolean(isOn));
+    pill.classList.toggle("off", !isOn);
+  }
+  if (pillTxt) pillTxt.textContent = txt || (isOn ? "ONLINE" : "OFFLINE");
 }
 
 function renderGateway() {
@@ -1122,20 +1179,20 @@ function renderGateway() {
     $("gw-url-in").value = d.gateway_url;
   }
   if (!d || !d.ok) {
-    $("gw-meta").textContent = d && d.configured === false ? "Gateway not configured" : "Gateway offline / disconnected";
+    const unconf = Boolean(d && d.configured === false);
+    _setGwStatus(false, unconf ? "UNCONFIGURED" : "OFFLINE");
+    $("gw-meta").textContent = unconf ? "Gateway not configured" : "Gateway offline / disconnected";
     $("gw-providers").innerHTML = "";
+    _renderGwPool(d);
     const offLs = (d && d.leases) || [];
-    $("gw-leases").innerHTML = offLs.length
-      ? offLs.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · <b>DataImpulse</b> · exp ${_fmtSec(x.rem_ttl_s)} <button type="button" class="gw-rel-btn" data-lease-id="${esc(x.lease_id)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Release</button>`).join("<br>")
-      : "";
-    document.querySelectorAll(".gw-rel-btn").forEach((b) => {
-      b.onclick = () => window.releaseGwLease(b.dataset.leaseId);
-    });
+    _renderGwLeases(offLs, "No active leases.");
     if (relAllBtn) relAllBtn.classList.toggle("hidden", !offLs.length);
     if (d && d.hybrid) renderHybridBox(d.hybrid);
     _renderGwLogs(d && d.logs);
+    scheduleMasonry();
     return;
   }
+  _setGwStatus(true, "ONLINE");
   const act = num(d.active_slots);
   const mx = num(d.max_slots);
   const pct = mx > 0 ? Math.round((act / mx) * 100) : 0;
@@ -1158,19 +1215,22 @@ function renderGateway() {
       const rem = num(p.rem_expire_s);
       const dt = new Date(num(p.expires_at) * 1000).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
       if (rem <= 0) {
-        expHtml = `<span style="color:#f87171;font-weight:600">EXPIRED (${esc(dt)})</span>`;
+        expHtml = `<span class="err gw-fw">EXPIRED (${esc(dt)})</span>`;
       } else if (rem <= 86400) {
-        expHtml = `<span style="color:#fbbf24">exp ${esc(_fmtSec(rem))} (${esc(dt)})</span>`;
+        expHtml = `<span class="warn">exp ${esc(_fmtSec(rem))} (${esc(dt)})</span>`;
       } else {
         expHtml = `<span class="muted">exp ${esc(_fmtSec(rem))} (${esc(dt)})</span>`;
       }
     }
-    return `<div class="kpi">
-      <span class="k-lbl">${esc(String(p.provider || "").toUpperCase())}</span>
+    return `<div class="kpi gw-prov-kpi">
+      <div class="gw-prov-top">
+        <span class="k-lbl">${esc(String(p.provider || "").toUpperCase())}</span>
+        <button type="button" class="gw-exp-btn" data-prov="${esc(provKey)}">Set</button>
+      </div>
       <strong>${pa}${cap > 0 ? "/" + cap : ""}</strong>
-      <div class="pbar" style="width:100%;margin:2px 0"><span style="width:${w.toFixed(0)}%"></span></div>
-      <span class="muted">${esc(sub)}</span>
-      <div style="margin-top:2px;font-size:11px">${expHtml}<button type="button" class="gw-exp-btn" data-prov="${esc(provKey)}" style="padding:0 5px;font-size:10px;margin-left:5px">Set</button></div>
+      <div class="pbar gw-pbar"><span style="width:${w.toFixed(0)}%"></span></div>
+      <span class="muted gw-prov-sub">${esc(sub)}</span>
+      <div class="gw-prov-exp">${expHtml}</div>
     </div>`;
   }).join("");
   document.querySelectorAll(".gw-exp-btn").forEach((b) => {
@@ -1178,24 +1238,11 @@ function renderGateway() {
   });
   const ls = d.leases || [];
   if (relAllBtn) relAllBtn.classList.toggle("hidden", !ls.length);
-  const poolEl = $("gw-pool-list");
-  if (poolEl) {
-    const gws = Array.isArray(d.gateways) ? d.gateways : [];
-    poolEl.innerHTML = gws.length > 1
-      ? gws.map((g) => `• <code>${esc(g.url)}</code>: <b>${num(g.active_slots)}/${num(g.max_slots)}</b> · ${g.ok ? "ok" : `<span style="color:#f87171">OFFLINE</span>`} <button type="button" class="gw-rm-btn" data-gw-url="${esc(g.url)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Remove</button>`).join("<br>")
-      : "";
-    poolEl.querySelectorAll(".gw-rm-btn").forEach((b) => {
-      b.onclick = () => window.removeGwFromPool(b.dataset.gwUrl);
-    });
-  }
-  $("gw-leases").innerHTML = ls.length
-    ? ls.map((x) => `• <code>${esc(x.client || x.lease_id)}</code>: <b>${num(x.active_proxies)}/${num(x.count)}</b> ok · ${x.mode === "dataimpulse" ? "<b>DataImpulse</b>" : x.mode === "hybrid" ? `<b>Hybrid (${num(x.vpn_count)} VPN + ${num(x.di_count)} DI)</b>` : `slot ${x.slots && x.slots.length ? `${num(x.slots[0])}-${num(x.slots[x.slots.length - 1])}` : "-"}`} · exp ${_fmtSec(x.rem_ttl_s)} <button type="button" class="gw-rel-btn" data-lease-id="${esc(x.lease_id)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Release</button>`).join("<br>")
-    : "Leases: empty";
-  document.querySelectorAll(".gw-rel-btn").forEach((b) => {
-    b.onclick = () => window.releaseGwLease(b.dataset.leaseId);
-  });
+  _renderGwPool(d);
+  _renderGwLeases(ls, "No active leases.");
   renderHybridBox(d.hybrid);
   _renderGwLogs(d.logs);
+  scheduleMasonry();
 }
 
 let _hybHydrated = false;
@@ -1208,8 +1255,8 @@ function renderHybridBox(h) {
   const limGb = Number(h.quota_limit_gb || 0);
   const limTxt = limGb > 0 ? ` / ${limGb} GB (${Math.min(100, (usedTot / (limGb * 1e9)) * 100).toFixed(1)}%)` : " (unlimited)";
   const badge = h.enabled
-    ? (h.quota_exceeded ? `<span style="color:#f87171"><b>QUOTA LIMIT</b></span>` : `<span style="color:#34d399"><b>HYBRID ON</b></span>`)
-    : `<span class="muted"><b>OFF</b></span>`;
+    ? (h.quota_exceeded ? `<span class="err gw-fw">QUOTA LIMIT</span>` : `<span class="ok gw-fw">HYBRID ON</span>`)
+    : `<span class="muted gw-fw">OFF</span>`;
   const pList = (h.proxies_masked || []).map((x) => `<code>${esc(x)}</code>`).join(", ") || "none";
   stEl.innerHTML = `${badge} · Active DI: <b>${num(h.active_hybrid_slots)}</b> slots (${num(h.active_hybrid_leases)} leases) · Traffic: <b>${esc(_fmtBytes(usedTot))}</b>${esc(limTxt)} <span class="muted">(TX ${esc(_fmtBytes(txB))} / RX ${esc(_fmtBytes(rxB))})</span><br>Proxies (${num(h.proxy_count)}): ${pList}`;
   if (!_hybHydrated) {
@@ -1431,25 +1478,43 @@ function _renderGwAuthList(auths) {
     scheduleMasonry();
     return;
   }
-  const stColor = { OK: "#34d399", AUTH_FAILED: "#f87171", EXPIRED: "#f87171", TIMEOUT: "#fbbf24" };
-  el.innerHTML = rows.map((a) => {
-    const st = String(a && a.status || "UNKNOWN").toUpperCase();
-    const col = stColor[st] || "#94a3b8";
-    const expAt = num(a && a.expire_at);
-    const rem = num(a && a.rem_expire_s);
-    const expTxt = expAt > 0
-      ? (rem <= 0 ? `<span style="color:#f87171;font-weight:600">expired</span>` : `exp ${esc(_fmtSec(rem))}`)
-      : "exp —";
-    const gwTag = a && a.gateway_url ? ` <span class="muted">(${esc(a.gateway_url)})</span>` : "";
-    return `<div style="padding:3px 0;border-bottom:1px solid rgba(255,255,255,.06)">` +
-      `<code>${esc(a && a.name)}</code> · <b>${esc(String(a && a.provider || "").toUpperCase())}</b> · ` +
-      `<code>${esc(a && a.user_masked || "***")}</code> · ${num(a && a.ovpn_count)} .ovpn · ` +
-      `<b>${num(a && a.active)}/${num(a && a.cap)}</b> · ` +
-      `<span class="badge" style="border-color:${col};color:${col}">${esc(st)}</span> · ` +
-      `${expTxt}${gwTag}` +
-      `<button type="button" class="gw-auth-rm-btn btn-sm danger" data-auth-name="${esc(a && a.name)}" data-gw-url="${esc((a && a.gateway_url) || "")}" style="padding:1px 6px;font-size:11px;margin-left:6px">Hapus</button>` +
-      `</div>`;
-  }).join("");
+  const stCls = { OK: "RUNNING", AUTH_FAILED: "ERROR", EXPIRED: "ERROR", TIMEOUT: "DROP" };
+  el.innerHTML = `<div class="table-wrap" role="region" aria-label="VPN Auth List" tabindex="0">
+    <table>
+      <thead>
+        <tr>
+          <th>Folder</th>
+          <th>Provider</th>
+          <th>User</th>
+          <th>OVPN</th>
+          <th>Slot</th>
+          <th>Status</th>
+          <th>Expire</th>
+          <th>Aksi</th>
+        </tr>
+      </thead>
+      <tbody>${rows.map((a) => {
+        const st = String(a && a.status || "UNKNOWN").toUpperCase();
+        const badgeCls = stCls[st] || "IDLE";
+        const expAt = num(a && a.expire_at);
+        const rem = num(a && a.rem_expire_s);
+        const expTxt = expAt > 0
+          ? (rem <= 0 ? `<span class="err gw-fw">expired</span>` : `<span>exp ${esc(_fmtSec(rem))}</span>`)
+          : `<span class="muted">—</span>`;
+        const gwTag = a && a.gateway_url ? `<div class="muted gw-auth-gw">${esc(a.gateway_url)}</div>` : "";
+        return `<tr>
+          <td><code>${esc(a && a.name)}</code>${gwTag}</td>
+          <td><b>${esc(String(a && a.provider || "").toUpperCase())}</b></td>
+          <td><code>${esc(a && a.user_masked || "***")}</code></td>
+          <td>${num(a && a.ovpn_count)}</td>
+          <td><b>${num(a && a.active)}/${num(a && a.cap)}</b></td>
+          <td><span class="badge ${badgeCls}">${esc(st)}</span></td>
+          <td>${expTxt}</td>
+          <td><button type="button" class="gw-auth-rm-btn btn-sm danger" data-auth-name="${esc(a && a.name)}" data-gw-url="${esc((a && a.gateway_url) || "")}">Hapus</button></td>
+        </tr>`;
+      }).join("")}</tbody>
+    </table>
+  </div>`;
   el.querySelectorAll(".gw-auth-rm-btn").forEach((b) => {
     b.onclick = async () => {
       const name = b.dataset.authName || "";
@@ -1479,7 +1544,7 @@ async function loadGwAuths() {
     const res = await api("/api/v1/vpn/gateway/auths");
     _renderGwAuthList(res.auths || []);
   } catch (e) {
-    $("gw-auth-list").innerHTML = `<span style="color:#f87171">${esc(e.message)}</span>`;
+    $("gw-auth-list").innerHTML = `<span class="err">${esc(e.message)}</span>`;
     scheduleMasonry();
   }
 }
