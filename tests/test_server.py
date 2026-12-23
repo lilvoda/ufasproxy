@@ -2121,3 +2121,138 @@ def test_exhausted_pool_half_cooldown_fail_decay_and_slow_rtt_demotion(tmp_path)
     gw._cooldown_started[str(pr_tier4.resolve())] = (now - 280.0, now + 20.0)
     picked_under = gw._pick_next_config(set(), allow_cooldown_fallback=True)
     assert picked_under is not None and _srv._provider_label(picked_under) == "pia", picked_under
+
+
+def test_rotate_waf_blocked_quarantine_escalation_and_bridge_stop_timeout(tmp_path):
+    pia_dir = tmp_path / "vpns-pia"
+    pia_dir.mkdir()
+    (pia_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    cfgs = []
+    for i in range(4):
+        f = pia_dir / f"sg_pia_{i:02d}.ovpn"
+        f.write_text(f"client\nproto udp\nremote 198.51.95.{i + 1} 1194\n", encoding="utf-8")
+        cfgs.append(str(f.resolve()))
+
+    async def _run():
+        class _StubbornBridge:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def start(self, *a, **kw):
+                pass
+
+            async def stop(self):
+                pass
+
+        class _OkMgr:
+            def __init__(self):
+                self._last_fail_kind: dict[str, str] = {}
+                self._auth_failed_events: dict[str, float] = {}
+
+            async def rotate_slot(self, slot: int, cfg: str) -> bool:
+                return True
+
+            async def stop_slot(self, slot: int) -> None:
+                pass
+
+            async def stop_all(self) -> None:
+                pass
+
+        # 1. Real HttpToSocksBridge.stop() aborts lingering CLOSE-WAIT / stubborn tasks in <= 1.2s
+        aborted = []
+
+        class _FakeTr:
+            def abort(self) -> None:
+                aborted.append(True)
+
+        class _FakeWriter:
+            def __init__(self):
+                self.transport = _FakeTr()
+
+        br = _srv.HttpToSocksBridge(host="127.0.0.1")
+        br._active_writers.add(_FakeWriter())  # type: ignore[arg-type]
+
+        async def _stuck_task():
+            while True:
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(10.0)
+
+        t_stuck = asyncio.create_task(_stuck_task())
+        br._tasks.add(t_stuck)
+        t0 = time.monotonic()
+        await br.stop()
+        elapsed = time.monotonic() - t0
+        assert elapsed <= 1.2, f"bridge.stop() took {elapsed:.2f}s (> 1.2s)"
+        assert aborted == [True] and br._active_writers == set()
+        t_stuck.cancel()
+        await asyncio.gather(t_stuck, return_exceptions=True)
+
+        # 2. _api_rotate reason handling: waf_blocked=1800s->3600s (immune to low-ready), waf=600s, clean=120s
+        orig_br = _srv.HttpToSocksBridge
+        _srv.HttpToSocksBridge = _StubbornBridge  # type: ignore[misc]
+        try:
+            gw = _srv.GatewayServer(ovpn_dir=str(pia_dir), max_slots=4, public_ip="127.0.0.1", slot_manager=_OkMgr())
+            assert gw._provider_low_ready("pia", time.monotonic()) is True
+
+            ent = _srv._SlotEntry(
+                slot=1, port=20001, user="u1", passwd="p1",
+                proxy_url="http://u1:p1@127.0.0.1:20001", cfg=cfgs[0],
+                bridge=_StubbornBridge(),  # type: ignore[arg-type]
+                alive=True,
+            )
+            gw._leases["L1"] = _srv._Lease(
+                "L1", "c1", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: ent}
+            )
+            gw._slot_owners[1] = "L1"
+            gw._reserved_cfgs[1] = cfgs[0]
+
+            # 2a. First waf_blocked -> 1800s even though pia is low-ready
+            st, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url, "reason": "waf_blocked"})
+            assert st == 200
+            rem0 = gw._cooldowns[cfgs[0]] - time.monotonic()
+            assert 1790.0 <= rem0 <= 1805.0, rem0
+            assert gw._waf_blocked_streaks[cfgs[0]] == 1
+
+            # 2b. Second waf_blocked on same config -> escalates to 3600s
+            ent.cfg = cfgs[0]
+            gw._reserved_cfgs[1] = cfgs[0]
+            st2, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url, "reason": "waf_blocked"})
+            assert st2 == 200
+            rem0_2 = gw._cooldowns[cfgs[0]] - time.monotonic()
+            assert 3590.0 <= rem0_2 <= 3605.0, rem0_2
+            assert gw._waf_blocked_streaks[cfgs[0]] == 2
+
+            # 2c. Soft "waf" -> max(600, COOLDOWN_S*2) = 600s even when low-ready
+            ent.cfg = cfgs[1]
+            gw._reserved_cfgs[1] = cfgs[1]
+            st3, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url, "reason": "waf"})
+            assert st3 == 200
+            rem1 = gw._cooldowns[cfgs[1]] - time.monotonic()
+            assert 595.0 <= rem1 <= 605.0, rem1
+
+            # 2d. Clean rotation (no reason) -> scaled to 120s when low-ready & clears waf_blocked streak
+            ent.cfg = cfgs[2]
+            gw._reserved_cfgs[1] = cfgs[2]
+            gw._waf_blocked_streaks[cfgs[2]] = 2
+            st4, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url})
+            assert st4 == 200
+            rem2 = gw._cooldowns[cfgs[2]] - time.monotonic()
+            assert 115.0 <= rem2 <= 125.0, rem2
+            assert cfgs[2] not in gw._waf_blocked_streaks
+
+            # 2e. Fallback selection prefers clean/soft-WAF config over waf_blocked config
+            now = time.monotonic()
+            for c in cfgs:
+                gw._cooldowns[c] = now + 400.0
+                gw._cooldown_started[c] = (now - 100.0, now + 400.0)
+            gw._reserved_cfgs[1] = cfgs[3]
+            picked = gw._pick_next_config(set(), allow_cooldown_fallback=True)
+            assert picked in (cfgs[1], cfgs[2]), picked
+
+            await gw.stop()
+        finally:
+            _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+    asyncio.run(_run())

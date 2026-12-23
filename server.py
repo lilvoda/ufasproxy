@@ -1108,7 +1108,7 @@ class OvpnSlotManager:
             ok, rtt_ms, detail = await probe_socks_mt_api(f"198.18.{slot}.2", 1080)
         if not ok:
             self._last_rtt_ms[abs_cfg] = max(7500, rtt_ms)
-            self._last_fail_kind[abs_cfg] = "probe_ban" if detail in ("HTTP 403", "HTTP 429") else "probe"
+            self._last_fail_kind[abs_cfg] = "probe_ban" if detail in ("HTTP 403", "HTTP 405", "HTTP 429") else "probe"
             LOG.warning("slot %d MT probe failed (%s, %dms) on %s", slot, detail, rtt_ms, abs_cfg)
             return False
         self._last_fail_kind.pop(abs_cfg, None)
@@ -1347,7 +1347,12 @@ async def _read_http_head(
     return req_parts[0], req_parts[1], req_parts[2], headers, bytes(buf[idx + 4 :]), deadline
 
 
-async def _stop_server(srv: asyncio.AbstractServer | None, tasks: set[asyncio.Task[Any]], timeout_s: float = 2.0) -> None:
+async def _stop_server(
+    srv: asyncio.AbstractServer | None,
+    tasks: set[asyncio.Task[Any]],
+    timeout_s: float = 2.0,
+    wait_closed: bool = True,
+) -> None:
     """Close listener, cancel/await active handler tasks with bounded timeout, then wait_closed."""
     if srv is not None:
         srv.close()
@@ -1361,9 +1366,9 @@ async def _stop_server(srv: asyncio.AbstractServer | None, tasks: set[asyncio.Ta
             for t in pending:
                 if not t.done():
                     t.cancel()
-    if srv is not None:
+    if srv is not None and wait_closed:
         with contextlib.suppress(asyncio.TimeoutError, Exception):
-            await asyncio.wait_for(srv.wait_closed(), timeout=2.0)
+            await asyncio.wait_for(srv.wait_closed(), timeout=min(0.5, max(0.05, timeout_s)))
 
 
 class _AuthFailTracker:
@@ -1643,14 +1648,19 @@ class HttpToSocksBridge:
 
     async def stop(self) -> None:
         srv, self._server = self._server, None
-        await _stop_server(srv, self._tasks, timeout_s=2.0)
-        if self._active_writers:
-            for w in list(self._active_writers):
-                tr = getattr(w, "transport", None)
-                if tr is not None:
-                    with contextlib.suppress(Exception):
-                        tr.abort()
-            self._active_writers.clear()
+        try:
+            await _stop_server(srv, self._tasks, timeout_s=0.8, wait_closed=False)
+        finally:
+            if self._active_writers:
+                for w in list(self._active_writers):
+                    tr = getattr(w, "transport", None)
+                    if tr is not None:
+                        with contextlib.suppress(Exception):
+                            tr.abort()
+                self._active_writers.clear()
+        if srv is not None:
+            with contextlib.suppress(asyncio.TimeoutError, Exception):
+                await asyncio.wait_for(srv.wait_closed(), timeout=0.2)
 
 
 def validate_gateway_config(
@@ -1949,6 +1959,7 @@ class GatewayServer:
     COOLDOWN_S = 300.0
     FAIL_COOLDOWN_S = 300.0
     MAX_FAIL_COOLDOWN_S = 1800.0
+    MAX_WAF_BLOCKED_COOLDOWN_S = 3600.0
     MIN_REST_COOLDOWN_S = 60.0
     SLOW_RTT_MS = 2500
     MAX_BODY_BYTES = 65536
@@ -2071,6 +2082,7 @@ class GatewayServer:
         self._cooldowns: dict[str, float] = {}
         self._cooldown_started: dict[str, tuple[float, float]] = {}
         self._fail_streaks: dict[str, int] = {}
+        self._waf_blocked_streaks: dict[str, int] = {}
         self._auth_cooldowns: dict[str, float] = {}
         self._auth_fail_streaks: dict[str, int] = {}
         self._nord_handshake_sem = asyncio.Semaphore(self.NORD_MAX_CONCURRENT_HANDSHAKES)
@@ -2191,6 +2203,8 @@ class GatewayServer:
                 self._cooldown_started.pop(k, None)
             for k in [k for k in self._fail_streaks if k not in valid_set]:
                 self._fail_streaks.pop(k, None)
+            for k in [k for k in self._waf_blocked_streaks if k not in valid_set]:
+                self._waf_blocked_streaks.pop(k, None)
             self._rr_idx %= len(self._configs)
             prov_counts = {p: len(v) for p, v in self._prov_unique_cfgs.items()}
             total_cfgs = len(self._configs)
@@ -2328,22 +2342,45 @@ class GatewayServer:
                     return False
         return True
 
+    def _cooldown_targets(self, cfg: str) -> set[str]:
+        meta = self._cfg_meta.get(cfg)
+        if meta is None:
+            return {cfg}
+        targets = set(self._prov_unique_cfgs.get(meta[0], {}).get(meta[4], (cfg,)))
+        if meta[5]:
+            targets.update(self._prov_by_ip.get((meta[0], meta[5]), ()))
+        return targets
+
     def _mark_cooldown(self, cfg: str, duration_s: float | None = None) -> None:
         if cfg:
             now = time.monotonic()
             dur = self.COOLDOWN_S if duration_s is None else duration_s
             exp = max(self._cooldowns.get(cfg, 0.0), now + dur)
-            meta = self._cfg_meta.get(cfg)
-            if meta is not None:
-                targets = set(self._prov_unique_cfgs.get(meta[0], {}).get(meta[4], (cfg,)))
-                if meta[5]:
-                    targets.update(self._prov_by_ip.get((meta[0], meta[5]), ()))
-            else:
-                targets = {cfg}
-            for sib in targets:
+            for sib in self._cooldown_targets(cfg):
                 if exp > self._cooldowns.get(sib, 0.0):
                     self._cooldowns[sib] = exp
                     self._cooldown_started[sib] = (now, exp)
+
+    def _mark_waf_blocked(self, cfg: str) -> float:
+        """Quarantine a hard-405 WAF-blocked config (1800s -> 3600s on repeat)."""
+        if not cfg:
+            return self.MAX_FAIL_COOLDOWN_S
+        now = time.monotonic()
+        prev_exp = self._cooldowns.get(cfg, 0.0)
+        prev_streak = self._waf_blocked_streaks.get(cfg, 0)
+        if prev_exp > 0.0 and (now - prev_exp) >= self.COOLDOWN_S:
+            prev_streak = 0
+        streak = prev_streak + 1
+        dur = min(self.MAX_WAF_BLOCKED_COOLDOWN_S, self.MAX_FAIL_COOLDOWN_S * streak)
+        self._mark_cooldown(cfg, dur)
+        for sib in self._cooldown_targets(cfg):
+            self._waf_blocked_streaks[sib] = max(self._waf_blocked_streaks.get(sib, 0), streak)
+        return dur
+
+    def _clear_waf_blocked_streak(self, cfg: str) -> None:
+        if cfg:
+            for sib in self._cooldown_targets(cfg):
+                self._waf_blocked_streaks.pop(sib, None)
 
     def _mark_failed(self, cfg: str) -> None:
         """Apply escalating cooldown to repeat-failing configs and trip auth-level backoff on bursts."""
@@ -2554,6 +2591,7 @@ class GatewayServer:
                 prev_exp = self._cooldowns.get(chosen_c, 0.0)
                 if prev_exp > 0.0 and (now - prev_exp) >= self.COOLDOWN_S:
                     self._fail_streaks.pop(chosen_c, None)
+                    self._waf_blocked_streaks.pop(chosen_c, None)
             elif use_cooldown:
                 chosen_i, chosen_c, _, _, _, _, _ = min(
                     cands,
@@ -2561,7 +2599,7 @@ class GatewayServer:
                         1 if (ic[6] and ic[6] in used_ips) else 0,
                         1 if ic[5] in used_bnames else 0,
                         1 if (avoid_auth and ic[4] == avoid_auth) else 0,
-                        1 if self._fail_streaks.get(ic[1], 0) > 0 else 0,
+                        1 if (self._fail_streaks.get(ic[1], 0) > 0 or self._waf_blocked_streaks.get(ic[1], 0) > 0) else 0,
                         _is_slow_rtt(ic[1]),
                         _rested_lt_min(ic[1], self._cooldowns.get(ic[1], 0.0)),
                         _region_band(ic[3]),
@@ -2569,7 +2607,7 @@ class GatewayServer:
                         active_by_auth.get(ic[4], 0) if balance_auth else 0,
                         ic[3],
                         _rtt_bucket(ic[1]),
-                        self._fail_streaks.get(ic[1], 0),
+                        self._fail_streaks.get(ic[1], 0) + self._waf_blocked_streaks.get(ic[1], 0),
                         int(max(0.0, self._cooldowns.get(ic[1], 0.0) - now) // 15),
                         self._PROVIDER_ORDER.get(ic[2], 99),
                     ),
@@ -3502,16 +3540,21 @@ class GatewayServer:
                 entry.cfg = ""
                 attempted: set[str] = {old_cfg} if old_cfg else set()
                 rot_reason = str(body.get("reason", "")).strip().lower()
-                if old_cfg and rot_reason in ("waf", "ban", "bad"):
-                    rot_cd = min(self.MAX_FAIL_COOLDOWN_S, max(self.COOLDOWN_S, self._clean_cooldown_for(old_cfg) * 2.0))
+                if old_cfg and rot_reason == "waf_blocked":
+                    self._mark_waf_blocked(old_cfg)
                 else:
-                    rot_cd = self._clean_cooldown_for(old_cfg)
-                    if old_cfg:
-                        meta = self._cfg_meta.get(old_cfg)
-                        prov = meta[0] if meta is not None else _provider_label(old_cfg)
-                        if self._provider_low_ready(prov, time.monotonic()):
-                            rot_cd = min(rot_cd, 120.0)
-                self._mark_cooldown(old_cfg, rot_cd)
+                    if old_cfg and rot_reason in ("waf", "ban", "bad"):
+                        rot_cd = min(self.MAX_FAIL_COOLDOWN_S, max(600.0, self.COOLDOWN_S * 2.0))
+                    else:
+                        if old_cfg and not rot_reason:
+                            self._clear_waf_blocked_streak(old_cfg)
+                        rot_cd = self._clean_cooldown_for(old_cfg)
+                        if old_cfg:
+                            meta = self._cfg_meta.get(old_cfg)
+                            prov = meta[0] if meta is not None else _provider_label(old_cfg)
+                            if self._provider_low_ready(prov, time.monotonic()):
+                                rot_cd = min(rot_cd, 120.0)
+                    self._mark_cooldown(old_cfg, rot_cd)
                 if not old_cfg or self._reserved_cfgs.get(entry.slot) == old_cfg:
                     self._reserved_cfgs.pop(entry.slot, None)
 
