@@ -1090,17 +1090,18 @@ def test_pidfd_child_watcher_and_clean_timeout_cancellation(tmp_path, monkeypatc
     class _DummyWatcher:
         pass
 
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(sys, "version_info", (3, 11, 9, "final", 0))
-    monkeypatch.setattr(os, "pidfd_open", lambda pid: 0, raising=False)
-    monkeypatch.setattr(asyncio, "PidfdChildWatcher", _DummyWatcher, raising=False)
-    monkeypatch.setattr(asyncio, "set_child_watcher", lambda w: installed.append(w), raising=False)
-    assert _srv._install_pidfd_child_watcher() is True
-    assert len(installed) == 1 and isinstance(installed[0], _DummyWatcher)
+    with monkeypatch.context() as m:
+        m.setattr(sys, "platform", "linux")
+        m.setattr(sys, "version_info", (3, 11, 9, "final", 0))
+        m.setattr(os, "pidfd_open", lambda pid: 0, raising=False)
+        m.setattr(asyncio, "PidfdChildWatcher", _DummyWatcher, raising=False)
+        m.setattr(asyncio, "set_child_watcher", lambda w: installed.append(w), raising=False)
+        assert _srv._install_pidfd_child_watcher() is True
+        assert len(installed) == 1 and isinstance(installed[0], _DummyWatcher)
 
-    installed.clear()
-    monkeypatch.setattr(sys, "version_info", (3, 12, 0, "final", 0))
-    assert _srv._install_pidfd_child_watcher() is False and installed == []
+        installed.clear()
+        m.setattr(sys, "version_info", (3, 12, 0, "final", 0))
+        assert _srv._install_pidfd_child_watcher() is False and installed == []
 
     # Verify stop_slots_batch timeout + _api_lease timeout/cancellation emit zero unretrieved future warnings
     (tmp_path / "auth.txt").write_text("u\np\n", encoding="utf-8")

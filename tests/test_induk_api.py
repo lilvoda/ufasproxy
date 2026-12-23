@@ -1187,7 +1187,7 @@ def test_vpn_gateway_auths_api_and_ui_contract(tmp_path, monkeypatch):
             return 200, {"ok": True, "removed": (payload or {}).get("name"), "max_slots": 161}
         return 200, {"ok": True}
 
-    app = create_app(db_path=str(tmp_path / "gwauth.db"), data_dir=str(tmp_path / "d"), password="OwnerPass123!")
+    app = create_app(db_path=str(tmp_path / "gwauth.db"), data_dir=str(tmp_path / "d"), repo_dir=str(tmp_path), password="OwnerPass123!")
     with TestClient(app) as client:
         oh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
         assert client.get("/api/v1/vpn/gateway/auths", headers=oh).status_code == 400
