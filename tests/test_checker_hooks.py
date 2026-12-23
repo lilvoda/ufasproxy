@@ -1544,3 +1544,332 @@ def test_heartbeat_sync_ignores_metered_di_slots_and_503_escalates_backoff(monke
         obv._PROXY_FAILS.clear()
         obv._PROXY_FAILS.update(prev_fails)
 
+
+def test_proxy_live_reports_usable_count_and_502_backoff(monkeypatch):
+    import asyncio as _asyncio
+    import time as _time
+    import old_browser_vpn as obv
+
+    p1 = {"server": "http://10.0.0.1:20001", "username": "u1", "password": "p1"}
+    p2 = {"server": "http://10.0.0.1:20002", "username": "u2", "password": "p2"}
+    p3 = {"server": "http://10.0.0.1:20003", "username": "u3", "password": "p3"}
+    snap = obv._build_status_snapshot(
+        obv.stats,
+        obv._PERF,
+        None,
+        [],
+        [],
+        None,
+        live_pool=[p1, p2, p3],
+        vpnpool_cfg={
+            "api_url": "http://10.0.0.1:8080",
+            "api_lease_id": "l-cnt",
+            "rotating": {("http://10.0.0.1:20002", "u2")},
+            "dead_proxies": {("http://10.0.0.1:20003", "u3")},
+        },
+    )
+    assert snap["vpn"]["proxy_live"] == 1
+    assert snap["vpn"]["rotating"] is False
+
+    pk1 = ("http://10.0.0.1:20001", "u1")
+
+    async def _fast_sleep(_s):
+        return None
+
+    async def _run():
+        monkeypatch.setattr(obv.asyncio, "sleep", _fast_sleep)
+
+        # 1. Successful API rotation applies ~45s cooldown (preventing 12s churn)
+        async def _gw_ok(_url, _tok, _meth, _path, _body, timeout_s=0.0):
+            return 200, {"ok": True, "proxy": "http://u1_new:p1_new@10.0.0.1:20001"}
+
+        monkeypatch.setattr(obv, "_gw_api_call", _gw_ok)
+        obv._VPNPOOL_CFG.update({
+            "api_url": "http://10.0.0.1:8080",
+            "api_token": "tok",
+            "api_lease_id": "l-cd",
+            "api_lease_dead": False,
+            "proxy_urls": {pk1: "http://u1:p1@10.0.0.1:20001"},
+            "dead_proxies": set(),
+            "dead_until": {},
+            "rotating": set(),
+            "cooldown": {},
+            "rot_503": {},
+            "rot_502": {},
+            "tasks": set(),
+        })
+        px = dict(p1)
+        obv._maybe_rotate_vpnpool_slot(px)
+        for t in list(obv._VPNPOOL_CFG["tasks"]):
+            await t
+        new_pk = (px["server"], px["username"])
+        cd_ok = obv._VPNPOOL_CFG["cooldown"][new_pk] - _time.monotonic()
+        assert 40.0 < cd_ok <= 46.0, cd_ok
+
+        # 2. Consecutive 502s escalate cooldown (2.5s -> 20s)
+        async def _gw_502(_url, _tok, _meth, _path, _body, timeout_s=0.0):
+            return 502, {"error": "bad gateway"}
+
+        monkeypatch.setattr(obv, "_gw_api_call", _gw_502)
+        obv._VPNPOOL_CFG["cooldown"].clear()
+        obv._maybe_rotate_vpnpool_slot(px)
+        for t in list(obv._VPNPOOL_CFG["tasks"]):
+            await t
+        cd_502_1 = obv._VPNPOOL_CFG["cooldown"][new_pk] - _time.monotonic()
+        assert 0.0 < cd_502_1 <= 3.05, cd_502_1
+
+        obv._VPNPOOL_CFG["cooldown"].clear()
+        obv._maybe_rotate_vpnpool_slot(px)
+        for t in list(obv._VPNPOOL_CFG["tasks"]):
+            await t
+        cd_502_2 = obv._VPNPOOL_CFG["cooldown"][new_pk] - _time.monotonic()
+        assert 15.0 <= cd_502_2 <= 21.0, cd_502_2
+
+    prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
+    prev_fails = dict(obv._PROXY_FAILS)
+    try:
+        _asyncio.run(_run())
+    finally:
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(prev_cfg)
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_FAILS.update(prev_fails)
+
+
+def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
+    import asyncio as _asyncio
+    import hashlib as _hashlib
+    import json as _json
+    import old_browser_vpn as obv
+
+    async def _run():
+        # 1. do_login_via_browser distinguishes post-slider 405 ('waf_post_405') from slider solve failure ('waf_challenge_unsolved')
+        class _FakeReq:
+            def __init__(self, url, body):
+                self.method = "POST"
+                self.url = url
+                self.post_data = body
+                self.failure = ""
+
+        class _FakeResp:
+            def __init__(self, req, status, body):
+                self.request = req
+                self.url = req.url
+                self.status = status
+                self._body = body
+
+            async def text(self):
+                return self._body
+
+        class _SliderPage:
+            def __init__(self):
+                self.listeners = {}
+                self.url = obv.LOGIN_PAGE
+                self._u = "u_waf"
+                self._pw = "Pass1234!"
+
+            def on(self, ev, fn):
+                self.listeners.setdefault(ev, []).append(fn)
+
+            def remove_listener(self, ev, fn):
+                if ev in self.listeners and fn in self.listeners[ev]:
+                    self.listeners[ev].remove(fn)
+
+            async def _emit(self, ev, obj):
+                for fn in list(self.listeners.get(ev, [])):
+                    res = fn(obj)
+                    if _asyncio.iscoroutine(res):
+                        await res
+
+            async def evaluate(self, js, *args):
+                if "formComp.submit()" in js:
+                    pbody = _json.dumps({
+                        "op": "new_login_pwd",
+                        "params": {"account": self._u, "md5pwd": _hashlib.md5(self._pw.encode()).hexdigest()},
+                    })
+                    req = _FakeReq("https://accountmtapi.mobilelegends.com/login", pbody)
+                    await self._emit("request", req)
+                    await self._emit("response", _FakeResp(req, 405, ""))
+                    return "OK"
+                if "vis" in js and "failed" in js:
+                    return {"vis": True, "failed": False}
+                return False
+
+            async def wait_for_selector(self, *a, **kw):
+                return None
+
+        async def _solve_ok(*a, **kw):
+            return True
+
+        async def _solve_fail(*a, **kw):
+            return False
+
+        monkeypatch.setattr(obv, "solve_waf", _solve_ok)
+        k_post, r_post = await obv.do_login_via_browser(_SliderPage(), None, "u_waf", "Pass1234!", wid=0)
+        assert k_post == "WAF" and r_post.get("message") == "waf_post_405"
+
+        monkeypatch.setattr(obv, "solve_waf", _solve_fail)
+        k_fail, r_fail = await obv.do_login_via_browser(_SliderPage(), None, "u_waf", "Pass1234!", wid=0)
+        assert k_fail == "WAF" and r_fail.get("message") == "waf_challenge_unsolved"
+
+        # 2. run_worker keeps warm context (waf_refresh) on single waf_post_405 and never WAF-rotates last usable slot
+        class _Q(_asyncio.Queue):
+            def __init__(self):
+                super().__init__()
+                self.pending = 0
+
+            def put_nowait(self, item):
+                super().put_nowait(item)
+                self.pending += 1
+
+            def task_done(self):
+                self.pending = max(0, self.pending - 1)
+                super().task_done()
+
+        pages_created = []
+
+        class _WPage:
+            def __init__(self):
+                self.gotos = []
+                self.url = obv.LOGIN_PAGE
+
+            def set_default_timeout(self, ms): pass
+
+            async def goto(self, url, **kw):
+                self.gotos.append(url)
+                return None
+
+            async def wait_for_selector(self, *a, **kw): return None
+            async def evaluate(self, js, *a): return True if 'input[type="password"]' in js else False
+            async def unroute_all(self, **kw): pass
+            async def close(self): pass
+
+        ctx_count = [0]
+
+        class _WCtx:
+            async def route(self, pat, fn): pass
+            async def add_init_script(self, js): pass
+            async def new_page(self):
+                p = _WPage()
+                pages_created.append(p)
+                return p
+            async def unroute_all(self, **kw): pass
+            async def close(self): pass
+
+        class _WBrowser:
+            def is_connected(self): return True
+            async def new_context(self, **opts):
+                ctx_count[0] += 1
+                return _WCtx()
+
+        rot_calls = []
+        monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda px, force=False: rot_calls.append((px, force)))
+
+        p_alive = obv.parse_proxy("http://u1:p1@10.0.0.1:20001")
+        p_dead = obv.parse_proxy("http://u2:p2@10.0.0.1:20002")
+        obv._VPNPOOL_CFG.update({
+            "api_url": "http://10.0.0.1:8080",
+            "api_token": "tok",
+            "api_lease_id": "l-protect",
+            "api_lease_dead": False,
+            "proxy_urls": {
+                (p_alive["server"], p_alive["username"]): "http://u1:p1@10.0.0.1:20001",
+                (p_dead["server"], p_dead["username"]): "http://u2:p2@10.0.0.1:20002",
+            },
+            "dead_proxies": {(p_dead["server"], p_dead["username"])},
+            "dead_until": {},
+            "rotating": set(),
+            "cooldown": {},
+            "tasks": set(),
+        })
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_WAF_STREAK.clear()
+
+        outcomes = iter([
+            ("WAF", {"message": "waf_post_405"}),
+            ("INVALID", {"code": 1001}),
+            ("WAF", {"message": "waf_challenge_unsolved"}),
+            ("WAF", {"message": "waf_challenge_unsolved"}),
+            ("WAF", {"message": "waf_challenge_unsolved"}),
+            ("INVALID", {"code": 1001}),
+        ])
+
+        async def _seq_login(p, ctx, u, pw, wid, **kw):
+            return next(outcomes)
+
+        async def _fast_sleep(_s):
+            return None
+
+        async def _fake_handle(kind, res_data, u, pw, dec_d, info_res=None):
+            return None
+
+        monkeypatch.setattr(obv, "do_login_via_browser", _seq_login)
+        monkeypatch.setattr(obv, "handle_result", _fake_handle)
+        monkeypatch.setattr(obv, "print_progress", lambda: None)
+        monkeypatch.setattr(obv.asyncio, "sleep", _fast_sleep)
+
+        q = _Q()
+        q.put_nowait(("acct1", "pw1"))
+        q.put_nowait(("acct2", "pw2"))
+        obv._PERF.configure_workers(min_w=1, start_w=1, max_w=1, auto_scale=False)
+        await obv.run_worker(0, [], q, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
+
+        assert rot_calls == []
+        assert len(pages_created[0].gotos) == 2
+
+        # 3. With >=2 usable slots, 1 single waf_challenge_unsolved does NOT rotate VPN slot; sustained >=5 fails does
+        obv._VPNPOOL_CFG["dead_proxies"].clear()
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_WAF_STREAK.clear()
+        rot_calls.clear()
+        outcomes2 = iter([
+            ("WAF", {"message": "waf_challenge_unsolved"}),
+            ("INVALID", {"code": 1001}),
+        ])
+
+        async def _seq_login2(p, ctx, u, pw, wid, **kw):
+            return next(outcomes2)
+
+        monkeypatch.setattr(obv, "do_login_via_browser", _seq_login2)
+        q2 = _Q()
+        q2.put_nowait(("acct3", "pw3"))
+        await obv.run_worker(0, [], q2, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
+        assert rot_calls == []
+
+        # Sustained >=5 failures on a slot across >=2 usable slots DOES rotate that VPN slot
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_WAF_STREAK.clear()
+        rot_calls.clear()
+        outcomes3 = iter(
+            [("WAF", {"message": "waf_challenge_unsolved"})] * 5
+            + [("INVALID", {"code": 1001})]
+            + [("WAF", {"message": "waf_challenge_unsolved"})] * 5
+            + [("INVALID", {"code": 1001})]
+        )
+
+        async def _seq_login3(p, ctx, u, pw, wid, **kw):
+            return next(outcomes3)
+
+        monkeypatch.setattr(obv, "do_login_via_browser", _seq_login3)
+        q3 = _Q()
+        q3.put_nowait(("acct4", "pw4"))
+        q3.put_nowait(("acct5", "pw5"))
+        await obv.run_worker(0, [], q3, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
+        assert len(rot_calls) >= 1
+
+    prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
+    prev_fails = dict(obv._PROXY_FAILS)
+    prev_streak = dict(obv._PROXY_WAF_STREAK)
+    prev_mp = obv._METER_PROXY
+    try:
+        obv._METER_PROXY = None
+        _asyncio.run(_run())
+    finally:
+        obv._METER_PROXY = prev_mp
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(prev_cfg)
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_FAILS.update(prev_fails)
+        obv._PROXY_WAF_STREAK.clear()
+        obv._PROXY_WAF_STREAK.update(prev_streak)
+

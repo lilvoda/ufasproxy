@@ -573,7 +573,7 @@ def test_tier02_clean_rotation_cooldown_scaling_and_fail_escalation(tmp_path):
         d.mkdir()
         (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
 
-    # PureVPN: 60 Tier 0-2 unique IPs -> 360s; Surfshark: 120 -> 480s; Proton: 160 -> 600s
+    # PureVPN: 60 Tier 0-2 unique IPs -> 150s; Surfshark: 120 -> 300s; Proton: 160 -> 300s
     for i in range(60):
         (pure_dir / f"pure_sg_{i:03d}.udp.ovpn").write_text(f"client\nproto udp\nremote 198.51.1.{i + 1} 1194\n", encoding="utf-8")
     (pure_dir / "pure_us_001.udp.ovpn").write_text("client\nproto udp\nremote 198.51.10.1 1194\n", encoding="utf-8")
@@ -621,21 +621,21 @@ def test_tier02_clean_rotation_cooldown_scaling_and_fail_escalation(tmp_path):
     ss_sg = str((ss_dir / "ss_sg_000.udp.ovpn").resolve())
     pr_sg = str((pr_dir / "sg-000.protonvpn.udp.ovpn").resolve())
 
-    assert gw._clean_cooldown_for(pure_sg) == 360.0
-    assert gw._clean_cooldown_for(ss_sg) == 480.0
-    assert gw._clean_cooldown_for(pr_sg) == 600.0
-    assert gw._clean_cooldown_for(pure_us) == 1800.0
-    assert gw._clean_cooldown_for(pure_br) == 1800.0
+    assert gw._clean_cooldown_for(pure_sg) == 150.0
+    assert gw._clean_cooldown_for(ss_sg) == 300.0
+    assert gw._clean_cooldown_for(pr_sg) == 300.0
+    assert gw._clean_cooldown_for(pure_us) == 300.0
+    assert gw._clean_cooldown_for(pure_br) == 300.0
 
     orig_br = _srv.HttpToSocksBridge
     _srv.HttpToSocksBridge = _NoopBridge  # type: ignore[misc]
     try:
         async def _run_rot():
             for slot_i, cfg_path, exp_cd, reason in (
-                (1, pure_sg, 360.0, "clean"),
-                (2, pr_sg, 600.0, "scheduled"),
-                (3, pure_sg, 1800.0, ""),
-                (4, ss_sg, 1800.0, "waf"),
+                (1, pure_sg, 150.0, "clean"),
+                (2, pr_sg, 300.0, "scheduled"),
+                (3, pure_sg, 150.0, ""),
+                (4, ss_sg, 600.0, "waf"),
             ):
                 lid = f"L{slot_i}"
                 ent = _srv._SlotEntry(
@@ -662,9 +662,9 @@ def test_tier02_clean_rotation_cooldown_scaling_and_fail_escalation(tmp_path):
     finally:
         _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
 
-    # Transient handshake/probe failure escalation: 1800 -> 3600 -> 7200s (never below COOLDOWN_S)
+    # Transient handshake/probe failure escalation: 300 -> 600 -> 900s (never below COOLDOWN_S)
     fail_cfg = str((pure_dir / "pure_sg_010.udp.ovpn").resolve())
-    for expected in (1800.0, 3600.0, 7200.0, 7200.0):
+    for expected in (300.0, 600.0, 900.0, 900.0):
         gw._cooldowns.pop(fail_cfg, None)
         mgr._last_fail_kind[fail_cfg] = "probe"
         gw._mark_failed(fail_cfg)
@@ -672,12 +672,12 @@ def test_tier02_clean_rotation_cooldown_scaling_and_fail_escalation(tmp_path):
         assert expected - 3.0 <= rem <= expected + 2.0, (expected, rem)
     assert gw._auth_cooldowns == {}
 
-    # HTTP 403/429 probe_ban keeps 1800s base without banning VPN auth account
+    # HTTP 403/429 probe_ban keeps 600s base without banning VPN auth account
     ban_cfg = str((pure_dir / "pure_sg_011.udp.ovpn").resolve())
     mgr._last_fail_kind[ban_cfg] = "probe_ban"
     gw._mark_failed(ban_cfg)
     rem_ban = gw._cooldowns[ban_cfg] - time.monotonic()
-    assert 1795.0 <= rem_ban <= 1802.0, rem_ban
+    assert 595.0 <= rem_ban <= 602.0, rem_ban
     assert gw._auth_cooldowns == {}
 
 
@@ -724,10 +724,19 @@ def test_pick_next_config_region_first_strict_cap_and_rested_tier02(tmp_path):
     assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == str(pure_br.resolve())
     assert gw._pick_next_config(set(), allow_cooldown_fallback=False) == str(pure_br.resolve())
 
-    # When ALL configs are on cooldown, wrap-around picks longest-rested IP first (not hot Tier 0)
+    # When ALL configs are on cooldown, rested Tier 0-2 beats Tier 4, and MIN_REST_COOLDOWN_S blocks <60s hot-IP reuse
     gw._cooldowns[str(pure_br.resolve())] = now + 60.0
-    gw._cooldowns[p_sgs[0]] = now + 1700.0
-    assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == str(pure_br.resolve())
+    gw._cooldown_started[str(pure_br.resolve())] = (now - 240.0, now + 60.0)
+    gw._cooldowns[p_sgs[0]] = now + 260.0
+    gw._cooldown_started[p_sgs[0]] = (now - 40.0, now + 260.0)
+    assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == p_sgs[1]
+
+    # Within Tier 0, shortest remaining cooldown wins once all have rested >= MIN_REST_COOLDOWN_S
+    for idx_s, sg_p in enumerate(p_sgs):
+        rem_s = 120.0 if idx_s != 5 else 30.0
+        gw._cooldowns[sg_p] = now + rem_s
+        gw._cooldown_started[sg_p] = (now - (300.0 - rem_s), now + rem_s)
+    assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == p_sgs[5]
 
 
 def test_probe_defaults_rtt_buckets_and_ovpn_timeouts(tmp_path):
@@ -1257,7 +1266,7 @@ def test_mark_failed_enforces_cooldown_s_floor_across_fail_kinds(tmp_path):
     gw = _srv.GatewayServer(ovpn_dir=str(tmp_path), max_slots=1, public_ip="127.0.0.1", slot_manager=mgr)
     assert gw.FAIL_COOLDOWN_S >= gw.COOLDOWN_S
     # Even if FAIL_COOLDOWN_S is lowered, COOLDOWN_S remains the minimum floor.
-    gw.FAIL_COOLDOWN_S = 300.0
+    gw.FAIL_COOLDOWN_S = 60.0
     for cfg_path, fk in cfgs:
         if fk:
             mgr._last_fail_kind[cfg_path] = fk
@@ -1929,3 +1938,186 @@ def test_api_rotate_deadline_recovery_and_heartbeat_sync(tmp_path):
         asyncio.run(_run())
     finally:
         _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+
+def test_bridge_stop_aborts_lingering_tasks_and_heartbeat_heals_dead_slots(tmp_path):
+    for i in range(4):
+        (tmp_path / f"sg-{i:02d}.protonvpn.udp.ovpn").write_text(
+            f"client\nproto udp\nremote 198.51.91.{i + 1} 1194\n", encoding="utf-8"
+        )
+
+    async def _run():
+        # 1. _stop_server + HttpToSocksBridge.stop() bound stubborn tasks and abort lingering writers
+        aborted = []
+
+        class _FakeTr:
+            def __init__(self, name: str):
+                self.name = name
+
+            def abort(self) -> None:
+                aborted.append(self.name)
+
+        class _FakeWriter:
+            def __init__(self, name: str):
+                self.transport = _FakeTr(name)
+
+        br = _srv.HttpToSocksBridge(host="127.0.0.1")
+        fw = _FakeWriter("w1")
+        br._active_writers.add(fw)  # type: ignore[arg-type]
+
+        async def _stubborn_task():
+            while True:
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(10.0)
+
+        t_stub = asyncio.create_task(_stubborn_task())
+        br._tasks.add(t_stub)
+        t0 = time.monotonic()
+        await _srv._stop_server(None, br._tasks, timeout_s=0.1)
+        assert time.monotonic() - t0 < 0.5
+        t_stub.cancel()
+        await br.stop()
+        assert aborted == ["w1"] and br._active_writers == set()
+
+        # 2. _api_rotate bounds a hanging old_bridge.stop() and _api_heartbeat triggers recovery for dead slots
+        class _HangBridge:
+            async def start(self, *a, **kw):
+                pass
+
+            async def stop(self):
+                await asyncio.sleep(10.0)
+
+        class _GoodBridge:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def start(self, *a, **kw):
+                pass
+
+            async def stop(self):
+                pass
+
+        class _RecMgr:
+            def __init__(self):
+                self._last_fail_kind: dict[str, str] = {}
+                self._auth_failed_events: dict[str, float] = {}
+                self.rot_calls = 0
+                self.start_calls = 0
+
+            async def rotate_slot(self, slot: int, cfg: str) -> bool:
+                self.rot_calls += 1
+                return True
+
+            async def start_slot(self, slot: int, cfg: str) -> bool:
+                self.start_calls += 1
+                return True
+
+            async def stop_slot(self, slot: int) -> None:
+                pass
+
+            async def stop_all(self) -> None:
+                pass
+
+        orig_br = _srv.HttpToSocksBridge
+        _srv.HttpToSocksBridge = _GoodBridge  # type: ignore[misc]
+        try:
+            mgr = _RecMgr()
+            gw = _srv.GatewayServer(ovpn_dir=str(tmp_path), max_slots=2, public_ip="127.0.0.1", slot_manager=mgr)
+            gw.ROTATE_TIMEOUT_S = 0.25
+            ent1 = _srv._SlotEntry(
+                slot=1, port=20001, user="u1", passwd="p1",
+                proxy_url="http://u1:p1@127.0.0.1:20001", cfg=gw._configs[0],
+                bridge=_HangBridge(),  # type: ignore[arg-type]
+                alive=True,
+            )
+            ent2 = _srv._SlotEntry(
+                slot=2, port=20002, user="u2", passwd="p2",
+                proxy_url="http://u2:p2@127.0.0.1:20002", cfg="", bridge=None, alive=False,
+            )
+            gw._leases["L1"] = _srv._Lease(
+                "L1", "c1", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: ent1, 2: ent2}
+            )
+            gw._slot_owners[1] = "L1"
+            gw._slot_owners[2] = "L1"
+            gw._reserved_cfgs[1] = gw._configs[0]
+
+            t_rot0 = time.monotonic()
+            st_r, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent1.proxy_url})
+            assert st_r == 200 and mgr.rot_calls == 1
+            assert time.monotonic() - t_rot0 < 1.5
+
+            # Dead slot 2 gets healed via _api_heartbeat
+            st_hb, hb = await gw._api_heartbeat({"lease_id": "L1"})
+            assert st_hb == 200 and ent2.proxy_url in hb["dead_proxies"]
+            if gw._recovery_tasks:
+                await asyncio.gather(*list(gw._recovery_tasks), return_exceptions=True)
+            assert ent2.alive is True and ent2.cfg != "" and mgr.start_calls == 1
+            await gw.stop()
+        finally:
+            _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+    asyncio.run(_run())
+
+
+def test_exhausted_pool_half_cooldown_fail_decay_and_slow_rtt_demotion(tmp_path):
+    pia_dir = tmp_path / "vpns-pia"
+    pr_dir = tmp_path / "vpns-proton"
+    for d in (pia_dir, pr_dir):
+        d.mkdir()
+        (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
+
+    pia_cfgs = []
+    for i in range(4):
+        f = pia_dir / f"sg_pia_{i:02d}.ovpn"
+        f.write_text(f"client\nproto udp\nremote 198.51.92.{i + 1} 1194\n", encoding="utf-8")
+        pia_cfgs.append(str(f.resolve()))
+    pr_slow = pr_dir / "sg-01.protonvpn.udp.ovpn"
+    pr_fast = pr_dir / "sg-02.protonvpn.udp.ovpn"
+    pr_tier4 = pr_dir / "al-01.protonvpn.udp.ovpn"
+    pr_slow.write_text("client\nproto udp\nremote 198.51.93.1 1194\n", encoding="utf-8")
+    pr_fast.write_text("client\nproto udp\nremote 198.51.93.2 1194\n", encoding="utf-8")
+    pr_tier4.write_text("client\nproto udp\nremote 198.51.93.3 1194\n", encoding="utf-8")
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(pia_dir), auth_file=str(pia_dir / "auth.txt"), state_dir=str(tmp_path / "st"))
+    gw = _srv.GatewayServer(ovpn_dir=[str(pia_dir), str(pr_dir)], max_slots=12, public_ip="127.0.0.1", slot_manager=mgr)
+
+    # 1. Slow RTT (>= 2500ms) is demoted behind normal/fast configs in fresh selection
+    mgr._last_rtt_ms[str(pr_slow.resolve())] = 4200
+    mgr._last_rtt_ms[str(pr_fast.resolve())] = 180
+    gw._reserved_cfgs[1] = pia_cfgs[0]
+    for c in pia_cfgs[1:]:
+        gw._cooldowns[c] = time.monotonic() + 300.0
+    assert gw._pick_next_config(set(), allow_cooldown_fallback=False) == str(pr_fast.resolve())
+
+    # 2. Stale fail streak decays after COOLDOWN_S past expiry
+    stale_cfg = pia_cfgs[1]
+    gw._fail_streaks[stale_cfg] = 3
+    gw._cooldowns[stale_cfg] = time.monotonic() - (gw.COOLDOWN_S + 5.0)
+    mgr._last_fail_kind[stale_cfg] = "handshake"
+    gw._mark_failed(stale_cfg)
+    assert gw._fail_streaks[stale_cfg] == 1
+    rem_stale = gw._cooldowns[stale_cfg] - time.monotonic()
+    assert 295.0 <= rem_stale <= 302.0, rem_stale
+
+    # 3. _provider_low_ready triggers when ready configs <= max(2, cap // 2)
+    assert gw._provider_low_ready("pia", time.monotonic()) is True
+    gw._cooldowns.clear()
+    for i in range(6):
+        f_extra = pia_dir / f"sg_pia_ex_{i:02d}.ovpn"
+        f_extra.write_text(f"client\nproto udp\nremote 198.51.94.{i + 1} 1194\n", encoding="utf-8")
+    asyncio.run(gw._api_reload())
+    assert gw._provider_low_ready("pia", time.monotonic()) is False
+
+    # 4. When all configs on cooldown, under-utilized provider (pia 1/10) + Tier 0 beats full proton (9/9) or Tier 4
+    now = time.monotonic()
+    for s in range(1, 10):
+        gw._reserved_cfgs[s] = str(pr_fast.resolve()) if s == 1 else str(pr_slow.resolve())
+    for c in gw._configs:
+        gw._cooldowns[c] = now + 200.0
+        gw._cooldown_started[c] = (now - 100.0, now + 200.0)
+    gw._cooldowns[str(pr_tier4.resolve())] = now + 20.0
+    gw._cooldown_started[str(pr_tier4.resolve())] = (now - 280.0, now + 20.0)
+    picked_under = gw._pick_next_config(set(), allow_cooldown_fallback=True)
+    assert picked_under is not None and _srv._provider_label(picked_under) == "pia", picked_under
