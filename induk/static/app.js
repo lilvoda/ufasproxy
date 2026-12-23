@@ -296,14 +296,16 @@ function clearAuth(label = "Login required") {
   _lastLogRenderKey = "";
   if (typeof fmCloseViewer === "function") fmCloseViewer();
   if (typeof setReplaceMode === "function") setReplaceMode("");
-  for (const id of ["prov-log", "prov-queue-box", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "gw-msg", "gw-prov-log", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-log", "do-result", "auto-idle-msg", "auto-idle-timers", "auto-idle-tbody"]) {
+  for (const id of ["prov-log", "prov-queue-box", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "gw-msg", "gw-prov-log", "gw-auth-msg", "gw-auth-list", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-log", "do-result", "auto-idle-msg", "auto-idle-timers", "auto-idle-tbody"]) {
     const el = $(id);
     if (el) el.innerHTML = "";
   }
-  for (const id of ["prov-pass", "prov-key", "bank-rc-file", "bank-search", "bank-min-skins", "user-new-name", "user-new-pass", "do-token", "gw-tok-in", "gw-url-in", "gw-prov-pass", "gw-prov-key"]) {
+  for (const id of ["prov-pass", "prov-key", "bank-rc-file", "bank-search", "bank-min-skins", "user-new-name", "user-new-pass", "do-token", "gw-tok-in", "gw-url-in", "gw-prov-pass", "gw-prov-key", "gw-auth-user", "gw-auth-pass", "gw-auth-file"]) {
     const el = $(id);
     if (el) el.value = "";
   }
+  if ($("gw-auth-days")) $("gw-auth-days").value = "0";
+  if ($("gw-auth-box")) $("gw-auth-box").open = false;
   for (const bid of ["do-create-btn", "prov-btn", "gw-prov-btn"]) {
     if ($(bid)) $(bid).disabled = false;
   }
@@ -1403,6 +1405,158 @@ if ($("hyb-reset-btn")) {
       if ($("hyb-msg")) $("hyb-msg").textContent = "Traffic meter direset ke 0 ✓";
     } catch (e) {
       if ($("hyb-msg")) $("hyb-msg").textContent = `Reset failed: ${e.message}`;
+    }
+  };
+}
+
+function _readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => {
+      const s = String(r.result || "");
+      const idx = s.indexOf(",");
+      resolve(idx >= 0 ? s.slice(idx + 1) : s);
+    };
+    r.onerror = () => reject(new Error("Gagal membaca file"));
+    r.readAsDataURL(file);
+  });
+}
+
+function _renderGwAuthList(auths) {
+  const el = $("gw-auth-list");
+  if (!el) return;
+  const rows = Array.isArray(auths) ? auths : [];
+  if (!rows.length) {
+    el.innerHTML = `<span class="muted">Belum ada auth VPN aktif.</span>`;
+    scheduleMasonry();
+    return;
+  }
+  const stColor = { OK: "#34d399", AUTH_FAILED: "#f87171", EXPIRED: "#f87171", TIMEOUT: "#fbbf24" };
+  el.innerHTML = rows.map((a) => {
+    const st = String(a && a.status || "UNKNOWN").toUpperCase();
+    const col = stColor[st] || "#94a3b8";
+    const expAt = num(a && a.expire_at);
+    const rem = num(a && a.rem_expire_s);
+    const expTxt = expAt > 0
+      ? (rem <= 0 ? `<span style="color:#f87171;font-weight:600">expired</span>` : `exp ${esc(_fmtSec(rem))}`)
+      : "exp —";
+    const gwTag = a && a.gateway_url ? ` <span class="muted">(${esc(a.gateway_url)})</span>` : "";
+    return `<div style="padding:3px 0;border-bottom:1px solid rgba(255,255,255,.06)">` +
+      `<code>${esc(a && a.name)}</code> · <b>${esc(String(a && a.provider || "").toUpperCase())}</b> · ` +
+      `<code>${esc(a && a.user_masked || "***")}</code> · ${num(a && a.ovpn_count)} .ovpn · ` +
+      `<b>${num(a && a.active)}/${num(a && a.cap)}</b> · ` +
+      `<span class="badge" style="border-color:${col};color:${col}">${esc(st)}</span> · ` +
+      `${expTxt}${gwTag}` +
+      `<button type="button" class="gw-auth-rm-btn btn-sm danger" data-auth-name="${esc(a && a.name)}" data-gw-url="${esc((a && a.gateway_url) || "")}" style="padding:1px 6px;font-size:11px;margin-left:6px">Hapus</button>` +
+      `</div>`;
+  }).join("");
+  el.querySelectorAll(".gw-auth-rm-btn").forEach((b) => {
+    b.onclick = async () => {
+      const name = b.dataset.authName || "";
+      const gwUrl = b.dataset.gwUrl || "";
+      if (!name || !confirm(`Hapus auth ${name}?`)) return;
+      b.disabled = true;
+      try {
+        await api("/api/v1/vpn/gateway/auths/remove", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, gateway_url: gwUrl }),
+        });
+        if ($("gw-auth-msg")) $("gw-auth-msg").textContent = `Auth ${name} dihapus ✓`;
+        await Promise.all([loadGwAuths(), loadGateway()]);
+      } catch (e) {
+        if ($("gw-auth-msg")) $("gw-auth-msg").textContent = `Hapus gagal: ${e.message}`;
+        b.disabled = false;
+      }
+    };
+  });
+  scheduleMasonry();
+}
+
+async function loadGwAuths() {
+  if (!state.authed || state.role !== "owner" || !$("gw-auth-list")) return;
+  try {
+    const res = await api("/api/v1/vpn/gateway/auths");
+    _renderGwAuthList(res.auths || []);
+  } catch (e) {
+    $("gw-auth-list").innerHTML = `<span style="color:#f87171">${esc(e.message)}</span>`;
+    scheduleMasonry();
+  }
+}
+
+if ($("gw-auth-box")) {
+  $("gw-auth-box").addEventListener("toggle", () => {
+    if ($("gw-auth-box").open) loadGwAuths();
+    scheduleMasonry();
+  });
+}
+
+if ($("gw-auth-add-btn")) {
+  $("gw-auth-add-btn").onclick = async () => {
+    const provider = ($("gw-auth-prov") && $("gw-auth-prov").value || "").trim().toLowerCase();
+    const username = ($("gw-auth-user") && $("gw-auth-user").value || "").trim();
+    const password = ($("gw-auth-pass") && $("gw-auth-pass").value || "").trim();
+    const expireDays = Math.max(0, Math.min(3650, num($("gw-auth-days") && $("gw-auth-days").value, 0)));
+    const fileInput = $("gw-auth-file");
+    const files = fileInput && fileInput.files ? [...fileInput.files] : [];
+    const msgEl = $("gw-auth-msg");
+    if (!provider || !username || !password) {
+      if (msgEl) msgEl.textContent = "Isi provider, username, dan password terlebih dahulu.";
+      return;
+    }
+    const btn = $("gw-auth-add-btn");
+    btn.disabled = true;
+    if (msgEl) msgEl.textContent = "Memverifikasi login VPN & menambah auth...";
+    try {
+      const payload = { provider, username, password, expire_days: expireDays };
+      const zips = files.filter((f) => f.name.toLowerCase().endsWith(".zip"));
+      if (zips.length > 1 || (zips.length === 1 && files.length > 1)) {
+        throw new Error("Pilih 1 file .zip saja atau file .ovpn saja.");
+      }
+      if (zips.length === 1) {
+        payload.ovpn_zip_b64 = await _readFileAsBase64(zips[0]);
+      } else if (files.length > 0) {
+        payload.ovpn_files = await Promise.all(files.map(async (f) => ({ name: f.name, content: await f.text() })));
+      }
+      const res = await api("/api/v1/vpn/gateway/auths/add", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if ($("gw-auth-user")) $("gw-auth-user").value = "";
+      if ($("gw-auth-pass")) $("gw-auth-pass").value = "";
+      if ($("gw-auth-days")) $("gw-auth-days").value = "0";
+      if (fileInput) fileInput.value = "";
+      if (msgEl) msgEl.textContent = `Ditambahkan: ${res.dir || provider} (${num(res.ovpn_count)} .ovpn, probe: ${res.probe || "OK"}) ✓`;
+      await Promise.all([loadGwAuths(), loadGateway()]);
+    } catch (e) {
+      if (msgEl) msgEl.textContent = `Tambah gagal: ${e.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
+if ($("gw-auth-check-btn")) {
+  $("gw-auth-check-btn").onclick = async () => {
+    const btn = $("gw-auth-check-btn");
+    const msgEl = $("gw-auth-msg");
+    btn.disabled = true;
+    if (msgEl) msgEl.textContent = "Mengecek semua auth VPN (live probe)...";
+    try {
+      const res = await api("/api/v1/vpn/gateway/auths/check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      });
+      const chkN = Array.isArray(res.checked) ? res.checked.length : 0;
+      const rmList = (Array.isArray(res.removed) ? res.removed : []).map((x) => (typeof x === "string" ? x : (x && x.name) || "")).filter(Boolean);
+      if (msgEl) msgEl.textContent = `Dicek: ${chkN}, Dihapus: ${rmList.length}${rmList.length ? ` (${rmList.join(", ")})` : ""} ✓`;
+      await Promise.all([loadGwAuths(), loadGateway()]);
+    } catch (e) {
+      if (msgEl) msgEl.textContent = `Cek gagal: ${e.message}`;
+    } finally {
+      btn.disabled = false;
     }
   };
 }

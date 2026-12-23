@@ -9,9 +9,11 @@ import base64
 from collections import Counter, deque
 import contextlib
 from dataclasses import dataclass
+import glob
 import hmac
 import html
 import inspect
+import io
 import ipaddress
 import json
 import logging
@@ -20,6 +22,7 @@ import os
 import random
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -33,6 +36,7 @@ from typing import Any, Awaitable, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 try:
     import pwd
@@ -187,12 +191,8 @@ def _ovpn_is_udp(path: str) -> bool:
         return False
 
 
-def discover_multi_ovpn_configs(
-    ovpn_dirs: str | list[str],
-    shuffle: bool = False,
-    udp_only: bool = False,
-) -> tuple[list[str], dict[str, str], str]:
-    """Scan one or more ovpn dirs (comma/list separated) tracking per-config auth files."""
+def _parse_ovpn_dirs(ovpn_dirs: str | list[str]) -> list[str]:
+    """Parse comma/list-separated ovpn directories preserving order and deduplicating by abspath."""
     raw_items = [ovpn_dirs] if isinstance(ovpn_dirs, str) else list(ovpn_dirs)
     dirs: list[str] = []
     seen_dirs: set[str] = set()
@@ -205,6 +205,16 @@ def discover_multi_ovpn_configs(
             if ad not in seen_dirs:
                 seen_dirs.add(ad)
                 dirs.append(d)
+    return dirs
+
+
+def discover_multi_ovpn_configs(
+    ovpn_dirs: str | list[str],
+    shuffle: bool = False,
+    udp_only: bool = False,
+) -> tuple[list[str], dict[str, str], str]:
+    """Scan one or more ovpn dirs (comma/list separated) tracking per-config auth files."""
+    dirs = _parse_ovpn_dirs(ovpn_dirs)
 
     udp_all: list[str] = []
     other_all: list[str] = []
@@ -1654,7 +1664,7 @@ def _provider_label(cfg_path: str) -> str:
     if low.startswith(("vpns-", "vpns_")) and len(parent) > 5:
         parent = parent[5:]
         low = parent.lower()
-    for base in ("proton", "surfshark", "nord", "purevpn", "pia", "express", "cyberghost"):
+    for base in ("proton", "surfshark", "nord", "purevpn", "pia", "express", "cyberghost", "hma"):
         if low == base or low.startswith((f"{base}-", f"{base}_")):
             return base
     return parent
@@ -1886,6 +1896,10 @@ class GatewayServer:
     FAIL_COOLDOWN_S = 1800.0
     MAX_FAIL_COOLDOWN_S = 7200.0
     MAX_BODY_BYTES = 65536
+    MAX_AUTH_ADD_BODY_BYTES = 16 * 1024 * 1024
+    AUTH_CHECK_TTL_S = 600.0
+    SYSTEMD_UNIT_PATH = "/etc/systemd/system/ufasproxy.service"
+    AUTH_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,20}$")
     REQUEST_TIMEOUT_S = 10.0
     LEASE_CONCURRENCY = 32
     MAX_LEASE_ATTEMPTS_PER_SLOT = 8
@@ -1921,8 +1935,13 @@ class GatewayServer:
         tg_interval_s: float = 15.0,
         tg_state_file: str = "",
         tg_sender: Callable[[str, dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]] | None = None,
+        auth_check_interval_s: float = 900.0,
+        auth_probe_fn: Callable[[str, str], Awaitable[str]] | None = None,
     ) -> None:
         validate_gateway_config(port, base_proxy_port, max_slots, ttl_s, tg_interval_s=tg_interval_s)
+        auth_iv = float(auth_check_interval_s)
+        if not math.isfinite(auth_iv) or auth_iv < 0:
+            raise ValueError(f"auth_check_interval_s must be >= 0 and finite, got {auth_check_interval_s}")
         self._ovpn_dir_raw = ovpn_dir
         self._shuffle_configs = shuffle_configs
         self._udp_only = udp_only
@@ -2005,6 +2024,12 @@ class GatewayServer:
         self._rr_idx = 0
         self._server: asyncio.AbstractServer | None = None
         self._reaper_task: asyncio.Task[None] | None = None
+        self._auth_check_task: asyncio.Task[None] | None = None
+        self.auth_check_interval_s = auth_iv
+        self._auth_probe_fn = auth_probe_fn
+        self._auth_status_cache: dict[str, dict[str, Any]] = {}
+        self._auth_ops_lock = asyncio.Lock()
+        self._systemd_unit_path = self.SYSTEMD_UNIT_PATH
         self._client_tasks: set[asyncio.Task[None]] = set()
         self._recovery_tasks: set[asyncio.Task[None]] = set()
         self._per_ip_api_conns: dict[str, int] = {}
@@ -2126,6 +2151,8 @@ class GatewayServer:
         await self.slot_manager.stop_all()
         self._server = await asyncio.start_server(self._on_client, self.host, self.port)
         self._reaper_task = asyncio.create_task(self._reaper_loop())
+        if self.auth_check_interval_s > 0:
+            self._auth_check_task = asyncio.create_task(self._auth_check_loop())
         if self.tg_enabled:
             self._tg_task = asyncio.create_task(self._tg_loop())
         LOG.info("Gateway listening on %s:%d (public_ip=%s)", self.host, self.port, self.public_ip)
@@ -2138,6 +2165,11 @@ class GatewayServer:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._tg_task
             self._tg_task = None
+        if self._auth_check_task is not None:
+            self._auth_check_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._auth_check_task
+            self._auth_check_task = None
         if self._reaper_task is not None:
             self._reaper_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -2329,12 +2361,16 @@ class GatewayServer:
         ("pia", 10),
         ("express", 10),
         ("cyberghost", 6),
+        ("hma", 2),
     )
-    _PROVIDER_ORDER = {"proton": 0, "surfshark": 1, "nord": 2, "purevpn": 3, "pia": 4, "express": 5, "cyberghost": 6}
+    _PROVIDER_ORDER = {
+        "proton": 0, "surfshark": 1, "nord": 2, "purevpn": 3,
+        "pia": 4, "express": 5, "cyberghost": 6, "hma": 7,
+    }
 
     @staticmethod
     def _auth_cap_for(auth_path: str, cfg_path: str = "") -> int:
-        """Concurrent tunnel caps per auth account/provider (surfshark=25, pia=10, express=10, proton=9, nord=1, purevpn=9, cyberghost=6, free=1)."""
+        """Concurrent tunnel caps per auth account/provider (surfshark=25, pia=10, express=10, proton=9, purevpn=9, cyberghost=6, hma=2, nord=1, free=1)."""
         local_parts: list[str] = []
         for p in (auth_path, cfg_path):
             if not p:
@@ -2657,7 +2693,9 @@ class GatewayServer:
         headers: dict[str, str],
         trailing: bytes,
         deadline: float,
+        max_bytes: int | None = None,
     ) -> dict[str, Any] | None:
+        limit = self.MAX_BODY_BYTES if max_bytes is None else max_bytes
         raw_cl = headers.get("content-length")
         body_bytes = b""
         if raw_cl is not None:
@@ -2665,8 +2703,9 @@ class GatewayServer:
                 await self._send_json(writer, 400, "Bad Request", {"ok": False, "error": "invalid Content-Length"})
                 return None
             cl = int(raw_cl)
-            if cl > self.MAX_BODY_BYTES:
-                await self._send_json(writer, 413, "Payload Too Large", {"ok": False, "error": "body exceeds 64KB"})
+            if cl > limit:
+                msg = "body exceeds 64KB" if limit == self.MAX_BODY_BYTES else f"body exceeds {limit} bytes"
+                await self._send_json(writer, 413, "Payload Too Large", {"ok": False, "error": msg})
                 return None
             if cl > 0:
                 if len(trailing) >= cl:
@@ -2744,6 +2783,26 @@ class GatewayServer:
                     await self._send_json(writer, 405, "Method Not Allowed", {"ok": False, "error": "use POST"})
                     return
                 status_code, payload = await self._api_decommission()
+            elif path == "/auths":
+                if method != "GET":
+                    await self._send_json(writer, 405, "Method Not Allowed", {"ok": False, "error": "use GET"})
+                    return
+                status_code, payload = await self._api_auths_list()
+            elif path in ("/auths/check", "/auths/add", "/auths/remove"):
+                if method != "POST":
+                    await self._send_json(writer, 405, "Method Not Allowed", {"ok": False, "error": "use POST"})
+                    return
+                max_b = self.MAX_AUTH_ADD_BODY_BYTES if path == "/auths/add" else self.MAX_BODY_BYTES
+                body_dl = max(deadline, time.monotonic() + 30.0) if path == "/auths/add" else deadline
+                body = await self._read_json_body(reader, writer, headers, trailing, body_dl, max_bytes=max_b)
+                if body is None:
+                    return
+                if path == "/auths/check":
+                    status_code, payload = await self._api_auths_check(body)
+                elif path == "/auths/add":
+                    status_code, payload = await self._api_auths_add(body)
+                else:
+                    status_code, payload = await self._api_auths_remove(body)
             elif path in ("/lease", "/rotate", "/heartbeat", "/release"):
                 if method != "POST":
                     await self._send_json(writer, 405, "Method Not Allowed", {"ok": False, "error": "use POST"})
@@ -3528,6 +3587,558 @@ class GatewayServer:
                         LOG.warning("reap_expired error: %s", exc)
         except asyncio.CancelledError:
             pass
+
+    def _ovpn_dirs_list(self) -> list[str]:
+        return _parse_ovpn_dirs(self._ovpn_dir_raw)
+
+    @staticmethod
+    def _read_expire_ts(dpath: str) -> float | None:
+        ep = os.path.join(dpath, "expire.txt")
+        if not os.path.isfile(ep):
+            return None
+        try:
+            with open(ep, "r", encoding="utf-8", errors="ignore") as fh:
+                raw = fh.read(256).strip()
+        except OSError:
+            return None
+        if not raw:
+            return None
+        try:
+            ts = float(raw.split()[0])
+            return ts if math.isfinite(ts) and ts > 0 else None
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _read_auth_user_masked(auth_path: str) -> str:
+        if not auth_path or not os.path.isfile(auth_path):
+            return ""
+        try:
+            with open(auth_path, "r", encoding="utf-8", errors="ignore") as fh:
+                for raw in fh:
+                    u = raw.strip()
+                    if u:
+                        return f"{u[:3]}***" if len(u) > 3 else "***"
+        except OSError:
+            pass
+        return ""
+
+    def _active_slots_by_dir(self) -> Counter[str]:
+        counts: Counter[str] = Counter()
+        for rc in list(self._reserved_cfgs.values()):
+            if rc:
+                counts[os.path.dirname(os.path.abspath(rc))] += 1
+        return counts
+
+    def _sync_systemd_ovpn_dirs(self, dirs: list[str]) -> None:
+        unit_path = getattr(self, "_systemd_unit_path", self.SYSTEMD_UNIT_PATH)
+        if not unit_path or not os.path.isfile(unit_path) or not os.access(unit_path, os.W_OK):
+            return
+        try:
+            with open(unit_path, "r", encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+            exec_idx = next((i for i, ln in enumerate(lines) if ln.startswith("ExecStart=")), -1)
+            if exec_idx < 0:
+                return
+            tokens = shlex.split(lines[exec_idx].removeprefix("ExecStart=").strip())
+            if "--ovpn-dir" not in tokens:
+                return
+            s_idx = tokens.index("--ovpn-dir") + 1
+            e_idx = s_idx
+            while e_idx < len(tokens) and not tokens[e_idx].startswith("--"):
+                e_idx += 1
+            new_tokens = tokens[:s_idx] + list(dirs) + tokens[e_idx:]
+            lines[exec_idx] = "ExecStart=" + " ".join(shlex.quote(t) for t in new_tokens)
+            fd, tmp_p = tempfile.mkstemp(dir=os.path.dirname(unit_path), prefix=".ufp_unit_")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write("\n".join(lines) + "\n")
+                os.chmod(tmp_p, 0o644)
+                os.replace(tmp_p, unit_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    if os.path.exists(tmp_p):
+                        os.unlink(tmp_p)
+                raise
+            if os.name != "nt" and shutil.which("systemctl"):
+                with contextlib.suppress(Exception):
+                    subprocess.run(
+                        ["systemctl", "daemon-reload"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        check=False,
+                    )
+        except Exception as exc:
+            LOG.warning("Failed to sync systemd unit %s: %s", unit_path, exc)
+
+    async def _default_auth_probe(self, cfg_path: str, auth_path: str) -> str:
+        abs_cfg = os.path.abspath(cfg_path)
+        abs_auth = os.path.abspath(auth_path)
+        cmd = [
+            "openvpn",
+            "--ignore-unknown-option", "block-outside-dns", "route-method",
+            "--cd", os.path.dirname(abs_cfg),
+            "--config", abs_cfg,
+            "--auth-user-pass", abs_auth,
+            "--route-nopull",
+            "--ifconfig-noexec",
+            "--dev", "null",
+            "--connect-retry-max", "1",
+            "--hand-window", "8",
+            "--verb", "3",
+            "--script-security", "1",
+            "--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC:AES-128-CBC",
+            "--data-ciphers-fallback", "AES-256-CBC",
+            "--auth-nocache",
+        ]
+        async with self._handshake_gate(abs_cfg):
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+            except Exception as exc:
+                LOG.warning("auth probe launch error for %s: %s", abs_cfg, exc)
+                return "TIMEOUT"
+            deadline = time.monotonic() + 12.0
+            result = "TIMEOUT"
+            try:
+                assert proc.stdout is not None
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    raw_ln = await asyncio.wait_for(proc.stdout.readline(), timeout=rem)
+                    if not raw_ln:
+                        break
+                    line = raw_ln.decode("utf-8", "replace")
+                    if "AUTH_FAILED" in line:
+                        result = "AUTH_FAILED"
+                        break
+                    if "Initialization Sequence Completed" in line:
+                        result = "OK"
+                        break
+            except asyncio.CancelledError:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.kill()
+                raise
+            except Exception:
+                result = "TIMEOUT"
+            finally:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=1.5)
+                    except asyncio.TimeoutError:
+                        with contextlib.suppress(ProcessLookupError, OSError):
+                            proc.kill()
+                        with contextlib.suppress(Exception):
+                            await proc.wait()
+            return result
+
+    async def _probe_auth_dir(self, dpath: str, force: bool = False) -> str:
+        """Probe an ovpn auth directory: check expire.txt, active slots, cache TTL, and up to 2 configs."""
+        abs_d = os.path.abspath(dpath)
+        now_wall = time.time()
+        exp_ts = self._read_expire_ts(abs_d)
+        if exp_ts is not None and exp_ts <= now_wall:
+            self._auth_status_cache[abs_d] = {"status": "EXPIRED", "checked_at": int(now_wall)}
+            return "EXPIRED"
+
+        try:
+            ovpns, auth_file = discover_ovpn_configs(abs_d, shuffle=False)
+        except FileNotFoundError:
+            self._auth_status_cache[abs_d] = {"status": "MISSING", "checked_at": int(now_wall)}
+            return "MISSING"
+
+        if not ovpns:
+            self._auth_status_cache[abs_d] = {"status": "NO_CONFIGS", "checked_at": int(now_wall)}
+            return "NO_CONFIGS"
+        if not auth_file or not os.path.isfile(auth_file):
+            self._auth_status_cache[abs_d] = {"status": "NO_AUTH", "checked_at": int(now_wall)}
+            return "NO_AUTH"
+
+        has_active_slot = self._active_slots_by_dir().get(abs_d, 0) > 0
+        if has_active_slot:
+            self._auth_status_cache[abs_d] = {"status": "OK", "checked_at": int(now_wall)}
+            return "OK"
+
+        cached = self._auth_status_cache.get(abs_d)
+        if (
+            not force
+            and cached is not None
+            and cached.get("status") == "OK"
+            and (now_wall - float(cached.get("checked_at", 0))) < self.AUTH_CHECK_TTL_S
+        ):
+            return "OK"
+
+        probe_fn = self._auth_probe_fn or self._default_auth_probe
+        target_cfgs = ovpns[:2]
+        need_fails = len(target_cfgs)
+        auth_fails = 0
+        for cfg in target_cfgs:
+            try:
+                st = await probe_fn(cfg, auth_file)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                st = "TIMEOUT"
+            if st == "OK":
+                self._auth_status_cache[abs_d] = {"status": "OK", "checked_at": int(time.time())}
+                return "OK"
+            if st == "AUTH_FAILED":
+                auth_fails += 1
+
+        final_st = "AUTH_FAILED" if (auth_fails >= need_fails and need_fails > 0) else "TIMEOUT"
+        self._auth_status_cache[abs_d] = {"status": final_st, "checked_at": int(time.time())}
+        return final_st
+
+    async def _remove_auth_dir(self, dpath: str, reason: str, reload_pool: bool = True) -> bool:
+        """Safely back up .ovpn pool, remove auth directory, update unit/pool, and hot-reload."""
+        abs_d = os.path.abspath(dpath)
+        dirs = self._ovpn_dirs_list()
+        if not any(os.path.abspath(x) == abs_d for x in dirs):
+            return False
+        remaining = [x for x in dirs if os.path.abspath(x) != abs_d]
+        if not remaining:
+            LOG.warning("Refusing to remove last remaining auth dir %s (%s)", os.path.basename(abs_d), reason)
+            return False
+
+        dname = os.path.basename(abs_d)
+        prov = _provider_label(os.path.join(abs_d, "_"))
+        backup_dir = os.path.join(os.path.dirname(abs_d), "_ovpn_backup", prov)
+
+        def _cleanup_files() -> None:
+            if not os.path.isdir(abs_d):
+                return
+            for fn in (*AUTH_FILENAMES, "expire.txt"):
+                fp = os.path.join(abs_d, fn)
+                if os.path.isfile(fp):
+                    os.remove(fp)
+            for af in glob.glob(os.path.join(abs_d, "*.auth")):
+                if os.path.isfile(af):
+                    os.remove(af)
+            os.makedirs(backup_dir, exist_ok=True)
+            for cfg in glob.glob(os.path.join(abs_d, "*.ovpn")):
+                target = os.path.join(backup_dir, os.path.basename(cfg))
+                if os.path.exists(target):
+                    os.remove(cfg)
+                else:
+                    shutil.move(cfg, target)
+            shutil.rmtree(abs_d, ignore_errors=True)
+
+        await asyncio.to_thread(_cleanup_files)
+        self._ovpn_dir_raw = remaining
+        self.ovpn_dir = ",".join(remaining)
+        if hasattr(self.slot_manager, "ovpn_dir"):
+            self.slot_manager.ovpn_dir = self.ovpn_dir
+        self._auth_status_cache.pop(abs_d, None)
+        await asyncio.to_thread(self._sync_systemd_ovpn_dirs, remaining)
+        LOG.warning("Auto-removed expired auth %s (%s)", dname, reason)
+        if reload_pool:
+            await self._api_reload()
+        return True
+
+    def _auth_dir_entry(self, dpath: str, active_counts: Counter[str], now_wall: float) -> dict[str, Any]:
+        abs_d = os.path.abspath(dpath)
+        name = os.path.basename(abs_d)
+        prov = _provider_label(os.path.join(abs_d, "_"))
+        try:
+            ovpns, auth_path = discover_ovpn_configs(abs_d, shuffle=False)
+        except FileNotFoundError:
+            ovpns, auth_path = [], ""
+        cap = self._auth_cap_for(auth_path or abs_d, ovpns[0] if ovpns else os.path.join(abs_d, "_"))
+        active = active_counts.get(abs_d, 0)
+        exp_ts = self._read_expire_ts(abs_d)
+        exp_out: int | float | None = (
+            int(exp_ts) if exp_ts is not None and exp_ts == int(exp_ts) else exp_ts
+        )
+        rem_exp = max(0, int(exp_ts - now_wall)) if exp_ts is not None else None
+        cached = self._auth_status_cache.get(abs_d)
+        if exp_ts is not None and exp_ts <= now_wall:
+            st = "EXPIRED"
+        elif cached is not None:
+            st = str(cached.get("status", "UNKNOWN"))
+        elif active > 0:
+            st = "OK"
+        else:
+            st = "UNKNOWN"
+        return {
+            "name": name,
+            "provider": prov,
+            "user_masked": self._read_auth_user_masked(auth_path),
+            "ovpn_count": len(ovpns),
+            "cap": cap,
+            "active": active,
+            "expire_at": exp_out,
+            "rem_expire_s": rem_exp,
+            "status": st,
+            "checked_at": cached.get("checked_at") if cached else None,
+        }
+
+    async def _check_and_prune_auths(self, force: bool = False) -> dict[str, Any]:
+        async with self._auth_ops_lock:
+            dirs = self._ovpn_dirs_list()
+            sem = asyncio.Semaphore(6)
+
+            async def _probe_one(d: str) -> tuple[str, str]:
+                async with sem:
+                    return d, await self._probe_auth_dir(d, force=force)
+
+            results = await asyncio.gather(*(_probe_one(d) for d in dirs))
+            now_wall = time.time()
+            active_counts = self._active_slots_by_dir()
+            checked = [self._auth_dir_entry(d, active_counts, now_wall) for d in dirs]
+            res_map = {os.path.abspath(d): st for d, st in results}
+            for item, d in zip(checked, dirs):
+                st = res_map.get(os.path.abspath(d))
+                if st:
+                    item["status"] = st
+
+            bad = [(d, st) for d, st in results if st in ("EXPIRED", "AUTH_FAILED")]
+            removed: list[str] = []
+            if bad:
+                for d, st in bad:
+                    if len(self._ovpn_dirs_list()) <= 1:
+                        break
+                    if await self._remove_auth_dir(d, st, reload_pool=False):
+                        removed.append(os.path.basename(os.path.abspath(d)))
+                if removed:
+                    await self._api_reload()
+
+            return {"ok": True, "checked": checked, "removed": removed, "max_slots": self.max_slots}
+
+    async def _auth_check_loop(self) -> None:
+        try:
+            await asyncio.sleep(min(60.0, self.auth_check_interval_s))
+            while not self._stopping:
+                try:
+                    await self._check_and_prune_auths(force=False)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    LOG.warning("auth_check_loop error: %s", exc)
+                if self._stopping:
+                    break
+                await asyncio.sleep(self.auth_check_interval_s)
+        except asyncio.CancelledError:
+            pass
+
+    async def _api_auths_list(self) -> tuple[int, dict[str, Any]]:
+        now_wall = time.time()
+        active_counts = self._active_slots_by_dir()
+        auths = [self._auth_dir_entry(d, active_counts, now_wall) for d in self._ovpn_dirs_list()]
+        return 200, {"ok": True, "auths": auths}
+
+    async def _api_auths_check(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        res = await self._check_and_prune_auths(force=bool(body.get("force", False)))
+        return 200, res
+
+    async def _api_auths_add(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        provider = str(body.get("provider") or "").strip().lower()
+        if not self.AUTH_PROVIDER_RE.fullmatch(provider):
+            return 400, {"ok": False, "error": "invalid provider name"}
+
+        username = body.get("username")
+        password = body.get("password")
+        for label, val in (("username", username), ("password", password)):
+            if (
+                not isinstance(val, str)
+                or not val.strip()
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in val)
+            ):
+                return 400, {"ok": False, "error": f"{label} must be a non-empty single-line string"}
+        assert isinstance(username, str) and isinstance(password, str)
+
+        raw_days = body.get("expire_days", 0)
+        if isinstance(raw_days, bool) or not isinstance(raw_days, (int, float)):
+            return 400, {"ok": False, "error": "expire_days must be a number >= 0"}
+        expire_days = float(raw_days)
+        if not math.isfinite(expire_days) or expire_days < 0 or expire_days > 3650:
+            return 400, {"ok": False, "error": "expire_days must be in [0, 3650]"}
+
+        ovpn_zip_b64 = body.get("ovpn_zip_b64", "")
+        ovpn_files = body.get("ovpn_files", [])
+        if not isinstance(ovpn_zip_b64, str):
+            return 400, {"ok": False, "error": "ovpn_zip_b64 must be a string"}
+        if not isinstance(ovpn_files, list):
+            return 400, {"ok": False, "error": "ovpn_files must be a list"}
+
+        allowed_exts = (".ovpn", ".crt", ".key", ".pem")
+
+        async with self._auth_ops_lock:
+            dirs = self._ovpn_dirs_list()
+            if not dirs:
+                return 400, {"ok": False, "error": "no base ovpn_dir configured"}
+            base_root = os.path.dirname(os.path.abspath(dirs[0]))
+            existing_abs = {os.path.abspath(d) for d in dirs}
+
+            new_dir = ""
+            for idx in range(1, 500):
+                dname = f"vpns-{provider}" if idx == 1 else f"vpns-{provider}-{idx}"
+                cand = os.path.abspath(os.path.join(base_root, dname))
+                if os.path.dirname(cand) != base_root:
+                    return 400, {"ok": False, "error": "unsafe directory path"}
+                if cand not in existing_abs and not os.path.exists(cand):
+                    new_dir = cand
+                    break
+            if not new_dir:
+                return 409, {"ok": False, "error": f"too many directories for {provider}"}
+
+            os.makedirs(new_dir, mode=0o755, exist_ok=False)
+            try:
+                if ovpn_zip_b64.strip():
+                    b64_txt = ovpn_zip_b64.strip()
+                    if b64_txt.startswith("data:") and "," in b64_txt:
+                        b64_txt = b64_txt.split(",", 1)[1]
+                    b64_txt = "".join(b64_txt.split())
+                    try:
+                        raw_zip = base64.b64decode(b64_txt, validate=True)
+                        zf = zipfile.ZipFile(io.BytesIO(raw_zip))
+                    except Exception:
+                        shutil.rmtree(new_dir, ignore_errors=True)
+                        return 400, {"ok": False, "error": "invalid ovpn_zip_b64"}
+                    total_sz = 0
+                    with zf:
+                        for info in zf.infolist():
+                            if info.is_dir():
+                                continue
+                            rel = info.filename.replace("\\", "/")
+                            parts = rel.split("/")
+                            if rel.startswith("/") or ".." in parts or ":" in rel:
+                                shutil.rmtree(new_dir, ignore_errors=True)
+                                return 400, {"ok": False, "error": "unsafe path in zip"}
+                            if "__MACOSX" in parts:
+                                continue
+                            bn = os.path.basename(rel)
+                            if not bn or not bn.lower().endswith(allowed_exts):
+                                continue
+                            if info.file_size > 2 * 1024 * 1024 or total_sz + info.file_size > 32 * 1024 * 1024:
+                                shutil.rmtree(new_dir, ignore_errors=True)
+                                return 400, {"ok": False, "error": "zip content exceeds size limit"}
+                            dest = os.path.abspath(os.path.join(new_dir, bn))
+                            if os.path.dirname(dest) != new_dir:
+                                shutil.rmtree(new_dir, ignore_errors=True)
+                                return 400, {"ok": False, "error": "unsafe filename in zip"}
+                            data = zf.read(info.filename)
+                            total_sz += len(data)
+                            with open(dest, "wb") as fh:
+                                fh.write(data)
+                elif ovpn_files:
+                    for item in ovpn_files:
+                        if not isinstance(item, dict):
+                            shutil.rmtree(new_dir, ignore_errors=True)
+                            return 400, {"ok": False, "error": "ovpn_files items must be objects"}
+                        fn = item.get("name")
+                        content = item.get("content")
+                        if (
+                            not isinstance(fn, str)
+                            or not isinstance(content, str)
+                            or not fn
+                            or "/" in fn
+                            or "\\" in fn
+                            or ".." in fn
+                            or any(ord(c) < 32 or ord(c) == 127 for c in fn)
+                            or not fn.lower().endswith(allowed_exts)
+                        ):
+                            shutil.rmtree(new_dir, ignore_errors=True)
+                            return 400, {"ok": False, "error": f"invalid filename in ovpn_files: {fn!r}"}
+                        dest = os.path.abspath(os.path.join(new_dir, fn))
+                        if os.path.dirname(dest) != new_dir:
+                            shutil.rmtree(new_dir, ignore_errors=True)
+                            return 400, {"ok": False, "error": "unsafe filename"}
+                        with open(dest, "w", encoding="utf-8", newline="\n") as fh:
+                            fh.write(content)
+                else:
+                    siblings = [
+                        d for d in dirs
+                        if _provider_label(os.path.join(os.path.abspath(d), "_")) == provider
+                    ]
+                    siblings.sort(
+                        key=lambda d: (
+                            0 if os.path.basename(os.path.abspath(d)).lower() == f"vpns-{provider}" else 1,
+                            1 if "free" in os.path.basename(os.path.abspath(d)).lower() else 0,
+                        )
+                    )
+                    backup_cand = os.path.join(base_root, "_ovpn_backup", provider)
+                    if os.path.isdir(backup_cand):
+                        siblings.append(backup_cand)
+                    for src_dir in siblings:
+                        if not os.path.isdir(src_dir):
+                            continue
+                        copied_ovpn = 0
+                        with os.scandir(src_dir) as it:
+                            for ent in it:
+                                if ent.is_file() and ent.name.lower().endswith(allowed_exts):
+                                    shutil.copy2(ent.path, os.path.join(new_dir, ent.name))
+                                    if ent.name.lower().endswith(".ovpn"):
+                                        copied_ovpn += 1
+                        if copied_ovpn > 0:
+                            break
+
+                ovpns, _ = discover_ovpn_configs(new_dir, shuffle=False)
+                if not ovpns:
+                    shutil.rmtree(new_dir, ignore_errors=True)
+                    return 400, {
+                        "ok": False,
+                        "error": f"No .ovpn configs found for {provider}; please upload .ovpn or .zip",
+                    }
+
+                OvpnSlotManager._write_private_file(
+                    os.path.join(new_dir, "auth.txt"),
+                    f"{username}\n{password}\n",
+                    0o600,
+                )
+                probe_st = await self._probe_auth_dir(new_dir, force=True)
+                if probe_st == "AUTH_FAILED":
+                    shutil.rmtree(new_dir, ignore_errors=True)
+                    self._auth_status_cache.pop(new_dir, None)
+                    return 400, {"ok": False, "error": "AUTH_FAILED (username/password salah atau expired)"}
+
+                if expire_days > 0:
+                    exp_ts = int(time.time() + expire_days * 86400.0)
+                    with open(os.path.join(new_dir, "expire.txt"), "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write(f"{exp_ts}\n")
+
+                updated_dirs = dirs + [new_dir]
+                self._ovpn_dir_raw = updated_dirs
+                self.ovpn_dir = ",".join(updated_dirs)
+                if hasattr(self.slot_manager, "ovpn_dir"):
+                    self.slot_manager.ovpn_dir = self.ovpn_dir
+                await asyncio.to_thread(self._sync_systemd_ovpn_dirs, updated_dirs)
+                await self._api_reload()
+                return 200, {
+                    "ok": True,
+                    "dir": os.path.basename(new_dir),
+                    "provider": provider,
+                    "ovpn_count": len(ovpns),
+                    "probe": probe_st,
+                    "max_slots": self.max_slots,
+                }
+            except Exception:
+                if os.path.abspath(new_dir) not in {os.path.abspath(d) for d in self._ovpn_dirs_list()}:
+                    shutil.rmtree(new_dir, ignore_errors=True)
+                raise
+
+    async def _api_auths_remove(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        name = body.get("name")
+        if not isinstance(name, str) or not name or "/" in name or "\\" in name or ".." in name:
+            return 400, {"ok": False, "error": "invalid auth dir name"}
+        async with self._auth_ops_lock:
+            dirs = self._ovpn_dirs_list()
+            target = next((d for d in dirs if os.path.basename(os.path.abspath(d)) == name), None)
+            if target is None:
+                return 404, {"ok": False, "error": f"unknown auth dir: {name}"}
+            if len(dirs) <= 1:
+                return 409, {"ok": False, "error": "cannot remove the last remaining auth dir"}
+            if not await self._remove_auth_dir(target, "manual remove"):
+                return 409, {"ok": False, "error": "cannot remove auth dir"}
+            return 200, {"ok": True, "removed": name, "max_slots": self.max_slots}
 
     def _notify_tg_dirty(self) -> None:
         if self.tg_enabled and not self._stopping:
@@ -4723,6 +5334,7 @@ async def _selftest_gateway_async() -> None:
                             assert gw_c2._auth_cap_for("/vpns-pia/auth.txt") == 10
                             assert gw_c2._auth_cap_for("/vpns-express/auth.txt") == 10
                             assert gw_c2._auth_cap_for("/vpns-cyberghost/auth.txt") == 6
+                            assert gw_c2._auth_cap_for("/vpns-hma/auth.txt") == 2
                             # Tripped auth must still be retried (within cap) before exceeding another provider's cap
                             pop_s = next(k for k, v in gw_c2._reserved_cfgs.items() if "vpns-surfshark" + os.sep in v)
                             gw_c2._reserved_cfgs.pop(pop_s)
@@ -4874,6 +5486,7 @@ async def _selftest_gateway_async() -> None:
                 assert _provider_label("/x/vpns-nord-2/sg123.nordvpn.com.udp.ovpn") == "nord"
                 assert _provider_label("/x/vpns-purevpn-2/sg2-auto-udp-qr.ovpn") == "purevpn"
                 assert _provider_label("/x/vpns-cyberghost/sg_89_187_162_108.udp.ovpn") == "cyberghost"
+                assert _provider_label("/x/vpns-hma/uk.ovpn") == "hma"
 
                 # message is not modified -> no fallback sendMessage
                 gw_tg._tg_last_text = ""

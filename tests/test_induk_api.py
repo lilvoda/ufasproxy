@@ -1158,3 +1158,91 @@ def test_auto_idle_generates_new_batch_when_job_completed_or_recheck(tmp_path, m
             assert len(client.get(md["command"]["payload"]["combo_url"], headers=ahd).text.splitlines()) == 1000
             assert len(client.get(mr["command"]["payload"]["combo_url"], headers=ahr).text.splitlines()) == 1000
             assert all(r["resumed"] is False for r in st_ai["recent"])
+
+
+def test_vpn_gateway_auths_api_and_ui_contract(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN", "INDUK_REPO_DIR"):
+        monkeypatch.delenv(_k, raising=False)
+
+    calls: list[tuple[str, str, dict | None, float]] = []
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        calls.append((method, path, payload, timeout_s))
+        if method == "GET" and path == "/auths":
+            return 200, {
+                "ok": True,
+                "auths": [
+                    {"name": "vpns-proton", "provider": "proton", "user_masked": "usr***", "ovpn_count": 100, "cap": 9, "active": 3, "expire_at": None, "rem_expire_s": None, "status": "OK"},
+                ],
+            }
+        if method == "POST" and path == "/auths/add":
+            if (payload or {}).get("password") == "badpass":
+                return 400, {"ok": False, "error": "AUTH_FAILED (username/password salah atau expired)"}
+            return 200, {"ok": True, "dir": "vpns-proton-2", "provider": "proton", "ovpn_count": 100, "probe": "OK", "max_slots": 188}
+        if method == "POST" and path == "/auths/check":
+            return 200, {"ok": True, "checked": [{"name": "vpns-proton", "status": "OK"}], "removed": ["vpns-pia-old"], "max_slots": 170}
+        if method == "POST" and path == "/auths/remove":
+            return 200, {"ok": True, "removed": (payload or {}).get("name"), "max_slots": 161}
+        return 200, {"ok": True}
+
+    app = create_app(db_path=str(tmp_path / "gwauth.db"), data_dir=str(tmp_path / "d"), password="OwnerPass123!")
+    with TestClient(app) as client:
+        oh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        assert client.get("/api/v1/vpn/gateway/auths", headers=oh).status_code == 400
+
+        app.state.gw_http_call = fake_gw
+        monkeypatch.setenv("INDUK_GATEWAY_URL", "http://127.0.0.1:8080")
+        monkeypatch.setenv("INDUK_GATEWAY_TOKEN", "gw-tok")
+
+        r_list = client.get("/api/v1/vpn/gateway/auths", headers=oh)
+        assert r_list.status_code == 200
+        assert r_list.json()["auths"][0]["name"] == "vpns-proton"
+
+        r_bad = client.post(
+            "/api/v1/vpn/gateway/auths/add",
+            json={"provider": "proton", "username": "u1", "password": "badpass"},
+            headers=oh,
+        )
+        assert r_bad.status_code == 400
+        assert "AUTH_FAILED" in r_bad.json()["detail"]
+
+        app.state.gw_cap_cache["updated_at"] = 9999999.0
+        r_add = client.post(
+            "/api/v1/vpn/gateway/auths/add",
+            json={"provider": "proton", "username": "u1", "password": "goodpass", "expire_days": 7},
+            headers=oh,
+        )
+        assert r_add.status_code == 200 and r_add.json()["dir"] == "vpns-proton-2"
+        assert app.state.gw_cap_cache["updated_at"] == 0.0
+
+        app.state.gw_cap_cache["updated_at"] = 9999999.0
+        r_chk = client.post("/api/v1/vpn/gateway/auths/check", json={"force": True}, headers=oh)
+        assert r_chk.status_code == 200
+        assert r_chk.json()["removed"] == ["vpns-pia-old"]
+        assert app.state.gw_cap_cache["updated_at"] == 0.0
+
+        app.state.gw_cap_cache["updated_at"] = 9999999.0
+        r_rm = client.post("/api/v1/vpn/gateway/auths/remove", json={"name": "vpns-proton-2"}, headers=oh)
+        assert r_rm.status_code == 200 and r_rm.json()["removed"] == "vpns-proton-2"
+        assert app.state.gw_cap_cache["updated_at"] == 0.0
+
+        assert any(c[0] == "POST" and c[1] == "/auths/add" and c[3] >= 30.0 for c in calls)
+        assert any(c[0] == "POST" and c[1] == "/auths/check" and c[3] >= 50.0 for c in calls)
+
+        big_zip_b64 = base64.b64encode(b"PK\x03\x04" + b"a" * 1_200_000).decode("ascii")
+        assert client.post(
+            "/api/v1/vpn/gateway/auths/add",
+            json={"provider": "proton", "username": "u1", "password": "goodpass", "ovpn_zip_b64": big_zip_b64},
+            headers=oh,
+        ).status_code == 200
+
+        async def fail_gw(*_a, **_kw):
+            return 502, {"ok": False, "error": "VPN gateway unreachable"}
+
+        app.state.gw_http_call = fail_gw
+        assert client.get("/api/v1/vpn/gateway/auths", headers=oh).status_code == 502
+
+    html_txt = (Path(__file__).resolve().parents[1] / "induk" / "static" / "index.html").read_text(encoding="utf-8")
+    assert "gw-auth-box" in html_txt and "gw-auth-add-btn" in html_txt

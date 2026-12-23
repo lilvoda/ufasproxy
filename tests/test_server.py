@@ -1492,3 +1492,315 @@ def test_status_logs_buffer_compacts_redacts_caps_and_cleans_handler(tmp_path):
         assert len(_srv.LOG.handlers) == before_n
 
     asyncio.run(_run())
+
+
+def test_provider_hma_and_gateway_auth_list_add_check_remove(tmp_path):
+    import base64
+    import io
+    import json
+    import socket
+    import zipfile
+
+    assert _srv._provider_label("/x/vpns-hma/uk.ovpn") == "hma"
+    assert _srv._provider_label("/x/vpns-hma-2/sg.ovpn") == "hma"
+    assert _srv.GatewayServer._auth_cap_for("/vpns-hma/auth.txt") == 2
+
+    d_nord = tmp_path / "vpns-nord"
+    d_nord.mkdir()
+    (d_nord / "auth.txt").write_text("mysecretuser\nmysecretpass\n", encoding="utf-8")
+    (d_nord / "sg1.nordvpn.com.udp.ovpn").write_text("client\nproto udp\nremote 198.51.100.1 1194\n", encoding="utf-8")
+
+    unit_file = tmp_path / "ufasproxy.service"
+    unit_file.write_text(
+        "[Service]\nExecStart=/usr/bin/python3 /root/ufasproxy/server.py "
+        f"--ovpn-dir {d_nord.as_posix()} --udp-only --port 8080\n",
+        encoding="utf-8",
+    )
+
+    class _NoopMgr:
+        def __init__(self):
+            self.ovpn_dir = ""
+            self._cfg_auth = {}
+            self.auth_file = ""
+
+        async def stop_all(self) -> None:
+            pass
+
+    probe_outcomes: dict[str, str] = {}
+    probe_calls: list[tuple[str, str]] = []
+
+    async def _fake_probe(cfg_path: str, auth_path: str) -> str:
+        probe_calls.append((cfg_path, auth_path))
+        bdir = Path(auth_path).parent.name
+        cfg_name = Path(cfg_path).name
+        if f"{bdir}/{cfg_name}" in probe_outcomes:
+            return probe_outcomes[f"{bdir}/{cfg_name}"]
+        return probe_outcomes.get(bdir, "OK")
+
+    async def _http_req(port: int, method: str, path: str, token: str, body: dict | None = None) -> tuple[int, dict]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
+        req = (
+            f"{method} {path} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(raw_body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + raw_body
+        writer.write(req)
+        await writer.drain()
+        resp = await reader.read()
+        writer.close()
+        await writer.wait_closed()
+        head_b, _, body_b = resp.partition(b"\r\n\r\n")
+        status_code = int(head_b.decode("latin-1").split("\r\n")[0].split()[1])
+        return status_code, json.loads(body_b.decode("utf-8"))
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_api, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_px:
+        s_api.bind(("127.0.0.1", 0))
+        s_px.bind(("127.0.0.1", 0))
+        api_port = s_api.getsockname()[1]
+        px_port = s_px.getsockname()[1]
+
+    async def _run():
+        gw = _srv.GatewayServer(
+            ovpn_dir=[str(d_nord)],
+            host="127.0.0.1",
+            port=api_port,
+            token="tok-test",
+            base_proxy_port=px_port,
+            max_slots=20,
+            public_ip="127.0.0.1",
+            slot_manager=_NoopMgr(),
+            auth_check_interval_s=900.0,
+            auth_probe_fn=_fake_probe,
+        )
+        gw._systemd_unit_path = str(unit_file)
+        await gw.start()
+        try:
+            assert gw._auth_check_task is not None and not gw._auth_check_task.done()
+
+            # 1. GET /auths masks username and never exposes password
+            st, res = await _http_req(api_port, "GET", "/auths", "tok-test")
+            assert st == 200 and res["ok"] is True
+            assert len(res["auths"]) == 1
+            a0 = res["auths"][0]
+            assert a0["name"] == "vpns-nord" and a0["provider"] == "nord"
+            assert a0["user_masked"] == "mys***" and "mysecret" not in json.dumps(res)
+            assert a0["ovpn_count"] == 1 and a0["cap"] == 1 and a0["expire_at"] is None
+            assert gw.max_slots == 1
+
+            # 2. POST /auths/add copies sibling configs; AUTH_FAILED rejects 400 cleanly without leaking dir
+            probe_outcomes["vpns-nord-2"] = "AUTH_FAILED"
+            st, res = await _http_req(
+                api_port, "POST", "/auths/add", "tok-test",
+                {"provider": "nord", "username": "baduser", "password": "badpass", "expire_days": 3},
+            )
+            assert st == 400 and res["ok"] is False and "AUTH_FAILED" in res["error"]
+            assert not (tmp_path / "vpns-nord-2").exists()
+            assert gw.max_slots == 1
+
+            # 3. POST /auths/add with valid auth activates, writes expire.txt, updates unit & hot-reloads max_slots
+            probe_outcomes["vpns-nord-2"] = "OK"
+            st, res = await _http_req(
+                api_port, "POST", "/auths/add", "tok-test",
+                {"provider": "nord", "username": "gooduser", "password": "goodpass", "expire_days": 5},
+            )
+            assert st == 200 and res == {
+                "ok": True,
+                "dir": "vpns-nord-2",
+                "provider": "nord",
+                "ovpn_count": 1,
+                "probe": "OK",
+                "max_slots": 2,
+            }
+            assert (tmp_path / "vpns-nord-2" / "auth.txt").is_file()
+            assert (tmp_path / "vpns-nord-2" / "expire.txt").is_file()
+            assert gw.max_slots == 2
+            assert "vpns-nord-2" in unit_file.read_text(encoding="utf-8")
+
+            # 4. POST /auths/add via zip upload for hma (cap=2) + zip-slip check
+            bad_zip = io.BytesIO()
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../evil.ovpn", "client\n")
+            st, res = await _http_req(
+                api_port, "POST", "/auths/add", "tok-test",
+                {
+                    "provider": "hma",
+                    "username": "hmauser",
+                    "password": "hmapass",
+                    "ovpn_zip_b64": base64.b64encode(bad_zip.getvalue()).decode("ascii"),
+                },
+            )
+            assert st == 400 and "unsafe path" in res["error"]
+            assert not (tmp_path / "vpns-hma").exists()
+
+            good_zip = io.BytesIO()
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr("sub/uk.ovpn", "client\nproto udp\nremote 198.51.100.50 1194\n")
+                zf.writestr("sub/sg.ovpn", "client\nproto udp\nremote 198.51.100.51 1194\n")
+            probe_outcomes["vpns-hma"] = "OK"
+            st, res = await _http_req(
+                api_port, "POST", "/auths/add", "tok-test",
+                {
+                    "provider": "hma",
+                    "username": "hmauser",
+                    "password": "hmapass",
+                    "ovpn_zip_b64": base64.b64encode(good_zip.getvalue()).decode("ascii"),
+                },
+            )
+            assert st == 200 and res["dir"] == "vpns-hma" and res["provider"] == "hma"
+            assert res["ovpn_count"] == 2 and res["max_slots"] == 4
+
+            # 4b. Body > 64KB rejected on /lease (413) but allowed on /auths/add (ovpn_files)
+            st, res = await _http_req(
+                api_port, "POST", "/lease", "tok-test",
+                {"count": 1, "client": "x" * 70000},
+            )
+            assert st == 413
+            probe_outcomes["vpns-hma-2"] = "OK"
+            pad_comment = "# " + ("a" * 70000) + "\n"
+            st, res = await _http_req(
+                api_port, "POST", "/auths/add", "tok-test",
+                {
+                    "provider": "hma",
+                    "username": "hma2",
+                    "password": "p2",
+                    "ovpn_files": [{"name": "uk2.ovpn", "content": pad_comment + "client\nproto udp\nremote 198.51.100.52 1194\n"}],
+                },
+            )
+            assert st == 200 and res["dir"] == "vpns-hma-2" and res["max_slots"] == 6
+
+            # 5. Active slot skips probe, TTL cache skips repeat probe when force=False
+            probe_calls.clear()
+            gw._reserved_cfgs[1] = str(tmp_path / "vpns-hma" / "sg.ovpn")
+            st, res = await _http_req(api_port, "POST", "/auths/check", "tok-test", {"force": False})
+            assert st == 200
+            probed_dirs = {Path(ap).parent.name for _, ap in probe_calls}
+            assert "vpns-hma" not in probed_dirs  # active slot skipped
+            assert "vpns-hma-2" not in probed_dirs  # fresh cache within TTL skipped
+            gw._reserved_cfgs.pop(1, None)
+
+            # 6. POST /auths/remove removes vpns-nord-2 and vpns-hma-2, backs up .ovpn, updates unit & max_slots
+            st, res = await _http_req(api_port, "POST", "/auths/remove", "tok-test", {"name": "vpns-nord-2"})
+            assert st == 200 and res == {"ok": True, "removed": "vpns-nord-2", "max_slots": 5}
+            assert not (tmp_path / "vpns-nord-2").exists()
+            assert (tmp_path / "_ovpn_backup" / "nord" / "sg1.nordvpn.com.udp.ovpn").is_file()
+            assert "vpns-nord-2" not in unit_file.read_text(encoding="utf-8")
+            st, res = await _http_req(api_port, "POST", "/auths/remove", "tok-test", {"name": "vpns-hma-2"})
+            assert st == 200 and res["max_slots"] == 3
+        finally:
+            await gw.stop()
+        assert gw._auth_check_task is None
+
+    asyncio.run(_run())
+
+
+def test_probe_auth_check_expiry_2x_auth_fail_timeout_and_last_dir_guard(tmp_path):
+    d1 = tmp_path / "vpns-proton"
+    d2 = tmp_path / "vpns-cyberghost"
+    d3 = tmp_path / "vpns-hma"
+    d4 = tmp_path / "vpns-pia"
+    for d in (d1, d2, d3, d4):
+        d.mkdir()
+        (d / "auth.txt").write_text("user1234\npass1234\n", encoding="utf-8")
+
+    # d1: 1 config, expired via expire.txt
+    (d1 / "sg1.protonvpn.udp.ovpn").write_text("client\nproto udp\nremote 198.51.100.1 1194\n", encoding="utf-8")
+    (d1 / "expire.txt").write_text(f"{int(time.time()) - 60}\n", encoding="utf-8")
+
+    # d2: 2 configs, only 1st AUTH_FAILED and 2nd OK -> must stay OK!
+    (d2 / "sg_1.udp.ovpn").write_text("client\nproto udp\nremote 198.51.100.2 443\n", encoding="utf-8")
+    (d2 / "sg_2.udp.ovpn").write_text("client\nproto udp\nremote 198.51.100.3 443\n", encoding="utf-8")
+
+    # d3: 2 configs, BOTH AUTH_FAILED -> must be removed!
+    (d3 / "sg_1.udp.ovpn").write_text("client\nproto udp\nremote 198.51.100.4 1194\n", encoding="utf-8")
+    (d3 / "sg_2.udp.ovpn").write_text("client\nproto udp\nremote 198.51.100.5 1194\n", encoding="utf-8")
+
+    # d4: 2 configs, both TIMEOUT -> must NEVER be removed!
+    (d4 / "sg_1.udp.ovpn").write_text("client\nproto udp\nremote 198.51.100.6 1198\n", encoding="utf-8")
+    (d4 / "sg_2.udp.ovpn").write_text("client\nproto udp\nremote 198.51.100.7 1198\n", encoding="utf-8")
+
+    class _NoopMgr:
+        async def stop_all(self) -> None:
+            pass
+
+    async def _probe(cfg_path: str, auth_path: str) -> str:
+        bdir = Path(auth_path).parent.name
+        cname = Path(cfg_path).name
+        if bdir == "vpns-cyberghost":
+            return "AUTH_FAILED" if cname == "sg_1.udp.ovpn" else "OK"
+        if bdir == "vpns-hma":
+            return "AUTH_FAILED"
+        if bdir == "vpns-pia":
+            return "TIMEOUT"
+        return "OK"
+
+    async def _run():
+        gw = _srv.GatewayServer(
+            ovpn_dir=[str(d1), str(d2), str(d3), str(d4)],
+            max_slots=30,
+            public_ip="127.0.0.1",
+            slot_manager=_NoopMgr(),
+            auth_check_interval_s=0.0,
+            auth_probe_fn=_probe,
+        )
+        try:
+            st, res = await gw._api_auths_check({"force": True})
+            assert st == 200 and res["ok"] is True
+            assert sorted(res["removed"]) == ["vpns-hma", "vpns-proton"]
+            assert not d1.exists() and not d3.exists()
+            assert d2.exists() and d4.exists()
+            assert (tmp_path / "_ovpn_backup" / "proton" / "sg1.protonvpn.udp.ovpn").is_file()
+            assert (tmp_path / "_ovpn_backup" / "hma" / "sg_1.udp.ovpn").is_file()
+            by_name = {c["name"]: c for c in res["checked"]}
+            assert by_name["vpns-cyberghost"]["status"] == "OK"
+            assert by_name["vpns-pia"]["status"] == "TIMEOUT"
+
+            # Never remove the last remaining directory even if expired
+            assert await gw._remove_auth_dir(str(d2), "manual") is True
+            assert len(gw._ovpn_dirs_list()) == 1
+            (d4 / "expire.txt").write_text("1000\n", encoding="utf-8")
+            st2, res2 = await gw._api_auths_check({"force": True})
+            assert st2 == 200 and res2["removed"] == []
+            assert d4.exists()
+        finally:
+            await gw.stop()
+
+    asyncio.run(_run())
+
+
+def test_expire_vpn_auths_offline_fallback_supports_cyberghost_and_hma(tmp_path):
+    import expire_vpn_auths as eva
+
+    d_cg = tmp_path / "vpns-cyberghost"
+    d_hma = tmp_path / "vpns-hma"
+    for d in (d_cg, d_hma):
+        d.mkdir()
+        (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
+        (d / "s1.udp.ovpn").write_text("client\n", encoding="utf-8")
+    (d_cg / "expire.txt").write_text(f"{int(time.time()) - 10}\n", encoding="utf-8")
+
+    svc = tmp_path / "ufasproxy.service"
+    svc.write_text(
+        f"[Service]\nExecStart=/usr/bin/python3 /root/ufasproxy/server.py --ovpn-dir {d_cg.as_posix()} {d_hma.as_posix()} --udp-only\n",
+        encoding="utf-8",
+    )
+    backup_root = tmp_path / "_ovpn_backup"
+    orig_which = eva.shutil.which
+    eva.shutil.which = lambda _name: None  # skip systemctl on host
+    try:
+        rc = eva.main([
+            "--gateway-url", "http://127.0.0.1:1",
+            "--token-env", str(tmp_path / "missing.env"),
+            "--svc-path", str(svc),
+            "--backup-root", str(backup_root),
+        ])
+    finally:
+        eva.shutil.which = orig_which
+    assert rc == 0
+    assert not d_cg.exists() and d_hma.exists()
+    assert (backup_root / "cyberghost" / "s1.udp.ovpn").is_file()
+    assert "vpns-cyberghost" not in svc.read_text(encoding="utf-8")
+    assert "vpns-hma" in svc.read_text(encoding="utf-8")

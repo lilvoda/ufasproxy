@@ -672,6 +672,46 @@
           </div>
           <div id="hyb-msg" class="muted" aria-live="polite"></div>
         </details>
+        <details id="gw-auth-box">
+          <summary>+ Tambah &amp; Cek Auth VPN</summary>
+          <div class="grid">
+            <div class="field">
+              <label for="gw-auth-prov">Provider</label>
+              <select id="gw-auth-prov">
+                <option value="proton">proton</option>
+                <option value="pia">pia</option>
+                <option value="nord">nord</option>
+                <option value="purevpn">purevpn</option>
+                <option value="surfshark">surfshark</option>
+                <option value="express">express</option>
+                <option value="cyberghost">cyberghost</option>
+                <option value="hma">hma</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="gw-auth-user">Username</label>
+              <input id="gw-auth-user" placeholder="Username / Service User" />
+            </div>
+            <div class="field">
+              <label for="gw-auth-pass">Password</label>
+              <input id="gw-auth-pass" type="password" placeholder="Password / Service Pass" />
+            </div>
+            <div class="field">
+              <label for="gw-auth-days">Expire Hari (0 = auto-cek only)</label>
+              <input id="gw-auth-days" type="number" min="0" max="3650" value="0" placeholder="0 = auto-cek only" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="gw-auth-file">Config .ovpn / .zip <span class="muted">(opsional — otomatis pakai pool yang sudah ada jika tersedia)</span></label>
+            <input id="gw-auth-file" type="file" accept=".zip,.ovpn" multiple />
+          </div>
+          <div class="row">
+            <button type="button" id="gw-auth-add-btn" class="primary">+ Tambah Auth</button>
+            <button type="button" id="gw-auth-check-btn">Cek All Auth (Auto-Hapus Expire)</button>
+            <span id="gw-auth-msg" class="muted" aria-live="polite"></span>
+          </div>
+          <div id="gw-auth-list" class="muted" style="margin-top:8px;font-size:12px"></div>
+        </details>
         <div class="kpis tier-kpis" id="gw-providers"></div>
         <div id="gw-leases" class="muted"></div>
         <div class="muted" style="font-size:11px;margin-top:8px;margin-bottom:3px">Gateway Log</div>
@@ -892,6 +932,6 @@
   </footer>
 
   <script src="/static/traffic3d.js?v=3"></script>
-  <script src="/static/app.js?v=74"></script>
+  <script src="/static/app.js?v=75"></script>
 </body>
 </html>

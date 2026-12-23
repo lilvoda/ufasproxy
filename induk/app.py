@@ -360,6 +360,26 @@ class GatewayProviderExpiryBody(BaseModel):
     days: float | None = Field(default=None, ge=0, le=3650)
 
 
+class GatewayAuthAddBody(BaseModel):
+    provider: str
+    username: str
+    password: str
+    expire_days: float = Field(default=0.0, ge=0.0, le=3650.0)
+    ovpn_zip_b64: str = Field(default="", max_length=22_000_000)
+    ovpn_files: list[dict] = Field(default_factory=list, max_length=2000)
+    gateway_url: str = ""
+
+
+class GatewayAuthCheckBody(BaseModel):
+    force: bool = True
+    gateway_url: str = ""
+
+
+class GatewayAuthRemoveBody(BaseModel):
+    name: str
+    gateway_url: str = ""
+
+
 class HybridProxyBody(BaseModel):
     enabled: bool = False
     proxies_text: str | None = None
@@ -1796,6 +1816,8 @@ def create_app(
             max_b = 260 * 1024 * 1024
         elif p_path.startswith(("/api/v1/files/", "/api/v1/jobs/", "/api/v1/agent/", "/api/v1/bank/")):
             max_b = 150 * 1024 * 1024
+        elif p_path == "/api/v1/vpn/gateway/auths/add":
+            max_b = 20 * 1024 * 1024
         else:
             max_b = 1024 * 1024
         raw_cl = request.headers.get("content-length")
@@ -4915,6 +4937,196 @@ def create_app(
                 if changed:
                     _save_broker_leases_locked()
         return res_rel
+
+    def _require_gw_pool_targets(gateway_url: str = "", *, single: bool = False) -> list[dict[str, str]]:
+        pool = _resolve_gw_pool()
+        if not pool:
+            raise HTTPException(status_code=400, detail="Gateway not configured")
+        tu = (gateway_url or "").strip().rstrip("/")
+        if tu:
+            target = next((g for g in pool if g["url"].rstrip("/") == tu), None)
+            if target is None:
+                raise HTTPException(status_code=404, detail="Gateway not found in pool")
+            return [target]
+        return [pool[0]] if single else pool
+
+    def _gw_err_detail(res: object, sc: int, fallback: str) -> str:
+        if isinstance(res, dict):
+            return str(res.get("error") or res.get("detail") or fallback)
+        return fallback
+
+    async def _call_gw_target(
+        g: dict[str, str],
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        timeout_s: float = 10.0,
+        retries: int = 1,
+    ) -> tuple[int, dict]:
+        try:
+            return await _gw_http_call(
+                method,
+                path,
+                payload,
+                timeout_s=timeout_s,
+                retries=retries,
+                gw_url_override=g["url"],
+                gw_tok_override=g["token"],
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Gateway unreachable: {str(exc)[:120]}") from exc
+
+    async def _invalidate_gw_cap_cache() -> None:
+        async with broker_lock:
+            _gw_cap_cache["updated_at"] = 0.0
+
+    @app.get("/api/v1/vpn/gateway/auths", dependencies=[Depends(require_owner_auth)])
+    async def get_vpn_gateway_auths():
+        pool = _require_gw_pool_targets()
+        multi = len(pool) > 1
+        if not multi:
+            sc, data = await _call_gw_target(pool[0], "GET", "/auths", None, timeout_s=10.0, retries=1)
+            if sc >= 500 or not isinstance(data, dict):
+                raise HTTPException(status_code=502, detail=_gw_err_detail(data, sc, f"Gateway unreachable ({sc})"))
+            if sc != 200:
+                raise HTTPException(status_code=sc, detail=_gw_err_detail(data, sc, f"Gateway error ({sc})"))
+            return {"ok": True, "gateway_url": pool[0]["url"], "multi": False, "auths": list(data.get("auths") or [])}
+
+        async def _one_auths(g: dict[str, str]) -> tuple[dict[str, str], int, dict]:
+            try:
+                sc, data = await _call_gw_target(g, "GET", "/auths", None, timeout_s=10.0, retries=1)
+                return g, sc, data if isinstance(data, dict) else {}
+            except HTTPException as he:
+                return g, int(he.status_code), {"ok": False, "error": str(he.detail)}
+
+        results = await asyncio.gather(*(_one_auths(g) for g in pool))
+        combined: list[dict] = []
+        errors: list[str] = []
+        any_ok = False
+        for g, sc, data in results:
+            if 200 <= sc < 300 and isinstance(data, dict) and data.get("ok", True):
+                any_ok = True
+                for item in data.get("auths") or []:
+                    if isinstance(item, dict):
+                        row = dict(item)
+                        row["gateway_url"] = g["url"]
+                        combined.append(row)
+            else:
+                errors.append(f"{g['url']}: {_gw_err_detail(data, sc, f'HTTP {sc}')}")
+        if not any_ok:
+            raise HTTPException(status_code=502, detail=errors[0] if errors else "Gateway unreachable")
+        return {"ok": True, "gateway_url": pool[0]["url"], "multi": True, "auths": combined, "errors": errors}
+
+    async def _post_gw_auth_action(
+        g: dict[str, str],
+        path: str,
+        payload: dict,
+        *,
+        timeout_s: float,
+    ) -> dict:
+        sc, res = await _call_gw_target(g, "POST", path, payload, timeout_s=timeout_s, retries=0)
+        if sc in (400, 404, 409, 422):
+            raise HTTPException(status_code=sc, detail=_gw_err_detail(res, sc, f"Gateway error ({sc})"))
+        if sc >= 500 or not (200 <= sc < 300) or not (isinstance(res, dict) and res.get("ok", True)):
+            raise HTTPException(status_code=502 if sc >= 500 or sc < 200 else sc, detail=_gw_err_detail(res, sc, f"Gateway error ({sc})"))
+        await _invalidate_gw_cap_cache()
+        return {**res, "ok": True, "gateway_url": g["url"]}
+
+    @app.post("/api/v1/vpn/gateway/auths/add", dependencies=[Depends(require_owner_auth)])
+    async def add_vpn_gateway_auth(body: GatewayAuthAddBody):
+        prov = (body.provider or "").strip().lower()
+        if not re.match(r"^[a-z0-9][a-z0-9_-]{1,20}$", prov):
+            raise HTTPException(status_code=400, detail="Invalid provider")
+        user = (body.username or "").strip()
+        pw = (body.password or "").strip()
+        if not user or not pw or any(ord(c) < 32 or ord(c) == 127 for c in user + pw):
+            raise HTTPException(status_code=400, detail="Single-line username and password required")
+        ovpn_zip_b64 = (body.ovpn_zip_b64 or "").strip()
+        if ovpn_zip_b64:
+            if len(ovpn_zip_b64) > 22_000_000:
+                raise HTTPException(status_code=400, detail="ovpn_zip_b64 too large")
+            try:
+                raw_zip = base64.b64decode(ovpn_zip_b64, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="Invalid base64 in ovpn_zip_b64") from exc
+            if len(raw_zip) > 16 * 1024 * 1024:
+                raise HTTPException(status_code=400, detail="Decoded zip exceeds 16MB")
+        ovpn_files: list[dict[str, str]] = []
+        if body.ovpn_files:
+            tot_sz = 0
+            for entry in body.ovpn_files:
+                if not isinstance(entry, dict):
+                    raise HTTPException(status_code=400, detail="Invalid ovpn_files entry")
+                fname = str(entry.get("name") or "").strip()
+                content = entry.get("content")
+                if not fname or "/" in fname or "\\" in fname or ".." in fname or any(ord(c) < 32 for c in fname) or not isinstance(content, str):
+                    raise HTTPException(status_code=400, detail="Invalid ovpn_files entry")
+                tot_sz += len(content.encode("utf-8", errors="ignore"))
+                if tot_sz > 16 * 1024 * 1024:
+                    raise HTTPException(status_code=400, detail="ovpn_files total size exceeds 16MB")
+                ovpn_files.append({"name": fname, "content": content})
+
+        g = _require_gw_pool_targets(body.gateway_url, single=True)[0]
+        gw_payload: dict[str, object] = {
+            "provider": prov,
+            "username": user,
+            "password": pw,
+            "expire_days": float(body.expire_days or 0.0),
+        }
+        if ovpn_zip_b64:
+            gw_payload["ovpn_zip_b64"] = ovpn_zip_b64
+        if ovpn_files:
+            gw_payload["ovpn_files"] = ovpn_files
+        return await _post_gw_auth_action(g, "/auths/add", gw_payload, timeout_s=35.0)
+
+    @app.post("/api/v1/vpn/gateway/auths/check", dependencies=[Depends(require_owner_auth)])
+    async def check_vpn_gateway_auths(body: GatewayAuthCheckBody | None = None):
+        gw_url_arg = body.gateway_url if body else ""
+        force = bool(body.force if body else True)
+        targets = _require_gw_pool_targets(gw_url_arg)
+        multi = len(targets) > 1
+
+        async def _one_check(g: dict[str, str]) -> tuple[dict[str, str], int, dict]:
+            try:
+                sc, res = await _call_gw_target(g, "POST", "/auths/check", {"force": force}, timeout_s=60.0, retries=0)
+                return g, sc, res if isinstance(res, dict) else {}
+            except HTTPException as he:
+                return g, int(he.status_code), {"ok": False, "error": str(he.detail)}
+
+        results = await asyncio.gather(*(_one_check(g) for g in targets))
+        checked: list = []
+        removed: list = []
+        errors: list[str] = []
+        any_ok = False
+        max_slots = 0
+        for g, sc, res in results:
+            if 200 <= sc < 300 and isinstance(res, dict) and res.get("ok", True):
+                any_ok = True
+                max_slots += int(res.get("max_slots") or 0)
+                for item in res.get("checked") or []:
+                    checked.append({**item, "gateway_url": g["url"]} if multi and isinstance(item, dict) else item)
+                for item in res.get("removed") or []:
+                    removed.append({**item, "gateway_url": g["url"]} if multi and isinstance(item, dict) else item)
+            else:
+                errors.append(f"{g['url']}: {_gw_err_detail(res, sc, f'HTTP {sc}')}")
+        if not any_ok:
+            raise HTTPException(status_code=502, detail=errors[0] if errors else "Gateway unreachable")
+        await _invalidate_gw_cap_cache()
+        out = {"ok": True, "checked": checked, "removed": removed, "max_slots": max_slots}
+        if errors:
+            out["errors"] = errors
+        return out
+
+    @app.post("/api/v1/vpn/gateway/auths/remove", dependencies=[Depends(require_owner_auth)])
+    async def remove_vpn_gateway_auth(body: GatewayAuthRemoveBody):
+        name = (body.name or "").strip()
+        if not name or "/" in name or "\\" in name or ".." in name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+            raise HTTPException(status_code=400, detail="Invalid auth name")
+        g = _require_gw_pool_targets(body.gateway_url, single=True)[0]
+        return await _post_gw_auth_action(g, "/auths/remove", {"name": name}, timeout_s=15.0)
 
     @app.get("/api/v1/vpn/pool", dependencies=[Depends(require_owner_auth)])
     async def get_vpn_pool():
