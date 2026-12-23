@@ -2077,7 +2077,7 @@ def test_waf_ip_blocked_405_fast_skip_rotates_even_last_slot_and_fast_cooldown(m
         assert ctx_count[0] == 2
         assert obv._PROXY_FAILS[pk_alive] == 4  # +5 on waf_ip_blocked, -1 on subsequent INVALID
 
-    # 5. _maybe_rotate_vpnpool_slot forwards reason in /rotate payload and uses fast cooldowns for waf_blocked (<=6s) & waf (8-12s)
+    # 5. _maybe_rotate_vpnpool_slot forwards reason in /rotate payload and enforces throttled waf_blocked (15s->30s) & waf (10s) cooldowns
     async def _run_rot_cd():
         monkeypatch.undo()  # restore real _maybe_rotate_vpnpool_slot
         sent_payloads = []
@@ -2107,6 +2107,7 @@ def test_waf_ip_blocked_405_fast_skip_rotates_even_last_slot_and_fast_cooldown(m
             "cooldown": {},
             "rot_503": {},
             "rot_502": {},
+            "rot_waf_blk": {},
             "tasks": set(),
         })
         obv._maybe_rotate_vpnpool_slot(px, reason="waf_blocked")
@@ -2114,13 +2115,21 @@ def test_waf_ip_blocked_405_fast_skip_rotates_even_last_slot_and_fast_cooldown(m
             await t
         assert sent_payloads[-1].get("reason") == "waf_blocked"
         cd1 = obv._VPNPOOL_CFG["cooldown"][(px["server"], px["username"])] - _time.monotonic()
-        assert 0.0 < cd1 <= 6.5, cd1
+        assert 12.0 <= cd1 <= 16.0, cd1
+
+        obv._VPNPOOL_CFG["cooldown"].clear()
+        obv._maybe_rotate_vpnpool_slot(px, reason="waf_blocked")
+        for t in list(obv._VPNPOOL_CFG["tasks"]):
+            await t
+        cd1_rep = obv._VPNPOOL_CFG["cooldown"][(px["server"], px["username"])] - _time.monotonic()
+        assert 20.0 <= cd1_rep <= 24.0, cd1_rep
 
         obv._VPNPOOL_CFG["cooldown"].clear()
         obv._maybe_rotate_vpnpool_slot(px, reason="waf")
         for t in list(obv._VPNPOOL_CFG["tasks"]):
             await t
         assert sent_payloads[-1].get("reason") == "waf"
+        assert obv._VPNPOOL_CFG["rot_waf_blk"].get((px["server"], px["username"])) is None
         cd2 = obv._VPNPOOL_CFG["cooldown"][(px["server"], px["username"])] - _time.monotonic()
         assert 8.0 <= cd2 <= 12.5, cd2
 
@@ -2332,6 +2341,44 @@ def test_open_context_waits_70s_for_gw_dead_until_and_spreads_dogpile(monkeypatc
         assert picked_5 == []
         assert (clock[0] - t_start) < 1.5
 
+        # 6. Post-wait (_cands2) ALSO spreads load instead of dumping workers onto 1 recovered slot
+        t_start = clock[0]
+        picked_6 = []
+        obv._VPNPOOL_CFG.update({
+            "api_lease_dead": False,
+            "dead_proxies": {pk1, pk2},
+            "dead_until": {pk1: t_start + 1.0, pk2: t_start + 3.0},
+            "rotating": set(),
+        })
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_LOAD.clear()
+        obv._PROXY_LOAD[pk1] = 2
+        obv._PROXY_LOAD[pk1[0]] = 2
+        on_sleep_hooks[:] = []
+        q6 = _Q()
+        q6.put_nowait(("acct6", "pw6"))
+        await obv.run_worker(0, [], q6, _WBrowser(picked_6), None, base_proxy_info=p1, proxy_pool=[p1, p2], tabs_per_ctx=1)
+        assert len(picked_6) == 1 and picked_6[0][0] == p2["server"]
+        assert 3.0 <= (clock[0] - t_start) < 3.6
+
+        # 7. _scan_cands does not strand _PROXY_FAILS >= 3 slot that is blocked by rotation cooldown
+        t_start = clock[0]
+        picked_7 = []
+        obv._VPNPOOL_CFG.update({
+            "api_lease_dead": False,
+            "dead_proxies": set(),
+            "dead_until": {},
+            "rotating": set(),
+            "cooldown": {pk1: t_start + 10.0, pk2: t_start + 10.0},
+        })
+        obv._PROXY_FAILS[pk1] = 3
+        obv._PROXY_FAILS[pk2] = 3
+        obv._PROXY_LOAD.clear()
+        q7 = _Q()
+        q7.put_nowait(("acct7", "pw7"))
+        await obv.run_worker(0, [], q7, _WBrowser(picked_7), None, base_proxy_info=p1, proxy_pool=[p1, p2], tabs_per_ctx=1)
+        assert len(picked_7) == 1
+
     prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
     prev_fails = dict(obv._PROXY_FAILS)
     prev_load = dict(obv._PROXY_LOAD)
@@ -2345,6 +2392,67 @@ def test_open_context_waits_70s_for_gw_dead_until_and_spreads_dogpile(monkeypatc
         obv._VPNPOOL_CFG.update(prev_cfg)
         obv._PROXY_FAILS.clear()
         obv._PROXY_FAILS.update(prev_fails)
+        obv._PROXY_LOAD.clear()
+        obv._PROXY_LOAD.update(prev_load)
+
+
+def test_rot_bg_drains_coworkers_up_to_5s(monkeypatch):
+    import asyncio as _asyncio
+    import time as _time
+    import old_browser_vpn as obv
+
+    async def _run():
+        clock = [_time.monotonic()]
+        t_start = clock[0]
+        rot_at = []
+        px = obv.parse_proxy("http://u1:p1@10.0.0.1:20001")
+        pk = (px["server"], px["username"])
+
+        async def _fake_sleep(s):
+            clock[0] += float(s)
+            if clock[0] - t_start >= 3.2:
+                obv._PROXY_LOAD[pk] = 0
+                obv._PROXY_LOAD[pk[0]] = 0
+
+        async def _gw_ok(_url, _tok, _meth, _path, body, timeout_s=0.0):
+            rot_at.append(clock[0] - t_start)
+            return 200, {"ok": True, "proxy": "http://u2:p2@10.0.0.1:20001"}
+
+        monkeypatch.setattr(obv.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(obv.asyncio, "sleep", _fake_sleep)
+        monkeypatch.setattr(obv, "_gw_api_call", _gw_ok)
+        obv._VPNPOOL_CFG.update({
+            "api_url": "http://10.0.0.1:8080",
+            "api_token": "tok",
+            "api_lease_id": "l-drain",
+            "api_lease_dead": False,
+            "proxy_urls": {pk: "http://u1:p1@10.0.0.1:20001"},
+            "dead_proxies": set(),
+            "dead_until": {},
+            "rotating": set(),
+            "cooldown": {},
+            "rot_503": {},
+            "rot_502": {},
+            "rot_waf_blk": {},
+            "tasks": set(),
+        })
+        obv._PROXY_LOAD[pk] = 1
+        obv._PROXY_LOAD[pk[0]] = 1
+        obv._maybe_rotate_vpnpool_slot(px, reason="waf_blocked")
+        for t in list(obv._VPNPOOL_CFG["tasks"]):
+            await t
+        assert len(rot_at) == 1 and 3.0 <= rot_at[0] < 4.0
+
+    prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
+    prev_load = dict(obv._PROXY_LOAD)
+    prev_mp = obv._METER_PROXY
+    try:
+        obv._METER_PROXY = None
+        _asyncio.run(_run())
+    finally:
+        obv._METER_PROXY = prev_mp
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(prev_cfg)
         obv._PROXY_LOAD.clear()
         obv._PROXY_LOAD.update(prev_load)
 

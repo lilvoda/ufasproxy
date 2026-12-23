@@ -1126,7 +1126,8 @@ class OvpnSlotManager:
 
     def _validate_cfg_text(self, slot: int, abs_cfg: str) -> str | None:
         if not os.path.isfile(abs_cfg):
-            raise FileNotFoundError(f"ovpn config not found: {abs_cfg}")
+            LOG.warning("slot %d config missing on disk: %s", slot, abs_cfg)
+            return None
         with open(abs_cfg, "r", encoding="utf-8", errors="replace") as fh:
             cfg_txt = fh.read()
         if not self._cfg_auth.get(abs_cfg, self.auth_file) and re.search(r"(?im)^[ \t]*(?:--)?auth-user-pass[ \t]*(?:#.*)?$", cfg_txt):
@@ -2168,10 +2169,11 @@ class GatewayServer:
 
     def _build_config_index(
         self, configs: list[str], cfg_auth: dict[str, str], auth_file: str
-    ) -> tuple[list[str], dict[str, str], str, Counter[str], dict[str, dict[str, list[str]]], dict[str, int], dict[str, tuple[str, int, str, int, str, str]], dict[tuple[str, str], list[str]], dict[str, int], int]:
+    ) -> tuple[list[str], dict[str, str], str, Counter[str], dict[str, dict[str, list[str]]], dict[str, int], dict[str, int], bool, dict[str, tuple[str, int, str, int, str, str]], dict[tuple[str, str], list[str]], dict[str, int], int]:
         pool_by_provider = Counter(_provider_label(c) for c in configs)
         prov_unique_cfgs: dict[str, dict[str, list[str]]] = {}
         prov_caps: dict[str, int] = {}
+        auth_caps: dict[str, int] = {}
         cfg_meta: dict[str, tuple[str, int, str, int, str, str]] = {}
         prov_by_ip: dict[tuple[str, str], list[str]] = {}
         prov_t02_ips: dict[str, set[str]] = {}
@@ -2188,6 +2190,7 @@ class GatewayServer:
                 seen_ak_prov.add((prov, ak))
                 if cap > 0:
                     prov_caps[prov] = prov_caps.get(prov, 0) + cap
+                    auth_caps[ak] = cap
                 else:
                     all_capped = False
             rip = _extract_ovpn_remote_ip(c)
@@ -2202,7 +2205,7 @@ class GatewayServer:
             prov_cap_sum = sum(prov_caps.values())
             if prov_cap_sum > 0:
                 eff_max_slots = min(eff_max_slots, prov_cap_sum)
-        return configs, cfg_auth, auth_file, pool_by_provider, prov_unique_cfgs, prov_caps, cfg_meta, prov_by_ip, prov_t02_counts, eff_max_slots
+        return configs, cfg_auth, auth_file, pool_by_provider, prov_unique_cfgs, prov_caps, auth_caps, all_capped, cfg_meta, prov_by_ip, prov_t02_counts, eff_max_slots
 
     def _apply_config_index(
         self,
@@ -2212,6 +2215,8 @@ class GatewayServer:
         pool_by_provider: Counter[str],
         prov_unique_cfgs: dict[str, dict[str, list[str]]],
         prov_caps: dict[str, int],
+        auth_caps: dict[str, int],
+        all_capped: bool,
         cfg_meta: dict[str, tuple[str, int, str, int, str, str]],
         prov_by_ip: dict[tuple[str, str], list[str]],
         prov_t02_counts: dict[str, int],
@@ -2223,6 +2228,8 @@ class GatewayServer:
         self._pool_by_provider = pool_by_provider
         self._prov_unique_cfgs = prov_unique_cfgs
         self._prov_caps = prov_caps
+        self._auth_caps = auth_caps
+        self._all_capped = all_capped
         self._cfg_meta = cfg_meta
         self._prov_by_ip = prov_by_ip
         self._prov_t02_counts = prov_t02_counts
@@ -2251,7 +2258,7 @@ class GatewayServer:
                 self.slot_manager._cfg_auth = dict(self._cfg_auth)
             if hasattr(self.slot_manager, "auth_file"):
                 self.slot_manager.auth_file = self._auth_file
-            valid_set = set(self._configs) | set(self._reserved_cfgs.values())
+            valid_set = set(self._configs) | {rc for rc in self._reserved_cfgs.values() if rc and os.path.isfile(rc)}
             for k in [k for k in self._cooldowns if k not in valid_set]:
                 self._cooldowns.pop(k, None)
             for k in [k for k in self._cooldown_started if k not in valid_set]:
@@ -2655,6 +2662,7 @@ class GatewayServer:
                         1 if ic[5] in used_bnames else 0,
                         1 if (avoid_auth and ic[4] == avoid_auth) else 0,
                         1 if (self._fail_streaks.get(ic[1], 0) > 0 or self._waf_blocked_streaks.get(ic[1], 0) > 0) else 0,
+                        1 if self._waf_blocked_streaks.get(ic[1], 0) > 0 else 0,
                         _is_slow_rtt(ic[1]),
                         _rested_lt_min(ic[1], self._cooldowns.get(ic[1], 0.0)),
                         _region_band(ic[3]),
@@ -2673,27 +2681,26 @@ class GatewayServer:
             return chosen_c
 
         rotated = [((self._rr_idx + off) % n, self._configs[(self._rr_idx + off) % n]) for off in range(n)]
-        # Always respect per-auth caps before breaching caps; within capped pass prefer healthy auths first.
-        for enforce_cap in (True, False):
-            for skip_bad_auth in (True, False):
-                for use_cooldown in ((False, True) if allow_cooldown_fallback else (False,)):
-                    all_cands: list[tuple[int, str, str, int, str, str, str]] = []
-                    for idx, c in rotated:
-                        if c in used:
-                            continue
-                        pr, tier, ak, cap, bn, rip = self._cfg_meta[c]
-                        if pr == "nord" and self._nord_circuit_until > now:
-                            continue
-                        if skip_bad_auth and self._auth_cooldowns.get(ak, 0.0) > now:
-                            continue
-                        if enforce_cap and cap > 0 and active_by_auth.get(ak, 0) >= cap:
-                            continue
-                        all_cands.append((idx, c, pr, tier, ak, bn, rip))
-                    if not all_cands:
+        # Strictly enforce per-auth concurrent tunnel caps (cap > 0); within capped pass prefer healthy auths first.
+        for skip_bad_auth in (True, False):
+            for use_cooldown in ((False, True) if allow_cooldown_fallback else (False,)):
+                all_cands: list[tuple[int, str, str, int, str, str, str]] = []
+                for idx, c in rotated:
+                    if c in used:
                         continue
-                    picked = _pick_from(all_cands, balance_auth=True, use_cooldown=use_cooldown)
-                    if picked is not None:
-                        return picked
+                    pr, tier, ak, cap, bn, rip = self._cfg_meta[c]
+                    if pr == "nord" and self._nord_circuit_until > now:
+                        continue
+                    if skip_bad_auth and self._auth_cooldowns.get(ak, 0.0) > now:
+                        continue
+                    if cap > 0 and active_by_auth.get(ak, 0) >= cap:
+                        continue
+                    all_cands.append((idx, c, pr, tier, ak, bn, rip))
+                if not all_cands:
+                    continue
+                picked = _pick_from(all_cands, balance_auth=True, use_cooldown=use_cooldown)
+                if picked is not None:
+                    return picked
         return None
 
     def _schedule_slot_recovery(self, lease_id: str, entry: _SlotEntry, failed_cfg: str) -> None:
@@ -2760,9 +2767,10 @@ class GatewayServer:
         try:
             attempted: set[str] = {failed_cfg} if failed_cfg else set()
             failed_ak = self._cfg_meta[failed_cfg][2] if failed_cfg in self._cfg_meta else ""
+            min_rec_rem = min(10.0, self.RECOVERY_TIMEOUT_S * 0.45)
             for _attempt in range(self.MAX_RECOVERY_ATTEMPTS):
                 rem = rec_deadline - time.monotonic()
-                if rem <= (4.0 if _attempt > 0 else 0.0):
+                if rem <= (min_rec_rem if _attempt > 0 else 0.0):
                     return
                 async with self._lock:
                     if self._stopping:
@@ -3301,8 +3309,16 @@ class GatewayServer:
         async with self._lock:
             if self._stopping:
                 return 503, {"ok": False, "error": "server shutting down"}
-            free_slots = [s for s in range(1, self.max_slots + 1) if s not in self._slot_owners]
             pending_unreserved = sum(1 for s in self._slot_owners if s not in self._reserved_cfgs)
+            cap_headroom = max(0, self.max_slots - len(self._slot_owners))
+            if self._all_capped and self._auth_caps:
+                active_by_auth: Counter[str] = Counter()
+                for rc_cfg in self._reserved_cfgs.values():
+                    if rc_cfg and rc_cfg in self._cfg_meta:
+                        active_by_auth[self._cfg_meta[rc_cfg][2]] += 1
+                auth_cap_rem = sum(max(0, cap - active_by_auth.get(ak, 0)) for ak, cap in self._auth_caps.items())
+                cap_headroom = min(cap_headroom, max(0, auth_cap_rem - pending_unreserved))
+            free_slots = [s for s in range(1, self.max_slots + 1) if s not in self._slot_owners][:cap_headroom]
             avail_cfgs = max(0, len(set(self._configs) - set(self._reserved_cfgs.values())) - pending_unreserved)
             if allow_partial and free_slots and avail_cfgs > 0:
                 count = min(count, len(free_slots), avail_cfgs)
@@ -3628,7 +3644,7 @@ class GatewayServer:
                     raise
 
             stop_err: tuple[int, dict[str, Any]] | None = None
-            min_retry_rem = min(6.0, self.ROTATE_TIMEOUT_S * 0.25)
+            min_retry_rem = min(12.0, self.ROTATE_TIMEOUT_S * 0.28)
             for _attempt in range(self.MAX_ROTATE_ATTEMPTS):
                 rem = rot_deadline - time.monotonic()
                 if rem <= (min_retry_rem if _attempt > 0 else 0.0):
@@ -4103,50 +4119,55 @@ class GatewayServer:
         self._auth_status_cache[abs_d] = {"status": final_st, "checked_at": int(time.time())}
         return final_st
 
-    async def _remove_auth_dir(self, dpath: str, reason: str, reload_pool: bool = True) -> bool:
-        """Safely back up .ovpn pool, remove auth directory, update unit/pool, and hot-reload."""
+    @staticmethod
+    def _cleanup_auth_dir_files(abs_d: str) -> None:
+        if not os.path.isdir(abs_d):
+            return
+        prov = _provider_label(os.path.join(abs_d, "_"))
+        backup_dir = os.path.join(os.path.dirname(abs_d), "_ovpn_backup", prov)
+        for fn in (*AUTH_FILENAMES, "expire.txt"):
+            fp = os.path.join(abs_d, fn)
+            if os.path.isfile(fp):
+                os.remove(fp)
+        for af in glob.glob(os.path.join(abs_d, "*.auth")):
+            if os.path.isfile(af):
+                os.remove(af)
+        os.makedirs(backup_dir, exist_ok=True)
+        for cfg in glob.glob(os.path.join(abs_d, "*.ovpn")):
+            target = os.path.join(backup_dir, os.path.basename(cfg))
+            if os.path.exists(target):
+                os.remove(cfg)
+            else:
+                shutil.move(cfg, target)
+        shutil.rmtree(abs_d, ignore_errors=True)
+
+    def _detach_auth_dir(self, dpath: str, reason: str) -> tuple[str, list[str]] | None:
         abs_d = os.path.abspath(dpath)
         dirs = self._ovpn_dirs_list()
         if not any(os.path.abspath(x) == abs_d for x in dirs):
-            return False
+            return None
         remaining = [x for x in dirs if os.path.abspath(x) != abs_d]
         if not remaining:
             LOG.warning("Refusing to remove last remaining auth dir %s (%s)", os.path.basename(abs_d), reason)
-            return False
-
-        dname = os.path.basename(abs_d)
-        prov = _provider_label(os.path.join(abs_d, "_"))
-        backup_dir = os.path.join(os.path.dirname(abs_d), "_ovpn_backup", prov)
-
-        def _cleanup_files() -> None:
-            if not os.path.isdir(abs_d):
-                return
-            for fn in (*AUTH_FILENAMES, "expire.txt"):
-                fp = os.path.join(abs_d, fn)
-                if os.path.isfile(fp):
-                    os.remove(fp)
-            for af in glob.glob(os.path.join(abs_d, "*.auth")):
-                if os.path.isfile(af):
-                    os.remove(af)
-            os.makedirs(backup_dir, exist_ok=True)
-            for cfg in glob.glob(os.path.join(abs_d, "*.ovpn")):
-                target = os.path.join(backup_dir, os.path.basename(cfg))
-                if os.path.exists(target):
-                    os.remove(cfg)
-                else:
-                    shutil.move(cfg, target)
-            shutil.rmtree(abs_d, ignore_errors=True)
-
-        await asyncio.to_thread(_cleanup_files)
+            return None
         self._ovpn_dir_raw = remaining
         self.ovpn_dir = ",".join(remaining)
         if hasattr(self.slot_manager, "ovpn_dir"):
             self.slot_manager.ovpn_dir = self.ovpn_dir
         self._auth_status_cache.pop(abs_d, None)
-        await asyncio.to_thread(self._sync_systemd_ovpn_dirs, remaining)
-        LOG.warning("Auto-removed expired auth %s (%s)", dname, reason)
+        LOG.warning("Auto-removed expired auth %s (%s)", os.path.basename(abs_d), reason)
+        return abs_d, remaining
+
+    async def _remove_auth_dir(self, dpath: str, reason: str, reload_pool: bool = True) -> bool:
+        """Detach auth dir, hot-reload pool before file removal, then back up .ovpn files and sync systemd."""
+        detached = self._detach_auth_dir(dpath, reason)
+        if detached is None:
+            return False
+        abs_d, remaining = detached
         if reload_pool:
             await self._api_reload()
+        await asyncio.to_thread(self._cleanup_auth_dir_files, abs_d)
+        await asyncio.to_thread(self._sync_systemd_ovpn_dirs, remaining)
         return True
 
     def _auth_dir_entry(self, dpath: str, active_counts: Counter[str], now_wall: float) -> dict[str, Any]:
@@ -4208,13 +4229,22 @@ class GatewayServer:
             bad = [(d, st) for d, st in results if st in ("EXPIRED", "AUTH_FAILED")]
             removed: list[str] = []
             if bad:
+                detached_dirs: list[str] = []
+                last_remaining: list[str] | None = None
                 for d, st in bad:
-                    if len(self._ovpn_dirs_list()) <= 1:
-                        break
-                    if await self._remove_auth_dir(d, st, reload_pool=False):
-                        removed.append(os.path.basename(os.path.abspath(d)))
+                    res_det = self._detach_auth_dir(d, st)
+                    if res_det is None:
+                        continue
+                    abs_d, remaining = res_det
+                    detached_dirs.append(abs_d)
+                    last_remaining = remaining
+                    removed.append(os.path.basename(abs_d))
                 if removed:
                     await self._api_reload()
+                    for abs_d in detached_dirs:
+                        await asyncio.to_thread(self._cleanup_auth_dir_files, abs_d)
+                    if last_remaining is not None:
+                        await asyncio.to_thread(self._sync_systemd_ovpn_dirs, last_remaining)
 
             return {"ok": True, "checked": checked, "removed": removed, "max_slots": self.max_slots}
 
@@ -5868,12 +5898,36 @@ async def _serve_forever(gw: GatewayServer) -> None:
 
 
 def _install_pidfd_child_watcher() -> bool:
-    """Use PidfdChildWatcher on Linux Python < 3.12 to avoid ThreadedChildWatcher ECHILD rc=255 races."""
+    """Use PidfdChildWatcher on Linux Python < 3.12, reading already-reaped transport returncode to avoid rc=255 warnings."""
     if sys.platform.startswith("linux") and sys.version_info < (3, 12) and hasattr(os, "pidfd_open"):
         watcher_cls = getattr(asyncio, "PidfdChildWatcher", None)
         if watcher_cls is not None:
+            class _SafePidfdChildWatcher(watcher_cls):  # type: ignore[valid-type, misc]
+                def _do_wait(self, pid: int) -> None:
+                    entry = self._callbacks.pop(pid, None)
+                    if entry is None:
+                        return
+                    pidfd, callback, args = entry
+                    self._loop._remove_reader(pidfd)
+                    try:
+                        _, status = os.waitpid(pid, 0)
+                    except ChildProcessError:
+                        # BaseSubprocessTransport.close() may reap via _proc.poll() on cancellation before _do_wait runs.
+                        returncode = None
+                        if args:
+                            proc = getattr(args[0], "_proc", None)
+                            if proc is not None and getattr(proc, "returncode", None) is not None:
+                                returncode = proc.returncode
+                        if returncode is None:
+                            returncode = 255
+                    else:
+                        waitstatus_to_exitcode = getattr(os, "waitstatus_to_exitcode", None)
+                        returncode = waitstatus_to_exitcode(status) if callable(waitstatus_to_exitcode) else (status >> 8)
+                    os.close(pidfd)
+                    callback(pid, returncode, *args)
+
             with contextlib.suppress(Exception):
-                asyncio.set_child_watcher(watcher_cls())
+                asyncio.set_child_watcher(_SafePidfdChildWatcher())
                 return True
     return False
 

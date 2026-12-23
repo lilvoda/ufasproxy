@@ -2494,3 +2494,240 @@ def test_pia_cap_5_lease_concurrency_64_and_stop_never_leaks_gathering_future(tm
         assert loop_errors == [], loop_errors
 
     asyncio.run(_run())
+
+
+def test_strict_per_auth_cap_overcapacity_lease_headroom_and_reload_order(tmp_path):
+    cg_dir = tmp_path / "vpns-cyberghost"
+    pia_dir = tmp_path / "vpns-pia"
+    nord1 = tmp_path / "vpns-nord"
+    nord2 = tmp_path / "vpns-nord-2"
+    for d in (cg_dir, pia_dir, nord1, nord2):
+        d.mkdir()
+        (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
+
+    cg_cfgs = []
+    for i in range(12):
+        f = cg_dir / f"us_cg_{i:02d}.udp.ovpn"
+        f.write_text(f"client\nproto udp\nremote 198.51.101.{i + 1} 443\n", encoding="utf-8")
+        cg_cfgs.append(str(f.resolve()))
+    pia_cfgs = []
+    for i in range(8):
+        f = pia_dir / f"sg_pia_{i:02d}.udp.ovpn"
+        f.write_text(f"client\nproto udp\nremote 198.51.102.{i + 1} 1198\n", encoding="utf-8")
+        pia_cfgs.append(str(f.resolve()))
+    for idx, nd in enumerate((nord1, nord2), start=1):
+        (nd / f"sg{idx}.nordvpn.com.udp.ovpn").write_text(
+            f"client\nproto udp\nremote 198.51.103.{idx} 1194\n", encoding="utf-8"
+        )
+        (nd / "expire.txt").write_text(f"{int(time.time()) - 30}\n", encoding="utf-8")
+
+    class _NoopMgr:
+        def __init__(self):
+            self._last_fail_kind: dict[str, str] = {}
+            self._auth_failed_events: dict[str, float] = {}
+
+        async def start_slot(self, slot: int, cfg: str) -> bool:
+            return True
+
+        async def rotate_slot(self, slot: int, cfg: str) -> bool:
+            return True
+
+        async def stop_slot(self, slot: int) -> None:
+            pass
+
+        async def stop_slots_batch(self, slots: list[int]) -> None:
+            pass
+
+        async def stop_all(self) -> None:
+            pass
+
+    class _NoopBridge:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def start(self, *a, **kw):
+            pass
+
+        async def stop(self):
+            pass
+
+    orig_br = _srv.HttpToSocksBridge
+    _srv.HttpToSocksBridge = _NoopBridge  # type: ignore[misc]
+    try:
+        async def _run():
+            # 1. _validate_cfg_text returns None cleanly when file is missing on disk
+            real_mgr = _srv.OvpnSlotManager(ovpn_dir=str(cg_dir), auth_file=str(cg_dir / "auth.txt"), state_dir=str(tmp_path / "st"))
+            assert real_mgr._validate_cfg_text(1, str(tmp_path / "deleted.ovpn")) is None
+
+            # 2. Strict per-auth cap enforcement: never breach cyberghost cap=6 even when all other auths are full/cooled-down
+            gw = _srv.GatewayServer(
+                ovpn_dir=[str(cg_dir), str(pia_dir), str(nord1), str(nord2)],
+                max_slots=20,
+                public_ip="127.0.0.1",
+                slot_manager=_NoopMgr(),
+                auth_check_interval_s=0.0,
+                auth_probe_fn=lambda _c, _a: asyncio.sleep(0, result="OK"),
+            )
+            assert gw.max_slots == 13  # 6 + 5 + 1 + 1
+            for s in range(1, 7):
+                gw._reserved_cfgs[s] = cg_cfgs[s - 1]
+            for s in range(7, 12):
+                gw._reserved_cfgs[s] = pia_cfgs[s - 7]
+            # Even with 6 unused fresh cyberghost configs and pia full, only nord (under cap) can be picked; once full, None!
+            picked_n1 = gw._pick_next_config(set(), allow_cooldown_fallback=True)
+            assert picked_n1 is not None and "vpns-nord" in picked_n1, picked_n1
+            gw._reserved_cfgs[12] = picked_n1
+            picked_n2 = gw._pick_next_config(set(), allow_cooldown_fallback=True)
+            assert picked_n2 is not None and "vpns-nord" in picked_n2, picked_n2
+            gw._reserved_cfgs[13] = picked_n2
+            assert gw._pick_next_config(set(), allow_cooldown_fallback=True) is None
+
+            # Even if cyberghost was already over-cap (8/6), nord is full (2/2), and pia (4/5) is completely in cooldown, pick pia (not cyberghost!)
+            gw._reserved_cfgs.clear()
+            for s in range(1, 9):
+                gw._reserved_cfgs[s] = cg_cfgs[s - 1]
+            for s in range(9, 13):
+                gw._reserved_cfgs[s] = pia_cfgs[s - 9]
+            gw._reserved_cfgs[13] = picked_n1
+            gw._reserved_cfgs[14] = picked_n2
+            now = time.monotonic()
+            for c in pia_cfgs:
+                gw._cooldowns[c] = now + 300.0
+                gw._cooldown_started[c] = (now - 100.0, now + 300.0)
+            picked_under = gw._pick_next_config(set(), allow_cooldown_fallback=True)
+            assert picked_under in pia_cfgs, f"must pick under-cap pia, got {picked_under}"
+
+            # 3. use_cooldown=True prefers non-waf_blocked config even when waf_blocked has less remaining cooldown
+            gw._reserved_cfgs.clear()
+            gw._cooldowns.clear()
+            gw._cooldown_started.clear()
+            gw._fail_streaks.clear()
+            gw._waf_blocked_streaks.clear()
+            for c in gw._configs:
+                gw._cooldowns[c] = now + 400.0
+                gw._cooldown_started[c] = (now - 100.0, now + 400.0)
+                gw._waf_blocked_streaks[c] = 1
+            non_waf = pia_cfgs[0]
+            gw._fail_streaks[non_waf] = 1
+            gw._waf_blocked_streaks.pop(non_waf, None)
+            gw._cooldowns[non_waf] = now + 900.0
+            gw._cooldown_started[non_waf] = (now - 100.0, now + 900.0)
+            assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == non_waf
+
+            # 4. Overcapacity headroom after expiry reload: 13 occupied slots, 2 nord dirs expire -> max_slots=11
+            gw._reserved_cfgs.clear()
+            gw._cooldowns.clear()
+            gw._fail_streaks.clear()
+            gw._waf_blocked_streaks.clear()
+            for s in range(1, 14):
+                gw._slot_owners[s] = f"L-{s}"
+            gw._reserved_cfgs[1] = cg_cfgs[0]
+            # Track that _api_reload drops nord configs BEFORE _cleanup_auth_dir_files deletes them
+            orig_cleanup = gw._cleanup_auth_dir_files
+            configs_at_cleanup: list[int] = []
+
+            def _spy_cleanup(abs_d: str) -> None:
+                configs_at_cleanup.append(sum(1 for c in gw._configs if abs_d in c))
+                orig_cleanup(abs_d)
+
+            gw._cleanup_auth_dir_files = _spy_cleanup  # type: ignore[method-assign]
+            st_chk, res_chk = await gw._api_auths_check({"force": True})
+            assert st_chk == 200 and sorted(res_chk["removed"]) == ["vpns-nord", "vpns-nord-2"]
+            assert gw.max_slots == 11
+            assert configs_at_cleanup == [0, 0], f"reload must drop configs before deleting files: {configs_at_cleanup}"
+
+            # Release slot 1 -> 12 slots still owned (> max_slots=11) -> _api_lease MUST return 409!
+            gw._slot_owners.pop(1)
+            gw._reserved_cfgs.pop(1, None)
+            st_over, _ = await gw._api_lease({"count": 1, "client": "new-c", "allow_partial": True})
+            assert st_over == 409
+
+            # Release 3 more slots -> 9 owned (< 11), headroom = 2; allow_partial=True clamps count=5 to 2
+            for s in (2, 3, 4):
+                gw._slot_owners.pop(s)
+            st_ok, res_ok = await gw._api_lease({"count": 5, "client": "new-c", "allow_partial": True})
+            assert st_ok == 200 and len(res_ok["proxies"]) == 2, res_ok
+            await gw._release_lease(res_ok["lease_id"])
+            await gw.stop()
+
+        asyncio.run(_run())
+    finally:
+        _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+
+def test_safe_pidfd_child_watcher_recovers_already_reaped_returncode_and_retry_guards(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    # 1. _SafePidfdChildWatcher uses args[0]._proc.returncode instead of 255 on ChildProcessError
+    installed = []
+
+    class _FakePidfdWatcher:
+        def __init__(self):
+            self._callbacks = {}
+            self._loop = type("_L", (), {"_remove_reader": lambda _s, _fd: None})()
+
+    with monkeypatch.context() as m:
+        m.setattr(sys, "platform", "linux")
+        m.setattr(sys, "version_info", (3, 10, 12, "final", 0))
+        m.setattr(os, "pidfd_open", lambda pid: 99, raising=False)
+        m.setattr(asyncio, "PidfdChildWatcher", _FakePidfdWatcher, raising=False)
+        m.setattr(asyncio, "set_child_watcher", lambda w: installed.append(w), raising=False)
+        assert _srv._install_pidfd_child_watcher() is True
+        w = installed[0]
+        assert isinstance(w, _FakePidfdWatcher)
+
+        got = []
+        r_fd, w_fd = os.pipe()
+        os.close(w_fd)
+        fake_transp = type("_T", (), {"_proc": type("_P", (), {"returncode": 0})()})()
+        w._callbacks[4242] = (r_fd, lambda pid, rc, tr: got.append((pid, rc, tr)), (fake_transp,))
+
+        def _raise_echld(pid, opts):
+            raise ChildProcessError(10, "No child processes")
+
+        m.setattr(os, "waitpid", _raise_echld)
+        w._do_wait(4242)
+        assert got == [(4242, 0, fake_transp)], got
+
+    # 2. _api_rotate stops retrying when remaining budget < min(12.0, ROTATE_TIMEOUT_S * 0.28)
+    for i in range(4):
+        (tmp_path / f"sg-{i:02d}.protonvpn.udp.ovpn").write_text(
+            f"client\nproto udp\nremote 198.51.104.{i + 1} 1194\n", encoding="utf-8"
+        )
+
+    class _SlowFailRotMgr:
+        def __init__(self):
+            self.calls = 0
+            self._last_fail_kind: dict[str, str] = {}
+            self._auth_failed_events: dict[str, float] = {}
+
+        async def rotate_slot(self, slot: int, cfg: str) -> bool:
+            self.calls += 1
+            await asyncio.sleep(0.16)
+            return False
+
+        async def stop_slot(self, slot: int) -> None:
+            pass
+
+        async def stop_all(self) -> None:
+            pass
+
+    async def _run_guard():
+        mgr = _SlowFailRotMgr()
+        gw = _srv.GatewayServer(ovpn_dir=str(tmp_path), max_slots=1, public_ip="127.0.0.1", slot_manager=mgr)
+        gw.ROTATE_TIMEOUT_S = 0.20  # min_retry_rem = 0.056s -> after 0.16s first fail, rem ~0.04s <= 0.056s -> stops!
+        ent = _srv._SlotEntry(
+            slot=1, port=20001, user="u1", passwd="p1",
+            proxy_url="http://u1:p1@127.0.0.1:20001", cfg=gw._configs[0], alive=True,
+        )
+        gw._leases["L1"] = _srv._Lease("L1", "c1", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: ent})
+        gw._slot_owners[1] = "L1"
+        gw._reserved_cfgs[1] = gw._configs[0]
+
+        st, res = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url})
+        assert st == 503 and res == {"ok": False, "error": "rotate timed out"}
+        assert mgr.calls == 1, f"expected 1 attempt without starting doomed retry, got {mgr.calls}"
+        await gw.stop()
+
+    asyncio.run(_run_guard())
