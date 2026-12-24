@@ -2996,3 +2996,66 @@ def test_dns_auth_quarantine_streak_propagation_provider_health_and_recovery_bud
     gw7._cooldown_started[p2_t2_free_s] = (now7 - 285.0, now7 + 15.0)
     # Even though proton-2 has higher a_cnt=1 and tier=2 > tier=0, rem120=0 beats newly-blocked rem120=29
     assert gw7._pick_next_config(set(), allow_cooldown_fallback=True) == p2_t2_free_s
+
+
+def test_gateway_405_blocked_status_telemetry_and_provider_health(tmp_path):
+    async def _run():
+        dir_exp = tmp_path / "vpns-express"
+        dir_exp.mkdir()
+        (dir_exp / "auth.txt").write_text("u\np\n", encoding="utf-8")
+        c1 = dir_exp / "sg-01.ovpn"
+        c2 = dir_exp / "sg-02.ovpn"
+        c1.write_text("client\nproto udp\nremote 198.51.150.1 1195\n", encoding="utf-8")
+        c2.write_text("client\nproto udp\nremote 198.51.150.2 1195\n", encoding="utf-8")
+
+        class _OkMgr:
+            def __init__(self):
+                self._last_fail_kind = {}
+                self._auth_failed_events = {}
+                self._last_rtt_ms = {}
+
+            async def rotate_slot(self, slot, cfg):
+                return True
+
+            async def stop_slot(self, slot):
+                pass
+
+            async def stop_all(self):
+                pass
+
+        class _NoopBridge:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def start(self, *a, **kw):
+                pass
+
+            async def stop(self):
+                pass
+
+        orig_br = _srv.HttpToSocksBridge
+        _srv.HttpToSocksBridge = _NoopBridge  # type: ignore[misc]
+        try:
+            gw = _srv.GatewayServer(ovpn_dir=str(dir_exp), max_slots=2, public_ip="127.0.0.1", slot_manager=_OkMgr())
+            ent = _srv._SlotEntry(
+                slot=1, port=20001, user="u1", passwd="p1",
+                proxy_url="http://u1:p1@127.0.0.1:20001", cfg=str(c1.resolve()),
+                bridge=_NoopBridge(),  # type: ignore[arg-type]
+                alive=True,
+            )
+            gw._leases["L_BLK"] = _srv._Lease("L_BLK", "c1", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: ent})
+            gw._slot_owners[1] = "L_BLK"
+            gw._reserved_cfgs[1] = str(c1.resolve())
+
+            st, _ = await gw._api_rotate({"lease_id": "L_BLK", "proxy": ent.proxy_url, "reason": "waf_blocked"})
+            assert st == 200
+            sc, st_snap = await gw._api_status()
+            assert sc == 200
+            assert st_snap["waf_blocked_configs"] == 1
+            assert st_snap["providers"][0]["blocked_405"] == 1
+            assert gw._prov_health["express"][1] > 0.0  # negative outcome recorded
+            await gw.stop()
+        finally:
+            _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+    asyncio.run(_run())

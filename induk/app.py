@@ -2495,7 +2495,7 @@ def create_app(
         now = time.time()
         online = 0
         running = 0
-        agg = {k: 0 for k in ("checked", "total", "valid", "otp", "invalid", "error", "waf", "waf_solved", "workers_live", "workers_total")}
+        agg = {k: 0 for k in ("checked", "total", "valid", "otp", "invalid", "error", "waf", "waf_solved", "waf_blocked", "workers_live", "workers_total")}
         rate_sum = 0.0
         for n in nodes:
             vid = n["vps_id"]
@@ -4435,7 +4435,7 @@ def create_app(
         prov_map: dict[str, dict] = {}
         leases_all: list[dict] = []
         logs_all: list[dict] = []
-        act_tot = max_tot = cfg_tot = uniq_tot = fresh_tot = cd_tot = 0
+        act_tot = max_tot = cfg_tot = uniq_tot = fresh_tot = cd_tot = blk_tot = 0
         uptimes: list[float] = []
         any_ok = False
         for g, sc, st in results:
@@ -4458,6 +4458,7 @@ def create_app(
             uniq_tot += int(st.get("unique_configs") or 0)
             fresh_tot += int(st.get("fresh_configs") or 0)
             cd_tot += int(st.get("cooldown_configs") or 0)
+            blk_tot += int(st.get("waf_blocked_configs") or 0)
             if st.get("uptime_s") is not None:
                 uptimes.append(float(st.get("uptime_s") or 0.0))
             for pr in st.get("providers") or []:
@@ -4466,11 +4467,12 @@ def create_app(
                 pn = str(pr.get("provider") or "").strip().lower()
                 if not pn:
                     continue
-                agg = prov_map.setdefault(pn, {"provider": pn, "active": 0, "cap": 0, "ready": 0, "total": 0, "next_cd_s": 0.0})
+                agg = prov_map.setdefault(pn, {"provider": pn, "active": 0, "cap": 0, "ready": 0, "total": 0, "blocked_405": 0, "next_cd_s": 0.0})
                 agg["active"] += int(pr.get("active") or 0)
                 agg["cap"] += int(pr.get("cap") or 0)
                 agg["ready"] += int(pr.get("ready") or 0)
                 agg["total"] += int(pr.get("total") or 0)
+                agg["blocked_405"] += int(pr.get("blocked_405") or 0)
                 ncd = float(pr.get("next_cd_s") or 0.0)
                 if ncd > 0 and (agg["next_cd_s"] <= 0 or ncd < agg["next_cd_s"]):
                     agg["next_cd_s"] = ncd
@@ -4496,6 +4498,7 @@ def create_app(
             "unique_configs": uniq_tot,
             "fresh_configs": fresh_tot,
             "cooldown_configs": cd_tot,
+            "waf_blocked_configs": blk_tot,
             "uptime_s": min(uptimes) if uptimes else 0.0,
             "providers": [prov_map[k] for k in sorted(prov_map)],
             "leases": leases_all,

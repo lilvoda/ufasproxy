@@ -2630,3 +2630,130 @@ def test_solve_waf_impl_mount_wait_capped_at_16(monkeypatch):
 
     _asyncio.run(_run())
 
+
+def test_smart_405_blocked_dom_telemetry_and_metered_rotation(monkeypatch):
+    import asyncio as _asyncio
+    import time as _time
+    import old_browser_vpn as obv
+
+    assert obv._is_hard_waf_block_html("<html><center><h1>405 not allowed</h1></center></html>")
+    assert not obv._is_hard_waf_block_html("<div id='waf_nc_block'>405 not allowed</div>nocaptcha")
+    assert not obv._is_hard_waf_block_html("")
+
+    class _DomBlockPage:
+        def __init__(self):
+            self.url = obv.LOGIN_PAGE
+            self.waited = []
+
+        def set_default_timeout(self, ms):
+            pass
+
+        async def goto(self, url, **kw):
+            return None
+
+        async def wait_for_selector(self, sel, **kw):
+            self.waited.append(sel)
+            return None
+
+        async def evaluate(self, js, *a):
+            if "#block_message" in js or "405 not allowed" in js:
+                return True
+            return False
+
+        async def unroute_all(self, **kw):
+            pass
+
+        async def close(self):
+            pass
+
+    class _DomCtx:
+        async def route(self, pat, fn):
+            pass
+
+        async def add_init_script(self, js):
+            pass
+
+        async def new_page(self):
+            return _DomBlockPage()
+
+        async def unroute_all(self, **kw):
+            pass
+
+        async def close(self):
+            pass
+
+    class _DomBrowser:
+        def is_connected(self):
+            return True
+
+        async def new_context(self, **kw):
+            return _DomCtx()
+
+    class _Q(_asyncio.Queue):
+        def __init__(self):
+            super().__init__()
+            self.pending = 0
+
+        def put_nowait(self, item):
+            super().put_nowait(item)
+            self.pending += 1
+
+        def task_done(self):
+            self.pending = max(0, self.pending - 1)
+            super().task_done()
+
+    rot_calls = []
+    obv._PROXY_FAILS.clear()
+    obv._PROXY_LOAD.clear()
+    obv._WAF_BLK_LOG_TS.clear()
+    obv._LIVE_LOGS.clear()
+    prev_stats = dict(obv.stats)
+    prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
+
+    async def _run():
+        px_di = {"server": "http://127.0.0.1:44001", "username": "m1", "password": "tok"}
+        obv.stats["waf"] = 0
+        obv.stats["waf_blocked"] = 0
+        obv._PERF.reset(_time.monotonic())
+        obv._VPNPOOL_CFG.update({
+            "api_url": "http://induk.local/api/v1/agent/vpn",
+            "api_lease_id": "di_test",
+            "lease_mode": "dataimpulse",
+            "slot_modes": ["dataimpulse"],
+            "proxy_urls": {(px_di["server"], px_di["username"]): "http://u__s.1:p@gw.dataimpulse.com:823"},
+            "dead_proxies": set(),
+            "rotating": set(),
+            "cooldown": {},
+        })
+        async def _fast_sleep(_s):
+            return None
+
+        monkeypatch.setattr(obv.asyncio, "sleep", _fast_sleep)
+        monkeypatch.setattr(obv, "_METER_PROXY", type("_MP", (), {"port": 44001})())
+        monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda px, force=False, reason="": rot_calls.append((px, force, reason)))
+
+        # Page itself loads 405 block DOM -> detected immediately, increments waf_blocked & rotates metered slot
+        q = _Q()
+        q.put_nowait(("acct1", "Pass123!"))
+        obv._PERF.configure_workers(min_w=1, start_w=1, max_w=1, auto_scale=False)
+        try:
+            await obv.run_worker(0, [], q, _DomBrowser(), None, base_proxy_info=px_di, proxy_pool=[px_di], tabs_per_ctx=1)
+        except Exception:
+            pass
+        assert obv.stats["waf_blocked"] >= 1
+        assert obv.stats["waf"] >= 1
+        assert any(r[2] == "waf_blocked" and r[1] is True for r in rot_calls)
+        assert any("405 BLOCKED" in ln for ln in obv._LIVE_LOGS)
+        _, tag, desc, _, _, _ = obv._PERF.evaluate()
+        assert tag == "405BLK" and desc == "405 IP Blocked"
+
+    try:
+        _asyncio.run(_run())
+    finally:
+        obv.stats.clear()
+        obv.stats.update(prev_stats)
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(prev_cfg)
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_LOAD.clear()
+

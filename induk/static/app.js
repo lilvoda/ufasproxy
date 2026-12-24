@@ -538,7 +538,7 @@ function _fmtEtaFull(sec) {
 function _feedLineClass(text) {
   if (/^\d+\s+✓\b|\[VALID\]/i.test(text)) return "ok";
   if (/^\d+\s+\*\b|\[OTP\]|2fa/i.test(text)) return "warn";
-  if (/^\d+\s+x\b|Error_PasswdError|\[INVALID\]/i.test(text)) return "err";
+  if (/^\d+\s+x\b|Error_PasswdError|\[INVALID\]|\[405 BLOCKED\]/i.test(text)) return "err";
   if (/^\d+\s+!\b|waf_challenge|\[ERR\]/i.test(text)) return "sk-purple";
   return "";
 }
@@ -554,7 +554,7 @@ function renderSeeker(scope) {
   if (!shell) return;
   const list = scope.nodes || [];
   let ck = 0; let tot = 0; let valid = 0; let otp = 0; let inv = 0; let err = 0;
-  let waf = 0; let wafSolved = 0; let wrkLive = 0; let wrkTot = 0; let bytes = 0;
+  let waf = 0; let wafSolved = 0; let wafBlocked = 0; let wrkLive = 0; let wrkTot = 0; let bytes = 0;
   let rM = 0; let rL = 0; let rE = 0; let rO = 0; let peakSkins = 0; let peakLvl = 0;
   let rate = 0.0; let maxEta = 0; let maxNodeElapsed = 0; let proxyLive = 0; let runCnt = 0; let rotCnt = 0; let errCnt = 0;
   const modes = new Set();
@@ -579,6 +579,7 @@ function renderSeeker(scope) {
     err += num(p.error);
     waf += num(p.waf);
     wafSolved += num(p.waf_solved);
+    wafBlocked += num(p.waf_blocked);
     wrkLive += num(p.workers_live);
     wrkTot += num(p.workers_total);
     bytes += num(p.bytes_used);
@@ -700,7 +701,7 @@ function renderSeeker(scope) {
     { k: "Other", kCls: "err", vHtml: _tierHtml(rO, "var(--err)") },
     { k: "* Peak Skins", kCls: "warn", vHtml: `<span class="warn">${_fmtNum(peakSkins)}</span>` },
     { k: "* Peak Level", kCls: "ok", vHtml: `<span class="ok">Lv ${peakLvl}</span>` },
-    { k: "* Sliders Ok", kCls: "sk-muted", vHtml: `<span>${_fmtNum(wafSolved)}</span>` },
+    { k: "* Sliders Ok", kCls: "sk-muted", vHtml: `<span>${_fmtNum(wafSolved)}${wafBlocked > 0 ? ` <span class="err">(${_fmtNum(wafBlocked)}×405)</span>` : ""}</span>` },
   ]);
 
   hitPool.sort((a, b) => (b.sk - a.sk) || (b.lv - a.lv));
@@ -753,7 +754,9 @@ function renderAll() {
   $("k-valid").textContent = _fmtNum(s.valid);
   $("k-otp").textContent = _fmtNum(s.otp);
   $("k-rate").textContent = `${num(s.rate_per_sec).toFixed(1)}/s`;
-  $("k-waf").textContent = `${_fmtNum(s.waf)} (${_fmtNum(s.waf_solved)} ok)`;
+  $("k-waf").textContent = num(s.waf_blocked) > 0
+    ? `${_fmtNum(s.waf)} (${_fmtNum(s.waf_solved)} ok · ${_fmtNum(s.waf_blocked)} blk)`
+    : `${_fmtNum(s.waf)} (${_fmtNum(s.waf_solved)} ok)`;
   $("k-vps").textContent = `${num(s.online_nodes)} / ${num(s.total_nodes)}`;
   $("k-wrk").textContent = `${num(s.workers_live)} / ${num(s.workers_total)}`;
 
@@ -793,7 +796,7 @@ function renderAll() {
       n.vps_id, n.name || "", n.owner_user || "", n.os_info || "", n.effective_state || "", n.default_workers || 4,
       bench.cpu_cores || 0, bench.ram_mb || 0, host.cpu_pct || 0, host.ram_pct || 0,
       p.checked || 0, p.total || 0, p.rate_per_sec || 0, p.eta_sec || 0,
-      p.valid || 0, p.otp || 0, p.waf_solved || 0, p.waf || 0,
+      p.valid || 0, p.otp || 0, p.waf_solved || 0, p.waf || 0, p.waf_blocked || 0,
       p.workers_live || 0, p.workers_total || 0,
       vpn.mode || "", vpn.proxy_live || 0, vpn.provider || "", vpn.ovpn || "", vpn.exit_ip || "",
       state.selected.has(n.vps_id) ? 1 : 0,
@@ -841,7 +844,7 @@ function renderAll() {
       <td><div class="pbar"><span style="width:${pct.toFixed(1)}%"></span></div>${pChecked}/${pTotal} (${pct.toFixed(1)}%)</td>
       <td>${num(p.rate_per_sec).toFixed(1)}/s<div class="muted">ETA ${num(p.eta_sec)}s</div></td>
       <td><span class="ok">${num(p.valid)}</span> / <span class="warn">${num(p.otp)}</span></td>
-      <td>${num(p.waf_solved)}/${num(p.waf)}</td>
+      <td>${num(p.waf_solved)}/${num(p.waf)}${num(p.waf_blocked) > 0 ? ` <span class="err">(${num(p.waf_blocked)}×405)</span>` : ""}</td>
       <td>${num(p.workers_live)}/${num(p.workers_total, defW)}</td>
       <td>${vpnTxt}</td>
       <td>${actBtns}</td>
@@ -1200,16 +1203,20 @@ function renderGateway() {
   const nodes = state.nodes || [];
   const anyActiveNode = nodes.some((n) => ["RUNNING", "STARTING", "ROTATING"].includes(String(n.effective_state || "").toUpperCase()));
   const orphanWarn = act > 0 && nodes.length > 0 && !anyActiveNode ? " · ⚠ All VPS IDLE (stuck lease?)" : "";
-  $("gw-meta").textContent = `Slots ${act}/${mx} (${pct}%) · up ${_fmtSec(d.uptime_s)}${fresh ? " · " + fresh : ""}${orphanWarn}`;
+  const blkTot = num(d.waf_blocked_configs);
+  const blkTag = blkTot > 0 ? ` · ${blkTot.toLocaleString()} 405blk` : "";
+  $("gw-meta").textContent = `Slots ${act}/${mx} (${pct}%) · up ${_fmtSec(d.uptime_s)}${fresh ? " · " + fresh : ""}${blkTag}${orphanWarn}`;
   const provs = d.providers || [];
   $("gw-providers").innerHTML = provs.map((p) => {
     const cap = num(p.cap);
     const pa = num(p.active);
     const w = cap > 0 ? Math.min(100, (pa / cap) * 100) : 0;
     const provKey = String(p.provider || "").trim().toLowerCase();
-    const sub = num(p.ready) > 0
+    const blk405 = num(p.blocked_405);
+    const sub = (num(p.ready) > 0
       ? `fresh ${num(p.ready).toLocaleString()}/${num(p.total).toLocaleString()}`
-      : (num(p.next_cd_s) > 0 ? `cd ${num(p.total).toLocaleString()} (${_fmtSec(p.next_cd_s)})` : `cd ${num(p.total).toLocaleString()}`);
+      : (num(p.next_cd_s) > 0 ? `cd ${num(p.total).toLocaleString()} (${_fmtSec(p.next_cd_s)})` : `cd ${num(p.total).toLocaleString()}`))
+      + (blk405 > 0 ? ` · 405:${blk405}` : "");
     let expHtml = `<span class="muted">exp —</span>`;
     if (num(p.expires_at) > 0) {
       const rem = num(p.rem_expire_s);

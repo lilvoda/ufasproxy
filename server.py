@@ -3413,25 +3413,32 @@ class GatewayServer:
         providers: list[dict[str, Any]] = []
         tot_pool = 0
         tot_ready = 0
+        tot_blk = 0
         for prov in sorted(self._prov_unique_cfgs.keys()):
             bmap = self._prov_unique_cfgs[prov]
             total_u = len(bmap)
             ready_u = 0
+            blocked_u = 0
             next_cd = float("inf")
             for cpaths in bmap.values():
                 rem_min = min(max(0.0, self._cooldowns.get(cp, 0.0) - now) for cp in cpaths)
                 if rem_min <= 0.0:
                     ready_u += 1
-                elif rem_min < next_cd:
-                    next_cd = rem_min
+                else:
+                    if rem_min < next_cd:
+                        next_cd = rem_min
+                    if any(self._waf_blocked_streaks.get(cp, 0) > 0 for cp in cpaths):
+                        blocked_u += 1
             tot_pool += total_u
             tot_ready += ready_u
+            tot_blk += blocked_u
             providers.append({
                 "provider": prov,
                 "active": active_by_prov.get(prov, 0),
                 "cap": self._prov_caps.get(prov, 0),
                 "ready": ready_u,
                 "total": total_u,
+                "blocked_405": blocked_u,
                 "next_cd_s": round(next_cd, 1) if next_cd < float("inf") else 0.0,
             })
         leases = sorted(
@@ -3459,6 +3466,7 @@ class GatewayServer:
             "uptime_s": round(max(0.0, now - self._started_mono), 1),
             "total_configs": len(self._configs),
             "cooldown_configs": sum(1 for until in self._cooldowns.values() if until > now),
+            "waf_blocked_configs": tot_blk,
             "unique_configs": tot_pool,
             "fresh_configs": tot_ready,
             "providers": providers,
@@ -3871,13 +3879,23 @@ class GatewayServer:
                 attempted: set[str] = {old_cfg} if old_cfg else set()
                 rot_reason = str(body.get("reason", "")).strip().lower()
                 if old_cfg and rot_reason == "waf_blocked":
-                    self._mark_waf_blocked(old_cfg)
+                    dur_wb = self._mark_waf_blocked(old_cfg)
+                    self._record_provider_outcome(old_cfg, ok=False)
+                    LOG.warning(
+                        "slot %d 405-blocked -> quarantine %dm (%s)",
+                        entry.slot,
+                        max(1, int(round(dur_wb / 60.0))),
+                        os.path.basename(old_cfg),
+                    )
                 else:
                     if old_cfg and rot_reason in ("waf", "ban", "bad"):
                         rot_cd = min(self.MAX_FAIL_COOLDOWN_S, max(600.0, self.COOLDOWN_S * 2.0))
+                        if rot_reason == "waf":
+                            self._record_provider_outcome(old_cfg, ok=False)
                     else:
                         if old_cfg and not rot_reason:
                             self._clear_waf_blocked_streak(old_cfg)
+                            self._record_provider_outcome(old_cfg, ok=True)
                         rot_cd = self._clean_cooldown_for(old_cfg)
                         if old_cfg:
                             meta = self._cfg_meta.get(old_cfg)
