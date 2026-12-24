@@ -2705,7 +2705,6 @@ def test_smart_405_blocked_dom_telemetry_and_metered_rotation(monkeypatch):
     rot_calls = []
     obv._PROXY_FAILS.clear()
     obv._PROXY_LOAD.clear()
-    obv._WAF_BLK_LOG_TS.clear()
     obv._LIVE_LOGS.clear()
     prev_stats = dict(obv.stats)
     prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
@@ -2743,7 +2742,7 @@ def test_smart_405_blocked_dom_telemetry_and_metered_rotation(monkeypatch):
         assert obv.stats["waf_blocked"] >= 1
         assert obv.stats["waf"] >= 1
         assert any(r[2] == "waf_blocked" and r[1] is True for r in rot_calls)
-        assert any("405 BLOCKED" in ln for ln in obv._LIVE_LOGS)
+        assert not any("405 BLOCKED" in ln or "IP blocked" in ln for ln in obv._LIVE_LOGS)
         _, tag, desc, _, _, _ = obv._PERF.evaluate()
         assert tag == "405BLK" and desc == "405 IP Blocked"
 

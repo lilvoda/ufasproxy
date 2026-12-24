@@ -4362,7 +4362,6 @@ _WAF_BLOCK_DOM_JS = """() => {
     const txt = (document.body ? document.body.innerText : '').toLowerCase();
     return txt.includes('you have been blocked') || txt.includes('has been blocked') || txt.includes('405 not allowed') || txt.includes('potential threats to the server');
 }"""
-_WAF_BLK_LOG_TS: dict[str, float] = {}
 
 
 def _is_hard_waf_block_html(body_low: str) -> bool:
@@ -4380,20 +4379,6 @@ async def _page_has_block_dom(page) -> bool:
         return bool(await page.evaluate(_WAF_BLOCK_DOM_JS))
     except Exception:
         return False
-
-
-def _log_waf_blocked_slot(proxy_info: dict | None, tag: str = "405 BLOCKED") -> None:
-    """Append throttled [405 BLOCKED] diagnostic entry for a blocked proxy slot."""
-    srv = (proxy_info or {}).get('server', '') if isinstance(proxy_info, dict) else ''
-    usr = (proxy_info or {}).get('username', '') if isinstance(proxy_info, dict) else ''
-    lbl = (usr or 'PR') if _is_metered_slot_url(proxy_info) else (f"#{srv.rsplit(':', 1)[-1]}" if ':' in srv else (srv or 'direct'))
-    now_m = time.monotonic()
-    if (now_m - _WAF_BLK_LOG_TS.get(lbl, 0.0)) < 4.0:
-        return
-    _WAF_BLK_LOG_TS[lbl] = now_m
-    if len(_WAF_BLK_LOG_TS) > 256:
-        _WAF_BLK_LOG_TS.clear()
-    _LIVE_LOGS.append(f" {c(RED)}!{W}  {c(RED)}[{tag}] {lbl} -> IP blocked{W}")
 
 
 async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, waf_lock: asyncio.Lock | None = None,
@@ -6884,7 +6869,6 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 stats['waf_blocked'] += 1
                 _PERF.on_outcome('WAF_BLK', 0.0)
                 _PERF.record_stall('waf_blk', 2.0)
-                _log_waf_blocked_slot(cur_proxy_info, tag="405 BLOCKED")
                 _last_ctx_err = 'waf_ip_blocked'
                 if cur_proxy_info:
                     pk_init = _proxy_key(cur_proxy_info)
@@ -7389,7 +7373,6 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                 stats['waf_blocked'] += 1
                                 _PERF.on_outcome('WAF_BLK', 0.0)
                                 _PERF.record_stall('waf_blk', 2.0)
-                                _log_waf_blocked_slot(cur_proxy_info)
                             _is_hard_waf = (err_msg == 'waf_challenge_unsolved')
                             _is_px_tr = _is_px_exh or (_ret_pfx == '__px:')
                             _bump = 5 if _is_waf_blk else (3 if (_is_px_exh or _is_hard_waf) else 1)
@@ -7423,7 +7406,6 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             stats['waf_blocked'] += 1
                             _PERF.on_outcome('WAF_BLK', 0.0)
                             _PERF.record_stall('waf_blk', 2.0)
-                            _log_waf_blocked_slot(cur_proxy_info)
                         if cur_proxy_info:
                             pk = _proxy_key(cur_proxy_info)
                             _PROXY_WAF_STREAK[pk] = _PROXY_WAF_STREAK.get(pk, 0) + 1
