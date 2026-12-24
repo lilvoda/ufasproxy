@@ -2003,18 +2003,18 @@ def test_waf_ip_blocked_405_fast_skip_rotates_even_last_slot_and_fast_cooldown(m
         assert k_em == "WAF" and r_em.get("message") == "waf_challenge_unsolved"
         assert p_empty.wait_timeouts == [2500]
 
-        # 3b. 200_nonjson with nc container/thumb trims sl_wait_ms to 2500/3000 (not 6000) and _solve_waf_impl trims mount waits to 16 (~2.1s)
+        # 3b. 200_nonjson with nc container/thumb uses 3500ms wait and _solve_waf_impl caps mount waits at 28 (~4.5s)
         p_nc = _BlockPage(200, "<html><div id='waf_nc_block'></div><script src='awsc.js'></script></html>", has_slider_vis=False)
         p_nc._dom_st = {"thumb": False, "nc": True}
         k_nc, r_nc = await obv.do_login_via_browser(p_nc, None, "u_blk", "Pass1234!", wid=0)
         assert k_nc == "WAF" and r_nc.get("message") == "waf_challenge_unsolved"
-        assert p_nc.wait_timeouts == [2500]
+        assert p_nc.wait_timeouts == [3500]
 
         p_th = _BlockPage(200, "<html><div class='btn_slide'></div></html>", has_slider_vis=False)
         p_th._dom_st = {"thumb": True, "nc": True}
         k_th, r_th = await obv.do_login_via_browser(p_th, None, "u_blk", "Pass1234!", wid=0)
         assert k_th == "WAF" and r_th.get("message") == "waf_challenge_unsolved"
-        assert p_th.wait_timeouts == [3000]
+        assert p_th.wait_timeouts == [3500]
 
         # 4. run_worker on waf_ip_blocked prevents 1->0 cascade during ongoing recovery, rotates when >1 usable or lone blocked slot
         class _Q(_asyncio.Queue):
@@ -2118,10 +2118,24 @@ def test_waf_ip_blocked_405_fast_skip_rotates_even_last_slot_and_fast_cooldown(m
         q.put_nowait(("acct_blk", "pw_blk"))
         obv._PERF.configure_workers(min_w=1, start_w=1, max_w=1, auto_scale=False)
         await obv.run_worker(0, [], q, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
-        # 4a. With p_dead in dead_proxies (usable==1), waf_ip_blocked MUST NOT rotate p_alive (prevents 1->0 ROTATING cascade)
+        # 4a. With p_dead in dead_proxies (usable==1), 1st waf_ip_blocked MUST NOT rotate p_alive (prevents 1->0 ROTATING cascade)
         assert rot_calls == []
         assert ctx_count[0] == 2
-        assert obv._PROXY_FAILS[pk_alive] == 4  # +5 on waf_ip_blocked, -1 on subsequent INVALID
+        assert obv._PROXY_FAILS[pk_alive] == 3  # +5 on waf_ip_blocked, -2 on subsequent INVALID
+
+        # 4a-bis. After 3x consecutive waf_ip_blocked on lone slot while other is dead (nothing rotating), escapes via rotation
+        obv._PROXY_FAILS[pk_alive] = 10
+        rot_calls.clear()
+        outcomes_esc = iter([("WAF", {"message": "waf_ip_blocked"}), ("INVALID", {"code": 1001})])
+
+        async def _seq_esc(p, ctx, u, pw, wid, **kw):
+            return next(outcomes_esc)
+
+        monkeypatch.setattr(obv, "do_login_via_browser", _seq_esc)
+        q_esc = _Q()
+        q_esc.put_nowait(("acct_esc", "pw_esc"))
+        await obv.run_worker(0, [], q_esc, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
+        assert len(rot_calls) == 1 and rot_calls[0][2] == "waf_blocked"
 
         # 4b. With p_dead in rotating (usable==1), waf_ip_blocked MUST NOT rotate p_alive
         obv._VPNPOOL_CFG["dead_proxies"].clear()
@@ -2610,9 +2624,9 @@ def test_solve_waf_impl_mount_wait_capped_at_16(monkeypatch):
         page = _NoBoxPage()
         ok = await obv._solve_waf_impl(page, None)
         assert ok is False
-        assert page.box_calls == 16
-        assert len(slept) == 16
-        assert 2.0 <= sum(slept) <= 2.5
+        assert page.box_calls == 28
+        assert len(slept) == 28
+        assert 4.0 <= sum(slept) <= 4.7
 
     _asyncio.run(_run())
 

@@ -2899,7 +2899,7 @@ class GatewayServer:
             best_cd_key: tuple[int, ...] | None = None
             best_cd_item: tuple[int, str, str, int, str, int, str, str] | None = None
             for is_avoid, rb, p_score, a_cnt, tier, pord, var_cap, idxs, items in elig_buckets:
-                if best_cd_key is not None and (0, 0, is_avoid, 0, 0, 0, 0, 0, 0, rb, p_score, a_cnt, tier, 0, 0, 0, pord) > best_cd_key[:17]:
+                if best_cd_key is not None and (0, 0, is_avoid, 0, 0, 0, 0, 0, 0, rb, p_score) > best_cd_key[:11]:
                     break
                 blen = len(items)
                 start = bisect.bisect_left(idxs, rr_idx)
@@ -2931,6 +2931,7 @@ class GatewayServer:
                         is_slow = 1 if rvi >= slow_rtt_ms else 0
                         rbk = 0 if rvi < 450 else (1 if rvi < 800 else (2 if rvi < 1200 else 3))
                     rem15 = int(max(0.0, exp - now) // 15)
+                    rem120 = int(max(0.0, exp - now) // 120)
                     k = (
                         1 if (it[7] and it[7] in used_ips) else 0,
                         1 if it[6] in used_bnames else 0,
@@ -2943,6 +2944,7 @@ class GatewayServer:
                         rest_lt,
                         rb,
                         p_score,
+                        rem120,
                         a_cnt,
                         tier,
                         rbk,

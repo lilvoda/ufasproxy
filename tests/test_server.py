@@ -2974,3 +2974,25 @@ def test_dns_auth_quarantine_streak_propagation_provider_health_and_recovery_bud
         await sgw.stop()
 
     asyncio.run(_run_shrink())
+
+    # 7. Pass 2 cooldown fallback drains shortest-remaining (rem120) within same (rb, p_score) before lower a_cnt/tier
+    p_dir2 = tmp_path / "vpns-proton-2"
+    p_dir2.mkdir()
+    (p_dir2 / "auth.txt").write_text("u2\np2\n", encoding="utf-8")
+    p2_t2 = p_dir2 / "tw-01.protonvpn.udp.ovpn"
+    p2_t2.write_text("client\nproto udp\nremote 198.51.140.1 1194\n", encoding="utf-8")
+    p2_t2_free = p_dir2 / "tw-02.protonvpn.udp.ovpn"
+    p2_t2_free.write_text("client\nproto udp\nremote 198.51.140.2 1194\n", encoding="utf-8")
+    p2_t2_s = str(p2_t2.resolve())
+    p2_t2_free_s = str(p2_t2_free.resolve())
+    mgr7 = _srv.OvpnSlotManager(ovpn_dir=str(p_dir), auth_file=str(p_dir / "auth.txt"), state_dir=str(tmp_path / "st7"))
+    gw7 = _srv.GatewayServer(ovpn_dir=[str(p_dir), str(p_dir2)], max_slots=12, public_ip="127.0.0.1", slot_manager=mgr7)
+    now7 = time.monotonic()
+    for c in gw7._configs:
+        gw7._cooldowns[c] = now7 + 3500.0
+        gw7._cooldown_started[c] = (now7 - 100.0, now7 + 3500.0)
+    gw7._reserved_cfgs[1] = p2_t2_s  # ensure proton-2 has higher a_cnt=1 than proton-1 a_cnt=0
+    gw7._cooldowns[p2_t2_free_s] = now7 + 15.0
+    gw7._cooldown_started[p2_t2_free_s] = (now7 - 285.0, now7 + 15.0)
+    # Even though proton-2 has higher a_cnt=1 and tier=2 > tier=0, rem120=0 beats newly-blocked rem120=29
+    assert gw7._pick_next_config(set(), allow_cooldown_fallback=True) == p2_t2_free_s
