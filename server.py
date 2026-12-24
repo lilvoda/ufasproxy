@@ -4361,14 +4361,28 @@ class GatewayServer:
             self._auth_status_cache[abs_d] = {"status": "NO_AUTH", "checked_at": int(now_wall)}
             return "NO_AUTH"
 
-        has_active_slot = self._active_slots_by_dir().get(abs_d, 0) > 0
-        if has_active_slot:
+        active_counts = self._active_slots_by_dir()
+        has_active_slot = active_counts.get(abs_d, 0) > 0
+        lease_in_dir = [
+            e
+            for ls in self._leases.values()
+            if not ls.released
+            for e in ls.slots.values()
+            if e.cfg and os.path.dirname(os.path.abspath(e.cfg)) == abs_d
+        ]
+        has_live_slot = (has_active_slot and not lease_in_dir) or any(e.alive for e in lease_in_dir)
+        auth_ev = getattr(self.slot_manager, "_auth_failed_events", {})
+        ev_ts = auth_ev.get(auth_file) or auth_ev.get(abs_d)
+        checked_prev = float((self._auth_status_cache.get(abs_d) or {}).get("checked_at") or 0)
+        has_recent_auth_fail = ev_ts is not None and (time.monotonic() - ev_ts) < self.AUTH_CHECK_TTL_S and ev_ts > 0
+        if not force and has_live_slot and not has_recent_auth_fail:
             self._auth_status_cache[abs_d] = {"status": "OK", "checked_at": int(now_wall)}
             return "OK"
 
         cached = self._auth_status_cache.get(abs_d)
         if (
             not force
+            and not has_recent_auth_fail
             and cached is not None
             and cached.get("status") == "OK"
             and (now_wall - float(cached.get("checked_at", 0))) < self.AUTH_CHECK_TTL_S
@@ -4387,12 +4401,21 @@ class GatewayServer:
             except Exception:
                 st = "TIMEOUT"
             if st == "OK":
+                if isinstance(auth_ev, dict):
+                    auth_ev.pop(auth_file, None)
+                    auth_ev.pop(abs_d, None)
                 self._auth_status_cache[abs_d] = {"status": "OK", "checked_at": int(time.time())}
                 return "OK"
             if st == "AUTH_FAILED":
                 auth_fails += 1
 
-        final_st = "AUTH_FAILED" if (auth_fails >= need_fails and need_fails > 0) else "TIMEOUT"
+        if auth_fails >= need_fails and need_fails > 0:
+            final_st = "AUTH_FAILED"
+        elif has_live_slot and not has_recent_auth_fail:
+            # Alive tunnel already passing traffic; extra probe may hit per-account connection cap.
+            final_st = "OK"
+        else:
+            final_st = "TIMEOUT"
         self._auth_status_cache[abs_d] = {"status": final_st, "checked_at": int(time.time())}
         return final_st
 
@@ -4435,14 +4458,82 @@ class GatewayServer:
         LOG.warning("Auto-removed expired auth %s (%s)", os.path.basename(abs_d), reason)
         return abs_d, remaining
 
+    async def _evict_removed_auth_slots(self, removed_dirs: list[str]) -> int:
+        """Stop and release all active slots bound to configs inside removed_dirs."""
+        removed_set = {os.path.abspath(d) for d in removed_dirs if d}
+        if not removed_set:
+            return 0
+        async with self._lock:
+            slots_set: set[int] = set()
+            lease_map: dict[int, tuple[str, _SlotEntry]] = {}
+            for lid, lease in list(self._leases.items()):
+                if lease.released:
+                    continue
+                for s, entry in list(lease.slots.items()):
+                    cfg = entry.cfg or self._reserved_cfgs.get(s, "")
+                    if cfg and os.path.dirname(os.path.abspath(cfg)) in removed_set:
+                        slots_set.add(s)
+                        lease_map[s] = (lid, entry)
+            for s, cfg in list(self._reserved_cfgs.items()):
+                if cfg and os.path.dirname(os.path.abspath(cfg)) in removed_set:
+                    slots_set.add(s)
+        slots = sorted(slots_set)
+        if not slots:
+            return 0
+
+        evicted_slots: list[int] = []
+        evicted_cfgs: list[str] = []
+        evicted_entries: list[tuple[int, str]] = []
+        async with contextlib.AsyncExitStack() as stack:
+            for s in slots:
+                await stack.enter_async_context(self._slot_locks[s])
+            bridges = []
+            for s in slots:
+                lm = lease_map.get(s)
+                entry = lm[1] if lm is not None else None
+                cfg = (entry.cfg if entry is not None else "") or self._reserved_cfgs.get(s, "")
+                if not cfg or os.path.dirname(os.path.abspath(cfg)) not in removed_set:
+                    continue
+                evicted_slots.append(s)
+                evicted_cfgs.append(cfg)
+                if lm is not None and entry is not None:
+                    evicted_entries.append((s, lm[0]))
+                    if entry.bridge is not None:
+                        bridges.append(entry.bridge)
+                    entry.bridge = None
+                    entry.alive = False
+                    entry.cfg = ""
+            if bridges:
+                await asyncio.gather(*(b.stop() for b in bridges), return_exceptions=True)
+            if evicted_slots:
+                with contextlib.suppress(Exception):
+                    await self.slot_manager.stop_slots_batch(evicted_slots)
+                async with self._lock:
+                    for s in evicted_slots:
+                        self._slot_owners.pop(s, None)
+                        self._reserved_cfgs.pop(s, None)
+                    for cfg in evicted_cfgs:
+                        if cfg not in self._configs:
+                            self._cfg_meta.pop(cfg, None)
+                    for s, lid in evicted_entries:
+                        lease = self._leases.get(lid)
+                        if lease is not None:
+                            lease.slots.pop(s, None)
+                            if not lease.slots:
+                                lease.released = True
+                                self._leases.pop(lid, None)
+                self._notify_tg_dirty()
+        return len(evicted_slots)
+
     async def _remove_auth_dir(self, dpath: str, reason: str, reload_pool: bool = True) -> bool:
-        """Detach auth dir, hot-reload pool before file removal, then back up .ovpn files and sync systemd."""
+        """Detach auth dir, hot-reload pool, evict active slots on that auth, back up .ovpn files, and sync systemd."""
         detached = self._detach_auth_dir(dpath, reason)
         if detached is None:
             return False
         abs_d, remaining = detached
         if reload_pool:
             await self._api_reload()
+        await self._evict_removed_auth_slots([abs_d])
         await asyncio.to_thread(self._cleanup_auth_dir_files, abs_d)
         await asyncio.to_thread(self._sync_systemd_ovpn_dirs, remaining)
         return True
@@ -4518,12 +4609,19 @@ class GatewayServer:
                     removed.append(os.path.basename(abs_d))
                 if removed:
                     await self._api_reload()
+                    await self._evict_removed_auth_slots(detached_dirs)
                     for abs_d in detached_dirs:
                         await asyncio.to_thread(self._cleanup_auth_dir_files, abs_d)
                     if last_remaining is not None:
                         await asyncio.to_thread(self._sync_systemd_ovpn_dirs, last_remaining)
 
-            return {"ok": True, "checked": checked, "removed": removed, "max_slots": self.max_slots}
+            return {
+                "ok": True,
+                "checked": checked,
+                "removed": removed,
+                "max_slots": self.max_slots,
+                "active_slots": len(self._slot_owners),
+            }
 
     async def _auth_check_loop(self) -> None:
         try:
@@ -4750,7 +4848,12 @@ class GatewayServer:
                 return 409, {"ok": False, "error": "cannot remove the last remaining auth dir"}
             if not await self._remove_auth_dir(target, "manual remove"):
                 return 409, {"ok": False, "error": "cannot remove auth dir"}
-            return 200, {"ok": True, "removed": name, "max_slots": self.max_slots}
+            return 200, {
+                "ok": True,
+                "removed": name,
+                "max_slots": self.max_slots,
+                "active_slots": len(self._slot_owners),
+            }
 
     def _notify_tg_dirty(self) -> None:
         if self.tg_enabled and not self._stopping:

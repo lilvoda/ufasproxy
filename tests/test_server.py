@@ -1694,7 +1694,7 @@ def test_provider_hma_and_gateway_auth_list_add_check_remove(tmp_path):
 
             # 6. POST /auths/remove removes vpns-nord-2 and vpns-hma-2, backs up .ovpn, updates unit & max_slots
             st, res = await _http_req(api_port, "POST", "/auths/remove", "tok-test", {"name": "vpns-nord-2"})
-            assert st == 200 and res == {"ok": True, "removed": "vpns-nord-2", "max_slots": 5}
+            assert st == 200 and res == {"ok": True, "removed": "vpns-nord-2", "max_slots": 5, "active_slots": 0}
             assert not (tmp_path / "vpns-nord-2").exists()
             assert (tmp_path / "_ovpn_backup" / "nord" / "sg1.nordvpn.com.udp.ovpn").is_file()
             assert "vpns-nord-2" not in unit_file.read_text(encoding="utf-8")
@@ -3057,5 +3057,92 @@ def test_gateway_405_blocked_status_telemetry_and_provider_health(tmp_path):
             await gw.stop()
         finally:
             _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+    asyncio.run(_run())
+
+
+def test_auth_remove_and_forced_check_evict_active_slots(tmp_path):
+    d_nord = tmp_path / "vpns-nord"
+    d_nord2 = tmp_path / "vpns-nord-2"
+    d_proton = tmp_path / "vpns-proton"
+    for d, cfg_name in (
+        (d_nord, "sg1.nordvpn.com.udp.ovpn"),
+        (d_nord2, "sg2.nordvpn.com.udp.ovpn"),
+        (d_proton, "sg1.protonvpn.udp.ovpn"),
+    ):
+        d.mkdir()
+        (d / "auth.txt").write_text("user1234\npass1234\n", encoding="utf-8")
+        (d / cfg_name).write_text("client\nproto udp\nremote 198.51.100.10 1194\n", encoding="utf-8")
+
+    stopped_batches: list[list[int]] = []
+    bridge_stops: list[int] = []
+    probe_mode = {"nord": "AUTH_FAILED", "nord2": "TIMEOUT", "proton": "OK"}
+
+    class _Mgr:
+        def __init__(self):
+            self._auth_failed_events = {}
+
+        async def stop_slots_batch(self, slots):
+            stopped_batches.append(list(slots))
+
+        async def stop_all(self):
+            pass
+
+    class _Br:
+        def __init__(self, slot):
+            self.slot = slot
+
+        async def stop(self):
+            bridge_stops.append(self.slot)
+
+    async def _probe(cfg_path: str, auth_path: str) -> str:
+        name = Path(auth_path).parent.name
+        if name == "vpns-nord":
+            return probe_mode["nord"]
+        if name == "vpns-nord-2":
+            return probe_mode["nord2"]
+        return probe_mode["proton"]
+
+    async def _run():
+        gw = _srv.GatewayServer(
+            ovpn_dir=[str(d_nord), str(d_nord2), str(d_proton)],
+            max_slots=30,
+            public_ip="127.0.0.1",
+            slot_manager=_Mgr(),
+            auth_check_interval_s=0.0,
+            auth_probe_fn=_probe,
+        )
+        try:
+            c1 = str((d_nord / "sg1.nordvpn.com.udp.ovpn").resolve())
+            c2 = str((d_nord2 / "sg2.nordvpn.com.udp.ovpn").resolve())
+            c3 = str((d_proton / "sg1.protonvpn.udp.ovpn").resolve())
+            e1 = _srv._SlotEntry(1, 20001, "u", "p", "http://u:p@127.0.0.1:20001", c1, bridge=_Br(1), alive=True)  # type: ignore[arg-type]
+            e2 = _srv._SlotEntry(2, 20002, "u", "p", "http://u:p@127.0.0.1:20002", c2, bridge=_Br(2), alive=True)  # type: ignore[arg-type]
+            e3 = _srv._SlotEntry(3, 20003, "u", "p", "http://u:p@127.0.0.1:20003", c3, bridge=_Br(3), alive=True)  # type: ignore[arg-type]
+            gw._leases["L1"] = _srv._Lease("L1", "c", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: e1, 2: e2, 3: e3})
+            gw._slot_owners = {1: "L1", 2: "L1", 3: "L1"}
+            gw._reserved_cfgs = {1: c1, 2: c2, 3: c3}
+
+            # 1. Forced /auths/check MUST probe active directories:
+            # vpns-nord -> AUTH_FAILED -> removed + slot 1 evicted;
+            # vpns-nord-2 -> TIMEOUT on live healthy slot -> stays OK!
+            st, res = await gw._api_auths_check({"force": True})
+            assert st == 200 and res["removed"] == ["vpns-nord"]
+            assert res["max_slots"] == 10 and res["active_slots"] == 2
+            assert 1 in bridge_stops and [1] in stopped_batches
+            assert 1 not in gw._slot_owners and 1 not in gw._leases["L1"].slots
+            assert {c["name"]: c["status"] for c in res["checked"]}["vpns-nord-2"] == "OK"
+
+            # 2. Manual /auths/remove evicts remaining active slot on vpns-nord-2 immediately
+            st2, res2 = await gw._api_auths_remove({"name": "vpns-nord-2"})
+            assert st2 == 200 and res2 == {"ok": True, "removed": "vpns-nord-2", "max_slots": 9, "active_slots": 1}
+            assert 2 in bridge_stops and [2] in stopped_batches
+            assert 2 not in gw._slot_owners and list(gw._leases["L1"].slots.keys()) == [3]
+
+            sc, snap = await gw._api_status()
+            assert sc == 200 and snap["active_slots"] == 1 and snap["max_slots"] == 9
+            assert [(p["provider"], p["active"], p["cap"]) for p in snap["providers"]] == [("proton", 1, 9)]
+        finally:
+            await gw.stop()
 
     asyncio.run(_run())

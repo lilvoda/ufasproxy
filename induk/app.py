@@ -5010,8 +5010,10 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Gateway unreachable: {str(exc)[:120]}") from exc
 
-    async def _invalidate_gw_cap_cache() -> None:
+    async def _invalidate_gw_cap_cache(max_slots: int | None = None) -> None:
         async with broker_lock:
+            if max_slots is not None and max_slots > 0:
+                _gw_cap_cache["max_slots"] = float(max_slots)
             _gw_cap_cache["updated_at"] = 0.0
 
     @app.get("/api/v1/vpn/gateway/auths", dependencies=[Depends(require_owner_auth)])
@@ -5063,7 +5065,10 @@ def create_app(
             raise HTTPException(status_code=sc, detail=_gw_err_detail(res, sc, f"Gateway error ({sc})"))
         if sc >= 500 or not (200 <= sc < 300) or not (isinstance(res, dict) and res.get("ok", True)):
             raise HTTPException(status_code=502 if sc >= 500 or sc < 200 else sc, detail=_gw_err_detail(res, sc, f"Gateway error ({sc})"))
-        await _invalidate_gw_cap_cache()
+        if isinstance(res, dict) and res.get("max_slots"):
+            await _invalidate_gw_cap_cache(int(res["max_slots"]))
+        else:
+            await _invalidate_gw_cap_cache()
         return {**res, "ok": True, "gateway_url": g["url"]}
 
     _GW_PROV_ALIASES = {
@@ -5151,7 +5156,7 @@ def create_app(
                 errors.append(f"{g['url']}: {_gw_err_detail(res, sc, f'HTTP {sc}')}")
         if not any_ok:
             raise HTTPException(status_code=502, detail=errors[0] if errors else "Gateway unreachable")
-        await _invalidate_gw_cap_cache()
+        await _invalidate_gw_cap_cache(max_slots if max_slots > 0 else None)
         out = {"ok": True, "checked": checked, "removed": removed, "max_slots": max_slots}
         if errors:
             out["errors"] = errors
