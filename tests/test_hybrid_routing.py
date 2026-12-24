@@ -915,3 +915,51 @@ def test_per_node_vpn_pct_split_and_no_promote_loop(tmp_path: Path, monkeypatch)
         r2 = client.post("/api/v1/agent/vpn/lease", json={"count": 3, "ttl_s": 300}, headers=ah["pn2"])
         assert r2.status_code == 200
         assert r2.json()["mode"] == "vpn" and gw_reqs == [2, 3]
+
+
+def test_proxyrack_sticky_sea_mint_pure_and_rotate(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_pr"
+    gw_calls = [0]
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        gw_calls[0] += 1
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, "max_slots": 20, "active_slots": 0, "providers": [], "leases": []}
+        return 200, {"ok": True, "lease_id": "gw-unused", "proxies": [], "expires_at": time.time() + 300.0}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["pr1"])
+        r_cfg = client.post(
+            "/api/v1/vpn/hybrid",
+            json={
+                "enabled": True,
+                "proxies_text": (
+                    "http://u_pr:k_pr@unmetered.residential.proxyrack.net:10000\n"
+                    "http://u_jp-country-JP-session-old123:k_pr@unmetered.residential.proxyrack.net:10000"
+                ),
+                "max_vpn_slots": -1,
+                "quota_limit_gb": 0.0,
+            },
+            headers=oh,
+        )
+        assert r_cfg.status_code == 200 and r_cfg.json()["max_vpn_slots"] == -1
+
+        r1 = client.post("/api/v1/agent/vpn/lease", json={"count": 4, "ttl_s": 300}, headers=ah["pr1"])
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["mode"] == "dataimpulse" and len(d1["proxies"]) == 4
+        assert gw_calls[0] == 0  # max_vpn_slots=-1 routes 100% through ProxyRack without touching VPN gateway
+        assert "-country-" in d1["proxies"][0] and "-session-" in d1["proxies"][0]
+        assert "-country-JP-session-" in d1["proxies"][1] and "old123" not in d1["proxies"][1]
+        assert len(set(d1["proxies"])) == 4
+
+        # Rotating a ProxyRack slot mints a fresh sticky session without hitting VPN gateway
+        old_p0 = d1["proxies"][0]
+        rr = client.post("/api/v1/agent/vpn/rotate", json={"lease_id": d1["lease_id"], "proxy": old_p0}, headers=ah["pr1"])
+        assert rr.status_code == 200
+        rd = rr.json()
+        assert rd["ok"] and rd["proxy"] != old_p0 and "-country-" in rd["proxy"] and "-session-" in rd["proxy"]
+        assert gw_calls[0] == 0
