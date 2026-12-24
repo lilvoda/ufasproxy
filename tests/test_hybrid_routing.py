@@ -963,3 +963,59 @@ def test_proxyrack_sticky_sea_mint_pure_and_rotate(tmp_path: Path, monkeypatch):
         rd = rr.json()
         assert rd["ok"] and rd["proxy"] != old_p0 and "-country-" in rd["proxy"] and "-session-" in rd["proxy"]
         assert gw_calls[0] == 0
+
+
+def test_proxy_only_vps_pins_nodes_and_leaves_others_vpn(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_pins"
+    gw_reqs: list[int] = []
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, "max_slots": 40, "active_slots": 0, "providers": [], "leases": []}
+        if method == "POST" and path.endswith("/lease"):
+            cnt = int((payload or {}).get("count") or 1)
+            gw_reqs.append(cnt)
+            return 200, {
+                "lease_id": f"gw-pin-{len(gw_reqs)}",
+                "proxies": [f"http://vpn{i}:p@10.0.0.1:{23000 + i}" for i in range(cnt)],
+                "expires_at": time.time() + 420.0,
+            }
+        return 200, {"ok": True}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["pr1", "vpn1"])
+        r_cfg = client.post(
+            "/api/v1/vpn/hybrid",
+            json={
+                "enabled": True,
+                "proxies_text": "http://u_pr:k_pr@unmetered.residential.proxyrack.net:10000",
+                "max_vpn_slots": 0,
+                "per_node_vpn_pct": 100,
+                "proxy_only_vps": ["pr1"],
+                "quota_limit_gb": 0.0,
+            },
+            headers=oh,
+        )
+        assert r_cfg.status_code == 200 and r_cfg.json()["proxy_only_vps"] == ["pr1"]
+
+        r_pr = client.post("/api/v1/agent/vpn/lease", json={"count": 6, "ttl_s": 300}, headers=ah["pr1"])
+        assert r_pr.status_code == 200
+        d_pr = r_pr.json()
+        assert d_pr["mode"] == "dataimpulse" and len(d_pr["proxies"]) == 6
+        assert gw_reqs == []
+
+        # Pinned proxy-only node must never be promoted to VPN on heartbeat
+        app.state.active_broker_leases[d_pr["lease_id"]]["created_at"] = time.time() - 600.0
+        app.state.vpn_free_state["since"] = time.time() - 120.0
+        app.state.vpn_free_state["free_slots"] = 30
+        hb = client.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": d_pr["lease_id"]}, headers=ah["pr1"])
+        assert hb.status_code == 200 and not hb.json().get("promote_to_vpn")
+
+        # Unpinned node stays 100% on VPN gateway
+        r_vpn = client.post("/api/v1/agent/vpn/lease", json={"count": 5, "ttl_s": 300}, headers=ah["vpn1"])
+        assert r_vpn.status_code == 200
+        d_vpn = r_vpn.json()
+        assert d_vpn["mode"] == "vpn" and d_vpn["slot_modes"] == ["vpn"] * 5 and gw_reqs == [5]
