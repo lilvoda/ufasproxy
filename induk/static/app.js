@@ -300,7 +300,7 @@ function clearAuth(label = "Login required") {
     const el = $(id);
     if (el) el.innerHTML = "";
   }
-  for (const id of ["prov-pass", "prov-key", "bank-rc-file", "bank-search", "bank-min-skins", "user-new-name", "user-new-pass", "do-token", "gw-tok-in", "gw-url-in", "gw-prov-pass", "gw-prov-key", "gw-auth-user", "gw-auth-pass", "gw-auth-file"]) {
+  for (const id of ["prov-pass", "prov-key", "bank-rc-file", "bank-search", "bank-min-skins", "user-new-name", "user-new-pass", "do-token", "gw-tok-in", "gw-url-in", "gw-prov-pass", "gw-prov-key", "gw-auth-user", "gw-auth-pass", "gw-auth-txt", "gw-auth-file"]) {
     const el = $(id);
     if (el) el.value = "";
   }
@@ -1563,33 +1563,96 @@ if ($("gw-auth-box")) {
   });
 }
 
+function _parseGwAuthTxt(rawText) {
+  const lines = String(rawText || "").replace(/^\uFEFF/, "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  if (!lines.length) throw new Error("File .txt kosong.");
+  if (lines.length % 3 !== 0) {
+    throw new Error(`Format .txt harus 3 baris per akun (Provider / user / pass); terbaca ${lines.length} baris.`);
+  }
+  const entries = [];
+  for (let i = 0; i < lines.length; i += 3) {
+    const provider = lines[i].toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{1,20}$/.test(provider)) {
+      throw new Error(`Baris ${i + 1}: provider "${lines[i]}" tidak valid.`);
+    }
+    entries.push({ provider, username: lines[i + 1], password: lines[i + 2] });
+  }
+  return entries;
+}
+
+async function _buildGwAuthOvpnPayload(files) {
+  if (!files || !files.length) return {};
+  const zips = files.filter((f) => f.name.toLowerCase().endsWith(".zip"));
+  if (zips.length > 1 || (zips.length === 1 && files.length > 1)) {
+    throw new Error("Pilih 1 file .zip saja atau file .ovpn saja.");
+  }
+  if (zips.length === 1) {
+    return { ovpn_zip_b64: await _readFileAsBase64(zips[0]) };
+  }
+  return { ovpn_files: await Promise.all(files.map(async (f) => ({ name: f.name, content: await f.text() }))) };
+}
+
 if ($("gw-auth-add-btn")) {
   $("gw-auth-add-btn").onclick = async () => {
     const provider = ($("gw-auth-prov") && $("gw-auth-prov").value || "").trim().toLowerCase();
     const username = ($("gw-auth-user") && $("gw-auth-user").value || "").trim();
     const password = ($("gw-auth-pass") && $("gw-auth-pass").value || "").trim();
     const expireDays = Math.max(0, Math.min(3650, num($("gw-auth-days") && $("gw-auth-days").value, 0)));
+    const txtInput = $("gw-auth-txt");
+    const txtFile = txtInput && txtInput.files && txtInput.files[0] ? txtInput.files[0] : null;
     const fileInput = $("gw-auth-file");
     const files = fileInput && fileInput.files ? [...fileInput.files] : [];
     const msgEl = $("gw-auth-msg");
-    if (!provider || !username || !password) {
-      if (msgEl) msgEl.textContent = "Isi provider, username, dan password terlebih dahulu.";
+    if (!txtFile && (!provider || !username || !password)) {
+      if (msgEl) msgEl.textContent = "Isi provider, username, dan password atau pilih file .txt.";
       return;
     }
     const btn = $("gw-auth-add-btn");
     btn.disabled = true;
-    if (msgEl) msgEl.textContent = "Memverifikasi login VPN & menambah auth...";
     try {
-      const payload = { provider, username, password, expire_days: expireDays };
-      const zips = files.filter((f) => f.name.toLowerCase().endsWith(".zip"));
-      if (zips.length > 1 || (zips.length === 1 && files.length > 1)) {
-        throw new Error("Pilih 1 file .zip saja atau file .ovpn saja.");
+      const ovpnExtra = await _buildGwAuthOvpnPayload(files);
+      if (txtFile) {
+        if (txtFile.size > 1024 * 1024) throw new Error("File .txt melebihi 1 MB.");
+        const entries = _parseGwAuthTxt(await txtFile.text());
+        let okCount = 0;
+        const fails = [];
+        const seededProv = new Set();
+        for (let i = 0; i < entries.length; i++) {
+          const ent = entries[i];
+          if (msgEl) msgEl.textContent = `[${i + 1}/${entries.length}] Menambah ${ent.provider} (${ent.username})...`;
+          const payload = {
+            provider: ent.provider,
+            username: ent.username,
+            password: ent.password,
+            expire_days: expireDays,
+            ...(ovpnExtra && !seededProv.has(ent.provider) ? ovpnExtra : {}),
+          };
+          try {
+            await api("/api/v1/vpn/gateway/auths/add", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+            okCount++;
+            seededProv.add(ent.provider);
+          } catch (e) {
+            fails.push(`${ent.provider}/${ent.username}: ${e.message}`);
+          }
+        }
+        txtInput.value = "";
+        if ($("gw-auth-days")) $("gw-auth-days").value = "0";
+        if (fileInput) fileInput.value = "";
+        if (msgEl) {
+          msgEl.textContent = fails.length
+            ? `Bulk: ${okCount}/${entries.length} OK · Gagal (${fails.length}): ${fails.slice(0, 3).join("; ")}${fails.length > 3 ? " ..." : ""}`
+            : `Bulk selesai: ${okCount}/${entries.length} ditambahkan ✓`;
+        }
+        await Promise.all([loadGwAuths(), loadGateway()]);
+        return;
       }
-      if (zips.length === 1) {
-        payload.ovpn_zip_b64 = await _readFileAsBase64(zips[0]);
-      } else if (files.length > 0) {
-        payload.ovpn_files = await Promise.all(files.map(async (f) => ({ name: f.name, content: await f.text() })));
-      }
+
+      if (msgEl) msgEl.textContent = "Memverifikasi login VPN & menambah auth...";
+      const payload = { provider, username, password, expire_days: expireDays, ...ovpnExtra };
       const res = await api("/api/v1/vpn/gateway/auths/add", {
         method: "POST",
         headers: { "Content-Type": "application/json" },

@@ -1245,4 +1245,6 @@ def test_vpn_gateway_auths_api_and_ui_contract(tmp_path, monkeypatch):
         assert client.get("/api/v1/vpn/gateway/auths", headers=oh).status_code == 502
 
     html_txt = (Path(__file__).resolve().parents[1] / "induk" / "static" / "index.html").read_text(encoding="utf-8")
-    assert "gw-auth-box" in html_txt and "gw-auth-add-btn" in html_txt
+    js_txt = (Path(__file__).resolve().parents[1] / "induk" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "gw-auth-box" in html_txt and "gw-auth-add-btn" in html_txt and "gw-auth-txt" in html_txt
+    assert "_parseGwAuthTxt" in js_txt
