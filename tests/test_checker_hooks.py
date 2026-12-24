@@ -1287,6 +1287,7 @@ def test_prepare_err_recheck_requeues_errors_and_strips_err_file(tmp_path, monke
 
 def test_api_rotate_retries_first_503_and_disables_on_second(monkeypatch):
     import asyncio as _asyncio
+    import time as _time
     import old_browser_vpn as obv
 
     pk = ("http://188.166.183.155:20001", "u1")
@@ -1296,11 +1297,13 @@ def test_api_rotate_retries_first_503_and_disables_on_second(monkeypatch):
         return None
 
     async def _run():
-        # 1. Transient 503 then 200 keeps proxy alive with new credentials
-        seq1 = iter([(503, {"error": "busy"}), (200, {"ok": True, "proxy": "http://u2:p2@188.166.183.155:20001"})])
+        # 1. Single 503 does NOT retry after 2s; immediately quarantines slot in dead_proxies (35s) without popping proxy_urls or killing lease
+        rot_calls = 0
 
         async def _gw1(url, tok, meth, path, body, timeout_s=0.0):
-            return next(seq1)
+            nonlocal rot_calls
+            rot_calls += 1
+            return 503, {"error": "busy"}
 
         monkeypatch.setattr(obv, "_gw_api_call", _gw1)
         monkeypatch.setattr(obv.asyncio, "sleep", _fast_sleep)
@@ -1308,8 +1311,10 @@ def test_api_rotate_retries_first_503_and_disables_on_second(monkeypatch):
             "api_url": "http://188.166.183.155:8080",
             "api_token": "tok",
             "api_lease_id": "lease1",
+            "api_lease_dead": False,
             "proxy_urls": {pk: "http://u1:p1@188.166.183.155:20001"},
             "dead_proxies": set(),
+            "dead_until": {},
             "rotating": set(),
             "cooldown": {},
             "rot_503": {},
@@ -1317,38 +1322,34 @@ def test_api_rotate_retries_first_503_and_disables_on_second(monkeypatch):
         obv._maybe_rotate_vpnpool_slot(proxy)
         for t in list(obv._VPNPOOL_CFG["tasks"]):
             await t
-        assert pk not in obv._VPNPOOL_CFG["dead_proxies"]
-        assert proxy["username"] == "u2" and proxy["password"] == "p2"
+        assert rot_calls == 1
+        assert obv._VPNPOOL_CFG["rot_503"].get(pk) == 1
+        assert pk in obv._VPNPOOL_CFG["dead_proxies"]
+        assert pk in obv._VPNPOOL_CFG["proxy_urls"]
+        assert obv._VPNPOOL_CFG["api_lease_dead"] is False
+        rem1 = obv._VPNPOOL_CFG["dead_until"][pk] - _time.monotonic()
+        assert 30.0 < rem1 <= 35.5, rem1
 
-        # 2. Two consecutive 503s temporarily quarantine the proxy slot without popping proxy_urls or killing lease
-        pk2 = ("http://188.166.183.155:20001", "u2")
-        seq2 = iter([(503, {"error": "down1"}), (503, {"error": "down2"})])
-
-        async def _gw2(url, tok, meth, path, body, timeout_s=0.0):
-            return next(seq2)
-
-        monkeypatch.setattr(obv, "_gw_api_call", _gw2)
+        # 2. Second consecutive 503 escalates quarantine to 70s (still 1 /rotate call, no retry doubling)
+        rot_calls = 0
         obv._VPNPOOL_CFG["cooldown"].clear()
-        obv._VPNPOOL_CFG["rot_503"].clear()
-        obv._VPNPOOL_CFG["dead_until"] = {}
-        obv._VPNPOOL_CFG["api_lease_dead"] = False
-        obv._maybe_rotate_vpnpool_slot(proxy)
+        obv._maybe_rotate_vpnpool_slot(proxy, force=True)
         for t in list(obv._VPNPOOL_CFG["tasks"]):
             await t
-        assert pk2 in obv._VPNPOOL_CFG["dead_proxies"]
-        assert pk2 in obv._VPNPOOL_CFG["proxy_urls"]
-        assert pk2 in obv._VPNPOOL_CFG["dead_until"]
-        assert obv._VPNPOOL_CFG["api_lease_dead"] is False
+        assert rot_calls == 1
+        assert obv._VPNPOOL_CFG["rot_503"].get(pk) == 2
+        rem2 = obv._VPNPOOL_CFG["dead_until"][pk] - _time.monotonic()
+        assert 65.0 < rem2 <= 70.5, rem2
 
         # 3. Heartbeat sync quarantines dead_proxies and immediately recovers alive proxies
-        live_p = {"server": "http://188.166.183.155:20001", "username": "u2", "password": "p2"}
-        obv._PROXY_FAILS[pk2] = 4
+        live_p = {"server": "http://188.166.183.155:20001", "username": "u1", "password": "p1"}
+        obv._PROXY_FAILS[pk] = 4
         rec_n, quar_n = obv._sync_vpnpool_heartbeat(
             {"ok": True, "proxies": ["http://u2_new:p2_new@188.166.183.155:20001"], "dead_proxies": []},
             live_pool=[live_p],
         )
         assert rec_n == 1 and quar_n == 0
-        assert pk2 not in obv._VPNPOOL_CFG["dead_proxies"]
+        assert pk not in obv._VPNPOOL_CFG["dead_proxies"]
         assert obv._VPNPOOL_CFG["dead_until"] == {}
         assert obv._VPNPOOL_CFG["rot_503"] == {}
         assert live_p["username"] == "u2_new" and live_p["password"] == "p2_new"
@@ -1503,18 +1504,18 @@ def test_heartbeat_sync_ignores_metered_di_slots_and_503_escalates_backoff(monke
             "rot_503": {},
             "tasks": set(),
         })
-        # Repeated 503 escalates quarantine 15s -> 30s without popping proxy_urls
+        # Repeated 503 escalates quarantine 35s -> 70s without popping proxy_urls
         obv._maybe_rotate_vpnpool_slot(vpn_px)
         for t in list(obv._VPNPOOL_CFG["tasks"]):
             await t
         rem1 = obv._VPNPOOL_CFG["dead_until"][vpn_pk] - _time.monotonic()
-        assert 10.0 < rem1 <= 15.5
+        assert 30.0 < rem1 <= 35.5
         obv._VPNPOOL_CFG["cooldown"].clear()
         obv._maybe_rotate_vpnpool_slot(vpn_px, force=True)
         for t in list(obv._VPNPOOL_CFG["tasks"]):
             await t
         rem2 = obv._VPNPOOL_CFG["dead_until"][vpn_pk] - _time.monotonic()
-        assert 20.0 < rem2 <= 30.5
+        assert 65.0 < rem2 <= 70.5
         assert vpn_pk in obv._VPNPOOL_CFG["proxy_urls"]
 
         # Heartbeat returning VPN + upstream DI URL must recover VPN slot and NOT add gw.dataimpulse.com to proxy_urls
@@ -1765,7 +1766,16 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         rot_calls = []
         def _rec_rot(px, force=False, reason=""):
             rot_calls.append((px, force, reason))
-            obv._VPNPOOL_CFG["rotating"].add((px["server"], px.get("username") or ""))
+            pk_r = (px["server"], px.get("username") or "")
+            obv._VPNPOOL_CFG["rotating"].add(pk_r)
+
+            async def _clear_rot():
+                obv._VPNPOOL_CFG["rotating"].discard(pk_r)
+
+            try:
+                _asyncio.get_running_loop().create_task(_clear_rot())
+            except RuntimeError:
+                pass
         monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", _rec_rot)
 
         p_alive = obv.parse_proxy("http://u1:p1@10.0.0.1:20001")
@@ -1800,7 +1810,10 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         async def _seq_login(p, ctx, u, pw, wid, **kw):
             return next(outcomes)
 
+        _orig_sleep = _asyncio.sleep
+
         async def _fast_sleep(_s):
+            await _orig_sleep(0)
             return None
 
         async def _fake_handle(kind, res_data, u, pw, dec_d, info_res=None):
@@ -1955,6 +1968,8 @@ def test_waf_ip_blocked_405_fast_skip_rotates_even_last_slot_and_fast_cooldown(m
                     return "OK"
                 if "vis" in js and "failed" in js:
                     return {"vis": self._has_slider_vis, "failed": False}
+                if "thumb:" in js and "nc:" in js:
+                    return getattr(self, "_dom_st", {"thumb": False, "nc": False})
                 return False
 
             async def wait_for_selector(self, sel, *a, **kw):
@@ -1988,7 +2003,20 @@ def test_waf_ip_blocked_405_fast_skip_rotates_even_last_slot_and_fast_cooldown(m
         assert k_em == "WAF" and r_em.get("message") == "waf_challenge_unsolved"
         assert p_empty.wait_timeouts == [2500]
 
-        # 4. run_worker on waf_ip_blocked marks +5 fails, rotates VPN slot with reason='waf_blocked' even when usable_cnt == 1, and rotates context
+        # 3b. 200_nonjson with nc container/thumb trims sl_wait_ms to 2500/3000 (not 6000) and _solve_waf_impl trims mount waits to 16 (~2.1s)
+        p_nc = _BlockPage(200, "<html><div id='waf_nc_block'></div><script src='awsc.js'></script></html>", has_slider_vis=False)
+        p_nc._dom_st = {"thumb": False, "nc": True}
+        k_nc, r_nc = await obv.do_login_via_browser(p_nc, None, "u_blk", "Pass1234!", wid=0)
+        assert k_nc == "WAF" and r_nc.get("message") == "waf_challenge_unsolved"
+        assert p_nc.wait_timeouts == [2500]
+
+        p_th = _BlockPage(200, "<html><div class='btn_slide'></div></html>", has_slider_vis=False)
+        p_th._dom_st = {"thumb": True, "nc": True}
+        k_th, r_th = await obv.do_login_via_browser(p_th, None, "u_blk", "Pass1234!", wid=0)
+        assert k_th == "WAF" and r_th.get("message") == "waf_challenge_unsolved"
+        assert p_th.wait_timeouts == [3000]
+
+        # 4. run_worker on waf_ip_blocked prevents 1->0 cascade during ongoing recovery, rotates when >1 usable or lone blocked slot
         class _Q(_asyncio.Queue):
             def __init__(self):
                 super().__init__()
@@ -2028,7 +2056,21 @@ def test_waf_ip_blocked_405_fast_skip_rotates_even_last_slot_and_fast_cooldown(m
                 return _WCtx()
 
         rot_calls = []
-        monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda px, force=False, reason="": rot_calls.append((px, force, reason)))
+
+        def _rec_rot(px, force=False, reason=""):
+            rot_calls.append((px, force, reason))
+            pk_r = (px["server"], px.get("username") or "")
+            obv._VPNPOOL_CFG["rotating"].add(pk_r)
+
+            async def _clear_rot():
+                obv._VPNPOOL_CFG["rotating"].discard(pk_r)
+
+            try:
+                _asyncio.get_running_loop().create_task(_clear_rot())
+            except RuntimeError:
+                pass
+
+        monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", _rec_rot)
         p_alive = obv.parse_proxy("http://u1:p1@10.0.0.1:20001")
         p_dead = obv.parse_proxy("http://u2:p2@10.0.0.1:20002")
         pk_alive = (p_alive["server"], p_alive["username"])
@@ -2058,7 +2100,10 @@ def test_waf_ip_blocked_405_fast_skip_rotates_even_last_slot_and_fast_cooldown(m
         async def _seq_blk(p, ctx, u, pw, wid, **kw):
             return next(outcomes_blk)
 
+        _orig_sleep = _asyncio.sleep
+
         async def _fast_sleep(_s):
+            await _orig_sleep(0)
             return None
 
         async def _fake_handle(kind, res_data, u, pw, dec_d, info_res=None):
@@ -2073,9 +2118,56 @@ def test_waf_ip_blocked_405_fast_skip_rotates_even_last_slot_and_fast_cooldown(m
         q.put_nowait(("acct_blk", "pw_blk"))
         obv._PERF.configure_workers(min_w=1, start_w=1, max_w=1, auto_scale=False)
         await obv.run_worker(0, [], q, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
-        assert len(rot_calls) == 1 and rot_calls[0][2] == "waf_blocked"
+        # 4a. With p_dead in dead_proxies (usable==1), waf_ip_blocked MUST NOT rotate p_alive (prevents 1->0 ROTATING cascade)
+        assert rot_calls == []
         assert ctx_count[0] == 2
         assert obv._PROXY_FAILS[pk_alive] == 4  # +5 on waf_ip_blocked, -1 on subsequent INVALID
+
+        # 4b. With p_dead in rotating (usable==1), waf_ip_blocked MUST NOT rotate p_alive
+        obv._VPNPOOL_CFG["dead_proxies"].clear()
+        obv._VPNPOOL_CFG["rotating"].add((p_dead["server"], p_dead["username"]))
+        obv._PROXY_FAILS.clear()
+        rot_calls.clear()
+        outcomes_blk_rot = iter([("WAF", {"message": "waf_ip_blocked"}), ("INVALID", {"code": 1001})])
+
+        async def _seq_blk_rot(p, ctx, u, pw, wid, **kw):
+            return next(outcomes_blk_rot)
+
+        monkeypatch.setattr(obv, "do_login_via_browser", _seq_blk_rot)
+        q_rot = _Q()
+        q_rot.put_nowait(("acct_blk_rot", "pw_blk"))
+        await obv.run_worker(0, [], q_rot, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
+        assert rot_calls == []
+
+        # 4c. Lone permanently blocked IP (no dead/rotating slots) DOES rotate to escape
+        obv._VPNPOOL_CFG["rotating"].clear()
+        obv._PROXY_FAILS.clear()
+        rot_calls.clear()
+        outcomes_lone = iter([("WAF", {"message": "waf_ip_blocked"}), ("INVALID", {"code": 1001})])
+
+        async def _seq_lone(p, ctx, u, pw, wid, **kw):
+            return next(outcomes_lone)
+
+        monkeypatch.setattr(obv, "do_login_via_browser", _seq_lone)
+        q_lone = _Q()
+        q_lone.put_nowait(("acct_lone", "pw_lone"))
+        await obv.run_worker(0, [], q_lone, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive], tabs_per_ctx=1)
+        assert len(rot_calls) == 1 and rot_calls[0][2] == "waf_blocked"
+
+        # 4d. With >=2 usable slots, waf_ip_blocked rotates immediately
+        obv._VPNPOOL_CFG["rotating"].clear()
+        obv._PROXY_FAILS.clear()
+        rot_calls.clear()
+        outcomes_two = iter([("WAF", {"message": "waf_ip_blocked"}), ("INVALID", {"code": 1001})])
+
+        async def _seq_two(p, ctx, u, pw, wid, **kw):
+            return next(outcomes_two)
+
+        monkeypatch.setattr(obv, "do_login_via_browser", _seq_two)
+        q_two = _Q()
+        q_two.put_nowait(("acct_two", "pw_two"))
+        await obv.run_worker(0, [], q_two, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
+        assert len(rot_calls) == 1 and rot_calls[0][2] == "waf_blocked"
 
     # 5. _maybe_rotate_vpnpool_slot forwards reason in /rotate payload and enforces throttled waf_blocked (15s->30s) & waf (10s) cooldowns
     async def _run_rot_cd():
@@ -2088,7 +2180,10 @@ def test_waf_ip_blocked_405_fast_skip_rotates_even_last_slot_and_fast_cooldown(m
             rot_seq[0] += 1
             return 200, {"ok": True, "proxy": f"http://u{rot_seq[0]}:p{rot_seq[0]}@10.0.0.1:20001"}
 
+        _orig_sleep = _asyncio.sleep
+
         async def _fast_sleep(_s):
+            await _orig_sleep(0)
             return None
 
         monkeypatch.setattr(obv, "_gw_api_call", _gw_ok)
@@ -2247,24 +2342,52 @@ def test_open_context_waits_70s_for_gw_dead_until_and_spreads_dogpile(monkeypatc
         assert len(picked_1) == 1 and picked_1[0][0] == p1["server"]
         assert 55.0 <= (clock[0] - t_start) < 60.0
 
-        # 2. Spread anti-dogpile waits up to 5.0s: p1 has load=2 while p2 expires from dead_until at 3.0s (> old 2.0s) -> picks p2
+        # 2. Spread anti-dogpile waits up to 3.5s ONLY when a slot is actively rotating -> picks p2 when rotation clears at 2.5s
         t_start = clock[0]
         picked_2 = []
         obv._VPNPOOL_CFG.update({
             "api_lease_dead": False,
-            "dead_proxies": {pk2},
-            "dead_until": {pk2: t_start + 3.0},
-            "rotating": set(),
+            "dead_proxies": set(),
+            "dead_until": {},
+            "rotating": {pk2},
         })
         obv._PROXY_FAILS.clear()
         obv._PROXY_LOAD.clear()
         obv._PROXY_LOAD[pk1] = 2
         obv._PROXY_LOAD[pk1[0]] = 2
+
+        def _finish_rot2(now_t):
+            if now_t - t_start >= 2.5:
+                obv._VPNPOOL_CFG["rotating"].discard(pk2)
+
+        on_sleep_hooks[:] = [_finish_rot2]
         q2 = _Q()
         q2.put_nowait(("acct2", "pw2"))
         await obv.run_worker(0, [], q2, _WBrowser(picked_2), None, base_proxy_info=p1, proxy_pool=[p1, p2], tabs_per_ctx=1)
         assert len(picked_2) == 1 and picked_2[0][0] == p2["server"]
-        assert 3.0 <= (clock[0] - t_start) < 3.6
+        assert 2.5 <= (clock[0] - t_start) < 3.2
+
+        # 2b. When dead_proxies has long TTL (35s) and NO slot is rotating, u_now == 1 does NOT burn 8-9.5s (<= 1.5s)
+        t_start = clock[0]
+        picked_2b = []
+        obv._VPNPOOL_CFG.update({
+            "api_lease_dead": False,
+            "dead_proxies": {pk2},
+            "dead_until": {pk2: t_start + 35.0},
+            "rotating": set(),
+        })
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_LOAD.clear()
+        obv._PROXY_LOAD[pk1] = 3
+        obv._PROXY_LOAD[pk1[0]] = 3
+        on_sleep_hooks[:] = []
+        q2b = _Q()
+        q2b.put_nowait(("acct2b", "pw2b"))
+        obv._PERF.configure_workers(min_w=1, start_w=4, max_w=4, auto_scale=False)
+        await obv.run_worker(2, [], q2b, _WBrowser(picked_2b), None, base_proxy_info=p1, proxy_pool=[p1, p2], tabs_per_ctx=1)
+        obv._PERF.configure_workers(min_w=1, start_w=1, max_w=1, auto_scale=False)
+        assert len(picked_2b) == 1 and picked_2b[0][0] == p1["server"]
+        assert (clock[0] - t_start) <= 1.5, clock[0] - t_start
 
         # 3. Spread loop breaks early when current slot load drops below initial (>=2) load
         t_start = clock[0]
@@ -2341,25 +2464,30 @@ def test_open_context_waits_70s_for_gw_dead_until_and_spreads_dogpile(monkeypatc
         assert picked_5 == []
         assert (clock[0] - t_start) < 1.5
 
-        # 6. Post-wait (_cands2) ALSO spreads load instead of dumping workers onto 1 recovered slot
+        # 6. Post-wait (_cands2) ALSO spreads load while a slot is actively rotating instead of dumping onto 1 recovered slot
         t_start = clock[0]
         picked_6 = []
         obv._VPNPOOL_CFG.update({
             "api_lease_dead": False,
-            "dead_proxies": {pk1, pk2},
-            "dead_until": {pk1: t_start + 1.0, pk2: t_start + 3.0},
-            "rotating": set(),
+            "dead_proxies": {pk1},
+            "dead_until": {pk1: t_start + 1.0},
+            "rotating": {pk2},
         })
         obv._PROXY_FAILS.clear()
         obv._PROXY_LOAD.clear()
         obv._PROXY_LOAD[pk1] = 2
         obv._PROXY_LOAD[pk1[0]] = 2
-        on_sleep_hooks[:] = []
+
+        def _finish_rot6(now_t):
+            if now_t - t_start >= 2.5:
+                obv._VPNPOOL_CFG["rotating"].discard(pk2)
+
+        on_sleep_hooks[:] = [_finish_rot6]
         q6 = _Q()
         q6.put_nowait(("acct6", "pw6"))
         await obv.run_worker(0, [], q6, _WBrowser(picked_6), None, base_proxy_info=p1, proxy_pool=[p1, p2], tabs_per_ctx=1)
         assert len(picked_6) == 1 and picked_6[0][0] == p2["server"]
-        assert 3.0 <= (clock[0] - t_start) < 3.6
+        assert 2.5 <= (clock[0] - t_start) < 3.2
 
         # 7. _scan_cands does not strand _PROXY_FAILS >= 3 slot that is blocked by rotation cooldown
         t_start = clock[0]
@@ -2410,7 +2538,7 @@ def test_rot_bg_drains_coworkers_up_to_5s(monkeypatch):
 
         async def _fake_sleep(s):
             clock[0] += float(s)
-            if clock[0] - t_start >= 3.2:
+            if clock[0] - t_start >= 5.8:
                 obv._PROXY_LOAD[pk] = 0
                 obv._PROXY_LOAD[pk[0]] = 0
 
@@ -2441,7 +2569,7 @@ def test_rot_bg_drains_coworkers_up_to_5s(monkeypatch):
         obv._maybe_rotate_vpnpool_slot(px, reason="waf_blocked")
         for t in list(obv._VPNPOOL_CFG["tasks"]):
             await t
-        assert len(rot_at) == 1 and 3.0 <= rot_at[0] < 4.0
+        assert len(rot_at) == 1 and 5.5 <= rot_at[0] < 6.5
 
     prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
     prev_load = dict(obv._PROXY_LOAD)
@@ -2455,4 +2583,36 @@ def test_rot_bg_drains_coworkers_up_to_5s(monkeypatch):
         obv._VPNPOOL_CFG.update(prev_cfg)
         obv._PROXY_LOAD.clear()
         obv._PROXY_LOAD.update(prev_load)
+
+
+def test_solve_waf_impl_mount_wait_capped_at_16(monkeypatch):
+    import asyncio as _asyncio
+    import old_browser_vpn as obv
+
+    class _NoBoxPage:
+        def __init__(self):
+            self.box_calls = 0
+
+        async def evaluate(self, js, *args):
+            if "vis" in js and "failed" in js:
+                return {"vis": True, "failed": False}
+            self.box_calls += 1
+            return None
+
+    async def _run():
+        slept = []
+
+        async def _fake_sleep(s):
+            slept.append(s)
+            return None
+
+        monkeypatch.setattr(obv.asyncio, "sleep", _fake_sleep)
+        page = _NoBoxPage()
+        ok = await obv._solve_waf_impl(page, None)
+        assert ok is False
+        assert page.box_calls == 16
+        assert len(slept) == 16
+        assert 2.0 <= sum(slept) <= 2.5
+
+    _asyncio.run(_run())
 

@@ -743,8 +743,8 @@ def test_probe_defaults_rtt_buckets_and_ovpn_timeouts(tmp_path):
     import inspect
 
     sig = inspect.signature(_srv.probe_socks_mt_api)
-    assert sig.parameters["timeout_s"].default == 8.0
-    assert sig.parameters["max_rtt_ms"].default == 7500
+    assert sig.parameters["timeout_s"].default == 6.0
+    assert sig.parameters["max_rtt_ms"].default == 5500
     assert _srv.OvpnSlotManager.HANDSHAKE_TIMEOUT_S == 6.0
 
     # _rtt_bucket_for thresholds
@@ -2690,7 +2690,7 @@ def test_safe_pidfd_child_watcher_recovers_already_reaped_returncode_and_retry_g
         w._do_wait(4242)
         assert got == [(4242, 0, fake_transp)], got
 
-    # 2. _api_rotate stops retrying when remaining budget < min(12.0, ROTATE_TIMEOUT_S * 0.28)
+    # 2. _api_rotate stops retrying when remaining budget < min(15.0, ROTATE_TIMEOUT_S * 0.35)
     for i in range(4):
         (tmp_path / f"sg-{i:02d}.protonvpn.udp.ovpn").write_text(
             f"client\nproto udp\nremote 198.51.104.{i + 1} 1194\n", encoding="utf-8"
@@ -2716,7 +2716,7 @@ def test_safe_pidfd_child_watcher_recovers_already_reaped_returncode_and_retry_g
     async def _run_guard():
         mgr = _SlowFailRotMgr()
         gw = _srv.GatewayServer(ovpn_dir=str(tmp_path), max_slots=1, public_ip="127.0.0.1", slot_manager=mgr)
-        gw.ROTATE_TIMEOUT_S = 0.20  # min_retry_rem = 0.056s -> after 0.16s first fail, rem ~0.04s <= 0.056s -> stops!
+        gw.ROTATE_TIMEOUT_S = 0.20  # min_retry_rem = 0.07s -> after 0.16s first fail, rem ~0.04s <= 0.07s -> stops!
         ent = _srv._SlotEntry(
             slot=1, port=20001, user="u1", passwd="p1",
             proxy_url="http://u1:p1@127.0.0.1:20001", cfg=gw._configs[0], alive=True,
@@ -2731,3 +2731,246 @@ def test_safe_pidfd_child_watcher_recovers_already_reaped_returncode_and_retry_g
         await gw.stop()
 
     asyncio.run(_run_guard())
+
+
+def test_dns_auth_quarantine_streak_propagation_provider_health_and_recovery_budget(tmp_path, monkeypatch):
+    p_dir = tmp_path / "vpns-proton"
+    pure1 = tmp_path / "vpns-purevpn"
+    pure2 = tmp_path / "vpns-purevpn-2"
+    pia1 = tmp_path / "vpns-pia"
+    pia2 = tmp_path / "vpns-pia-2"
+    for d in (p_dir, pure1, pure2, pia1, pia2):
+        d.mkdir()
+        (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
+
+    p_cfgs = []
+    for i in range(10):
+        f = p_dir / f"sg-{i:02d}.protonvpn.udp.ovpn"
+        f.write_text(f"client\nproto udp\nremote 198.51.110.{i + 1} 1194\n", encoding="utf-8")
+        p_cfgs.append(str(f.resolve()))
+
+    pure1_cfgs = []
+    pure2_cfgs = []
+    for i in range(6):
+        f1 = pure1 / f"pure_sg_{i:02d}.udp.ovpn"
+        f2 = pure2 / f"pure_sg_{i:02d}.udp.ovpn"
+        f1.write_text(f"client\nproto udp\nremote 198.51.111.{i + 1} 1194\n", encoding="utf-8")
+        f2.write_text(f"client\nproto udp\nremote 198.51.111.{i + 1} 1194\n", encoding="utf-8")
+        pure1_cfgs.append(str(f1.resolve()))
+        pure2_cfgs.append(str(f2.resolve()))
+
+    pia_dead1 = pia1 / "us-streaming.ovpn"
+    pia_dead2 = pia2 / "us-streaming.ovpn"
+    pia_dead1.write_text("client\nproto udp\nremote dead.invalid.example 1194\n", encoding="utf-8")
+    pia_dead2.write_text("client\nproto udp\nremote dead.invalid.example 1194\n", encoding="utf-8")
+    pia_dead1_s = str(pia_dead1.resolve())
+    pia_dead2_s = str(pia_dead2.resolve())
+
+    # 1. Runtime OpenVPN log detection classifies RESOLVE: Cannot resolve host address as "dns" fast
+    class _FakeDnsProc:
+        def __init__(self, pid: int = 7777):
+            self.pid = pid
+            self.returncode = 1
+
+        async def wait(self) -> int:
+            return 1
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(pia1), auth_file=str(pia1 / "auth.txt"), state_dir=str(tmp_path / "st"))
+    mgr.HANDSHAKE_TIMEOUT_S = 3.0
+
+    async def _fake_dns_exec(*_args, **kw):
+        stdout_fh = kw.get("stdout")
+        if stdout_fh is not None and hasattr(stdout_fh, "write"):
+            stdout_fh.write("RESOLVE: Cannot resolve host address: dead.invalid.example:1194 (No address associated with hostname)\n")
+            stdout_fh.flush()
+        return _FakeDnsProc()
+
+    async def _run_dns_detect():
+        with monkeypatch.context() as m:
+            m.setattr(asyncio, "create_subprocess_exec", _fake_dns_exec)
+            t0 = time.monotonic()
+            ok = await mgr._launch_ovpn_and_probe(
+                1, pia_dead1_s, "client\nremote dead.invalid.example 1194\n", _FakeDnsProc(7778), True  # type: ignore[arg-type]
+            )
+            assert ok is False
+            assert time.monotonic() - t0 < 1.0
+            assert mgr._last_fail_kind[pia_dead1_s] == "dns"
+
+    asyncio.run(_run_dns_detect())
+
+    # 2. _mark_failed quarantines dns & auth (>= 21600s), propagates _fail_streaks across siblings, and clears on success
+    gw = _srv.GatewayServer(
+        ovpn_dir=[str(p_dir), str(pure1), str(pure2), str(pia1), str(pia2)],
+        max_slots=30,
+        public_ip="127.0.0.1",
+        slot_manager=mgr,
+        auth_check_interval_s=0.0,
+    )
+    assert gw.RECOVERY_TIMEOUT_S == 36.0
+
+    gw._mark_failed(pia_dead1_s)
+    now = time.monotonic()
+    assert gw._cooldowns[pia_dead1_s] - now >= 21590.0
+    assert gw._cooldowns[pia_dead2_s] - now >= 21590.0
+    assert gw._fail_streaks[pia_dead1_s] >= 5 and gw._fail_streaks[pia_dead2_s] >= 5
+    assert gw._hard_bad_cfgs[pia_dead1_s] > now and gw._hard_bad_cfgs[pia_dead2_s] > now
+
+    # Auth fail quarantines specific server across -1/-2 without banning active account
+    gw._reserved_cfgs[1] = pure1_cfgs[0]
+    mgr._last_fail_kind[pure1_cfgs[1]] = "auth"
+    gw._mark_failed(pure1_cfgs[1])
+    now = time.monotonic()
+    assert gw._cooldowns[pure1_cfgs[1]] - now >= 21590.0
+    assert gw._cooldowns[pure2_cfgs[1]] - now >= 21590.0
+    assert gw._fail_streaks[pure2_cfgs[1]] >= 5
+    assert gw._hard_bad_cfgs[pure2_cfgs[1]] > now
+
+    # Handshake streak propagates across siblings & escalates at streak 3 -> 3600s, 4 -> 14400s
+    for step_idx, exp_s in enumerate((300.0, 600.0, 3600.0, 14400.0), start=1):
+        gw._cooldowns.pop(pure1_cfgs[2], None)
+        gw._cooldowns.pop(pure2_cfgs[2], None)
+        mgr._last_fail_kind[pure1_cfgs[2]] = "handshake"
+        gw._mark_failed(pure1_cfgs[2])
+        rem = gw._cooldowns[pure1_cfgs[2]] - time.monotonic()
+        assert exp_s - 5.0 <= rem <= exp_s + 2.0, (step_idx, exp_s, rem)
+        assert gw._fail_streaks[pure2_cfgs[2]] == step_idx
+
+    # Clearing auth failures clears sibling streaks & hard_bad_cfgs
+    gw._clear_auth_failures(pure1_cfgs[2])
+    assert pure1_cfgs[2] not in gw._fail_streaks and pure2_cfgs[2] not in gw._fail_streaks
+
+    # 3. Failing provider (purevpn) gets demoted behind healthy proton in _pick_next_config even with lower util
+    gw._reserved_cfgs.clear()
+    gw._cooldowns.clear()
+    gw._cooldown_started.clear()
+    gw._fail_streaks.clear()
+    gw._hard_bad_cfgs.clear()
+    gw._prov_health.clear()
+    for i in range(6):
+        mgr._last_fail_kind[pure1_cfgs[i]] = "handshake"
+        gw._mark_failed(pure1_cfgs[i])
+    for i in range(6):
+        gw._clear_auth_failures(p_cfgs[i])
+    # Proton at 4/9 util (p_score=2) vs PureVPN at 0/18 util with 0/6 health (p_score=0+4=4)
+    for s in range(1, 5):
+        gw._reserved_cfgs[s] = p_cfgs[s - 1]
+    now = time.monotonic()
+    gw._fail_streaks.clear()
+    for c in gw._configs:
+        gw._cooldowns[c] = now + 300.0
+        gw._cooldown_started[c] = (now - 100.0, now + 300.0)
+    gw._cooldowns[pia_dead1_s] = now + 21600.0
+    gw._cooldowns[pia_dead2_s] = now + 21600.0
+    gw._hard_bad_cfgs[pia_dead1_s] = now + 21600.0
+    gw._hard_bad_cfgs[pia_dead2_s] = now + 21600.0
+    picked_healthy = gw._pick_next_config(set(), allow_cooldown_fallback=True)
+    assert picked_healthy in p_cfgs, f"expected healthy proton over failing purevpn, got {picked_healthy}"
+
+    # 4. _recover_dead_slot starts rec_deadline AFTER lock.acquire() and stops before doomed retries
+    class _BudgetRecMgr:
+        def __init__(self):
+            self.calls = 0
+            self._last_fail_kind: dict[str, str] = {}
+            self._auth_failed_events: dict[str, float] = {}
+
+        async def start_slot(self, _slot: int, _cfg: str) -> bool:
+            self.calls += 1
+            await asyncio.sleep(0.16)
+            return False
+
+        async def stop_slot(self, _slot: int) -> None:
+            pass
+
+        async def stop_all(self) -> None:
+            pass
+
+    async def _run_rec_budget():
+        rmgr = _BudgetRecMgr()
+        rgw = _srv.GatewayServer(ovpn_dir=str(p_dir), max_slots=1, public_ip="127.0.0.1", slot_manager=rmgr)
+        rgw.RECOVERY_TIMEOUT_S = 0.20  # min_rec_rem = 0.09s -> after 0.16s first fail, rem ~0.04s <= 0.09s -> 1 attempt
+        ent = _srv._SlotEntry(
+            slot=1, port=20001, user="u", passwd="p", proxy_url="http://u:p@127.0.0.1:20001", cfg="", alive=False
+        )
+        rgw._leases["L1"] = _srv._Lease("L1", "c", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: ent})
+        rgw._slot_owners[1] = "L1"
+        # Hold slot lock for 0.14s: 0.14s + 0.16s > RECOVERY_TIMEOUT_S=0.20s, so attempt 0 only succeeds because rec_deadline starts post-lock!
+        await rgw._slot_locks[1].acquire()
+
+        async def _release_soon():
+            await asyncio.sleep(0.14)
+            rgw._slot_locks[1].release()
+
+        rel_t = asyncio.create_task(_release_soon())
+        rgw._recovering_slots.add(1)
+        await rgw._recover_dead_slot("L1", ent, p_cfgs[0])
+        await rel_t
+        assert rmgr.calls == 1, f"expected 1 attempt post-lock without doomed retry, got {rmgr.calls}"
+        await rgw.stop()
+
+    asyncio.run(_run_rec_budget())
+
+    # 5. _validate_remote_dns_bg quarantines unresolvable remote hostnames when live DNS resolves >= 1 host
+    async def _run_dns_precheck():
+        import socket
+        dns_dir = tmp_path / "vpns-express"
+        dns_dir.mkdir()
+        (dns_dir / "auth.txt").write_text("u\np\n", encoding="utf-8")
+        good_f = dns_dir / "sg_good.ovpn"
+        bad_f = dns_dir / "ba_dead.ovpn"
+        good_f.write_text("client\nproto udp\nremote good.express.test 1194\n", encoding="utf-8")
+        bad_f.write_text("client\nproto udp\nremote dead.express.test 1194\n", encoding="utf-8")
+        good_s, bad_s = str(good_f.resolve()), str(bad_f.resolve())
+
+        dmgr = _srv.OvpnSlotManager(ovpn_dir=str(dns_dir), auth_file=str(dns_dir / "auth.txt"), state_dir=str(tmp_path / "stdns"))
+        async def _noop_stop_all():
+            pass
+        dmgr.stop_all = _noop_stop_all  # type: ignore[method-assign]
+        dgw = _srv.GatewayServer(ovpn_dir=str(dns_dir), max_slots=2, public_ip="127.0.0.1", slot_manager=dmgr, auth_check_interval_s=0.0)
+
+        def _fake_gai(host, *_a, **_kw):
+            if host == "good.express.test":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.120.1", 0))]
+            raise socket.gaierror(getattr(socket, "EAI_NONAME", -2), "Name or service not known")
+
+        with monkeypatch.context() as m:
+            m.setattr(socket, "getaddrinfo", _fake_gai)
+            await dgw._validate_remote_dns_bg()
+        assert dgw._cooldowns.get(bad_s, 0.0) - time.monotonic() >= 21590.0
+        assert dgw._hard_bad_cfgs.get(bad_s, 0.0) > time.monotonic()
+        assert dgw._cooldowns.get(good_s, 0.0) == 0.0
+        assert dgw._pick_next_config(set(), allow_cooldown_fallback=False) == good_s
+        await dgw.stop()
+
+    asyncio.run(_run_dns_precheck())
+
+    # 6. Auth expiry reload shrinking max_slots keeps active client leases <= new max_slots healthy
+    async def _run_shrink():
+        exp_pure = tmp_path / "vpns-purevpn-exp"
+        exp_pure.mkdir()
+        (exp_pure / "auth.txt").write_text("u\np\n", encoding="utf-8")
+        (exp_pure / "expire.txt").write_text(f"{int(time.time()) - 10}\n", encoding="utf-8")
+        ep_cfg = exp_pure / "pure_sg_exp.udp.ovpn"
+        ep_cfg.write_text("client\nproto udp\nremote 198.51.130.1 1194\n", encoding="utf-8")
+        smgr = _srv.OvpnSlotManager(ovpn_dir=str(p_dir), auth_file=str(p_dir / "auth.txt"), state_dir=str(tmp_path / "st_sh"))
+        async def _noop_stop_all2():
+            pass
+        smgr.stop_all = _noop_stop_all2  # type: ignore[method-assign]
+        sgw = _srv.GatewayServer(
+            ovpn_dir=[str(p_dir), str(exp_pure)],
+            max_slots=20,
+            public_ip="127.0.0.1",
+            slot_manager=smgr,
+            auth_check_interval_s=0.0,
+            auth_probe_fn=lambda _c, _a: asyncio.sleep(0, result="OK"),
+        )
+        assert sgw.max_slots == 18  # proton(9) + purevpn(9)
+        for s in range(1, 9):
+            sgw._slot_owners[s] = "L_KEEP"
+            sgw._reserved_cfgs[s] = p_cfgs[s - 1]
+        st_c, res_c = await sgw._api_auths_check({"force": True})
+        assert st_c == 200 and res_c["removed"] == ["vpns-purevpn-exp"]
+        assert sgw.max_slots == 9
+        assert len(sgw._slot_owners) == 8
+        await sgw.stop()
+
+    asyncio.run(_run_shrink())

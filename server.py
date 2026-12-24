@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import bisect
 from collections import Counter, deque
 import contextlib
 from dataclasses import dataclass
@@ -397,8 +398,8 @@ async def _upgrade_tls(
 async def probe_socks_mt_api(
     socks_host: str,
     socks_port: int,
-    timeout_s: float = 8.0,
-    max_rtt_ms: int = 7500,
+    timeout_s: float = 6.0,
+    max_rtt_ms: int = 5500,
 ) -> tuple[bool, int, str]:
     """Probe Moonton API over SOCKS5+TLS and enforce HTTP status + RTT budget."""
     t0 = time.monotonic()
@@ -1044,6 +1045,7 @@ class OvpnSlotManager:
         log_chunks: list[str] = []
         log_txt = ""
         auth_failed = False
+        dns_failed = False
         def _drain_log() -> None:
             nonlocal last_sz, log_txt
             if os.path.isfile(log_path):
@@ -1064,6 +1066,14 @@ class OvpnSlotManager:
                 auth_failed = True
                 LOG.warning("slot %d auth failed for %s", slot, abs_cfg)
                 break
+            if (
+                "Cannot resolve host address" in log_txt
+                or "Name or service not known" in log_txt
+                or "No address associated with hostname" in log_txt
+            ):
+                dns_failed = True
+                LOG.warning("slot %d dns resolve failed for %s", slot, abs_cfg)
+                break
             if "network-unreachable" in log_txt or "Network unreachable" in log_txt:
                 LOG.warning("slot %d network unreachable for %s", slot, abs_cfg)
                 break
@@ -1077,8 +1087,10 @@ class OvpnSlotManager:
             await asyncio.sleep(0.05)
 
         if not ready:
-            self._last_rtt_ms[abs_cfg] = 99999 if auth_failed else 9999
-            self._last_fail_kind[abs_cfg] = "auth" if auth_failed else "handshake"
+            self._last_rtt_ms[abs_cfg] = 99999 if (auth_failed or dns_failed) else 9999
+            self._last_fail_kind[abs_cfg] = (
+                "auth" if auth_failed else ("dns" if dns_failed else "handshake")
+            )
             if auth_failed:
                 ak = self._cfg_auth.get(abs_cfg, self.auth_file) or os.path.dirname(abs_cfg)
                 self._auth_failed_events[ak] = time.monotonic()
@@ -2016,6 +2028,8 @@ class GatewayServer:
     FAIL_COOLDOWN_S = 300.0
     MAX_FAIL_COOLDOWN_S = 1800.0
     MAX_WAF_BLOCKED_COOLDOWN_S = 3600.0
+    QUARANTINE_COOLDOWN_S = 21600.0
+    HANDSHAKE_DEAD_COOLDOWN_S = 14400.0
     MIN_REST_COOLDOWN_S = 60.0
     SLOW_RTT_MS = 2500
     MAX_BODY_BYTES = 65536
@@ -2029,7 +2043,7 @@ class GatewayServer:
     MAX_ROTATE_ATTEMPTS = 12
     ROTATE_TIMEOUT_S = 50.0
     MAX_RECOVERY_ATTEMPTS = 6
-    RECOVERY_TIMEOUT_S = 24.0
+    RECOVERY_TIMEOUT_S = 36.0
     MAX_API_CONNS = 256
     MAX_PER_IP_API_CONNS = 128
     AUTH_FAIL_MAX = 20
@@ -2139,8 +2153,12 @@ class GatewayServer:
         self._cooldown_started: dict[str, tuple[float, float]] = {}
         self._fail_streaks: dict[str, int] = {}
         self._waf_blocked_streaks: dict[str, int] = {}
+        self._hard_bad_cfgs: dict[str, float] = {}
+        self._dead_dns_hosts: dict[str, float] = {}
+        self._prov_health: dict[str, tuple[float, float]] = {}
         self._auth_cooldowns: dict[str, float] = {}
         self._auth_fail_streaks: dict[str, int] = {}
+        self._dns_check_task: asyncio.Task[None] | None = None
         self._nord_handshake_sem = asyncio.Semaphore(self.NORD_MAX_CONCURRENT_HANDSHAKES)
         self._nord_pace_lock = asyncio.Lock()
         self._nord_last_handshake_mono: float | None = None
@@ -2169,7 +2187,7 @@ class GatewayServer:
 
     def _build_config_index(
         self, configs: list[str], cfg_auth: dict[str, str], auth_file: str
-    ) -> tuple[list[str], dict[str, str], str, Counter[str], dict[str, dict[str, list[str]]], dict[str, int], dict[str, int], bool, dict[str, tuple[str, int, str, int, str, str]], dict[tuple[str, str], list[str]], dict[str, int], int]:
+    ) -> tuple[list[str], dict[str, str], str, Counter[str], dict[str, dict[str, list[str]]], dict[str, int], dict[str, int], bool, dict[str, tuple[str, int, str, int, str, str]], dict[tuple[str, str], list[str]], dict[str, int], int, tuple[tuple[str, str, int, int, int, int, int, tuple[int, ...], tuple[tuple[int, str, str, int, str, int, str, str], ...]], ...], tuple[str, ...]]:
         pool_by_provider = Counter(_provider_label(c) for c in configs)
         prov_unique_cfgs: dict[str, dict[str, list[str]]] = {}
         prov_caps: dict[str, int] = {}
@@ -2178,8 +2196,9 @@ class GatewayServer:
         prov_by_ip: dict[tuple[str, str], list[str]] = {}
         prov_t02_ips: dict[str, set[str]] = {}
         seen_ak_prov: set[tuple[str, str]] = set()
+        buckets_map: dict[tuple[str, str, int], list[tuple[int, str, str, int, str, int, str, str]]] = {}
         all_capped = bool(configs)
-        for c in configs:
+        for idx, c in enumerate(configs):
             prov = _provider_label(c)
             tier = _ovpn_region_tier(c)
             bname = os.path.basename(c).lower()
@@ -2195,6 +2214,7 @@ class GatewayServer:
                     all_capped = False
             rip = _extract_ovpn_remote_ip(c)
             cfg_meta[c] = (prov, tier, ak, cap, bname, rip)
+            buckets_map.setdefault((ak, prov, tier), []).append((idx, c, prov, tier, ak, cap, bname, rip))
             if rip:
                 prov_by_ip.setdefault((prov, rip), []).append(c)
             if tier <= 2:
@@ -2205,7 +2225,20 @@ class GatewayServer:
             prov_cap_sum = sum(prov_caps.values())
             if prov_cap_sum > 0:
                 eff_max_slots = min(eff_max_slots, prov_cap_sum)
-        return configs, cfg_auth, auth_file, pool_by_provider, prov_unique_cfgs, prov_caps, auth_caps, all_capped, cfg_meta, prov_by_ip, prov_t02_counts, eff_max_slots
+        cfg_buckets: list[tuple[str, str, int, int, int, int, int, tuple[int, ...], tuple[tuple[int, str, str, int, str, int, str, str], ...]]] = []
+        ak_seen: set[str] = set()
+        for (ak, prov, tier), items in buckets_map.items():
+            rb = 0 if tier <= 2 else (1 if tier == 3 else 2)
+            pord = self._PROVIDER_ORDER.get(prov, 99)
+            caps = [it[5] for it in items]
+            min_cap = min(caps)
+            max_cap = max(caps)
+            cfg_buckets.append((ak, prov, tier, rb, pord, min_cap, max_cap, tuple(it[0] for it in items), tuple(items)))
+            ak_seen.add(ak)
+        return (
+            configs, cfg_auth, auth_file, pool_by_provider, prov_unique_cfgs, prov_caps, auth_caps,
+            all_capped, cfg_meta, prov_by_ip, prov_t02_counts, eff_max_slots, tuple(cfg_buckets), tuple(sorted(ak_seen)),
+        )
 
     def _apply_config_index(
         self,
@@ -2221,6 +2254,8 @@ class GatewayServer:
         prov_by_ip: dict[tuple[str, str], list[str]],
         prov_t02_counts: dict[str, int],
         eff_max_slots: int,
+        cfg_buckets: tuple[tuple[str, str, int, int, int, int, int, tuple[int, ...], tuple[tuple[int, str, str, int, str, int, str, str], ...]], ...],
+        ak_list: tuple[str, ...],
     ) -> None:
         self._configs = configs
         self._cfg_auth = cfg_auth
@@ -2234,6 +2269,106 @@ class GatewayServer:
         self._prov_by_ip = prov_by_ip
         self._prov_t02_counts = prov_t02_counts
         self.max_slots = eff_max_slots
+        self._cfg_buckets = cfg_buckets
+        self._ak_list = ak_list
+
+    @staticmethod
+    def _remote_hostname(rip: str) -> str:
+        if not rip:
+            return ""
+        host = rip.split("+", 1)[0].strip("[]")
+        if not host:
+            return ""
+        try:
+            ipaddress.ip_address(host)
+            return ""
+        except ValueError:
+            return host
+
+    def _apply_dead_dns_hosts_locked(self, now: float) -> None:
+        for h in [h for h, exp in self._dead_dns_hosts.items() if exp <= now]:
+            self._dead_dns_hosts.pop(h, None)
+        if not self._dead_dns_hosts:
+            return
+        for c, meta in self._cfg_meta.items():
+            host = self._remote_hostname(meta[5])
+            if not host:
+                continue
+            exp = self._dead_dns_hosts.get(host, 0.0)
+            if exp <= now:
+                continue
+            dur = max(self.COOLDOWN_S, exp - now)
+            self._mark_cooldown(c, dur)
+            for sib in self._cooldown_targets(c):
+                self._fail_streaks[sib] = max(self._fail_streaks.get(sib, 0), 5)
+                self._hard_bad_cfgs[sib] = max(self._hard_bad_cfgs.get(sib, 0.0), now + dur)
+
+    async def _validate_remote_dns_bg(self) -> None:
+        try:
+            now = time.monotonic()
+            async with self._lock:
+                host_to_cfgs: dict[str, list[str]] = {}
+                for c, meta in self._cfg_meta.items():
+                    host = self._remote_hostname(meta[5])
+                    if not host:
+                        continue
+                    if self._dead_dns_hosts.get(host, 0.0) > now:
+                        continue
+                    host_to_cfgs.setdefault(host, []).append(c)
+            if not host_to_cfgs or self._stopping:
+                return
+            sem = asyncio.Semaphore(16)
+            perm_errnos = {
+                getattr(socket, "EAI_NONAME", -2),
+                getattr(socket, "EAI_NODATA", -5),
+                -2,
+                -5,
+            }
+
+            async def _check_host(host: str) -> tuple[str, int]:
+                async with sem:
+                    if self._stopping:
+                        return host, 0
+                    try:
+                        await asyncio.to_thread(socket.getaddrinfo, host, None, socket.AF_INET)
+                        return host, 1
+                    except socket.gaierror as exc:
+                        return host, (-1 if exc.errno in perm_errnos else 0)
+                    except Exception:
+                        return host, 0
+
+            results = await asyncio.gather(*(_check_host(h) for h in host_to_cfgs))
+            if self._stopping:
+                return
+            ok_cnt = sum(1 for _, st in results if st == 1)
+            dead_hosts = [h for h, st in results if st == -1]
+            # Only bulk-quarantine when live DNS works (ok_cnt > 0) so offline dev/test hosts never false-trigger.
+            if ok_cnt <= 0 or not dead_hosts:
+                return
+            now = time.monotonic()
+            dur = max(self.COOLDOWN_S, self.QUARANTINE_COOLDOWN_S)
+            q_cnt = 0
+            async with self._lock:
+                for h in dead_hosts:
+                    self._dead_dns_hosts[h] = now + dur
+                    for c in host_to_cfgs.get(h, ()):
+                        self._mark_cooldown(c, dur)
+                        for sib in self._cooldown_targets(c):
+                            self._fail_streaks[sib] = max(self._fail_streaks.get(sib, 0), 5)
+                            self._hard_bad_cfgs[sib] = max(self._hard_bad_cfgs.get(sib, 0.0), now + dur)
+                            q_cnt += 1
+            LOG.warning("DNS precheck quarantined %d dead hostnames (%d configs)", len(dead_hosts), q_cnt)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            LOG.warning("DNS precheck error: %s", exc)
+
+    def _schedule_dns_precheck(self) -> None:
+        if self._stopping or not isinstance(self.slot_manager, OvpnSlotManager):
+            return
+        if self._dns_check_task is not None and not self._dns_check_task.done():
+            self._dns_check_task.cancel()
+        self._dns_check_task = asyncio.create_task(self._validate_remote_dns_bg())
 
     async def _api_reload(self) -> tuple[int, dict[str, Any]]:
         """Hot-reload .ovpn pool from disk without dropping active leases or tunnels."""
@@ -2267,10 +2402,15 @@ class GatewayServer:
                 self._fail_streaks.pop(k, None)
             for k in [k for k in self._waf_blocked_streaks if k not in valid_set]:
                 self._waf_blocked_streaks.pop(k, None)
+            for k in [k for k in self._hard_bad_cfgs if k not in valid_set]:
+                self._hard_bad_cfgs.pop(k, None)
+            self._apply_dead_dns_hosts_locked(time.monotonic())
             self._rr_idx %= len(self._configs)
             prov_counts = {p: len(v) for p, v in self._prov_unique_cfgs.items()}
             total_cfgs = len(self._configs)
             eff_max = self.max_slots
+        if self._server is not None:
+            self._schedule_dns_precheck()
         LOG.info("Hot-reloaded %d configs (max_slots=%d)", total_cfgs, eff_max)
         print(f"[ufasproxy] Hot-reloaded {total_cfgs} configs (max_slots={eff_max})", flush=True)
         return 200, {"ok": True, "total_configs": total_cfgs, "max_slots": eff_max, "providers": prov_counts}
@@ -2289,10 +2429,16 @@ class GatewayServer:
             self._auth_check_task = asyncio.create_task(self._auth_check_loop())
         if self.tg_enabled:
             self._tg_task = asyncio.create_task(self._tg_loop())
+        self._schedule_dns_precheck()
         LOG.info("Gateway listening on %s:%d (public_ip=%s)", self.host, self.port, self.public_ip)
 
     async def stop(self) -> None:
         self._stopping = True
+        if self._dns_check_task is not None:
+            self._dns_check_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._dns_check_task
+            self._dns_check_task = None
         if self._tg_task is not None:
             self._tg_wake.set()
             self._tg_task.cancel()
@@ -2444,39 +2590,76 @@ class GatewayServer:
             for sib in self._cooldown_targets(cfg):
                 self._waf_blocked_streaks.pop(sib, None)
 
+    def _record_provider_outcome(self, cfg: str, ok: bool) -> None:
+        meta = self._cfg_meta.get(cfg)
+        prov = meta[0] if meta else _provider_label(cfg)
+        ok_ema, fail_ema = self._prov_health.get(prov, (0.0, 0.0))
+        if ok:
+            self._prov_health[prov] = (ok_ema * 0.92 + 1.0, fail_ema * 0.92)
+        else:
+            self._prov_health[prov] = (ok_ema * 0.92, fail_ema * 0.92 + 1.0)
+
+    def _prov_health_penalty(self, prov: str) -> int:
+        ok_ema, fail_ema = self._prov_health.get(prov, (0.0, 0.0))
+        tot = ok_ema + fail_ema
+        if tot < 4.0:
+            return 0
+        fail_rate = fail_ema / tot
+        if fail_rate >= 0.70:
+            return 4
+        if fail_rate >= 0.45:
+            return 2
+        if fail_rate >= 0.25:
+            return 1
+        return 0
+
     def _mark_failed(self, cfg: str) -> None:
         """Apply escalating cooldown to repeat-failing configs and trip auth-level backoff on bursts."""
         if not cfg:
             return
         now = time.monotonic()
+        targets = self._cooldown_targets(cfg)
         prev_exp = self._cooldowns.get(cfg, 0.0)
-        prev_streak = self._fail_streaks.get(cfg, 0)
-        if prev_exp > 0.0 and (now - prev_exp) >= self.COOLDOWN_S:
-            prev_streak = 0
+        stale_decayed = prev_exp > 0.0 and (now - prev_exp) >= self.COOLDOWN_S
+        prev_streak = 0 if stale_decayed else self._fail_streaks.get(cfg, 0)
         streak = prev_streak + 1
-        self._fail_streaks[cfg] = streak
+        for sib in targets:
+            if stale_decayed:
+                self._fail_streaks[sib] = streak
+            else:
+                self._fail_streaks[sib] = max(self._fail_streaks.get(sib, 0), streak)
         meta = self._cfg_meta.get(cfg)
         prov = meta[0] if meta else _provider_label(cfg)
         ak = meta[2] if meta else (self._cfg_auth.get(cfg, self._auth_file) or os.path.dirname(os.path.abspath(cfg)))
         fail_kinds = getattr(self.slot_manager, "_last_fail_kind", None)
         fail_kind = fail_kinds.pop(os.path.abspath(cfg), "") if isinstance(fail_kinds, dict) else ""
-        if fail_kind == "probe_ban":
+        auth_ev = getattr(self.slot_manager, "_auth_failed_events", {})
+        ev_ts = auth_ev.get(ak)
+        is_auth_fail = (fail_kind == "auth") or (
+            fail_kind == "" and ev_ts is not None and (now - ev_ts) < 15.0
+        )
+
+        if fail_kind in ("dns", "auth") or is_auth_fail:
+            dur = max(self.COOLDOWN_S, self.QUARANTINE_COOLDOWN_S)
+            for sib in targets:
+                self._fail_streaks[sib] = max(self._fail_streaks.get(sib, 0), 5)
+                self._hard_bad_cfgs[sib] = max(self._hard_bad_cfgs.get(sib, 0.0), now + dur)
+        elif fail_kind == "probe_ban":
             ban_base = max(600.0, self.COOLDOWN_S * 2.0)
             dur = min(self.MAX_FAIL_COOLDOWN_S, ban_base * min(3, streak))
+        elif fail_kind == "handshake" and streak >= 3:
+            dur = 3600.0 if streak == 3 else self.HANDSHAKE_DEAD_COOLDOWN_S
         else:
             base = max(self.COOLDOWN_S, self.FAIL_COOLDOWN_S)
             steps = (base, base * 2.0, base * 3.0)
             dur = min(self.MAX_FAIL_COOLDOWN_S, steps[min(len(steps) - 1, streak - 1)])
         dur = max(self.COOLDOWN_S, dur)
         self._mark_cooldown(cfg, dur)
-        if fail_kind in ("probe", "probe_ban"):
-            # OpenVPN auth succeeded; never ban a healthy account over a slow/blocked exit IP probe.
+        if fail_kind != "probe_ban":
+            self._record_provider_outcome(cfg, ok=False)
+        if fail_kind in ("probe", "probe_ban", "dns"):
+            # OpenVPN auth succeeded (or DNS failed on specific server); never ban a healthy account.
             return
-        auth_ev = getattr(self.slot_manager, "_auth_failed_events", {})
-        ev_ts = auth_ev.get(ak)
-        is_auth_fail = (fail_kind == "auth") or (
-            fail_kind == "" and ev_ts is not None and (time.monotonic() - ev_ts) < 15.0
-        )
         if not is_auth_fail:
             # Non-auth handshake/timeout failures are per-server, never an account-wide credential ban.
             return
@@ -2513,6 +2696,10 @@ class GatewayServer:
         ak = meta[2] if meta else (self._cfg_auth.get(cfg, self._auth_file) or os.path.dirname(os.path.abspath(cfg)))
         self._auth_fail_streaks.pop(ak, None)
         self._auth_cooldowns.pop(ak, None)
+        for sib in self._cooldown_targets(cfg):
+            self._fail_streaks.pop(sib, None)
+            self._hard_bad_cfgs.pop(sib, None)
+        self._record_provider_outcome(cfg, ok=True)
         if prov == "nord":
             self._nord_auth_fail_streak = 0
             self._nord_circuit_until = 0.0
@@ -2581,7 +2768,7 @@ class GatewayServer:
         return 3
 
     def _pick_next_config(self, exclude: set[str], allow_cooldown_fallback: bool, avoid_auth: str = "") -> str | None:
-        """Pick pre-indexed healthy configs respecting provider/auth caps, auth circuit-breakers, and optional avoid_auth."""
+        """Pick pre-indexed healthy configs via O(buckets) pruning while enforcing caps, dedup, and quarantine."""
         now = time.monotonic()
         used = set(self._reserved_cfgs.values()) | exclude
         n = len(self._configs)
@@ -2605,102 +2792,175 @@ class GatewayServer:
         rtt_map = getattr(self.slot_manager, "_last_rtt_ms", None)
         if not isinstance(rtt_map, dict):
             rtt_map = {}
+        rtt_get = rtt_map.get
+        fast_cfgs = {c for c, rv in rtt_map.items() if rv is not None and int(rv) < 450} if rtt_map else set()
 
-        def _rtt_bucket(cfg: str) -> int:
-            return self._rtt_bucket_for(rtt_map.get(cfg))
+        cfg_meta = self._cfg_meta
+        used_bnames = {cfg_meta[c][4] for c in used if c in cfg_meta}
+        used_ips = {cfg_meta[c][5] for c in used if c in cfg_meta and cfg_meta[c][5]}
 
-        def _is_slow_rtt(cfg: str) -> int:
-            rtt_v = rtt_map.get(cfg)
-            return 1 if (rtt_v is not None and int(rtt_v) >= self.SLOW_RTT_MS) else 0
-
-        used_bnames = {self._cfg_meta[c][4] for c in used if c in self._cfg_meta}
-        used_ips = {self._cfg_meta[c][5] for c in used if c in self._cfg_meta and self._cfg_meta[c][5]}
-
-        def _prov_util(pr: str) -> float:
+        prov_scores: dict[str, int] = {}
+        for pr in self._pool_by_provider:
             pcap = self._prov_caps.get(pr, 0) or self._pool_by_provider.get(pr, 1)
-            return active_by_prov.get(pr, 0) / max(1, pcap)
+            prov_scores[pr] = int((active_by_prov.get(pr, 0) / max(1, pcap)) * 5) + self._prov_health_penalty(pr)
 
-        def _region_band(tier: int) -> int:
-            return 0 if tier <= 2 else (1 if tier == 3 else 2)
+        cd_get = self._cooldowns.get
+        cd_started_get = self._cooldown_started.get
+        fs_get = self._fail_streaks.get
+        ws_get = self._waf_blocked_streaks.get
+        hb_get = self._hard_bad_cfgs.get
+        auth_cd_get = self._auth_cooldowns.get
+        rr_idx = self._rr_idx
+        slow_rtt_ms = self.SLOW_RTT_MS
+        min_rest_s = self.MIN_REST_COOLDOWN_S
+        clean_cd_fn = self._clean_cooldown_for
 
-        def _rested_s(cfg: str, exp: float) -> float:
-            rec = self._cooldown_started.get(cfg)
-            if rec is not None and rec[1] == exp:
-                return max(0.0, now - rec[0])
-            return max(0.0, self._clean_cooldown_for(cfg) - max(0.0, exp - now))
+        has_auth_cd = any(auth_cd_get(ak, 0.0) > now for ak in self._ak_list)
+        skip_modes = (True, False) if has_auth_cd else (True,)
+        nord_tripped = self._nord_circuit_until > now
 
-        def _rested_lt_min(cfg: str, exp: float) -> int:
-            return 1 if _rested_s(cfg, exp) < self.MIN_REST_COOLDOWN_S else 0
+        for skip_bad_auth in skip_modes:
+            elig_buckets: list[
+                tuple[int, int, int, int, int, int, bool, tuple[int, ...], tuple[tuple[int, str, str, int, str, int, str, str], ...]]
+            ] = []
+            for ak, pr, tier, rb, pord, min_cap, max_cap, idxs, items in self._cfg_buckets:
+                if pr == "nord" and nord_tripped:
+                    continue
+                if skip_bad_auth and auth_cd_get(ak, 0.0) > now:
+                    continue
+                a_cnt = active_by_auth.get(ak, 0)
+                if min_cap > 0 and min_cap == max_cap and a_cnt >= max_cap:
+                    continue
+                is_avoid = 1 if (avoid_auth and ak == avoid_auth) else 0
+                p_score = prov_scores.get(pr, 0)
+                elig_buckets.append((is_avoid, rb, p_score, a_cnt, tier, pord, min_cap != max_cap, idxs, items))
+            if not elig_buckets:
+                continue
+            elig_buckets.sort(key=lambda b: (b[0], b[1], b[2], b[3], b[4], b[5]))
 
-        def _pick_from(cands: list[tuple[int, str, str, int, str, str, str]], balance_auth: bool = False, use_cooldown: bool = False) -> str | None:
-            fresh = [ic for ic in cands if self._cooldowns.get(ic[1], 0.0) <= now]
-            if fresh:
-                chosen_i, chosen_c, _, _, _, _, _ = min(
-                    fresh,
-                    key=lambda ic: (
-                        1 if (ic[6] and ic[6] in used_ips) else 0,
-                        1 if ic[5] in used_bnames else 0,
-                        1 if (avoid_auth and ic[4] == avoid_auth) else 0,
-                        _is_slow_rtt(ic[1]),
-                        _region_band(ic[3]),
-                        int(_prov_util(ic[2]) * 5),
-                        active_by_auth.get(ic[4], 0) if balance_auth else 0,
-                        ic[3],
-                        _rtt_bucket(ic[1]),
-                        self._PROVIDER_ORDER.get(ic[2], 99),
-                    ),
-                )
-                prev_exp = self._cooldowns.get(chosen_c, 0.0)
+            # Pass 1: fresh (non-cooldown) candidates with bucket lower-bound pruning.
+            best_fresh_key: tuple[int, ...] | None = None
+            best_fresh_item: tuple[int, str, str, int, str, int, str, str] | None = None
+            for is_avoid, rb, p_score, a_cnt, tier, pord, var_cap, idxs, items in elig_buckets:
+                if best_fresh_key is not None and (0, 0, is_avoid, 0, rb, p_score, a_cnt, tier, 0, pord) > best_fresh_key[:10]:
+                    break
+                blen = len(items)
+                start = bisect.bisect_left(idxs, rr_idx)
+                if start >= blen:
+                    start = 0
+                for off in range(blen):
+                    it = items[(start + off) % blen]
+                    if var_cap and it[5] > 0 and a_cnt >= it[5]:
+                        continue
+                    c = it[1]
+                    if c in used or cd_get(c, 0.0) > now:
+                        continue
+                    rv = rtt_get(c)
+                    if rv is None:
+                        rbk, is_slow = 1, 0
+                    else:
+                        rvi = int(rv)
+                        is_slow = 1 if rvi >= slow_rtt_ms else 0
+                        rbk = 0 if rvi < 450 else (1 if rvi < 800 else (2 if rvi < 1200 else 3))
+                    k = (
+                        1 if (it[7] and it[7] in used_ips) else 0,
+                        1 if it[6] in used_bnames else 0,
+                        is_avoid,
+                        is_slow,
+                        rb,
+                        p_score,
+                        a_cnt,
+                        tier,
+                        rbk,
+                        pord,
+                        (it[0] - rr_idx) % n,
+                    )
+                    if best_fresh_key is None or k < best_fresh_key:
+                        best_fresh_key = k
+                        best_fresh_item = it
+                        if k[0] == 0 and k[1] == 0 and is_slow == 0 and (rbk == 0 or not fast_cfgs):
+                            break
+
+            if best_fresh_item is not None:
+                chosen_i, chosen_c = best_fresh_item[0], best_fresh_item[1]
+                prev_exp = cd_get(chosen_c, 0.0)
                 if prev_exp > 0.0 and (now - prev_exp) >= self.COOLDOWN_S:
-                    self._fail_streaks.pop(chosen_c, None)
-                    self._waf_blocked_streaks.pop(chosen_c, None)
-            elif use_cooldown:
-                chosen_i, chosen_c, _, _, _, _, _ = min(
-                    cands,
-                    key=lambda ic: (
-                        1 if (ic[6] and ic[6] in used_ips) else 0,
-                        1 if ic[5] in used_bnames else 0,
-                        1 if (avoid_auth and ic[4] == avoid_auth) else 0,
-                        1 if (self._fail_streaks.get(ic[1], 0) > 0 or self._waf_blocked_streaks.get(ic[1], 0) > 0) else 0,
-                        1 if self._waf_blocked_streaks.get(ic[1], 0) > 0 else 0,
-                        _is_slow_rtt(ic[1]),
-                        _rested_lt_min(ic[1], self._cooldowns.get(ic[1], 0.0)),
-                        _region_band(ic[3]),
-                        int(_prov_util(ic[2]) * 5),
-                        active_by_auth.get(ic[4], 0) if balance_auth else 0,
-                        ic[3],
-                        _rtt_bucket(ic[1]),
-                        self._fail_streaks.get(ic[1], 0) + self._waf_blocked_streaks.get(ic[1], 0),
-                        int(max(0.0, self._cooldowns.get(ic[1], 0.0) - now) // 15),
-                        self._PROVIDER_ORDER.get(ic[2], 99),
-                    ),
-                )
-            else:
-                return None
-            self._rr_idx = (chosen_i + 1) % n
-            return chosen_c
+                    for sib in self._cooldown_targets(chosen_c):
+                        self._fail_streaks.pop(sib, None)
+                        self._waf_blocked_streaks.pop(sib, None)
+                        self._hard_bad_cfgs.pop(sib, None)
+                self._rr_idx = (chosen_i + 1) % n
+                return chosen_c
 
-        rotated = [((self._rr_idx + off) % n, self._configs[(self._rr_idx + off) % n]) for off in range(n)]
-        # Strictly enforce per-auth concurrent tunnel caps (cap > 0); within capped pass prefer healthy auths first.
-        for skip_bad_auth in (True, False):
-            for use_cooldown in ((False, True) if allow_cooldown_fallback else (False,)):
-                all_cands: list[tuple[int, str, str, int, str, str, str]] = []
-                for idx, c in rotated:
+            if not allow_cooldown_fallback:
+                continue
+
+            # Pass 2: cooldown fallback with bucket lower-bound pruning and bounded sampling on large buckets.
+            best_cd_key: tuple[int, ...] | None = None
+            best_cd_item: tuple[int, str, str, int, str, int, str, str] | None = None
+            for is_avoid, rb, p_score, a_cnt, tier, pord, var_cap, idxs, items in elig_buckets:
+                if best_cd_key is not None and (0, 0, is_avoid, 0, 0, 0, 0, 0, 0, rb, p_score, a_cnt, tier, 0, 0, 0, pord) > best_cd_key[:17]:
+                    break
+                blen = len(items)
+                start = bisect.bisect_left(idxs, rr_idx)
+                if start >= blen:
+                    start = 0
+                step = 1 if blen <= 96 else max(1, blen // 48)
+                for off in range(0, blen, step):
+                    it = items[(start + off) % blen]
+                    if var_cap and it[5] > 0 and a_cnt >= it[5]:
+                        continue
+                    c = it[1]
                     if c in used:
                         continue
-                    pr, tier, ak, cap, bn, rip = self._cfg_meta[c]
-                    if pr == "nord" and self._nord_circuit_until > now:
-                        continue
-                    if skip_bad_auth and self._auth_cooldowns.get(ak, 0.0) > now:
-                        continue
-                    if cap > 0 and active_by_auth.get(ak, 0) >= cap:
-                        continue
-                    all_cands.append((idx, c, pr, tier, ak, bn, rip))
-                if not all_cands:
-                    continue
-                picked = _pick_from(all_cands, balance_auth=True, use_cooldown=use_cooldown)
-                if picked is not None:
-                    return picked
+                    exp = cd_get(c, 0.0)
+                    rec = cd_started_get(c)
+                    if rec is not None and rec[1] == exp:
+                        rested_s = max(0.0, now - rec[0])
+                    else:
+                        rested_s = max(0.0, clean_cd_fn(c) - max(0.0, exp - now))
+                    rest_lt = 1 if rested_s < min_rest_s else 0
+                    f_s = fs_get(c, 0)
+                    w_s = ws_get(c, 0)
+                    hard_bad = 1 if hb_get(c, 0.0) > now else 0
+                    rv = rtt_get(c)
+                    if rv is None:
+                        rbk, is_slow = 1, 0
+                    else:
+                        rvi = int(rv)
+                        is_slow = 1 if rvi >= slow_rtt_ms else 0
+                        rbk = 0 if rvi < 450 else (1 if rvi < 800 else (2 if rvi < 1200 else 3))
+                    rem15 = int(max(0.0, exp - now) // 15)
+                    k = (
+                        1 if (it[7] and it[7] in used_ips) else 0,
+                        1 if it[6] in used_bnames else 0,
+                        is_avoid,
+                        hard_bad,
+                        1 if f_s >= 3 else 0,
+                        1 if (f_s > 0 or w_s > 0) else 0,
+                        1 if w_s > 0 else 0,
+                        is_slow,
+                        rest_lt,
+                        rb,
+                        p_score,
+                        a_cnt,
+                        tier,
+                        rbk,
+                        f_s + w_s,
+                        rem15,
+                        pord,
+                        (it[0] - rr_idx) % n,
+                    )
+                    if best_cd_key is None or k < best_cd_key:
+                        best_cd_key = k
+                        best_cd_item = it
+                        if k[:9] == (0, 0, is_avoid, 0, 0, 0, 0, 0, 0) and (rbk == 0 or not fast_cfgs) and rem15 == 0:
+                            break
+
+            if best_cd_item is not None:
+                self._rr_idx = (best_cd_item[0] + 1) % n
+                return best_cd_item[1]
+
         return None
 
     def _schedule_slot_recovery(self, lease_id: str, entry: _SlotEntry, failed_cfg: str) -> None:
@@ -2753,21 +3013,18 @@ class GatewayServer:
                 if self._reserved_cfgs.get(slot) == cfg_name:
                     self._reserved_cfgs.pop(slot, None)
 
-        rec_deadline = time.monotonic() + self.RECOVERY_TIMEOUT_S
-        lock_rem = rec_deadline - time.monotonic()
-        if lock_rem <= 0:
-            self._recovering_slots.discard(slot)
-            return
+        lock_wait_s = min(15.0, max(0.05, self.RECOVERY_TIMEOUT_S))
         try:
-            await asyncio.wait_for(lock.acquire(), timeout=lock_rem)
+            await asyncio.wait_for(lock.acquire(), timeout=lock_wait_s)
         except (asyncio.TimeoutError, TimeoutError):
             self._recovering_slots.discard(slot)
             return
 
+        rec_deadline = time.monotonic() + self.RECOVERY_TIMEOUT_S
         try:
             attempted: set[str] = {failed_cfg} if failed_cfg else set()
             failed_ak = self._cfg_meta[failed_cfg][2] if failed_cfg in self._cfg_meta else ""
-            min_rec_rem = min(10.0, self.RECOVERY_TIMEOUT_S * 0.45)
+            min_rec_rem = min(15.0, self.RECOVERY_TIMEOUT_S * 0.45)
             for _attempt in range(self.MAX_RECOVERY_ATTEMPTS):
                 rem = rec_deadline - time.monotonic()
                 if rem <= (min_rec_rem if _attempt > 0 else 0.0):
@@ -3644,7 +3901,7 @@ class GatewayServer:
                     raise
 
             stop_err: tuple[int, dict[str, Any]] | None = None
-            min_retry_rem = min(12.0, self.ROTATE_TIMEOUT_S * 0.28)
+            min_retry_rem = min(15.0, self.ROTATE_TIMEOUT_S * 0.35)
             for _attempt in range(self.MAX_ROTATE_ATTEMPTS):
                 rem = rot_deadline - time.monotonic()
                 if rem <= (min_retry_rem if _attempt > 0 else 0.0):

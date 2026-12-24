@@ -8039,13 +8039,20 @@ def create_app(
             status, gw_resp = await _gw_http_call("POST", "/heartbeat", body, timeout_s=30.0)
         async with broker_lock:
             rec2 = active_broker_leases.get(lid)
-            if status == 404 and "unknown proxy" not in str((gw_resp or {}).get("error") or "").lower():
+            if _is_dead_lease_404(status, gw_resp):
                 _pop_broker_lease_locked(lid)
                 _save_broker_leases_locked()
             elif rec2 is not None and 200 <= status < 300 and gw_resp.get("expires_at"):
                 rec2["expires_at"] = float(gw_resp["expires_at"])
                 _save_broker_leases_locked()
         return JSONResponse(status_code=status, content=gw_resp)
+
+    def _is_dead_lease_404(status: int, gw_resp) -> bool:
+        """Return True iff Gateway 404 explicitly indicates a missing/dead lease rather than a proxy error."""
+        if status != 404 or not isinstance(gw_resp, dict):
+            return False
+        err_low = str(gw_resp.get("error") or gw_resp.get("detail") or "").lower()
+        return ("lease" in err_low) and ("unknown proxy" not in err_low)
 
     @app.post("/api/v1/agent/vpn/rotate")
     async def agent_vpn_rotate(request: Request, vps_id: str = Depends(require_agent_auth)):
@@ -8192,7 +8199,7 @@ def create_app(
                 status, gw_resp = await _gw_http_call("POST", "/rotate", gw_body, timeout_s=120.0, retries=1)
             async with broker_lock:
                 rec2 = active_broker_leases.get(lid)
-                if status == 404 and "unknown proxy" not in str((gw_resp or {}).get("error") or "").lower():
+                if _is_dead_lease_404(status, gw_resp):
                     _pop_broker_lease_locked(lid)
                     _save_broker_leases_locked()
                 elif rec2 is not None and 200 <= status < 300 and isinstance(gw_resp, dict):
@@ -8214,7 +8221,7 @@ def create_app(
             status, gw_resp = await _gw_http_call("POST", "/rotate", body, timeout_s=120.0, retries=1)
         async with broker_lock:
             rec2 = active_broker_leases.get(lid)
-            if status == 404 and "unknown proxy" not in str((gw_resp or {}).get("error") or "").lower():
+            if _is_dead_lease_404(status, gw_resp):
                 _pop_broker_lease_locked(lid)
                 _save_broker_leases_locked()
             elif rec2 is not None and 200 <= status < 300 and gw_resp.get("expires_at"):
