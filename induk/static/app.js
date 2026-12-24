@@ -1563,6 +1563,16 @@ if ($("gw-auth-box")) {
   });
 }
 
+const _GW_PROV_ALIASES = {
+  nordvpn: "nord",
+  protonvpn: "proton",
+  piavpn: "pia",
+  surfsharkvpn: "surfshark",
+  expressvpn: "express",
+  cyberghostvpn: "cyberghost",
+  hmavpn: "hma",
+};
+
 function _parseGwAuthTxt(rawText) {
   const lines = String(rawText || "").replace(/^\uFEFF/, "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   if (!lines.length) throw new Error("File .txt kosong.");
@@ -1571,7 +1581,8 @@ function _parseGwAuthTxt(rawText) {
   }
   const entries = [];
   for (let i = 0; i < lines.length; i += 3) {
-    const provider = lines[i].toLowerCase();
+    const rawProv = lines[i].toLowerCase();
+    const provider = _GW_PROV_ALIASES[rawProv] || rawProv;
     if (!/^[a-z0-9][a-z0-9_-]{1,20}$/.test(provider)) {
       throw new Error(`Baris ${i + 1}: provider "${lines[i]}" tidak valid.`);
     }

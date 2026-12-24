@@ -5066,9 +5066,15 @@ def create_app(
         await _invalidate_gw_cap_cache()
         return {**res, "ok": True, "gateway_url": g["url"]}
 
+    _GW_PROV_ALIASES = {
+        "nordvpn": "nord", "protonvpn": "proton", "piavpn": "pia", "surfsharkvpn": "surfshark",
+        "expressvpn": "express", "cyberghostvpn": "cyberghost", "hmavpn": "hma",
+    }
+
     @app.post("/api/v1/vpn/gateway/auths/add", dependencies=[Depends(require_owner_auth)])
     async def add_vpn_gateway_auth(body: GatewayAuthAddBody):
-        prov = (body.provider or "").strip().lower()
+        raw_prov = (body.provider or "").strip().lower()
+        prov = _GW_PROV_ALIASES.get(raw_prov, raw_prov)
         if not re.match(r"^[a-z0-9][a-z0-9_-]{1,20}$", prov):
             raise HTTPException(status_code=400, detail="Invalid provider")
         user = (body.username or "").strip()

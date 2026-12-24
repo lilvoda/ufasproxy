@@ -1237,6 +1237,12 @@ def test_vpn_gateway_auths_api_and_ui_contract(tmp_path, monkeypatch):
             json={"provider": "proton", "username": "u1", "password": "goodpass", "ovpn_zip_b64": big_zip_b64},
             headers=oh,
         ).status_code == 200
+        assert client.post(
+            "/api/v1/vpn/gateway/auths/add",
+            json={"provider": "NordVPN", "username": "u2", "password": "goodpass"},
+            headers=oh,
+        ).status_code == 200
+        assert calls[-1][2]["provider"] == "nord"
 
         async def fail_gw(*_a, **_kw):
             return 502, {"ok": False, "error": "VPN gateway unreachable"}
