@@ -1003,7 +1003,7 @@ def create_app(
         return "<redacted-proxy>"
 
     _proxyrack_cc_rr = [0]
-    _proxyrack_sea_ccs = ("SG", "ID", "MY", "TH", "VN")
+    _proxyrack_sea_ccs = ("SG", "ID", "MY")
 
     def _mint_hybrid_slot_proxy(proxies: list[str], slot_idx: int = 0) -> str:
         if not proxies:
