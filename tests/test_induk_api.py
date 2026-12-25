@@ -439,6 +439,26 @@ def test_agent_lookup_valid_endpoint(tmp_path, monkeypatch):
         assert client.post("/api/v1/agent/lookup-valid", json={"guid": 999, "session": "s1&id=1", "upas": "u:p"}, headers=ahdr).status_code == 422
         assert client.post("/api/v1/agent/lookup-valid", json={"guid": 10**30, "session": "s1", "upas": "u:p"}, headers=ahdr).status_code == 422
 
+        # When Gateway pool is configured but returns 503 (full/unavailable):
+        # 1) With INDUK_LOOKUP_ALLOW_DIRECT=1, lookup falls back to direct Induk IP (200 OK, proxy cleared)
+        monkeypatch.setattr(_info_mod, "get_full_upas_info", lambda guid, sess, dm, upas: sample_res)
+        seen_proxies: list[str] = []
+        orig_set_px = _info_mod.set_lookup_proxy
+        monkeypatch.setattr(_info_mod, "set_lookup_proxy", lambda u: (seen_proxies.append(u), orig_set_px(u))[1])
+        monkeypatch.setenv("INDUK_GATEWAY_URL", "http://127.0.0.1:9")
+        monkeypatch.setenv("INDUK_GATEWAY_TOKEN", "gw-tok")
+        res_fb = client.post("/api/v1/agent/lookup-valid", json={"guid": 999, "session": "s1", "upas": "u1:p1"}, headers=ahdr)
+        assert res_fb.status_code == 200 and res_fb.json()["info_res"] == sample_res
+        assert seen_proxies == [""]
+
+        # 2) Without INDUK_LOOKUP_ALLOW_DIRECT=1, backoff/direct is blocked and returns 503
+        monkeypatch.delenv("INDUK_LOOKUP_ALLOW_DIRECT", raising=False)
+        app2 = create_app(db_path=str(tmp_path / "induk2.db"), api_key="k", data_dir=str(tmp_path / "d2"), repo_dir=str(tmp_path))
+        with TestClient(app2) as cl2:
+            t2 = cl2.post("/api/v1/vps", json={"vps_id": "ct-2", "name": "c2", "default_workers": 4}, headers=hdr).json()["agent_token"]
+            res_503 = cl2.post("/api/v1/agent/lookup-valid", json={"guid": 999, "session": "s1", "upas": "u1:p1"}, headers={"Authorization": f"Bearer {t2}"})
+            assert res_503.status_code == 503
+
 
 def test_ui_secret_revocation_tombstones_and_hits_guards(tmp_path):
     import io

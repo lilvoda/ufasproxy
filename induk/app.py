@@ -1584,7 +1584,9 @@ def create_app(
                         _lookup_proxy_state["last_hb"] = now
                         _lookup_proxy_state["fail_streak"] = 0
                         _lookup_proxy_state["needs_rotate"] = False
+                        _lookup_proxy_state["gw_backoff_until"] = 0.0
                         return True, rot_px
+                    _lookup_proxy_state.update({"lease_id": "", "proxy_url": "", "needs_rotate": False})
                 elif now - last_hb >= 150.0:
                     st_hb, d_hb = _gw_sync_post(cur_gw, pool_by_url[cur_gw], "/heartbeat", {"lease_id": lid, "ttl_s": 420}, timeout_s=8.0)
                     if 200 <= st_hb < 300 and d_hb.get("ok"):
@@ -1593,6 +1595,9 @@ def create_app(
                         return True, px
                 else:
                     return True, px
+            allow_direct = os.environ.get("INDUK_LOOKUP_ALLOW_DIRECT") == "1"
+            if allow_direct and now < float(_lookup_proxy_state.get("gw_backoff_until") or 0.0):
+                return False, ""
             for g in pool:
                 st_l, d_l = _gw_sync_post(
                     g["url"], g["token"], "/lease",
@@ -1616,8 +1621,12 @@ def create_app(
                             "last_hb": now,
                             "fail_streak": 0,
                             "needs_rotate": False,
+                            "gw_backoff_until": 0.0,
                         })
                         return True, new_px
+            if allow_direct:
+                _lookup_proxy_state["gw_backoff_until"] = now + 15.0
+                return False, ""
         raise RuntimeError("VPN lookup proxy unavailable")
 
     def _run_server_valid_lookup(guid: int, sess: str, upas: str) -> dict | None:
@@ -1648,8 +1657,8 @@ def create_app(
                 _lookup_state["dm_mtime"] = dev_mtime
         use_px, px_url = _acquire_lookup_proxy_sync()
         set_px = getattr(_info_mod, "set_lookup_proxy", None)
-        if use_px and set_px is not None:
-            set_px(px_url)
+        if set_px is not None:
+            set_px(px_url if use_px else "")
         res_info = None
         gfui = getattr(_info_mod, "get_full_upas_info", None)
         gpi = getattr(_info_mod, "get_player_info", None)
