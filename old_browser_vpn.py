@@ -2792,16 +2792,28 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
         for _try_idx in range(3):
             if _try_idx > 0:
                 try:
-                    await asyncio.sleep(0.75)
-                    box = await page.evaluate(_SLIDER_BOX_JS) or box
-                    stuck_right = bool(box.get('tx') is not None and (box['x'] - box['tx']) > 25)
-                    if stuck_right or _USING_PATCHRIGHT:
+                    await asyncio.sleep(0.5)
+                    cur_box = await page.evaluate(_SLIDER_BOX_JS)
+                    stuck_right = bool(cur_box and cur_box.get('tx') is not None and (cur_box['x'] - cur_box['tx']) > 25)
+                    if cur_box is None or stuck_right or _USING_PATCHRIGHT:
                         await page.evaluate("""(stuckRight) => {
-                            const rf = document.querySelector('#aliyunCaptcha-btn-refresh, [id*="refresh"], [class*="refresh"], .aliyunCaptcha-refresh, .nc_iconfont, #aliyunCaptcha-sliding-body');
+                            const rf = document.querySelector('#aliyunCaptcha-sliding-refresh, #aliyunCaptcha-btn-refresh, #aliyunCaptcha-sliding-fail-text, [id*="refresh"], [class*="refresh"], .aliyunCaptcha-refresh, .nc_iconfont, #aliyunCaptcha-sliding-body');
                             if (rf && (stuckRight || (document.body.innerText || '').includes('Verification failed'))) rf.click();
-                        }""", stuck_right)
-                        await asyncio.sleep(0.35)
-                        box = await page.evaluate(_SLIDER_BOX_JS) or box
+                        }""", bool(cur_box is None or stuck_right))
+                        refreshed_box = None
+                        for _ in range(18):
+                            await asyncio.sleep(0.25)
+                            refreshed_box = await page.evaluate(_SLIDER_BOX_JS)
+                            if refreshed_box:
+                                break
+                        if refreshed_box:
+                            if _USING_PATCHRIGHT:
+                                await asyncio.sleep(0.35)
+                            box = refreshed_box
+                        elif cur_box:
+                            box = cur_box
+                    elif cur_box:
+                        box = cur_box
                 except Exception:
                     pass
             attempt_gen[0] = _try_idx
