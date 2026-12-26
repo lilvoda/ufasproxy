@@ -187,6 +187,10 @@ def _detect_platform() -> dict:
 
 _PLAT = _detect_platform()
 _USING_STEALTH_PATCH = False
+_USING_PATCHRIGHT = False
+_USING_PATCHRIGHT_LINUX = False
+_XVFB_PROC = None
+_CHROME_MAJOR_CACHE: dict[str, str] = {}
 
 def _find_system_chromium() -> str | None:
     prefix_bin = os.path.join(os.environ.get('PREFIX', '/data/data/com.termux/files/usr'), 'bin')
@@ -217,6 +221,76 @@ def _find_system_chromium() -> str | None:
         if cand and os.path.isfile(cand):
             if _PLAT['is_win'] or os.access(cand, os.X_OK):
                 return cand
+    return None
+
+def _find_google_chrome() -> str | None:
+    """Locate an installed Google Chrome binary (preferred by Patchright)."""
+    cands = [
+        os.environ.get('UFASPROXY_CHROME_PATH', ''),
+        shutil.which('google-chrome') or '',
+        shutil.which('google-chrome-stable') or '',
+    ]
+    if _PLAT['is_win']:
+        for root_env in ('LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)'):
+            base_p = os.environ.get(root_env, '')
+            if base_p:
+                cands.append(os.path.join(base_p, 'Google', 'Chrome', 'Application', 'chrome.exe'))
+    else:
+        cands.extend(['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'])
+    for cand in cands:
+        if cand and os.path.isfile(cand) and (_PLAT['is_win'] or os.access(cand, os.X_OK)):
+            return cand
+    return None
+
+def _detect_chrome_major(chrome_bin: str) -> str:
+    """Return installed Chrome major version string for Windows UA alignment."""
+    if chrome_bin in _CHROME_MAJOR_CACHE:
+        return _CHROME_MAJOR_CACHE[chrome_bin]
+    ver = '159'
+    try:
+        out = subprocess.check_output([chrome_bin, '--version'], text=True, stderr=subprocess.DEVNULL, timeout=4.0)
+        m = re.search(r'(\d{2,3})\.\d+\.\d+\.\d+', out or '')
+        if m:
+            ver = m.group(1)
+    except Exception:
+        pass
+    _CHROME_MAJOR_CACHE[chrome_bin] = ver
+    return ver
+
+def _ensure_xvfb_display() -> str | None:
+    """Start an invisible Xvfb display on Linux so Chrome runs headed without HeadlessChrome leaks."""
+    global _XVFB_PROC
+    if os.name == 'nt' or _PLAT.get('is_termux_native'):
+        return os.environ.get('DISPLAY')
+    cur_disp = (os.environ.get('DISPLAY') or '').strip()
+    if cur_disp:
+        return cur_disp
+    xvfb_bin = shutil.which('Xvfb')
+    if not xvfb_bin:
+        return None
+    for disp_num in range(90, 121):
+        sock_p = f'/tmp/.X11-unix/X{disp_num}'
+        lock_p = f'/tmp/.X{disp_num}-lock'
+        if os.path.exists(sock_p) or os.path.exists(lock_p):
+            continue
+        try:
+            proc = subprocess.Popen(
+                [xvfb_bin, f':{disp_num}', '-screen', '0', '1920x1080x24', '-nolisten', 'tcp'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for _ in range(25):
+                if proc.poll() is not None:
+                    break
+                if os.path.exists(sock_p):
+                    _XVFB_PROC = proc
+                    os.environ['DISPLAY'] = f':{disp_num}'
+                    return os.environ['DISPLAY']
+                time.sleep(0.08)
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
     return None
 
 def _acquire_instance_lock():
@@ -337,7 +411,7 @@ def _kill_pid_tree(pid: int | None):
 
 def _kill_driver_tree():
     """Terminate all tracked driver/browser PID trees without touching active OpenVPN."""
-    global _driver_pid
+    global _driver_pid, _XVFB_PROC
     pids = set(_driver_pids)
     if _driver_pid:
         pids.add(_driver_pid)
@@ -345,6 +419,15 @@ def _kill_driver_tree():
     _driver_pids.clear()
     for pid in pids:
         _kill_pid_tree(pid)
+    xp = _XVFB_PROC
+    _XVFB_PROC = None
+    if xp is not None:
+        with contextlib.suppress(Exception):
+            xp.terminate()
+            xp.wait(timeout=2.0)
+        if xp.poll() is None:
+            with contextlib.suppress(Exception):
+                xp.kill()
 
 def _kill_ovpn_tree():
     """Emergency-kill tracked OpenVPN PID tree on process exit."""
@@ -439,6 +522,14 @@ for _s in (sys.stdout, sys.stderr):
         pass
 
 # ── Dependencies ─────────────────────────────────────────────────────────────
+_PATCHRIGHT_AVAILABLE = False
+_pr_async_playwright = None
+try:
+    from patchright.async_api import async_playwright as _pr_async_playwright
+    _PATCHRIGHT_AVAILABLE = True
+except ImportError:
+    pass
+
 _CLOAKBROWSER_AVAILABLE = False
 launch_async = None
 try:
@@ -448,14 +539,14 @@ try:
 except ImportError:
     pass
 
-if _PLAT['is_termux_native'] or not _CLOAKBROWSER_AVAILABLE:
+if _PLAT['is_termux_native'] or (not _CLOAKBROWSER_AVAILABLE and not _PATCHRIGHT_AVAILABLE):
     try:
         from playwright.async_api import async_playwright as _pw_check  # noqa: F401
     except ImportError:
         if _PLAT['is_termux_native']:
             print("[!] Playwright is not installed in Termux. Run: pip install playwright (or use proot-distro ubuntu)")
         else:
-            print("[!] cloakbrowser/playwright not installed: pip install cloakbrowser playwright")
+            print("[!] patchright/cloakbrowser/playwright not installed: pip install patchright playwright")
         sys.exit(1)
 
 try:
@@ -4144,7 +4235,7 @@ async def launch_browser_smart(headless=True, humanize=True):
         return await _launch_browser_smart_locked(headless=headless, humanize=humanize)
 
 async def _launch_browser_smart_locked(headless=True, humanize=True):
-    global _driver_pid, _pw_instance, _USING_STEALTH_PATCH, _CB_BIN_READY, _CLOAKBROWSER_AVAILABLE
+    global _driver_pid, _pw_instance, _USING_STEALTH_PATCH, _USING_PATCHRIGHT, _USING_PATCHRIGHT_LINUX, _CB_BIN_READY, _CLOAKBROWSER_AVAILABLE
     is_root = (os.name != 'nt' and hasattr(os, 'geteuid') and os.geteuid() == 0)
     _bg_kill_args = [
         '--overscroll-history-navigation=0',
@@ -4202,6 +4293,83 @@ async def _launch_browser_smart_locked(headless=True, humanize=True):
     ]
     if _PLAT['is_termux_native'] or _PLAT['is_proot']:
         c_args.extend(['--no-zygote', '--disable-gpu', '--disable-software-rasterizer'])
+
+    _USING_PATCHRIGHT = False
+    _USING_PATCHRIGHT_LINUX = False
+    chrome_bin = _find_google_chrome() if (not _PLAT['is_termux_native'] and _PATCHRIGHT_AVAILABLE and _pr_async_playwright is not None) else None
+    if chrome_bin and os.environ.get('UFASPROXY_USE_CLOAKBROWSER') != '1':
+        pr_args = [
+            '--disable-dev-shm-usage',
+            '--no-first-run',
+            '--no-default-browser-check',
+            '--mute-audio',
+            '--no-pings',
+            '--disable-backgrounding-occluded-windows',
+            '--disable-renderer-backgrounding',
+            '--disable-quic',
+            '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+            '--enforce-webrtc-ip-permission-check',
+            '--js-flags=--max-old-space-size=384',
+        ]
+        if is_root or _PLAT['is_proot']:
+            pr_args.insert(0, '--no-sandbox')
+        if not _PLAT['is_win']:
+            pr_args.extend(['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=swiftshader'])
+        if PROXY_ENABLED:
+            pr_args.append('--proxy-bypass-list=<-loopback>')
+            pr_args.append(f'--host-resolver-rules={_build_proxy_host_resolver_rules()}')
+        eff_headless = headless
+        if _PLAT['is_win']:
+            if headless:
+                pr_args.append('--window-position=-32000,-32000')
+            eff_headless = False
+        else:
+            disp = _ensure_xvfb_display()
+            if disp:
+                eff_headless = False
+        if not eff_headless:
+            pw_pr = None
+            pr_pid = None
+            try:
+                pw_pr = await _pr_async_playwright().start()
+                _pw_instance = pw_pr
+                try:
+                    pr_pid = pw_pr._impl_obj._connection._transport._proc.pid
+                    _driver_pid = pr_pid
+                except Exception:
+                    pass
+                b = await asyncio.wait_for(
+                    pw_pr.chromium.launch(executable_path=chrome_bin, headless=False, args=pr_args),
+                    timeout=30.0,
+                )
+                _USING_STEALTH_PATCH = True
+                _USING_PATCHRIGHT = True
+                _USING_PATCHRIGHT_LINUX = (not _PLAT['is_win'])
+                _pw_instances.append(pw_pr)
+                try:
+                    _bp = b._impl_obj._connection._transport._proc.pid
+                    _driver_pid = _bp
+                    if _bp:
+                        _driver_pids.add(_bp)
+                    _BROWSER_META[b] = (_bp, pw_pr)
+                except Exception:
+                    pass
+                if not _TUI_ACTIVE:
+                    disp_lbl = 'Xvfb' if not _PLAT['is_win'] else 'WinGUI'
+                    p_out(f"{c(GREEN)}[*] Patchright Chrome ({disp_lbl}) [{_PLAT['tag']}] ready ✓{W}")
+                return b
+            except BaseException as pr_err:
+                if isinstance(pr_err, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                    raise
+                if pw_pr is not None:
+                    with contextlib.suppress(BaseException):
+                        await asyncio.wait_for(pw_pr.stop(), timeout=3.0)
+                if pr_pid:
+                    _kill_pid_tree(pr_pid)
+                if _driver_pid == pr_pid:
+                    _driver_pid = None
+                _pw_instance = None
+                dbg(f"Patchright Chrome launch failed ({pr_err}) → falling back")
 
     lic_key = _ACTIVE_LICENSE_KEY or activate_cloak_license()
     last_err = None
@@ -6859,6 +7027,10 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     'has_touch': bool(_PLAT['is_android'] or _PLAT['is_termux_native']),
                     'service_workers': 'block',
                 }
+                if _USING_PATCHRIGHT_LINUX:
+                    _cmaj = _detect_chrome_major(_find_google_chrome() or 'google-chrome')
+                    ctx_opts['user_agent'] = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{_cmaj}.0.0.0 Safari/537.36"
+                    ctx_opts['locale'] = 'en-US'
                 if cur_proxy_info and cur_proxy_info.get('username'):
                     rot_user_info = await rotated_user_async(
                         cur_proxy_info['username'],
@@ -6903,12 +7075,20 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         ctx._route_installed = True
                     except Exception:
                         pass
+                win_spoof_js = (
+                    "try { Object.defineProperty(navigator, 'platform', { get: () => 'Win32' }); } catch(_) {} "
+                    "try { const _patchWgl = (Cls) => { if (!Cls || !Cls.prototype) return; const _orig = Cls.prototype.getParameter; "
+                    "Cls.prototype.getParameter = function(p) { if (p === 37445) return 'Google Inc. (NVIDIA)'; "
+                    "if (p === 37446) return 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)'; return _orig.call(this, p); }; }; "
+                    "_patchWgl(window.WebGLRenderingContext); _patchWgl(window.WebGL2RenderingContext); } catch(_) {} "
+                    if _USING_PATCHRIGHT_LINUX else ""
+                )
                 stealth_js = (
                     "try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch(_) {}"
-                    if _USING_STEALTH_PATCH else ""
+                    if (_USING_STEALTH_PATCH and not _USING_PATCHRIGHT) else ""
                 )
                 await ctx.add_init_script(
-                    "(() => { " + stealth_js + " const addS = () => { if (document.getElementById('__cb_ob_css')) return; "
+                    "(() => { " + win_spoof_js + stealth_js + " const addS = () => { if (document.getElementById('__cb_ob_css')) return; "
                     "const tgt = document.head || document.documentElement; if (!tgt) return; "
                     "const s = document.createElement('style'); s.id = '__cb_ob_css'; "
                     "s.textContent = 'html, body { overscroll-behavior-x: none !important; overscroll-behavior: none !important; }'; "

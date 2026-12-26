@@ -770,13 +770,25 @@ EOF
   "$vpy" -m pip install --upgrade pip setuptools wheel
   "$vpy" -m pip install -r "$SCRIPT_DIR/requirements.txt"
 
-  echo "[3/4] Installing Chromium OS dependencies & CloakBrowser binary..."
+  echo "[3/4] Installing Google Chrome, Xvfb, and fallback Chromium dependencies..."
   if [[ "$(uname -s)" = "Linux" ]]; then
     if [[ "$PKG_MGR" = "apt-get" ]]; then
       if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
         env DEBIAN_FRONTEND=noninteractive "$vpy" -m playwright install-deps chromium
+        env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends xvfb || true
+        if [[ "$(uname -m)" = "x86_64" ]] && ! command -v google-chrome >/dev/null 2>&1; then
+          curl -fsSL -o /tmp/chrome_setup.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && \
+            env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends /tmp/chrome_setup.deb || true
+          rm -f /tmp/chrome_setup.deb
+        fi
       elif [[ -n "$SUDO" && "$SUDO" != "__NEED_ROOT__" ]]; then
         $SUDO env "PATH=$PATH" DEBIAN_FRONTEND=noninteractive "$vpy" -m playwright install-deps chromium
+        $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends xvfb || true
+        if [[ "$(uname -m)" = "x86_64" ]] && ! command -v google-chrome >/dev/null 2>&1; then
+          curl -fsSL -o /tmp/chrome_setup.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && \
+            $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends /tmp/chrome_setup.deb || true
+          rm -f /tmp/chrome_setup.deb
+        fi
       else
         echo "Error: root/sudo required for playwright install-deps chromium" >&2
         exit 1

@@ -224,6 +224,7 @@ class MuseAgent:
         self._archive_lock = threading.Lock()
         self._flush_lock = threading.Lock()
         self._cmd_lock = threading.Lock()
+        self._deps_lock = threading.Lock()
         self.seen_cmds: deque[str] = self._load_seen_cmds()
         self.proc: subprocess.Popen | None = None
         self.active_job: dict | None = None
@@ -242,6 +243,47 @@ class MuseAgent:
         self._inflight_cmds: dict[str, dict] = {}
         self._stop_requested = False
         self._dead_crash_logs: list[str] = []
+        self._start_linux_chrome_deps_bg()
+
+    def _linux_chrome_deps_needed(self) -> bool:
+        if os.name == "nt" or not sys.platform.startswith("linux"):
+            return False
+        if platform.machine().lower() not in ("x86_64", "amd64"):
+            return False
+        if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+            return False
+        vpy = os.path.join(self.work_dir, ".venv", "bin", "python")
+        if not os.path.isfile(vpy):
+            return False
+        if not shutil.which("google-chrome") or not shutil.which("Xvfb"):
+            return True
+        rc = subprocess.run([vpy, "-c", "import patchright"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0)
+        return rc.returncode != 0
+
+    def _ensure_linux_chrome_deps(self) -> None:
+        with self._deps_lock:
+            if not self._linux_chrome_deps_needed():
+                return
+            vpy = os.path.join(self.work_dir, ".venv", "bin", "python")
+            if not shutil.which("google-chrome") or not shutil.which("Xvfb"):
+                deb_path = "/tmp/chrome_agent_setup.deb"
+                cmd_sh = (
+                    "export DEBIAN_FRONTEND=noninteractive; "
+                    "apt-get -o DPkg::Lock::Timeout=120 update -qq && "
+                    "apt-get -o DPkg::Lock::Timeout=120 install -y -qq --no-install-recommends xvfb; "
+                    "if ! command -v google-chrome >/dev/null 2>&1; then "
+                    f"curl -fsSL -o {deb_path} https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && "
+                    f"apt-get -o DPkg::Lock::Timeout=120 install -y -qq {deb_path}; "
+                    f"rm -f {deb_path}; fi"
+                )
+                subprocess.run(["bash", "-c", cmd_sh], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300.0)
+            if subprocess.run([vpy, "-c", "import patchright"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0).returncode != 0:
+                subprocess.run([vpy, "-m", "pip", "install", "-q", "patchright"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180.0)
+
+    def _start_linux_chrome_deps_bg(self) -> None:
+        with contextlib.suppress(Exception):
+            if self._linux_chrome_deps_needed():
+                threading.Thread(target=self._ensure_linux_chrome_deps, name="chrome-deps", daemon=True).start()
 
     def _resolve_checker_python(self) -> str:
         if os.name == "nt":
@@ -1156,6 +1198,8 @@ class MuseAgent:
             shutil.rmtree(src_dir, ignore_errors=True)
 
     def _start_checker(self, payload: dict, upload_prev: bool = True, auto_resumes: int = 0) -> str:
+        with contextlib.suppress(Exception):
+            self._ensure_linux_chrome_deps()
         self._dead_crash_logs = []
         raw_jid = str(payload.get("job_id") or f"job_{int(time.time())}").strip()
         if not _SAFE_ID_RE.match(raw_jid) or ".." in raw_jid:

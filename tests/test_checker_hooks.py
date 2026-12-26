@@ -3273,3 +3273,50 @@ def test_metered_waf_ip_blocked_rotates_once_and_405_backoff(monkeypatch):
         obv._PROXY_LOAD.update(prev_load)
 
 
+def test_patchright_chrome_detection_and_xvfb_lifecycle(tmp_path, monkeypatch):
+    import old_browser_vpn as obv
+
+    fake_chrome = tmp_path / "Google" / "Chrome" / "Application" / "chrome.exe"
+    fake_chrome.parent.mkdir(parents=True)
+    fake_chrome.write_text("", encoding="utf-8")
+    monkeypatch.setitem(obv._PLAT, "is_win", True)
+    monkeypatch.delenv("UFASPROXY_CHROME_PATH", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("PROGRAMFILES", "")
+    monkeypatch.setenv("PROGRAMFILES(X86)", "")
+    monkeypatch.setattr(obv.shutil, "which", lambda _n: None)
+    assert obv._find_google_chrome() == str(fake_chrome)
+
+    monkeypatch.setitem(obv._PLAT, "is_win", False)
+    monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+    monkeypatch.setattr(obv.os, "name", "posix")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr(obv.shutil, "which", lambda n: "/usr/bin/Xvfb" if n == "Xvfb" else None)
+
+    class _FakeXvfb:
+        def __init__(self):
+            self.terminated = False
+        def poll(self):
+            return 0 if self.terminated else None
+        def terminate(self):
+            self.terminated = True
+        def wait(self, timeout=None):
+            return 0
+        def kill(self):
+            self.terminated = True
+
+    fake_proc = _FakeXvfb()
+    started = {"ok": False}
+    def _fake_popen(*a, **kw):
+        started["ok"] = True
+        return fake_proc
+    monkeypatch.setattr(obv.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(obv.os.path, "exists", lambda p: started["ok"] and p == "/tmp/.X11-unix/X90")
+    disp = obv._ensure_xvfb_display()
+    assert disp == ":90"
+    assert obv.os.environ.get("DISPLAY") == ":90"
+    obv._kill_driver_tree()
+    assert fake_proc.terminated is True and obv._XVFB_PROC is None
+
+
+
