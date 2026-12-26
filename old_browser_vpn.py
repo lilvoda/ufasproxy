@@ -2594,18 +2594,18 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                 await page.mouse.up()
                 return True
             await page.mouse.move(sx + R(-2.0, 2.0), sy + R(-2.0, 2.0))
-            await asyncio.sleep(R(0.04, 0.08) if _USING_PATCHRIGHT else R(0.02, 0.04))
+            await asyncio.sleep(R(0.02, 0.04))
             await page.mouse.down()
-            await asyncio.sleep(R(0.04, 0.08) if _USING_PATCHRIGHT else R(0.02, 0.04))
-            steps = 18 if _USING_PATCHRIGHT else 12
+            await asyncio.sleep(R(0.02, 0.04))
+            steps = 12
             for si in range(1, steps + 1):
                 t = si / steps
                 e = 1.0 - (1.0 - t) ** 2.2
                 wy = math.sin(t * math.pi) * R(0.8, 2.2) + R(-0.5, 0.5)
                 await page.mouse.move(sx + dist * e + R(-0.6, 0.6), sy + wy)
-                await asyncio.sleep(R(0.018, 0.028) if _USING_PATCHRIGHT else R(0.010, 0.022))
+                await asyncio.sleep(R(0.010, 0.022))
             await page.mouse.move(sx + dist, sy + R(-0.4, 0.4))
-            await asyncio.sleep(R(0.04, 0.08) if _USING_PATCHRIGHT else R(0.02, 0.04))
+            await asyncio.sleep(R(0.02, 0.04))
             await page.mouse.up()
             return True
         # ponytail: reuse single CDP session per page so 1000+ slider solves don't leak zombie CDP sessions
@@ -2776,13 +2776,16 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                 return 1.04
             return 1.04 if cur_m < 1.0 else 0.96
 
+        if _USING_PATCHRIGHT:
+            # Aliyun Captcha needs a brief beat after DOM mount for pointer/sensor init.
+            await asyncio.sleep(0.35)
         mult = 1.0
         for _try_idx in range(3):
             if _try_idx > 0:
                 try:
                     await asyncio.sleep(0.75)
                     box = await page.evaluate(_SLIDER_BOX_JS) or box
-                    stuck_right = bool(not verdict_q and box.get('tx') is not None and (box['x'] - box['tx']) > 25)
+                    stuck_right = bool(box.get('tx') is not None and (box['x'] - box['tx']) > 25)
                     if stuck_right or _USING_PATCHRIGHT:
                         await page.evaluate("""(stuckRight) => {
                             const rf = document.querySelector('#aliyunCaptcha-btn-refresh, [id*="refresh"], [class*="refresh"], .aliyunCaptcha-refresh, .nc_iconfont, #aliyunCaptcha-sliding-body');
@@ -2832,7 +2835,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                 continue
             still = True
             t001_seen = False
-            _poll_end = time.monotonic() + 5.0
+            _poll_end = time.monotonic() + (8.0 if _USING_PATCHRIGHT else 5.0)
             while time.monotonic() < _poll_end:
                 try:
                     await asyncio.wait_for(verdict_evt.wait(), timeout=0.25)
@@ -4926,7 +4929,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                 if api_result["waf_blocked"]:
                     break
                 if api_result["had_waf"]:
-                    sl_wait_ms = 2500
+                    sl_wait_ms = 5500 if _USING_PATCHRIGHT else 2500
                     if api_result["waf_html"]:
                         try:
                             _dom_st = await page.evaluate("""() => ({
@@ -4934,11 +4937,11 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                                 nc: !!(document.querySelector('[id*="sliding"], #waf_nc_block, script[src*="nocaptcha"], script[src*="awsc"]'))
                             })""")
                             if isinstance(_dom_st, dict):
-                                sl_wait_ms = 3500 if (_dom_st.get('thumb') or _dom_st.get('nc')) else 1200
+                                sl_wait_ms = (6500 if _USING_PATCHRIGHT else 3500) if (_dom_st.get('thumb') or _dom_st.get('nc')) else (3000 if _USING_PATCHRIGHT else 1200)
                             else:
-                                sl_wait_ms = 3500 if _dom_st else 1200
+                                sl_wait_ms = (6500 if _USING_PATCHRIGHT else 3500) if _dom_st else (3000 if _USING_PATCHRIGHT else 1200)
                         except Exception:
-                            sl_wait_ms = 1500
+                            sl_wait_ms = 3500 if _USING_PATCHRIGHT else 1500
                     try:
                         await page.wait_for_selector(
                             '#aliyunCaptcha-sliding-slider, .btn_slide, [id*="sliding-slider"]',
@@ -6778,7 +6781,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 cdp_net.on("Network.loadingFailed", _on_load_fail)
             except Exception:
                 pass
-        if not getattr(ctx, '_route_installed', False):
+        if (not _USING_PATCHRIGHT) and not getattr(ctx, '_route_installed', False):
             await p.route("**/*" if _METER_PROXY is not None else _ROUTE_RE, _route_filter)
         p.set_default_timeout(15000)
         goto_resp = await p.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=15000)
@@ -7102,7 +7105,9 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     else:
                         _ctx_task.add_done_callback(_cleanup_leaked_ctx)
                     raise
-                if hasattr(ctx, 'route'):
+                # Patchright+Chrome Aliyun Captcha fails (F001/F008) whenever route() intercepts network;
+                # _LocalMeteringProxy handles host allowlist and TCP byte metering at the socket layer.
+                if (not _USING_PATCHRIGHT) and hasattr(ctx, 'route'):
                     await ctx.route("**/*", _route_filter)
                     try:
                         ctx._route_installed = True
