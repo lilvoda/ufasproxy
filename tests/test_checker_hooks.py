@@ -3319,4 +3319,82 @@ def test_patchright_chrome_detection_and_xvfb_lifecycle(tmp_path, monkeypatch):
     assert fake_proc.terminated is True and obv._XVFB_PROC is None
 
 
+def test_patchright_solve_waf_overshoot_and_stuck_right_retry(monkeypatch):
+    """Patchright slider uses +4px track clamp overshoot and refreshes stuck knob even after F008."""
+    import asyncio as _asyncio
+
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+    monkeypatch.setattr(obv, "print_progress", lambda: None)
+
+    drag_dists = []
+    stuck_args = []
+    pending_tasks = []
+
+    class _FakeResp:
+        def __init__(self, code):
+            self.url = "https://91b88bfa1d2370355377a8568184628c-verify.captcha-open-southeast.aliyuncs.com/"
+            self.status = 200
+            self._code = code
+        async def text(self):
+            ok_v = "true" if self._code == "T001" else "false"
+            return f'{{"Result":{{"VerifyCode":"{self._code}","VerifyResult":{ok_v}}}}}'
+
+    class _Page:
+        def __init__(self):
+            self.handlers = {}
+            self.try_n = 0
+        def on(self, ev, fn):
+            self.handlers.setdefault(ev, []).append(fn)
+        def remove_listener(self, ev, fn):
+            lst = self.handlers.get(ev, [])
+            if fn in lst:
+                lst.remove(fn)
+        async def emit_resp(self, code, delay=0.02):
+            import inspect as _inspect
+            await _asyncio.sleep(delay)
+            for fn in list(self.handlers.get("response", [])):
+                r = fn(_FakeResp(code))
+                if _inspect.isawaitable(r):
+                    await r
+        async def evaluate(self, js, *args):
+            if "stuckRight" in js:
+                stuck_args.append(args[0] if args else None)
+                return None
+            if "rawMt" in js:
+                return {"x": 480 if self.try_n == 0 else 760, "y": 346, "w": 40, "h": 40, "mt": 280, "tx": 480}
+            if "vis" in js and "failed" in js:
+                return {"vis": self.try_n < 3, "failed": False}
+            return None
+
+    page = _Page()
+
+    async def _fake_drag(_p, _ctx, _sx, _sy, dist, fast=True):
+        drag_dists.append(dist)
+        cur = page.try_n
+        page.try_n += 1
+        if cur == 0:
+            # Drag failed without verdict -> _next_mult must pick 1.04 (not 0.96) under Patchright
+            return False
+        if cur == 1:
+            pending_tasks.append(_asyncio.create_task(page.emit_resp("F008", delay=0.02)))
+        elif cur == 2:
+            pending_tasks.append(_asyncio.create_task(page.emit_resp("T001", delay=0.02)))
+        return True
+
+    monkeypatch.setattr(obv, "_human_drag", _fake_drag)
+
+    async def _run():
+        try:
+            return await obv._solve_waf_impl(page, None)
+        finally:
+            if pending_tasks:
+                await _asyncio.gather(*pending_tasks, return_exceptions=True)
+
+    ok = _asyncio.run(_run())
+    assert ok is True
+    assert drag_dists[:2] == [284, int(280 * 1.04) + 4]
+    assert stuck_args == [True, True]
+
+
+
 

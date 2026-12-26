@@ -2772,7 +2772,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
     page.on("response", _on_waf_resp)
     try:
         def _next_mult(cur_m: float, vc: str = '') -> float:
-            if vc == 'F015':
+            if vc == 'F015' or (not vc and _USING_PATCHRIGHT):
                 return 1.04
             return 1.04 if cur_m < 1.0 else 0.96
 
@@ -2811,7 +2811,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                         pass
                 sx = box["x"] + box["w"] / 2
                 sy = box["y"] + box["h"] / 2
-                variant_dist = int(box.get("mt", 185) * mult)
+                variant_dist = int(box.get("mt", 185) * mult) + (4 if _USING_PATCHRIGHT else 0)
                 if _try_idx == 0:
                     return await _human_drag(page, ctx, sx, sy, variant_dist)
                 try:
@@ -4314,10 +4314,6 @@ async def _launch_browser_smart_locked(headless=True, humanize=True):
             '--no-first-run',
             '--no-default-browser-check',
             '--mute-audio',
-            '--no-pings',
-            '--disable-backgrounding-occluded-windows',
-            '--disable-renderer-backgrounding',
-            '--disable-quic',
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--enforce-webrtc-ip-permission-check',
             '--js-flags=--max-old-space-size=384',
@@ -6783,8 +6779,9 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 pass
         if (not _USING_PATCHRIGHT) and not getattr(ctx, '_route_installed', False):
             await p.route("**/*" if _METER_PROXY is not None else _ROUTE_RE, _route_filter)
-        p.set_default_timeout(15000)
-        goto_resp = await p.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=15000)
+        _nav_ms = 25000 if _METER_PROXY is not None else 15000
+        p.set_default_timeout(_nav_ms)
+        goto_resp = await p.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=_nav_ms)
         if not TRACK_BYTES and _METER_PROXY is None and goto_resp is not None:
             try:
                 _cl_g = goto_resp.headers.get('content-length')
