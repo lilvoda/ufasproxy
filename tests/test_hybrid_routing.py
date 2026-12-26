@@ -1019,3 +1019,50 @@ def test_proxy_only_vps_pins_nodes_and_leaves_others_vpn(tmp_path: Path, monkeyp
         assert r_vpn.status_code == 200
         d_vpn = r_vpn.json()
         assert d_vpn["mode"] == "vpn" and d_vpn["slot_modes"] == ["vpn"] * 5 and gw_reqs == [5]
+
+
+def test_trueproxies_strips_rotate_and_mints_sticky_sea_session(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_tprx"
+    gw_calls = [0]
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        gw_calls[0] += 1
+        return 200, {"ok": True, "max_slots": 20, "active_slots": 0, "providers": [], "leases": []}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["tp1"])
+        r_cfg = client.post(
+            "/api/v1/vpn/hybrid",
+            json={
+                "enabled": True,
+                "proxies_text": (
+                    "gw.tprx.io:8080:u123-rotate:pw123\n"
+                    "gw.tprx.io:8080:u123-country-sg-rotate:pw123"
+                ),
+                "max_vpn_slots": -1,
+                "quota_limit_gb": 0.0,
+            },
+            headers=oh,
+        )
+        assert r_cfg.status_code == 200
+
+        r1 = client.post("/api/v1/agent/vpn/lease", json={"count": 4, "ttl_s": 300}, headers=ah["tp1"])
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["mode"] == "dataimpulse" and len(d1["proxies"]) == 4
+        assert gw_calls[0] == 0
+        for px in d1["proxies"]:
+            assert "-rotate" not in px
+            assert "-session-" in px and "-country-" in px
+        assert "-country-sg-session-" in d1["proxies"][1]
+        assert len(set(d1["proxies"])) == 4
+
+        old_p0 = d1["proxies"][0]
+        rr = client.post("/api/v1/agent/vpn/rotate", json={"lease_id": d1["lease_id"], "proxy": old_p0}, headers=ah["tp1"])
+        assert rr.status_code == 200
+        rd = rr.json()
+        assert rd["ok"] and rd["proxy"] != old_p0 and "-rotate" not in rd["proxy"] and "-session-" in rd["proxy"]
+        assert gw_calls[0] == 0

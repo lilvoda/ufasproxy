@@ -1021,12 +1021,13 @@ def create_app(
                 clean_u = re.sub(r"__s\.[a-z0-9]+", "", usr, flags=re.I)
                 sid = secrets.token_hex(4)
                 return f"{p.scheme or 'http'}://{clean_u}__s.{sid}:{pwd}@{p.hostname}:{p.port}"
-            if usr and pwd and "proxyrack" in host:
-                clean_u = re.sub(r"-session-[a-z0-9]+", "", usr, flags=re.I)
+            is_tprx = ("tprx." in host) or ("trueproxies" in host)
+            if usr and pwd and ("proxyrack" in host or is_tprx):
+                clean_u = re.sub(r"(?:-rotate(?=-|$)|-session-[a-z0-9]+)", "", usr, flags=re.I)
                 if not re.search(r"-country-[a-z0-9]+", clean_u, flags=re.I):
                     cc = _proxyrack_sea_ccs[_proxyrack_cc_rr[0] % len(_proxyrack_sea_ccs)]
                     _proxyrack_cc_rr[0] += 1
-                    clean_u = f"{clean_u}-country-{cc}"
+                    clean_u = f"{clean_u}-country-{cc.lower() if is_tprx else cc}"
                 sid = secrets.token_hex(4)
                 return f"{p.scheme or 'http'}://{clean_u}-session-{sid}:{pwd}@{p.hostname}:{p.port}"
         except Exception:
