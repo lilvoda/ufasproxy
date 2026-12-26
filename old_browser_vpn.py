@@ -4764,6 +4764,9 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                 }
                 el = el.parentElement;
             }
+            const btnEl = document.querySelector('.content-but');
+            const pwdEl = document.querySelector('input[type="password"]');
+            if (btnEl && btnEl.classList.contains('content-but-no') && pwdEl && (pwdEl.value || '').length > 0) return true;
             const errEls = document.querySelectorAll('.error-tip, .el-form-item__error, .el-message--error');
             for (const errEl of errEls) {
                 const cs = getComputedStyle(errEl);
@@ -4773,10 +4776,13 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
             }
             return false;
         }"""
-        vue_res = await asyncio.wait_for(page.evaluate(_vue_js, [user, passw]), timeout=6.0)
-        if vue_res == 'CLIENT_INVALID':
-            return 'INVALID', {'message': 'Client_InvalidLengthOrFormat'}
-        vue_submitted = (vue_res == 'OK')
+        if _USING_PATCHRIGHT:
+            vue_submitted = False
+        else:
+            vue_res = await asyncio.wait_for(page.evaluate(_vue_js, [user, passw]), timeout=6.0)
+            if vue_res == 'CLIENT_INVALID':
+                return 'INVALID', {'message': 'Client_InvalidLengthOrFormat'}
+            vue_submitted = (vue_res == 'OK')
         if not vue_submitted:
             try:
                 await page.wait_for_selector('input[type="password"]', timeout=3500)
@@ -4804,46 +4810,60 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                     except Exception:
                         pass
                     return 'ERR', {'message': 'login_form_not_loaded'}
-            vue_res = await asyncio.wait_for(page.evaluate(_vue_js, [user, passw]), timeout=6.0)
-            if vue_res == 'CLIENT_INVALID':
-                return 'INVALID', {'message': 'Client_InvalidLengthOrFormat'}
-            vue_submitted = (vue_res == 'OK')
+            if not _USING_PATCHRIGHT:
+                vue_res = await asyncio.wait_for(page.evaluate(_vue_js, [user, passw]), timeout=6.0)
+                if vue_res == 'CLIENT_INVALID':
+                    return 'INVALID', {'message': 'Client_InvalidLengthOrFormat'}
+                vue_submitted = (vue_res == 'OK')
 
         if not vue_submitted:
             inputs = await page.query_selector_all('input')
             if len(inputs) < 2:
                 return 'ERR', {'message': 'input_elements_not_found'}
             email_input = await page.query_selector('input[type="text"], input[type="email"]') or inputs[0]
-            await email_input.click()
-            await asyncio.sleep(0.08)
-            await page.evaluate("el => { el.value = ''; }", email_input)
-            for ch in user:
-                await page.keyboard.type(ch)
-                await asyncio.sleep(0.01)
-            await page.evaluate("""el => {
-                if (el) {
-                    el.dispatchEvent(new Event('input', {bubbles:true}));
-                    el.dispatchEvent(new Event('blur', {bubbles:true}));
-                }
-            }""", email_input)
-            await asyncio.sleep(0.05)
             pwd_input = await page.query_selector('input[type="password"]') or inputs[1]
-            await pwd_input.click()
-            await asyncio.sleep(0.08)
-            await page.evaluate("el => { el.value = ''; }", pwd_input)
-            for ch in passw:
-                await page.keyboard.type(ch)
-                await asyncio.sleep(0.01)
-            await page.evaluate("""el => {
-                if (el) {
-                    el.dispatchEvent(new Event('input', {bubbles:true}));
-                    el.dispatchEvent(new Event('blur', {bubbles:true}));
-                }
-            }""", pwd_input)
-            await asyncio.sleep(0.05)
-            btn = await page.query_selector('.content-but')
-            if btn: await btn.click()
-            else: await page.keyboard.press('Enter')
+            if _USING_PATCHRIGHT:
+                await email_input.fill(user)
+                await pwd_input.fill(passw)
+                await asyncio.sleep(0.05)
+                btn = await page.query_selector('.content-but')
+                if btn:
+                    _cls = (await btn.get_attribute('class')) or ''
+                    if 'content-but-no' in _cls:
+                        return 'INVALID', {'message': 'Client_InvalidLengthOrFormat'}
+                    await btn.click()
+                else:
+                    await page.keyboard.press('Enter')
+            else:
+                await email_input.click()
+                await asyncio.sleep(0.08)
+                await page.evaluate("el => { el.value = ''; }", email_input)
+                for ch in user:
+                    await page.keyboard.type(ch)
+                    await asyncio.sleep(0.01)
+                await page.evaluate("""el => {
+                    if (el) {
+                        el.dispatchEvent(new Event('input', {bubbles:true}));
+                        el.dispatchEvent(new Event('blur', {bubbles:true}));
+                    }
+                }""", email_input)
+                await asyncio.sleep(0.05)
+                await pwd_input.click()
+                await asyncio.sleep(0.08)
+                await page.evaluate("el => { el.value = ''; }", pwd_input)
+                for ch in passw:
+                    await page.keyboard.type(ch)
+                    await asyncio.sleep(0.01)
+                await page.evaluate("""el => {
+                    if (el) {
+                        el.dispatchEvent(new Event('input', {bubbles:true}));
+                        el.dispatchEvent(new Event('blur', {bubbles:true}));
+                    }
+                }""", pwd_input)
+                await asyncio.sleep(0.05)
+                btn = await page.query_selector('.content-but')
+                if btn: await btn.click()
+                else: await page.keyboard.press('Enter')
 
         # 3. Fast client-validation + early slider check (avoid 8.5s blind sleep if frontend slider popped before POST)
         if not req_sent.is_set() and not resp_event.is_set():
