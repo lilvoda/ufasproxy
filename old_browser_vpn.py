@@ -191,6 +191,7 @@ _USING_PATCHRIGHT = False
 _USING_PATCHRIGHT_LINUX = False
 _XVFB_PROC = None
 _XVFB_PROCS: list = []
+_XVFB_OWNED_DISPS: set[str] = set()
 _CHROME_MAJOR_CACHE: dict[str, str] = {}
 
 def _find_system_chromium() -> str | None:
@@ -264,6 +265,10 @@ def _ensure_xvfb_display(force_new: bool = False) -> str | None:
     if os.name == 'nt' or _PLAT.get('is_termux_native'):
         return os.environ.get('DISPLAY')
     cur_disp = (os.environ.get('DISPLAY') or '').strip()
+    if cur_disp.startswith(':') and cur_disp[1:].isdigit():
+        if not os.path.exists(f'/tmp/.X11-unix/X{cur_disp[1:]}'):
+            os.environ.pop('DISPLAY', None)
+            cur_disp = ''
     if cur_disp and not (force_new and _XVFB_PROCS):
         return cur_disp
     xvfb_bin = shutil.which('Xvfb')
@@ -287,6 +292,7 @@ def _ensure_xvfb_display(force_new: bool = False) -> str | None:
                     _XVFB_PROC = proc
                     _XVFB_PROCS.append(proc)
                     disp_str = f':{disp_num}'
+                    _XVFB_OWNED_DISPS.add(disp_str)
                     if not cur_disp:
                         os.environ['DISPLAY'] = disp_str
                     return disp_str
@@ -435,6 +441,9 @@ def _kill_driver_tree():
         if xp.poll() is None:
             with contextlib.suppress(Exception):
                 xp.kill()
+    if (os.environ.get('DISPLAY') or '').strip() in _XVFB_OWNED_DISPS:
+        os.environ.pop('DISPLAY', None)
+    _XVFB_OWNED_DISPS.clear()
 
 def _kill_ovpn_tree():
     """Emergency-kill tracked OpenVPN PID tree on process exit."""
@@ -2811,7 +2820,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                         pass
                 sx = box["x"] + box["w"] / 2
                 sy = box["y"] + box["h"] / 2
-                variant_dist = int(box.get("mt", 185) * mult) + (4 if _USING_PATCHRIGHT else 0)
+                variant_dist = int(box.get("mt", 185) * mult)
                 if _try_idx == 0:
                     return await _human_drag(page, ctx, sx, sy, variant_dist)
                 try:

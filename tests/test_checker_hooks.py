@@ -3392,7 +3392,7 @@ def test_patchright_solve_waf_overshoot_and_stuck_right_retry(monkeypatch):
 
     ok = _asyncio.run(_run())
     assert ok is True
-    assert drag_dists[:2] == [284, int(280 * 1.04) + 4]
+    assert drag_dists[:2] == [280, int(280 * 1.04)]
     assert stuck_args == [True, True]
 
 
