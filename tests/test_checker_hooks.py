@@ -3396,5 +3396,90 @@ def test_patchright_solve_waf_overshoot_and_stuck_right_retry(monkeypatch):
     assert stuck_args == [True, True]
 
 
+def test_patchright_clean_chrome_cdp_launch_and_cleanup(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+    import old_browser_vpn as obv
+
+    fake_chrome = tmp_path / "chrome"
+    fake_chrome.write_text("", encoding="utf-8")
+    monkeypatch.setattr(obv, "_find_google_chrome", lambda: str(fake_chrome))
+    monkeypatch.setattr(obv, "_PATCHRIGHT_AVAILABLE", True)
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", False)
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT_LINUX", False)
+    monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", False)
+    monkeypatch.setattr(obv, "_ensure_xvfb_display", lambda force_new=False: ":91")
+    monkeypatch.setitem(obv._PLAT, "is_win", False)
+    monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+    monkeypatch.delenv("UFASPROXY_USE_CLOAKBROWSER", raising=False)
+    monkeypatch.setattr(obv, "_alloc_free_port", lambda: 41234)
+    ud_root = tmp_path / "cdp_profile"
+    monkeypatch.setattr(obv.tempfile, "mkdtemp", lambda prefix="obv_cdp_": (ud_root.mkdir(exist_ok=True) or str(ud_root)))
+
+    launched_cmds = []
+
+    class _FakeProc:
+        pid = 987654
+        returncode = None
+        def __init__(self):
+            self.terminated = False
+        def poll(self):
+            return 0 if self.terminated else None
+        def terminate(self):
+            self.terminated = True
+        def wait(self, timeout=None):
+            return 0
+        def kill(self):
+            self.terminated = True
+
+    fake_proc = _FakeProc()
+    monkeypatch.setattr(obv.subprocess, "Popen", lambda cmd, **kw: (launched_cmds.append(cmd) or fake_proc))
+
+    class _Resp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    class _Opener:
+        def open(self, url, timeout=1.0): return _Resp()
+
+    monkeypatch.setattr(obv.urllib.request, "build_opener", lambda *a: _Opener())
+
+    class _FakeBrowser:
+        async def close(self): pass
+
+    class _FakePW:
+        def __init__(self):
+            class _Chr:
+                def __init__(self):
+                    self.cdp_urls = []
+                async def connect_over_cdp(self, url):
+                    self.cdp_urls.append(url)
+                    return _FakeBrowser()
+                async def launch(self, **kw):
+                    raise AssertionError("pw.chromium.launch must not be called")
+            self.chromium = _Chr()
+        async def start(self): return self
+        async def stop(self): pass
+
+    fake_pw = _FakePW()
+    monkeypatch.setattr(obv, "_pr_async_playwright", lambda: fake_pw)
+
+    try:
+        b = _asyncio.run(obv._launch_browser_smart_locked(headless=True))
+        assert b is not None
+        assert obv._USING_PATCHRIGHT is True
+        assert obv._USING_PATCHRIGHT_LINUX is False
+        assert fake_pw.chromium.cdp_urls == ["http://127.0.0.1:41234"]
+        assert any(a == "--remote-debugging-port=41234" for a in launched_cmds[0])
+        assert any(a == f"--user-data-dir={ud_root}" for a in launched_cmds[0])
+        assert ud_root.exists()
+    finally:
+        obv._kill_driver_tree()
+
+    assert fake_proc.terminated is True
+    assert not ud_root.exists()
+
+
+
 
 

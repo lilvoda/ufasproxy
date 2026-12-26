@@ -30,6 +30,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -63,6 +64,7 @@ def _track_bg_task(coro) -> asyncio.Task:
     t.add_done_callback(_BG_TASKS.discard)
     return t
 _BROWSER_META: "weakref.WeakKeyDictionary[object, tuple]" = weakref.WeakKeyDictionary()
+_CDP_PROCS: dict[int, tuple] = {}
 _LAUNCH_LOCK: asyncio.Lock | None = None
 _ACTIVE_TABS = 1
 _FAST_HUMAN_CONFIG = {
@@ -419,15 +421,39 @@ def _kill_pid_tree(pid: int | None):
     except Exception:
         pass
 
+def _cleanup_cdp_proc(pid: int | None):
+    """Terminate a clean-Chrome CDP subprocess and delete its temporary profile directory."""
+    if not pid:
+        return
+    entry = _CDP_PROCS.pop(pid, None)
+    if not entry:
+        return
+    proc, ud_dir = entry
+    if proc is not None and proc.poll() is None:
+        with contextlib.suppress(Exception):
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        if proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+    if ud_dir:
+        shutil.rmtree(ud_dir, ignore_errors=True)
+
+def _alloc_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return int(s.getsockname()[1])
+
 def _kill_driver_tree():
     """Terminate all tracked driver/browser PID trees without touching active OpenVPN."""
     global _driver_pid, _XVFB_PROC
-    pids = set(_driver_pids)
+    pids = set(_driver_pids) | set(_CDP_PROCS.keys())
     if _driver_pid:
         pids.add(_driver_pid)
     _driver_pid = None
     _driver_pids.clear()
     for pid in pids:
+        _cleanup_cdp_proc(pid)
         _kill_pid_tree(pid)
     xp_list = list(_XVFB_PROCS)
     _XVFB_PROCS.clear()
@@ -4374,36 +4400,53 @@ async def _launch_browser_smart_locked(headless=True, humanize=True):
         if not eff_headless:
             pw_pr = None
             pr_pid = None
+            cdp_proc = None
+            cdp_dir = None
             try:
+                # Launch clean Chrome without Playwright's ~25 automation flags; attach via connect_over_cdp.
+                cdp_port = _alloc_free_port()
+                cdp_dir = tempfile.mkdtemp(prefix='obv_cdp_')
+                cmd_pr = [chrome_bin, f'--remote-debugging-port={cdp_port}', f'--user-data-dir={cdp_dir}', *pr_args]
+                cdp_proc = subprocess.Popen(cmd_pr, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=launch_env)
+                pr_pid = cdp_proc.pid
+                if pr_pid:
+                    _driver_pid = pr_pid
+                    _driver_pids.add(pr_pid)
+                    _CDP_PROCS[pr_pid] = (cdp_proc, cdp_dir)
+                opener_no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                cdp_url = f"http://127.0.0.1:{cdp_port}"
+                cdp_ready = False
+                dl_cdp = time.monotonic() + 15.0
+                while time.monotonic() < dl_cdp:
+                    if cdp_proc.poll() is not None:
+                        raise RuntimeError(f"Chrome exited early ({cdp_proc.returncode})")
+                    try:
+                        def _probe_cdp():
+                            with opener_no_proxy.open(f"{cdp_url}/json/version", timeout=0.8) as r:
+                                return r.status == 200
+                        if await asyncio.to_thread(_probe_cdp):
+                            cdp_ready = True
+                            break
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.15)
+                if not cdp_ready:
+                    raise RuntimeError("Chrome CDP endpoint timeout")
                 pw_pr = await _pr_async_playwright().start()
                 _pw_instance = pw_pr
-                try:
-                    pr_pid = pw_pr._impl_obj._connection._transport._proc.pid
-                    _driver_pid = pr_pid
-                except Exception:
-                    pass
-                _launch_kw = {'executable_path': chrome_bin, 'headless': False, 'args': pr_args}
-                if launch_env is not None:
-                    _launch_kw['env'] = launch_env
                 b = await asyncio.wait_for(
-                    pw_pr.chromium.launch(**_launch_kw),
-                    timeout=30.0,
+                    pw_pr.chromium.connect_over_cdp(cdp_url),
+                    timeout=15.0,
                 )
                 _USING_STEALTH_PATCH = True
                 _USING_PATCHRIGHT = True
-                _USING_PATCHRIGHT_LINUX = (not _PLAT['is_win'])
+                # Keep native Chrome platform/UA/WebGL unspoofed (Win32 spoof triggers Aliyun F001).
+                _USING_PATCHRIGHT_LINUX = False
                 _pw_instances.append(pw_pr)
-                try:
-                    _bp = b._impl_obj._connection._transport._proc.pid
-                    _driver_pid = _bp
-                    if _bp:
-                        _driver_pids.add(_bp)
-                    _BROWSER_META[b] = (_bp, pw_pr)
-                except Exception:
-                    pass
+                _BROWSER_META[b] = (pr_pid, pw_pr)
                 if not _TUI_ACTIVE:
                     disp_lbl = 'Xvfb' if not _PLAT['is_win'] else 'WinGUI'
-                    p_out(f"{c(GREEN)}[*] Patchright Chrome ({disp_lbl}) [{_PLAT['tag']}] ready ✓{W}")
+                    p_out(f"{c(GREEN)}[*] Patchright Chrome CDP ({disp_lbl}) [{_PLAT['tag']}] ready ✓{W}")
                 return b
             except BaseException as pr_err:
                 if isinstance(pr_err, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
@@ -4412,7 +4455,11 @@ async def _launch_browser_smart_locked(headless=True, humanize=True):
                     with contextlib.suppress(BaseException):
                         await asyncio.wait_for(pw_pr.stop(), timeout=3.0)
                 if pr_pid:
+                    _cleanup_cdp_proc(pr_pid)
                     _kill_pid_tree(pr_pid)
+                    _driver_pids.discard(pr_pid)
+                elif cdp_dir:
+                    shutil.rmtree(cdp_dir, ignore_errors=True)
                 if _driver_pid == pr_pid:
                     _driver_pid = None
                 _pw_instance = None
@@ -9189,14 +9236,15 @@ async def async_main():
                     try:
                         await asyncio.wait_for(cur.close(), timeout=5.0)
                     except Exception:
-                        if meta_pid:
-                            _kill_pid_tree(meta_pid)
-                        elif len(browser_slots) == 1:
-                            _kill_driver_tree()
+                        pass
                     if meta_pid:
+                        _cleanup_cdp_proc(meta_pid)
+                        _kill_pid_tree(meta_pid)
                         _driver_pids.discard(meta_pid)
                         if _driver_pid == meta_pid:
                             _driver_pid = None
+                    elif len(browser_slots) == 1:
+                        _kill_driver_tree()
                     if meta_pw is not None:
                         try:
                             await asyncio.wait_for(meta_pw.stop(), timeout=3.0)
