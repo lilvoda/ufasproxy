@@ -590,6 +590,7 @@ body.authed .dash-card:nth-child(n+2) { animation-delay: 20ms; }
 }
 #gw-card .win-bar { border-bottom-color: rgba(52, 211, 153, 0.2); }
 .gw-hero { padding: 8px 11px; }
+.gw-hero-actions { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 .gw-meta-txt { font-family: var(--font-mono); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .gw-connect-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .gw-url-in { flex: 2 1 185px; }
@@ -664,9 +665,29 @@ details.gw-drawer[open] > summary { border-bottom: 1px solid var(--border); }
   background: rgba(6, 10, 16, 0.45);
   border: 1px solid var(--border);
 }
+.hyb-country-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 5px;
+}
+.hyb-cc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  background: rgba(15, 23, 36, 0.72);
+  border: 1px solid var(--border);
+  color: var(--text-body);
+}
 .gw-auth-list .table-wrap { max-height: 220px; }
 .gw-auth-gw { font-size: 10.5px; font-family: var(--font-mono); }
 .gw-panels { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.gw-panels.single { grid-template-columns: minmax(0, 1fr) !important; }
 .gw-panel { padding: 10px 11px; gap: 7px; min-width: 0; }
 .gw-panel-head { font-size: 11px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
 .gw-leases, .gw-logs { max-height: 170px; overflow-y: auto; font-size: 11.5px; }

@@ -1066,3 +1066,234 @@ def test_trueproxies_strips_rotate_and_mints_sticky_sea_session(tmp_path: Path, 
         rd = rr.json()
         assert rd["ok"] and rd["proxy"] != old_p0 and "-rotate" not in rd["proxy"] and "-session-" in rd["proxy"]
         assert gw_calls[0] == 0
+
+
+def test_pure_proxy_empty_gateway_pool_status_lease_heartbeat_rotate(tmp_path: Path, monkeypatch):
+    import urllib.request as _ur
+
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_pure_empty"
+    net_calls: list[str] = []
+
+    def _forbid_urlopen(req, *a, **kw):
+        net_calls.append(getattr(req, "full_url", str(req)))
+        raise AssertionError(f"Gateway HTTP call should not happen in pure-proxy mode: {net_calls[-1]}")
+
+    monkeypatch.setattr(_ur, "urlopen", _forbid_urlopen)
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["pp1"])
+        assert client.post(
+            "/api/v1/vpn/hybrid",
+            json={"enabled": True, "proxies_text": "gw.tprx.io:8080:u_pure-rotate:pw_pure", "max_vpn_slots": 0},
+            headers=oh,
+        ).status_code == 200
+
+        rg = client.get("/api/v1/vpn/gateway", headers=oh)
+        assert rg.status_code == 200
+        gd = rg.json()
+        assert gd["ok"] is True
+        assert gd["mode"] == "proxy_only"
+        assert gd["slots_used"] == 0 and gd["max_slots"] == 0 and gd["active_slots"] == 0
+        assert gd["providers"] == [] and gd["leases"] == [] and gd["logs"] == []
+        assert gd["hybrid"]["enabled"] is True
+        assert not net_calls
+
+        # Lease, heartbeat, rotate work with max_vpn_slots=0 when pool is empty -> zero gateway calls
+        rl = client.post("/api/v1/agent/vpn/lease", json={"count": 3, "ttl_s": 300}, headers=ah["pp1"])
+        assert rl.status_code == 200
+        dl = rl.json()
+        assert dl["mode"] == "dataimpulse" and dl["slot_modes"] == ["dataimpulse"] * 3
+        assert len(dl["proxies"]) == 3
+        assert not net_calls
+
+        rhb = client.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": dl["lease_id"]}, headers=ah["pp1"])
+        assert rhb.status_code == 200 and rhb.json()["ok"] is True and rhb.json()["mode"] == "dataimpulse"
+
+        rrot = client.post(
+            "/api/v1/agent/vpn/rotate",
+            json={"lease_id": dl["lease_id"], "proxy": dl["proxies"][0]},
+            headers=ah["pp1"],
+        )
+        assert rrot.status_code == 200 and rrot.json()["proxy"] != dl["proxies"][0]
+        assert not net_calls
+
+
+def test_lookup_uses_trueproxies_when_pool_empty_and_bypasses_when_no_proxy(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_lk_tprx"
+    seen_px: list[str] = []
+    lookup_ok = [True]
+
+    class _FakeDM:
+        def __init__(self, _path: str = ""):
+            self.devices = ["d1"]
+
+    fake_info = types.ModuleType("info")
+    fake_info.DeviceManager = _FakeDM  # type: ignore[attr-defined]
+    fake_info.set_lookup_proxy = lambda u: seen_px.append(u)  # type: ignore[attr-defined]
+    fake_info.get_full_upas_info = lambda *a, **kw: ({"status": "success"} if lookup_ok[0] else None)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "info", fake_info)
+
+    # 1) Empty pool + TrueProxies (plus DataImpulse which must be excluded) -> uses TrueProxies and rotates on fail_streak >= 1
+    app = create_app(db_path=str(data_dir / "t1.db"), data_dir=str(data_dir / "t1"), repo_dir=str(tmp_path), password="OwnerPass123!")
+    with TestClient(app) as cl:
+        oh, ah = _setup_owner_and_nodes(cl, ["lk_t"])
+        assert cl.post(
+            "/api/v1/vpn/hybrid",
+            json={
+                "enabled": True,
+                "proxies_text": "gw.dataimpulse.com:823:u_di:p_di\ngw.tprx.io:8080:u_lk-rotate:p_lk",
+                "max_vpn_slots": 0,
+            },
+            headers=oh,
+        ).status_code == 200
+
+        r1 = cl.post("/api/v1/agent/lookup-valid", json={"guid": 101, "session": "s1", "upas": "u:p"}, headers=ah["lk_t"])
+        assert r1.status_code == 200 and r1.json()["info_res"] == {"status": "success"}
+        active_px = [u for u in seen_px if u]
+        assert len(active_px) == 1
+        assert "gw.tprx.io:8080" in active_px[0] and "-session-" in active_px[0]
+        assert not any("dataimpulse" in u for u in active_px)
+
+        # Lookup failure (None) triggers fail_streak >= 1 -> next call rotates to a fresh -session-<sid>
+        lookup_ok[0] = False
+        r2 = cl.post("/api/v1/agent/lookup-valid", json={"guid": 101, "session": "s1", "upas": "u:p"}, headers=ah["lk_t"])
+        assert r2.status_code == 200 and r2.json()["info_res"] is None
+        lookup_ok[0] = True
+        r3 = cl.post("/api/v1/agent/lookup-valid", json={"guid": 101, "session": "s1", "upas": "u:p"}, headers=ah["lk_t"])
+        assert r3.status_code == 200 and r3.json()["info_res"] == {"status": "success"}
+        active_px2 = [u for u in seen_px if u]
+        assert len(active_px2) == 3
+        assert active_px2[0] == active_px2[1]
+        assert active_px2[2] != active_px2[0] and "gw.tprx.io:8080" in active_px2[2]
+
+    # 2) Empty pool + only DataImpulse (no lookup-capable proxy) + INDUK_LOOKUP_ALLOW_DIRECT=1 -> fast direct bypass
+    seen_px.clear()
+    monkeypatch.setenv("INDUK_LOOKUP_ALLOW_DIRECT", "1")
+    app_dir = create_app(db_path=str(data_dir / "t2.db"), data_dir=str(data_dir / "t2"), repo_dir=str(tmp_path), password="OwnerPass123!")
+    with TestClient(app_dir) as cl2:
+        oh2, ah2 = _setup_owner_and_nodes(cl2, ["lk_d"])
+        assert cl2.post(
+            "/api/v1/vpn/hybrid",
+            json={"enabled": True, "proxies_text": "gw.dataimpulse.com:823:u_di:p_di", "max_vpn_slots": 0},
+            headers=oh2,
+        ).status_code == 200
+        r_dir = cl2.post("/api/v1/agent/lookup-valid", json={"guid": 102, "session": "s2", "upas": "u:p"}, headers=ah2["lk_d"])
+        assert r_dir.status_code == 200 and r_dir.json()["info_res"] == {"status": "success"}
+        assert seen_px == [""]
+
+
+def test_rolling_mbps_and_plan_limit_meter_and_persistence(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_mbps"
+    tg_msgs: list[str] = []
+
+    async def fake_tg(text: str) -> bool:
+        tg_msgs.append(text)
+        return True
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.tg_send_html = fake_tg
+
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["bw1"])
+        r_cfg = client.post(
+            "/api/v1/vpn/hybrid",
+            json={
+                "enabled": True,
+                "proxies_text": "gw.tprx.io:8080:u_bw-rotate:p_bw",
+                "max_vpn_slots": -1,
+                "plan_limit_mbps": 10.0,
+            },
+            headers=oh,
+        )
+        assert r_cfg.status_code == 200
+        assert r_cfg.json()["plan_limit_mbps"] == 10.0
+        assert r_cfg.json()["tx_mbps"] == 0.0 and r_cfg.json()["rx_mbps"] == 0.0 and r_cfg.json()["total_mbps"] == 0.0
+
+        lid = client.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah["bw1"]).json()["lease_id"]
+        # Over 30s rolling window: 15,000,000 B TX = 4.0 Mbps; 18,750,000 B RX = 5.0 Mbps -> 9.0 Mbps (90% of 10 Mbps)
+        assert client.post(
+            "/api/v1/agent/vpn/heartbeat",
+            json={"lease_id": lid, "traffic_total": {"tx": 15_000_000, "rx": 18_750_000}},
+            headers=ah["bw1"],
+        ).status_code == 200
+
+        hv = client.get("/api/v1/vpn/hybrid", headers=oh).json()
+        assert abs(hv["tx_mbps"] - 4.0) < 0.01
+        assert abs(hv["rx_mbps"] - 5.0) < 0.01
+        assert abs(hv["total_mbps"] - 9.0) < 0.01
+        assert hv["plan_limit_mbps"] == 10.0
+        assert abs(hv["bw_pct"] - 90.0) < 0.2
+        assert len(tg_msgs) == 1 and "BANDWIDTH" in tg_msgs[0].upper()
+
+        # Cooldown prevents duplicate bandwidth warning within 5 min
+        assert client.post(
+            "/api/v1/agent/vpn/heartbeat",
+            json={"lease_id": lid, "traffic_total": {"tx": 16_000_000, "rx": 19_000_000}},
+            headers=ah["bw1"],
+        ).status_code == 200
+        assert len(tg_msgs) == 1
+
+    # Persisted plan_limit_mbps reloads cleanly across restart
+    app2 = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    with TestClient(app2) as client2:
+        oh2, _ = _setup_owner_and_nodes(client2, [])
+        hv2 = client2.get("/api/v1/vpn/hybrid", headers=oh2).json()
+        assert hv2["plan_limit_mbps"] == 10.0
+
+
+def test_trueproxies_country_penalty_shifts_selection_and_falls_back(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_cc_pen"
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["cc1"])
+        assert client.post(
+            "/api/v1/vpn/hybrid",
+            json={"enabled": True, "proxies_text": "gw.tprx.io:8080:u_cc-rotate:p_cc", "max_vpn_slots": -1},
+            headers=oh,
+        ).status_code == 200
+
+        rl = client.post("/api/v1/agent/vpn/lease", json={"count": 3, "ttl_s": 300}, headers=ah["cc1"]).json()
+        lid = rl["lease_id"]
+        sg_px = next(p for p in rl["proxies"] if "-country-sg-" in p)
+
+        # Rotate SG with 405/waf_blocked -> SG penalized, subsequent mints avoid SG and stay in ID/MY
+        for _ in range(2):
+            r_rot = client.post(
+                "/api/v1/agent/vpn/rotate",
+                json={"lease_id": lid, "proxy": sg_px, "reason": "waf_blocked", "error": "405"},
+                headers=ah["cc1"],
+            )
+            assert r_rot.status_code == 200
+            assert "-country-sg-" not in r_rot.json()["proxy"]
+
+        rl2 = client.post("/api/v1/agent/vpn/lease", json={"count": 4, "ttl_s": 300}, headers=ah["cc1"]).json()
+        assert all("-country-sg-" not in p for p in rl2["proxies"])
+        assert all(("-country-id-" in p or "-country-my-" in p) for p in rl2["proxies"])
+
+        # Push SG, ID, and MY all over high-rotation threshold -> falls back to (th, vn, ph)
+        id_px = next(p for p in rl2["proxies"] if "-country-id-" in p)
+        my_px = next(p for p in rl2["proxies"] if "-country-my-" in p)
+        for bad_px in ([sg_px] * 3 + [id_px] * 3 + [my_px] * 3):
+            client.post(
+                "/api/v1/agent/vpn/rotate",
+                json={"lease_id": rl2["lease_id"], "proxy": bad_px, "status_code": 405},
+                headers=ah["cc1"],
+            )
+
+        rl3 = client.post("/api/v1/agent/vpn/lease", json={"count": 3, "ttl_s": 300}, headers=ah["cc1"]).json()
+        ccs_fb = {p.split("-country-")[1].split("-session-")[0] for p in rl3["proxies"]}
+        assert ccs_fb == {"th", "vn", "ph"}
+
+        hv = client.get("/api/v1/vpn/hybrid", headers=oh).json()
+        cs = hv["country_stats"]
+        assert cs["sg"]["errors_405"] >= 2 and cs["sg"]["rotations"] >= 2
+        assert cs["th"]["mints"] >= 1 and cs["vn"]["mints"] >= 1 and cs["ph"]["mints"] >= 1

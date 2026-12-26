@@ -306,6 +306,9 @@ function clearAuth(label = "Login required") {
   }
   if ($("gw-auth-days")) $("gw-auth-days").value = "0";
   if ($("gw-auth-box")) $("gw-auth-box").open = false;
+  _hybHydrated = false;
+  _gwPureProxyOpened = false;
+  _gwShowLegacy = false;
   for (const bid of ["do-create-btn", "prov-btn", "gw-prov-btn"]) {
     if ($(bid)) $(bid).disabled = false;
   }
@@ -1145,9 +1148,9 @@ function _renderGwLeases(leases, emptyText) {
   }
   el.innerHTML = ls.map((x) => {
     const modeTxt = x.mode === "dataimpulse"
-      ? "<b>DataImpulse</b>"
+      ? "<b>Full Proxy</b>"
       : x.mode === "hybrid"
-        ? `<b>Hybrid (${num(x.vpn_count)} VPN + ${num(x.di_count)} DI)</b>`
+        ? `<b>Hybrid (${num(x.vpn_count)} VPN + ${num(x.di_count)} Proxy)</b>`
         : `slot ${x.slots && x.slots.length ? `${num(x.slots[0])}-${num(x.slots[x.slots.length - 1])}` : "-"}`;
     return `<div class="gw-lease-row">
       <div class="gw-lease-main">
@@ -1175,6 +1178,25 @@ function _setGwStatus(isOn, txt) {
   if (pillTxt) pillTxt.textContent = txt || (isOn ? "ONLINE" : "OFFLINE");
 }
 
+let _gwPureProxyOpened = false;
+let _gwShowLegacy = false;
+
+function _syncGwLegacyVisibility(isProxyOnly, hasLogs) {
+  const showLegacy = !isProxyOnly || _gwShowLegacy;
+  const legBtn = $("gw-legacy-btn");
+  if (legBtn) {
+    legBtn.classList.toggle("hidden", !isProxyOnly);
+    legBtn.textContent = _gwShowLegacy ? "Hide GW" : "Legacy GW";
+  }
+  for (const id of ["gw-connect-bar", "gw-auth-box", "gw-prov-box"]) {
+    const el = $(id);
+    if (el) el.classList.toggle("hidden", !showLegacy);
+  }
+  const showLogs = showLegacy || hasLogs;
+  if ($("gw-logs-panel")) $("gw-logs-panel").classList.toggle("hidden", !showLogs);
+  if ($("gw-panels")) $("gw-panels").classList.toggle("single", !showLogs);
+}
+
 function renderGateway() {
   const d = state.gwData;
   const relAllBtn = $("gw-rel-all-btn");
@@ -1182,6 +1204,9 @@ function renderGateway() {
     $("gw-url-in").value = d.gateway_url;
   }
   if (!d || !d.ok) {
+    _gwPureProxyOpened = false;
+    _gwShowLegacy = false;
+    _syncGwLegacyVisibility(false, true);
     const unconf = Boolean(d && d.configured === false);
     _setGwStatus(false, unconf ? "UNCONFIGURED" : "OFFLINE");
     $("gw-meta").textContent = unconf ? "Gateway not configured" : "Gateway offline / disconnected";
@@ -1195,6 +1220,37 @@ function renderGateway() {
     scheduleMasonry();
     return;
   }
+  if (d.mode === "proxy_only") {
+    const hyb = d.hybrid || {};
+    const ls = d.leases || [];
+    const logs = Array.isArray(d.logs) ? d.logs : [];
+    _setGwStatus(true, "PURE PROXY");
+    _syncGwLegacyVisibility(true, logs.length > 0);
+    const hybBox = $("gw-hybrid-box");
+    if (hybBox && !_gwPureProxyOpened) {
+      hybBox.open = true;
+      _gwPureProxyOpened = true;
+    }
+    const actPx = num(hyb.active_hybrid_slots);
+    const actLs = num(hyb.active_hybrid_leases);
+    const totMbps = num(hyb.total_mbps);
+    const limMbps = num(hyb.plan_limit_mbps);
+    const rateTxt = (totMbps > 0 || limMbps > 0)
+      ? ` · ${totMbps.toFixed(2)}${limMbps > 0 ? `/${Number.isInteger(limMbps) ? limMbps.toFixed(0) : limMbps.toFixed(1)}` : ""} Mbps`
+      : "";
+    $("gw-meta").textContent = `Pure Proxy Active — Gateway Retired · ${actPx} slots (${actLs} leases)${rateTxt}`;
+    $("gw-providers").innerHTML = "";
+    _renderGwPool(d);
+    if (relAllBtn) relAllBtn.classList.toggle("hidden", !ls.length);
+    _renderGwLeases(ls, "No active proxy leases.");
+    renderHybridBox(hyb);
+    _renderGwLogs(logs);
+    scheduleMasonry();
+    return;
+  }
+  _gwPureProxyOpened = false;
+  _gwShowLegacy = false;
+  _syncGwLegacyVisibility(false, true);
   _setGwStatus(true, "ONLINE");
   const act = num(d.active_slots);
   const mx = num(d.max_slots);
@@ -1253,6 +1309,29 @@ function renderGateway() {
 }
 
 let _hybHydrated = false;
+function _fmtCountryStats(cs) {
+  if (!cs || typeof cs !== "object") return "";
+  const entries = Object.entries(cs)
+    .map(([cc, st]) => {
+      const s = st && typeof st === "object" ? st : {};
+      return {
+        cc: String(cc || "").toUpperCase(),
+        mints: num(s.mints, 0),
+        rots: num(s.rotations, 0),
+        e405: num(s.errors_405, 0),
+      };
+    })
+    .filter((e) => e.cc && (e.mints > 0 || e.rots > 0 || e.e405 > 0))
+    .sort((a, b) => (b.mints - a.mints) || (a.rots - b.rots) || a.cc.localeCompare(b.cc));
+  if (!entries.length) return "";
+  const chips = entries.map((e) => {
+    const rotPart = e.rots > 0 ? ` · ${num(e.rots)}r` : "";
+    const wPart = e.e405 > 0 ? `/${num(e.e405)}x405` : "";
+    return `<span class="hyb-cc-chip"><b>${esc(e.cc)}</b> ${num(e.mints)}${rotPart}${wPart}</span>`;
+  }).join("");
+  return `<div class="hyb-country-row"><span class="muted">SEA:</span>${chips}</div>`;
+}
+
 function renderHybridBox(h) {
   const stEl = $("hyb-stats");
   if (!stEl || !h) return;
@@ -1261,16 +1340,29 @@ function renderHybridBox(h) {
   const rxB = num(h.used_bytes_rx);
   const limGb = Number(h.quota_limit_gb || 0);
   const limTxt = limGb > 0 ? ` / ${limGb} GB (${Math.min(100, (usedTot / (limGb * 1e9)) * 100).toFixed(1)}%)` : " (unlimited)";
+  const isPure = (state.gwData && state.gwData.mode === "proxy_only") || num(h.max_vpn_slots, 0) < 0;
   const badge = h.enabled
-    ? (h.quota_exceeded ? `<span class="err gw-fw">QUOTA LIMIT</span>` : `<span class="ok gw-fw">HYBRID ON</span>`)
+    ? (h.quota_exceeded
+      ? `<span class="err gw-fw">QUOTA LIMIT</span>`
+      : `<span class="ok gw-fw">${isPure ? "PURE PROXY ON" : "HYBRID ON"}</span>`)
     : `<span class="muted gw-fw">OFF</span>`;
+  const txMbps = num(h.tx_mbps);
+  const rxMbps = num(h.rx_mbps);
+  const totMbps = num(h.total_mbps, txMbps + rxMbps);
+  const limMbps = Math.max(0, num(h.plan_limit_mbps, 0));
+  const bwPct = num(h.bw_pct, limMbps > 0 ? (totMbps / limMbps) * 100 : 0);
+  const bwCls = limMbps > 0 ? (bwPct >= 90 ? "err" : bwPct >= 75 ? "warn" : "ok") : "muted";
+  const limMbpsLbl = limMbps > 0 ? ` / ${Number.isInteger(limMbps) ? limMbps.toFixed(0) : limMbps.toFixed(1)} Mbps (${bwPct.toFixed(0)}%)` : "";
+  const liveLine = `Live: <b>${txMbps.toFixed(1)} + ${rxMbps.toFixed(1)} = <span class="${bwCls}">${totMbps.toFixed(2)} Mbps</span></b>${esc(limMbpsLbl)}`;
   const pList = (h.proxies_masked || []).map((x) => `<code>${esc(x)}</code>`).join(", ") || "none";
-  stEl.innerHTML = `${badge} · Active DI: <b>${num(h.active_hybrid_slots)}</b> slots (${num(h.active_hybrid_leases)} leases) · Traffic: <b>${esc(_fmtBytes(usedTot))}</b>${esc(limTxt)} <span class="muted">(TX ${esc(_fmtBytes(txB))} / RX ${esc(_fmtBytes(rxB))})</span><br>Proxies (${num(h.proxy_count)}): ${pList}`;
+  const ccHtml = _fmtCountryStats(h.country_stats);
+  stEl.innerHTML = `${badge} · Active Proxy: <b>${num(h.active_hybrid_slots)}</b> slots (${num(h.active_hybrid_leases)} leases) · Traffic: <b>${esc(_fmtBytes(usedTot))}</b>${esc(limTxt)} <span class="muted">(TX ${esc(_fmtBytes(txB))} / RX ${esc(_fmtBytes(rxB))})</span><br>${liveLine} · Proxies (${num(h.proxy_count)}): ${pList}${ccHtml}`;
   if (!_hybHydrated) {
     _hybHydrated = true;
     if ($("hyb-enabled")) $("hyb-enabled").checked = !!h.enabled;
     if ($("hyb-max-vpn")) $("hyb-max-vpn").value = String(num(h.max_vpn_slots, 0));
     if ($("hyb-quota-gb")) $("hyb-quota-gb").value = String(limGb);
+    if ($("hyb-plan-mbps")) $("hyb-plan-mbps").value = String(limMbps);
   }
 }
 
@@ -1411,16 +1503,35 @@ if ($("gw-add-btn")) {
   };
 }
 
+if ($("gw-legacy-btn")) {
+  $("gw-legacy-btn").onclick = () => {
+    _gwShowLegacy = !_gwShowLegacy;
+    renderGateway();
+  };
+}
+
+function _readHybridFormPayload(extra = {}) {
+  const rawMaxVpn = parseInt(($("hyb-max-vpn") && $("hyb-max-vpn").value) ?? "0", 10);
+  const maxVpnSlots = Number.isFinite(rawMaxVpn) ? Math.max(-1, Math.min(1000, rawMaxVpn)) : 0;
+  const rawQuota = parseFloat(($("hyb-quota-gb") && $("hyb-quota-gb").value) ?? "0");
+  const quotaLimitGb = Number.isFinite(rawQuota) ? Math.max(0, rawQuota) : 0;
+  const rawPlanMbps = parseFloat(($("hyb-plan-mbps") && $("hyb-plan-mbps").value) ?? "0");
+  const planLimitMbps = Number.isFinite(rawPlanMbps) ? Math.max(0, Math.min(10000, rawPlanMbps)) : 0;
+  return {
+    enabled: !!($("hyb-enabled") && $("hyb-enabled").checked),
+    max_vpn_slots: maxVpnSlots,
+    quota_limit_gb: quotaLimitGb,
+    plan_limit_mbps: planLimitMbps,
+    ...extra,
+  };
+}
+
 if ($("hyb-save-btn")) {
   $("hyb-save-btn").onclick = async () => {
     const btn = $("hyb-save-btn");
     btn.disabled = true;
     try {
-      const payload = {
-        enabled: !!($("hyb-enabled") && $("hyb-enabled").checked),
-        max_vpn_slots: Math.max(0, parseInt(($("hyb-max-vpn") && $("hyb-max-vpn").value) || "0", 10) || 0),
-        quota_limit_gb: Math.max(0, parseFloat(($("hyb-quota-gb") && $("hyb-quota-gb").value) || "0") || 0),
-      };
+      const payload = _readHybridFormPayload();
       const rawP = ($("hyb-proxies") && $("hyb-proxies").value || "").trim();
       if (rawP) payload.proxies_text = rawP;
       const res = await api("/api/v1/vpn/hybrid", {
@@ -1443,17 +1554,12 @@ if ($("hyb-save-btn")) {
 
 if ($("hyb-reset-btn")) {
   $("hyb-reset-btn").onclick = async () => {
-    if (!confirm("Reset counter traffic DataImpulse ke 0?")) return;
+    if (!confirm("Reset counter traffic proxy ke 0?")) return;
     try {
       const res = await api("/api/v1/vpn/hybrid", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          enabled: !!($("hyb-enabled") && $("hyb-enabled").checked),
-          max_vpn_slots: Math.max(0, parseInt(($("hyb-max-vpn") && $("hyb-max-vpn").value) || "0", 10) || 0),
-          quota_limit_gb: Math.max(0, parseFloat(($("hyb-quota-gb") && $("hyb-quota-gb").value) || "0") || 0),
-          reset_traffic: true,
-        }),
+        body: JSON.stringify(_readHybridFormPayload({ reset_traffic: true })),
       });
       renderHybridBox(res);
       if ($("hyb-msg")) $("hyb-msg").textContent = "Traffic meter direset ke 0 ✓";

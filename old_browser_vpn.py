@@ -2610,7 +2610,7 @@ _SLIDER_STATE_JS = """() => {
            || document.querySelector('[id*="sliding-slider"]')
            || document.querySelector('[class*="btn_slide"]');
     const vis = v(b) || v(s) || v(document.querySelector('.nc_scale'));
-    const txt = ((b || document.getElementById('aliyunCaptcha-sliding-body') || document.body)?.innerText || '');
+    const txt = ((b || document.getElementById('aliyunCaptcha-sliding-body'))?.textContent || '');
     return { vis, failed: txt.includes('Verification failed') };
 }"""
 
@@ -2734,7 +2734,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
             _poll_end = time.monotonic() + 5.0
             while time.monotonic() < _poll_end:
                 try:
-                    await asyncio.wait_for(verdict_evt.wait(), timeout=0.1)
+                    await asyncio.wait_for(verdict_evt.wait(), timeout=0.25)
                 except asyncio.TimeoutError:
                     pass
                 vcode = verdict_q[-1] if verdict_q else ''
@@ -4157,12 +4157,14 @@ async def _launch_browser_smart_locked(headless=True, humanize=True):
             'NetworkTimeServiceQuerying', 'AimEnabled',
             'OverscrollHistoryNavigation',
             'DnsOverHttps', 'AsyncDns', 'SpeculativeServiceWorkerStartOnQueryInput',
+            'SpareRendererForSitePerProcess', 'BackForwardCache', 'PreloadMediaEngagementData',
+            'MediaEngagementBypassAutoplayPolicies', 'OptimizationTargetPrediction',
+            'OptimizationGuideModelDownloading',
         )),
         '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
         '--enforce-webrtc-ip-permission-check',
         '--disable-quic',
         '--dns-prefetch-disable',
-        '--disable-dev-shm-usage',
         '--disable-background-networking',
         '--disable-sync',
         '--disable-component-update',
@@ -4182,6 +4184,8 @@ async def _launch_browser_smart_locked(headless=True, humanize=True):
         _bg_kill_args.extend(['--disable-gpu', '--disable-software-rasterizer'])
     if _PLAT['is_termux_native'] or _PLAT['is_proot']:
         _bg_kill_args.append('--no-zygote')
+    if not _PLAT['shm_ok']:
+        _bg_kill_args.append('--disable-dev-shm-usage')
     if is_root or _PLAT['is_android'] or _PLAT['is_proot'] or _PLAT['is_termux_native'] or not _PLAT['shm_ok']:
         _bg_kill_args.append('--no-sandbox')
     if PROXY_ENABLED:
@@ -5978,7 +5982,7 @@ class _LocalMeteringProxy:
             async def _pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, is_tx: bool) -> None:
                 try:
                     while True:
-                        chunk = await asyncio.wait_for(src.read(16384), timeout=180.0)
+                        chunk = await asyncio.wait_for(src.read(65536), timeout=180.0)
                         if not chunk:
                             break
                         dst.write(chunk)
@@ -6172,6 +6176,8 @@ async def _route_filter(route):
             return await route.abort()
         if rtype == "image" and not any(k in low for k in ("aliyun", "alicdn", "aliapp")):
             return await route.abort()
+        if r.method != "GET":
+            return await _safe_continue(route)
         try:
             host = (urllib.parse.urlsplit(low).hostname or '').lower()
         except Exception:

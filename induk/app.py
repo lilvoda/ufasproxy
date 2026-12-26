@@ -387,6 +387,7 @@ class HybridProxyBody(BaseModel):
     max_vpn_slots: int = Field(default=0, ge=-1, le=1000)
     per_node_vpn_pct: int = Field(default=0, ge=0, le=100)
     quota_limit_gb: float = Field(default=0.0, ge=0.0, le=100000.0)
+    plan_limit_mbps: float = Field(default=0.0, ge=0.0, le=100000.0)
     proxy_only_vps: list[str] | None = None
     api_token: str | None = None
     reset_traffic: bool = False
@@ -1005,12 +1006,104 @@ def create_app(
 
     _proxyrack_cc_rr = [0]
     _proxyrack_sea_ccs = ("SG", "ID", "MY")
+    _tprx_primary_ccs = ("sg", "id", "my")
+    _tprx_fallback_ccs = ("th", "vn", "ph")
+    _tprx_cc_rr = [0]
+    _tprx_cc_stats: dict[str, dict[str, object]] = {}
+    _hybrid_mint_lock = __import__("threading").Lock()
+    _TPRX_WINDOW_S = 300.0
+    _TPRX_HIGH_ROT_THRESH = 5
+    _HYB_BW_WINDOW_S = 30.0
+    _hybrid_bw_samples: deque[tuple[float, int, int]] = deque()
+    _bw_alert_state: dict[str, float] = {"last_ts": 0.0}
+
+    def _is_lookup_capable_proxy(u: str) -> bool:
+        try:
+            host = (urlparse(u).hostname or "").lower()
+        except Exception:
+            return False
+        if not host or "dataimpulse" in host:
+            return False
+        return ("tprx." in host) or ("trueproxies" in host) or ("proxyrack" in host)
+
+    def _extract_proxy_country(proxy_url: str) -> tuple[bool, str]:
+        try:
+            p = urlparse(proxy_url)
+            host = (p.hostname or "").lower()
+            is_tprx = ("tprx." in host) or ("trueproxies" in host)
+            if not is_tprx:
+                return False, ""
+            m = re.search(r"-country-([a-z0-9]+)", p.username or "", flags=re.I)
+            return True, (m.group(1).lower() if m else "")
+        except Exception:
+            return False, ""
+
+    def _prune_tprx_events_locked(ent: dict[str, object], cutoff: float) -> int:
+        evs: deque = ent["events"]  # type: ignore[assignment]
+        while evs and evs[0][0] < cutoff:
+            evs.popleft()
+        return sum(w for _, w in evs)
+
+    def _record_tprx_rotation(proxy_url: str, *, reason: str = "", error: str = "", status_code: object = None) -> None:
+        is_tprx, cc = _extract_proxy_country(proxy_url)
+        if not is_tprx or not cc:
+            return
+        r_low = reason.lower()
+        e_low = error.lower()
+        is_405 = (
+            status_code == 405
+            or str(status_code or "") == "405"
+            or "405" in r_low
+            or "405" in e_low
+            or "waf" in r_low
+            or "waf" in e_low
+        )
+        now_m = time.monotonic()
+        cutoff = now_m - _TPRX_WINDOW_S
+        with _hybrid_mint_lock:
+            ent = _tprx_cc_stats.setdefault(cc, {"mints": 0, "rotations": 0, "errors_405": 0, "events": deque()})
+            ent["rotations"] = int(ent["rotations"]) + 1
+            if is_405:
+                ent["errors_405"] = int(ent["errors_405"]) + 1
+            _prune_tprx_events_locked(ent, cutoff)
+            ent["events"].append((now_m, 2 if is_405 else 1))  # type: ignore[attr-defined]
+
+    def _pick_tprx_country_locked() -> str:
+        cutoff = time.monotonic() - _TPRX_WINDOW_S
+        pens: dict[str, int] = {}
+        for cc in _tprx_primary_ccs + _tprx_fallback_ccs:
+            ent = _tprx_cc_stats.get(cc)
+            pens[cc] = _prune_tprx_events_locked(ent, cutoff) if ent else 0
+        if all(pens[c] >= _TPRX_HIGH_ROT_THRESH for c in _tprx_primary_ccs):
+            candidates = _tprx_primary_ccs + _tprx_fallback_ccs
+        else:
+            candidates = _tprx_primary_ccs
+        min_p = min(pens[c] for c in candidates)
+        best = [c for c in candidates if pens[c] == min_p]
+        idx = _tprx_cc_rr[0] % len(best)
+        _tprx_cc_rr[0] += 1
+        return best[idx]
+
+    def _tprx_country_stats_snapshot() -> dict[str, dict[str, int]]:
+        cutoff = time.monotonic() - _TPRX_WINDOW_S
+        with _hybrid_mint_lock:
+            snap: dict[str, dict[str, int]] = {}
+            for cc, ent in sorted(_tprx_cc_stats.items()):
+                pen = _prune_tprx_events_locked(ent, cutoff)
+                snap[cc] = {
+                    "mints": int(ent["mints"]),
+                    "rotations": int(ent["rotations"]),
+                    "errors_405": int(ent["errors_405"]),
+                    "recent_penalty": pen,
+                }
+            return snap
 
     def _mint_hybrid_slot_proxy(proxies: list[str], slot_idx: int = 0) -> str:
         if not proxies:
             return ""
-        idx = _hybrid_rr[0] % len(proxies)
-        _hybrid_rr[0] = (_hybrid_rr[0] + 1) % max(1, len(proxies))
+        with _hybrid_mint_lock:
+            idx = _hybrid_rr[0] % len(proxies)
+            _hybrid_rr[0] = (_hybrid_rr[0] + 1) % max(1, len(proxies))
         base = proxies[idx]
         try:
             p = urlparse(base)
@@ -1024,10 +1117,20 @@ def create_app(
             is_tprx = ("tprx." in host) or ("trueproxies" in host)
             if usr and pwd and ("proxyrack" in host or is_tprx):
                 clean_u = re.sub(r"(?:-rotate(?=-|$)|-session-[a-z0-9]+)", "", usr, flags=re.I)
-                if not re.search(r"-country-[a-z0-9]+", clean_u, flags=re.I):
-                    cc = _proxyrack_sea_ccs[_proxyrack_cc_rr[0] % len(_proxyrack_sea_ccs)]
-                    _proxyrack_cc_rr[0] += 1
-                    clean_u = f"{clean_u}-country-{cc.lower() if is_tprx else cc}"
+                m_cc = re.search(r"-country-([a-z0-9]+)", clean_u, flags=re.I)
+                with _hybrid_mint_lock:
+                    if is_tprx:
+                        if m_cc:
+                            cc_l = m_cc.group(1).lower()
+                        else:
+                            cc_l = _pick_tprx_country_locked()
+                            clean_u = f"{clean_u}-country-{cc_l}"
+                        ent = _tprx_cc_stats.setdefault(cc_l, {"mints": 0, "rotations": 0, "errors_405": 0, "events": deque()})
+                        ent["mints"] = int(ent["mints"]) + 1
+                    elif not m_cc:
+                        cc = _proxyrack_sea_ccs[_proxyrack_cc_rr[0] % len(_proxyrack_sea_ccs)]
+                        _proxyrack_cc_rr[0] += 1
+                        clean_u = f"{clean_u}-country-{cc}"
                 sid = secrets.token_hex(4)
                 return f"{p.scheme or 'http'}://{clean_u}-session-{sid}:{pwd}@{p.hostname}:{p.port}"
         except Exception:
@@ -1041,6 +1144,7 @@ def create_app(
             "max_vpn_slots": 0,
             "per_node_vpn_pct": 0,
             "quota_limit_gb": 0.0,
+            "plan_limit_mbps": 0.0,
             "proxy_only_vps": [],
             "api_token": "",
             "used_bytes_tx": 0,
@@ -1062,6 +1166,7 @@ def create_app(
             out["max_vpn_slots"] = max(-1, min(1000, int(raw.get("max_vpn_slots") if raw.get("max_vpn_slots") is not None else 0)))
             out["per_node_vpn_pct"] = max(0, min(100, int(raw.get("per_node_vpn_pct") or 0)))
             out["quota_limit_gb"] = max(0.0, float(raw.get("quota_limit_gb") or 0.0))
+            out["plan_limit_mbps"] = max(0.0, float(raw.get("plan_limit_mbps") or 0.0))
             out["proxy_only_vps"] = [str(x).strip() for x in (raw.get("proxy_only_vps") or []) if isinstance(x, str) and x.strip()]
             out["api_token"] = str(raw.get("api_token") or "").strip()
             out["used_bytes_tx"] = max(0, int(raw.get("used_bytes_tx") or 0))
@@ -1106,14 +1211,31 @@ def create_app(
             return max(0, int(rec.get("count") or 0) - _lease_vpn_count(rec))
         return 0
 
+    def _compute_hybrid_bw_locked(now_w: float) -> tuple[float, float, float, float]:
+        cutoff = now_w - _HYB_BW_WINDOW_S
+        while _hybrid_bw_samples and _hybrid_bw_samples[0][0] < cutoff:
+            _hybrid_bw_samples.popleft()
+        sum_tx = sum(s[1] for s in _hybrid_bw_samples)
+        sum_rx = sum(s[2] for s in _hybrid_bw_samples)
+        scale = 8.0 / (_HYB_BW_WINDOW_S * 1_000_000.0)
+        tx_mbps = round(sum_tx * scale, 3)
+        rx_mbps = round(sum_rx * scale, 3)
+        tot_mbps = round((sum_tx + sum_rx) * scale, 3)
+        plan_lim = float(hybrid_cfg.get("plan_limit_mbps") or 0.0)
+        bw_pct = round((tot_mbps / plan_lim) * 100.0, 1) if plan_lim > 0 else 0.0
+        return tx_mbps, rx_mbps, tot_mbps, bw_pct
+
     def _apply_hybrid_traffic_bytes_locked(vps_id: str, d_tx: int, d_rx: int) -> list[str]:
         if d_tx <= 0 and d_rx <= 0:
             return []
+        now_w = time.time()
         hybrid_cfg["used_bytes_tx"] = int(hybrid_cfg.get("used_bytes_tx") or 0) + d_tx
         hybrid_cfg["used_bytes_rx"] = int(hybrid_cfg.get("used_bytes_rx") or 0) + d_rx
         if vps_id:
             pvb = hybrid_cfg.setdefault("per_vps_bytes", {})
             pvb[vps_id] = int(pvb.get(vps_id) or 0) + d_tx + d_rx
+        _hybrid_bw_samples.append((now_w, d_tx, d_rx))
+        tx_mbps, rx_mbps, tot_mbps, bw_pct = _compute_hybrid_bw_locked(now_w)
         alerts: list[str] = []
         lim_gb = float(hybrid_cfg.get("quota_limit_gb") or 0.0)
         if lim_gb > 0:
@@ -1137,6 +1259,14 @@ def create_app(
                     f"Usage: <code>{used_gb:.3f} / {lim_gb:.3f} GB</code> ({pct:.1f}%)\n"
                     f"Last VPS: <code>{vps_lbl}</code>"
                 )
+        plan_lim = float(hybrid_cfg.get("plan_limit_mbps") or 0.0)
+        if plan_lim > 0 and tot_mbps >= plan_lim * 0.9 and (now_w - float(_bw_alert_state.get("last_ts") or 0.0)) >= 300.0:
+            _bw_alert_state["last_ts"] = now_w
+            alerts.append(
+                f"<b>HYBRID BANDWIDTH WARNING ({bw_pct:.1f}%)</b>\n"
+                f"Live: <code>{tot_mbps:.2f} / {plan_lim:.2f} Mbps</code> "
+                f"(TX {tx_mbps:.2f}, RX {rx_mbps:.2f})"
+            )
         _save_hybrid_cfg_locked()
         return alerts
 
@@ -1215,6 +1345,7 @@ def create_app(
         ]
         tx_b = int(hybrid_cfg.get("used_bytes_tx") or 0)
         rx_b = int(hybrid_cfg.get("used_bytes_rx") or 0)
+        tx_mbps, rx_mbps, total_mbps, bw_pct = _compute_hybrid_bw_locked(now_w)
         return {
             "enabled": bool(hybrid_cfg.get("enabled")),
             "proxy_count": len(hybrid_cfg.get("proxies") or []),
@@ -1222,6 +1353,12 @@ def create_app(
             "max_vpn_slots": int(hybrid_cfg.get("max_vpn_slots") or 0),
             "per_node_vpn_pct": int(hybrid_cfg.get("per_node_vpn_pct") or 0),
             "quota_limit_gb": float(hybrid_cfg.get("quota_limit_gb") or 0.0),
+            "plan_limit_mbps": float(hybrid_cfg.get("plan_limit_mbps") or 0.0),
+            "tx_mbps": tx_mbps,
+            "rx_mbps": rx_mbps,
+            "total_mbps": total_mbps,
+            "bw_pct": bw_pct,
+            "country_stats": _tprx_country_stats_snapshot(),
             "proxy_only_vps": list(hybrid_cfg.get("proxy_only_vps") or []),
             "api_token_set": bool(hybrid_cfg.get("api_token")),
             "used_bytes_tx": tx_b,
@@ -1557,8 +1694,43 @@ def create_app(
             return 502, {}
 
     def _acquire_lookup_proxy_sync() -> tuple[bool, str]:
-        # shortcut: DataImpulse HTTP proxies reject non-80/443 Moonton game ports (403 PORT_BLOCKED), so lookup must use VPN Gateway.
+        # DataImpulse HTTP proxies reject non-80/443 Moonton game ports (403 PORT_BLOCKED), so lookup only uses TrueProxies/ProxyRack or VPN Gateway.
         pool = _resolve_gw_pool()
+        hyb_enabled_lk = bool(hybrid_cfg.get("enabled"))
+        hyb_max_vpn_lk = int(hybrid_cfg.get("max_vpn_slots") or 0)
+        lookup_proxies = (
+            [u for u in list(hybrid_cfg.get("proxies") or []) if _is_lookup_capable_proxy(u)]
+            if hyb_enabled_lk
+            else []
+        )
+        if lookup_proxies and ((not pool) or hyb_max_vpn_lk < 0):
+            with _lookup_proxy_lock:
+                now = time.time()
+                px = str(_lookup_proxy_state.get("proxy_url") or "")
+                exp_at = float(_lookup_proxy_state.get("expires_at") or 0.0)
+                failed = bool(_lookup_proxy_state.get("needs_rotate")) or int(_lookup_proxy_state.get("fail_streak") or 0) >= 1
+                if (
+                    not failed
+                    and str(_lookup_proxy_state.get("gw_url") or "") == "hybrid:lookup"
+                    and px
+                    and exp_at - 90.0 > now
+                ):
+                    return True, px
+                if failed and px:
+                    _record_tprx_rotation(px, reason="lookup_fail")
+                new_px = _mint_hybrid_slot_proxy(lookup_proxies)
+                if new_px:
+                    _lookup_proxy_state.update({
+                        "gw_url": "hybrid:lookup",
+                        "lease_id": "",
+                        "proxy_url": new_px,
+                        "expires_at": now + 420.0,
+                        "last_hb": now,
+                        "fail_streak": 0,
+                        "needs_rotate": False,
+                        "gw_backoff_until": 0.0,
+                    })
+                    return True, new_px
         if not pool:
             if os.environ.get("INDUK_LOOKUP_ALLOW_DIRECT") == "1":
                 return False, ""
@@ -1693,7 +1865,8 @@ def create_app(
                 with _lookup_proxy_lock:
                     streak = int(_lookup_proxy_state.get("fail_streak") or 0) + 1
                     _lookup_proxy_state["fail_streak"] = streak
-                    rotated = bool(use_px and streak >= 2)
+                    rot_thresh = 1 if str(_lookup_proxy_state.get("gw_url") or "") == "hybrid:lookup" else 2
+                    rotated = bool(use_px and streak >= rot_thresh)
                     if rotated:
                         _lookup_proxy_state["needs_rotate"] = True
                         _lookup_proxy_state["fail_streak"] = 0
@@ -4392,7 +4565,19 @@ def create_app(
         pool = _resolve_gw_pool()
         if not pool:
             gw_url, _ = _resolve_gw_cfg()
-            return await _attach_hybrid({"ok": False, "configured": False, "gateway_url": gw_url, "gateways": [], "leases": [], "logs": _merge_gw_logs([])})
+            return await _attach_hybrid({
+                "ok": True,
+                "configured": False,
+                "mode": "proxy_only",
+                "gateway_url": gw_url,
+                "gateways": [],
+                "slots_used": 0,
+                "max_slots": 0,
+                "active_slots": 0,
+                "providers": [],
+                "leases": [],
+                "logs": _merge_gw_logs([]),
+            })
 
         def _apply_expiry(payload: dict) -> None:
             now_w = time.time()
@@ -4541,6 +4726,7 @@ def create_app(
             hybrid_cfg["max_vpn_slots"] = int(body.max_vpn_slots)
             hybrid_cfg["per_node_vpn_pct"] = int(body.per_node_vpn_pct)
             hybrid_cfg["quota_limit_gb"] = round(float(body.quota_limit_gb), 4)
+            hybrid_cfg["plan_limit_mbps"] = round(float(body.plan_limit_mbps), 2)
             if cleaned_pins is not None:
                 hybrid_cfg["proxy_only_vps"] = cleaned_pins
             if body.clear_proxies:
@@ -4565,6 +4751,8 @@ def create_app(
                 hybrid_cfg["reset_at"] = time.time()
                 hybrid_cfg["alert_80_sent"] = False
                 hybrid_cfg["alert_100_sent"] = False
+                _hybrid_bw_samples.clear()
+                _bw_alert_state["last_ts"] = 0.0
             else:
                 lim_b = int(float(hybrid_cfg.get("quota_limit_gb") or 0.0) * 1_000_000_000)
                 tot_b = int(hybrid_cfg.get("used_bytes_tx") or 0) + int(hybrid_cfg.get("used_bytes_rx") or 0)
@@ -7539,7 +7727,10 @@ def create_app(
             hyb_ready = bool(hybrid_cfg.get("enabled") and hybrid_cfg.get("proxies") and not _hybrid_quota_exceeded_locked())
         pool = _resolve_gw_pool()
         gw_ok = True
-        if len(pool) > 1:
+        if not pool and hyb_ready and getattr(app.state, "gw_http_call", None) is None:
+            gw_ok = False
+            gw_max = gw_active = 0
+        elif len(pool) > 1:
             results = await _fetch_pool_statuses(pool, timeout_s=8.0)
             ok_rows = [st for _, sc, st in results if 200 <= sc < 300 and isinstance(st, dict) and st.get("ok", True)]
             if not ok_rows:
@@ -7656,8 +7847,11 @@ def create_app(
                 else:
                     vpn_budget = None
                 if hyb_enabled:
-                    node_vpn_cap = _per_node_vpn_target_locked(count, vps_id=vps_id)
-                    vpn_req = min(node_vpn_cap, max(0, vpn_budget - vpn_used_now)) if vpn_budget is not None else node_vpn_cap
+                    if not pool and getattr(app.state, "gw_http_call", None) is None:
+                        vpn_req = 0
+                    else:
+                        node_vpn_cap = _per_node_vpn_target_locked(count, vps_id=vps_id)
+                        vpn_req = min(node_vpn_cap, max(0, vpn_budget - vpn_used_now)) if vpn_budget is not None else node_vpn_cap
                 else:
                     if gw_max_known > 1 and (vpn_used_now + count) > (gw_max_known - 1):
                         if body.get("allow_partial"):
@@ -8153,9 +8347,17 @@ def create_app(
                 elif not hybrid_cfg.get("proxies"):
                     resp_r = JSONResponse(status_code=503, content={"ok": False, "error": "Hybrid DataImpulse proxies not configured"})
                 else:
-                    new_px = _mint_hybrid_slot_proxy(hybrid_cfg["proxies"])
                     old_px = str(body.get("proxy") or "").strip()
                     slots_l = list(rec2.get("slots") or [])
+                    rot_target = old_px if old_px else (slots_l[0] if slots_l else "")
+                    if rot_target:
+                        _record_tprx_rotation(
+                            rot_target,
+                            reason=str(body.get("reason") or ""),
+                            error=str(body.get("error") or ""),
+                            status_code=body.get("status_code"),
+                        )
+                    new_px = _mint_hybrid_slot_proxy(hybrid_cfg["proxies"])
                     if old_px and old_px in slots_l:
                         slots_l[slots_l.index(old_px)] = new_px
                     elif slots_l:
@@ -8201,6 +8403,12 @@ def create_app(
                         elif not hybrid_cfg.get("proxies"):
                             resp_hr = JSONResponse(status_code=503, content={"ok": False, "error": "Hybrid DataImpulse proxies not configured"})
                         else:
+                            _record_tprx_rotation(
+                                old_px,
+                                reason=str(body.get("reason") or ""),
+                                error=str(body.get("error") or ""),
+                                status_code=body.get("status_code"),
+                            )
                             new_px = _mint_hybrid_slot_proxy(hybrid_cfg["proxies"])
                             di_slots[di_slots.index(old_px)] = new_px
                             slots_l = list(rec2.get("slots") or [])
