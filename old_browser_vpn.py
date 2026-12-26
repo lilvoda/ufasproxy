@@ -190,6 +190,7 @@ _USING_STEALTH_PATCH = False
 _USING_PATCHRIGHT = False
 _USING_PATCHRIGHT_LINUX = False
 _XVFB_PROC = None
+_XVFB_PROCS: list = []
 _CHROME_MAJOR_CACHE: dict[str, str] = {}
 
 def _find_system_chromium() -> str | None:
@@ -257,18 +258,18 @@ def _detect_chrome_major(chrome_bin: str) -> str:
     _CHROME_MAJOR_CACHE[chrome_bin] = ver
     return ver
 
-def _ensure_xvfb_display() -> str | None:
+def _ensure_xvfb_display(force_new: bool = False) -> str | None:
     """Start an invisible Xvfb display on Linux so Chrome runs headed without HeadlessChrome leaks."""
     global _XVFB_PROC
     if os.name == 'nt' or _PLAT.get('is_termux_native'):
         return os.environ.get('DISPLAY')
     cur_disp = (os.environ.get('DISPLAY') or '').strip()
-    if cur_disp:
+    if cur_disp and not (force_new and _XVFB_PROCS):
         return cur_disp
     xvfb_bin = shutil.which('Xvfb')
     if not xvfb_bin:
-        return None
-    for disp_num in range(90, 121):
+        return cur_disp or None
+    for disp_num in range(90, 131):
         sock_p = f'/tmp/.X11-unix/X{disp_num}'
         lock_p = f'/tmp/.X{disp_num}-lock'
         if os.path.exists(sock_p) or os.path.exists(lock_p):
@@ -284,14 +285,17 @@ def _ensure_xvfb_display() -> str | None:
                     break
                 if os.path.exists(sock_p):
                     _XVFB_PROC = proc
-                    os.environ['DISPLAY'] = f':{disp_num}'
-                    return os.environ['DISPLAY']
+                    _XVFB_PROCS.append(proc)
+                    disp_str = f':{disp_num}'
+                    if not cur_disp:
+                        os.environ['DISPLAY'] = disp_str
+                    return disp_str
                 time.sleep(0.08)
             if proc.poll() is None:
                 proc.terminate()
         except Exception:
             pass
-    return None
+    return cur_disp or None
 
 def _acquire_instance_lock():
     """Prevent two VPN checker processes from running concurrently on the same machine."""
@@ -419,9 +423,12 @@ def _kill_driver_tree():
     _driver_pids.clear()
     for pid in pids:
         _kill_pid_tree(pid)
-    xp = _XVFB_PROC
+    xp_list = list(_XVFB_PROCS)
+    _XVFB_PROCS.clear()
+    if _XVFB_PROC is not None and _XVFB_PROC not in xp_list:
+        xp_list.append(_XVFB_PROC)
     _XVFB_PROC = None
-    if xp is not None:
+    for xp in xp_list:
         with contextlib.suppress(Exception):
             xp.terminate()
             xp.wait(timeout=2.0)
@@ -2587,18 +2594,18 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                 await page.mouse.up()
                 return True
             await page.mouse.move(sx + R(-2.0, 2.0), sy + R(-2.0, 2.0))
-            await asyncio.sleep(R(0.02, 0.04))
+            await asyncio.sleep(R(0.04, 0.08) if _USING_PATCHRIGHT else R(0.02, 0.04))
             await page.mouse.down()
-            await asyncio.sleep(R(0.02, 0.04))
-            steps = 12
+            await asyncio.sleep(R(0.04, 0.08) if _USING_PATCHRIGHT else R(0.02, 0.04))
+            steps = 18 if _USING_PATCHRIGHT else 12
             for si in range(1, steps + 1):
                 t = si / steps
                 e = 1.0 - (1.0 - t) ** 2.2
                 wy = math.sin(t * math.pi) * R(0.8, 2.2) + R(-0.5, 0.5)
                 await page.mouse.move(sx + dist * e + R(-0.6, 0.6), sy + wy)
-                await asyncio.sleep(R(0.010, 0.022))
+                await asyncio.sleep(R(0.018, 0.028) if _USING_PATCHRIGHT else R(0.010, 0.022))
             await page.mouse.move(sx + dist, sy + R(-0.4, 0.4))
-            await asyncio.sleep(R(0.02, 0.04))
+            await asyncio.sleep(R(0.04, 0.08) if _USING_PATCHRIGHT else R(0.02, 0.04))
             await page.mouse.up()
             return True
         # ponytail: reuse single CDP session per page so 1000+ slider solves don't leak zombie CDP sessions
@@ -2773,15 +2780,16 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
         for _try_idx in range(3):
             if _try_idx > 0:
                 try:
-                    await asyncio.sleep(0.20)
+                    await asyncio.sleep(0.75)
                     box = await page.evaluate(_SLIDER_BOX_JS) or box
                     stuck_right = bool(not verdict_q and box.get('tx') is not None and (box['x'] - box['tx']) > 25)
-                    await page.evaluate("""(stuckRight) => {
-                        const rf = document.querySelector('[id*="refresh"], [class*="refresh"], .aliyunCaptcha-refresh, .nc_iconfont, #aliyunCaptcha-sliding-body');
-                        if (rf && (stuckRight || (document.body.innerText || '').includes('Verification failed'))) rf.click();
-                    }""", stuck_right)
-                    await asyncio.sleep(0.15)
-                    box = await page.evaluate(_SLIDER_BOX_JS) or box
+                    if stuck_right or _USING_PATCHRIGHT:
+                        await page.evaluate("""(stuckRight) => {
+                            const rf = document.querySelector('#aliyunCaptcha-btn-refresh, [id*="refresh"], [class*="refresh"], .aliyunCaptcha-refresh, .nc_iconfont, #aliyunCaptcha-sliding-body');
+                            if (rf && (stuckRight || (document.body.innerText || '').includes('Verification failed'))) rf.click();
+                        }""", stuck_right)
+                        await asyncio.sleep(0.35)
+                        box = await page.evaluate(_SLIDER_BOX_JS) or box
                 except Exception:
                     pass
             attempt_gen[0] = _try_idx
@@ -4319,14 +4327,16 @@ async def _launch_browser_smart_locked(headless=True, humanize=True):
             pr_args.append('--proxy-bypass-list=<-loopback>')
             pr_args.append(f'--host-resolver-rules={_build_proxy_host_resolver_rules()}')
         eff_headless = headless
+        launch_env = None
         if _PLAT['is_win']:
             if headless:
                 pr_args.append('--window-position=-32000,-32000')
             eff_headless = False
         else:
-            disp = _ensure_xvfb_display()
+            disp = _ensure_xvfb_display(force_new=True)
             if disp:
                 eff_headless = False
+                launch_env = {**os.environ, 'DISPLAY': disp}
         if not eff_headless:
             pw_pr = None
             pr_pid = None
@@ -4338,8 +4348,11 @@ async def _launch_browser_smart_locked(headless=True, humanize=True):
                     _driver_pid = pr_pid
                 except Exception:
                     pass
+                _launch_kw = {'executable_path': chrome_bin, 'headless': False, 'args': pr_args}
+                if launch_env is not None:
+                    _launch_kw['env'] = launch_env
                 b = await asyncio.wait_for(
-                    pw_pr.chromium.launch(executable_path=chrome_bin, headless=False, args=pr_args),
+                    pw_pr.chromium.launch(**_launch_kw),
                     timeout=30.0,
                 )
                 _USING_STEALTH_PATCH = True
