@@ -391,6 +391,16 @@ class HybridProxyBody(BaseModel):
     proxy_only_vps: list[str] | None = None
     api_token: str | None = None
     reset_traffic: bool = False
+    region_mode: str = "all"
+    protocol: str = "socks5"
+
+
+class VipProxyBody(BaseModel):
+    username: str | None = None
+    proxies_text: str | None = None
+    clear_proxies: bool = False
+    protocol: str = "socks5"
+    region_mode: str = "all"
 
 
 class ProvisionGatewayBody(BaseModel):
@@ -977,10 +987,22 @@ def create_app(
         if "://" in s:
             try:
                 u = urlparse(s)
-                if u.scheme.lower() in ("http", "https") and u.hostname and u.port:
+                if u.scheme.lower() in ("http", "https", "socks5", "socks5h") and u.hostname and u.port:
                     return s
             except Exception:
                 return ""
+            return ""
+        if s.lower().startswith(("socks5:", "socks5h:")):
+            sparts = s.split(":", 4)
+            scheme_s = sparts[0].lower()
+            if len(sparts) == 5 and sparts[2].isdigit():
+                host, port, usr, pwd = sparts[1].strip(), int(sparts[2]), sparts[3].strip(), sparts[4].strip()
+                if host and 1 <= port <= 65535:
+                    return f"{scheme_s}://{quote(usr, safe='')}:{quote(pwd, safe='')}@{host}:{port}"
+            if len(sparts) == 3 and sparts[2].isdigit():
+                host, port = sparts[1].strip(), int(sparts[2])
+                if host and 1 <= port <= 65535:
+                    return f"{scheme_s}://{host}:{port}"
             return ""
         parts = s.split(":", 3)
         if len(parts) == 4 and parts[1].isdigit():
@@ -1019,8 +1041,12 @@ def create_app(
 
     def _is_lookup_capable_proxy(u: str) -> bool:
         try:
-            host = (urlparse(u).hostname or "").lower()
+            p = urlparse(u)
+            scheme = (p.scheme or "http").lower()
+            host = (p.hostname or "").lower()
         except Exception:
+            return False
+        if scheme not in ("http", "https", "socks5", "socks5h"):
             return False
         if not host or "dataimpulse" in host:
             return False
@@ -1034,7 +1060,7 @@ def create_app(
             if not is_tprx:
                 return False, ""
             m = re.search(r"-country-([a-z0-9]+)", p.username or "", flags=re.I)
-            return True, (m.group(1).lower() if m else "")
+            return True, (m.group(1).lower() if m else "global")
         except Exception:
             return False, ""
 
@@ -1098,9 +1124,22 @@ def create_app(
                 }
             return snap
 
-    def _mint_hybrid_slot_proxy(proxies: list[str], slot_idx: int = 0) -> str:
+    def _mint_hybrid_slot_proxy(
+        proxies: list[str],
+        slot_idx: int = 0,
+        *,
+        region_mode: str | None = None,
+        protocol: str | None = None,
+        track_stats: bool = True,
+    ) -> str:
         if not proxies:
             return ""
+        eff_region = str(region_mode or hybrid_cfg.get("region_mode") or "all").strip().lower()
+        if eff_region not in ("all", "sea"):
+            eff_region = "all"
+        eff_proto = str(protocol or hybrid_cfg.get("protocol") or "socks5").strip().lower()
+        if eff_proto not in ("socks5", "http"):
+            eff_proto = "socks5"
         with _hybrid_mint_lock:
             idx = _hybrid_rr[0] % len(proxies)
             _hybrid_rr[0] = (_hybrid_rr[0] + 1) % max(1, len(proxies))
@@ -1118,21 +1157,41 @@ def create_app(
             if usr and pwd and ("proxyrack" in host or is_tprx):
                 clean_u = re.sub(r"(?:-rotate(?=-|$)|-session-[a-z0-9]+)", "", usr, flags=re.I)
                 m_cc = re.search(r"-country-([a-z0-9]+)", clean_u, flags=re.I)
+                m_city = re.search(r"-city-([a-z0-9_]+)", clean_u, flags=re.I)
                 with _hybrid_mint_lock:
                     if is_tprx:
                         if m_cc:
                             cc_l = m_cc.group(1).lower()
-                        else:
+                        elif m_city:
+                            cc_l = "global"
+                        elif eff_region == "sea":
                             cc_l = _pick_tprx_country_locked()
                             clean_u = f"{clean_u}-country-{cc_l}"
-                        ent = _tprx_cc_stats.setdefault(cc_l, {"mints": 0, "rotations": 0, "errors_405": 0, "events": deque()})
-                        ent["mints"] = int(ent["mints"]) + 1
+                        else:
+                            cc_l = "global"
+                        if track_stats:
+                            ent = _tprx_cc_stats.setdefault(cc_l, {"mints": 0, "rotations": 0, "errors_405": 0, "events": deque()})
+                            ent["mints"] = int(ent["mints"]) + 1
                     elif not m_cc:
                         cc = _proxyrack_sea_ccs[_proxyrack_cc_rr[0] % len(_proxyrack_sea_ccs)]
                         _proxyrack_cc_rr[0] += 1
                         clean_u = f"{clean_u}-country-{cc}"
+                scheme = (p.scheme or "http").lower()
+                port = p.port
+                if is_tprx:
+                    if eff_proto == "socks5":
+                        scheme = "socks5"
+                        if port == 8080:
+                            port = 1080
+                    elif eff_proto == "http":
+                        if scheme in ("socks5", "socks5h"):
+                            scheme = "http"
+                        if port == 1080:
+                            port = 8080
+                if port is None:
+                    port = 1080 if scheme in ("socks5", "socks5h") else 8080
                 sid = secrets.token_hex(4)
-                return f"{p.scheme or 'http'}://{clean_u}-session-{sid}:{pwd}@{p.hostname}:{p.port}"
+                return f"{scheme}://{clean_u}-session-{sid}:{pwd}@{p.hostname}:{port}"
         except Exception:
             pass
         return base
@@ -1147,6 +1206,8 @@ def create_app(
             "plan_limit_mbps": 0.0,
             "proxy_only_vps": [],
             "api_token": "",
+            "region_mode": "all",
+            "protocol": "socks5",
             "used_bytes_tx": 0,
             "used_bytes_rx": 0,
             "reset_at": 0.0,
@@ -1169,6 +1230,10 @@ def create_app(
             out["plan_limit_mbps"] = max(0.0, float(raw.get("plan_limit_mbps") or 0.0))
             out["proxy_only_vps"] = [str(x).strip() for x in (raw.get("proxy_only_vps") or []) if isinstance(x, str) and x.strip()]
             out["api_token"] = str(raw.get("api_token") or "").strip()
+            rm = str(raw.get("region_mode") or "all").strip().lower()
+            out["region_mode"] = rm if rm in ("all", "sea") else "all"
+            pr = str(raw.get("protocol") or "socks5").strip().lower()
+            out["protocol"] = pr if pr in ("socks5", "http") else "socks5"
             out["used_bytes_tx"] = max(0, int(raw.get("used_bytes_tx") or 0))
             out["used_bytes_rx"] = max(0, int(raw.get("used_bytes_rx") or 0))
             out["reset_at"] = float(raw.get("reset_at") or 0.0)
@@ -1290,6 +1355,9 @@ def create_app(
         closed_ent = _recent_closed_leases.get(lid) if rec is None else None
         if closed_ent is not None and closed_ent[3] and vps_id and closed_ent[3] != vps_id:
             closed_ent = None
+        is_own_proxy = bool(rec.get("own_proxy")) if rec is not None else (
+            lid.startswith("di_vip_") or bool(closed_ent is not None and len(closed_ent) >= 5 and closed_ent[4])
+        )
         if isinstance(tot_obj, dict) and (rec is not None or closed_ent is not None):
             try:
                 tot_tx = max(0, min(10_000_000_000_000, int(tot_obj.get("tx") or 0)))
@@ -1305,10 +1373,12 @@ def create_app(
                 rec["last_rx"] = max(last_rx, tot_rx)
             else:
                 assert closed_ent is not None
-                last_tx, last_rx, _, c_vid = closed_ent
+                last_tx, last_rx, _, c_vid = closed_ent[:4]
                 d_tx = max(0, tot_tx - last_tx)
                 d_rx = max(0, tot_rx - last_rx)
-                _recent_closed_leases[lid] = (max(last_tx, tot_tx), max(last_rx, tot_rx), time.time(), c_vid or vps_id)
+                _recent_closed_leases[lid] = (max(last_tx, tot_tx), max(last_rx, tot_rx), time.time(), c_vid or vps_id, is_own_proxy)
+            if is_own_proxy:
+                return []
             return _apply_hybrid_traffic_bytes_locked(vps_id, d_tx, d_rx)
         delta_obj = body.get("traffic_delta")
         if not isinstance(delta_obj, dict):
@@ -1326,8 +1396,10 @@ def create_app(
             rec["last_tx"] = max(0, int(rec.get("last_tx") or 0)) + d_tx
             rec["last_rx"] = max(0, int(rec.get("last_rx") or 0)) + d_rx
         elif closed_ent is not None:
-            last_tx, last_rx, _, c_vid = closed_ent
-            _recent_closed_leases[lid] = (last_tx + d_tx, last_rx + d_rx, time.time(), c_vid or vps_id)
+            last_tx, last_rx, _, c_vid = closed_ent[:4]
+            _recent_closed_leases[lid] = (last_tx + d_tx, last_rx + d_rx, time.time(), c_vid or vps_id, is_own_proxy)
+        if is_own_proxy:
+            return []
         return _apply_hybrid_traffic_bytes_locked(vps_id, d_tx, d_rx)
 
     def _hybrid_quota_exceeded_locked() -> bool:
@@ -1341,7 +1413,9 @@ def create_app(
         now_w = time.time()
         h_leases = [
             v for v in active_broker_leases.values()
-            if v.get("mode") in ("dataimpulse", "hybrid") and float(v.get("expires_at") or 0.0) > now_w
+            if v.get("mode") in ("dataimpulse", "hybrid")
+            and float(v.get("expires_at") or 0.0) > now_w
+            and not v.get("own_proxy")
         ]
         tx_b = int(hybrid_cfg.get("used_bytes_tx") or 0)
         rx_b = int(hybrid_cfg.get("used_bytes_rx") or 0)
@@ -1354,6 +1428,8 @@ def create_app(
             "per_node_vpn_pct": int(hybrid_cfg.get("per_node_vpn_pct") or 0),
             "quota_limit_gb": float(hybrid_cfg.get("quota_limit_gb") or 0.0),
             "plan_limit_mbps": float(hybrid_cfg.get("plan_limit_mbps") or 0.0),
+            "region_mode": str(hybrid_cfg.get("region_mode") or "all"),
+            "protocol": str(hybrid_cfg.get("protocol") or "socks5"),
             "tx_mbps": tx_mbps,
             "rx_mbps": rx_mbps,
             "total_mbps": total_mbps,
@@ -1427,7 +1503,7 @@ def create_app(
             os.replace(tmp_p, _broker_leases_path)
 
     active_broker_leases: dict[str, dict] = _load_broker_leases()
-    _recent_closed_leases: dict[str, tuple[int, int, float, str]] = {}
+    _recent_closed_leases: dict[str, tuple[int, int, float, str, bool]] = {}
     pending_broker_slots: dict[str, int] = {}
     pending_vpn_slots: list[int] = [0]
     _gw_cap_cache: dict[str, float] = {"max_slots": 0.0, "active_slots": 0.0, "updated_at": 0.0}
@@ -1445,6 +1521,7 @@ def create_app(
                 max(0, int(rec.get("last_rx") or 0)),
                 now_c,
                 str(rec.get("vps_id") or ""),
+                bool(rec.get("own_proxy")),
             )
             if len(_recent_closed_leases) > 256:
                 cutoff = now_c - 600.0
@@ -2385,6 +2462,7 @@ def create_app(
                 "tier": user["tier"],
                 "max_vpn_slots": user["max_vpn_slots"],
                 "max_vps": user["max_vps"],
+                "own_proxy_count": int(user.get("own_proxy_count") or 0),
                 "expires_at": user["expires_at"],
                 "expires_in": int(_UI_SESSION_TTL),
             }
@@ -2416,6 +2494,7 @@ def create_app(
             "tier": user["tier"],
             "max_vpn_slots": user["max_vpn_slots"],
             "max_vps": user["max_vps"],
+            "own_proxy_count": int(user.get("own_proxy_count") or 0),
             "expires_at": user["expires_at"],
             "csrf_token": csrf,
         }
@@ -2987,6 +3066,10 @@ def create_app(
             if payload.get("job_id"):
                 _validate_safe_id(str(payload["job_id"]), "job_id")
             is_vip_bulk = not _is_owner(user)
+            vip_byop = False
+            if is_vip_bulk:
+                vp_cfg_b = await db.get_user_proxy_cfg(_tenant_of(user))
+                vip_byop = bool(vp_cfg_b.get("proxies"))
             b_args = [str(x) for x in (payload.get("args") or [])] if isinstance(payload.get("args"), list) else []
             has_w_b = any(a in ("--workers", "-w") or a.startswith(("--workers=", "-w=")) for a in b_args)
             w_p = payload.get("workers")
@@ -2996,25 +3079,40 @@ def create_app(
                     raise HTTPException(status_code=400, detail="workers must be 1..30 or auto")
                 eff_w = int(w_p)
             elif is_vip_bulk and not has_w_b:
-                payload["workers"] = 4
-                eff_w = 4
+                def_w_b = 8 if vip_byop else 4
+                payload["workers"] = def_w_b
+                eff_w = def_w_b
             if is_vip_bulk:
                 if not any(a == "--tabs" or a.startswith("--tabs=") for a in b_args):
-                    b_args.extend(["--tabs", "2"])
+                    b_args.extend(["--tabs", "1" if vip_byop else "2"])
                 if not any(a == "--browsers" or a.startswith("--browsers=") for a in b_args):
-                    b_args.extend(["--browsers", "4"])
+                    b_args.extend(["--browsers", "8" if vip_byop else "4"])
                 payload["args"] = b_args
             arg_w = _extract_workers_from_args(b_args or None)
             if arg_w is not None:
                 eff_w = max(eff_w, arg_w)
-            if eff_w > 0 and is_vip_bulk:
-                max_vpn_slots = int(user.get("max_vpn_slots") or 0)
-                req_w = eff_w * max(1, len(body.vps_ids))
-                if req_w > max_vpn_slots:
-                    raise HTTPException(
-                        status_code=403,
-                        detail=f"Requested workers ({req_w}) exceed VPN slot quota ({max_vpn_slots})",
-                    )
+            if is_vip_bulk:
+                if vip_byop:
+                    max_vps_b = int(user.get("max_vps") or 0)
+                    uniq_vids = list(dict.fromkeys(body.vps_ids))
+                    if len(uniq_vids) > max_vps_b:
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"Requested VPS ({len(uniq_vids)}) exceed VPS quota ({max_vps_b})",
+                        )
+                    if eff_w > 16:
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"BYOP per-VPS workers ({eff_w}) exceed max 16",
+                        )
+                elif eff_w > 0:
+                    max_vpn_slots = int(user.get("max_vpn_slots") or 0)
+                    req_w = eff_w * max(1, len(body.vps_ids))
+                    if req_w > max_vpn_slots:
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"Requested workers ({req_w}) exceed VPN slot quota ({max_vpn_slots})",
+                        )
             lc_p = str(payload.get("local_combo_path") or "").strip().replace("\\", "/")
             if lc_p and (lc_p.startswith(("/", "~")) or ".." in lc_p.split("/") or not lc_p.startswith("input/")):
                 raise HTTPException(status_code=400, detail="Invalid local_combo_path")
@@ -4285,6 +4383,10 @@ def create_app(
             return [{"url": u, "token": t}]
         return []
 
+    def _proxy_only_no_gw(pool: list[dict[str, str]] | None = None) -> bool:
+        p = _resolve_gw_pool() if pool is None else pool
+        return not p and getattr(app.state, "gw_http_call", None) is None
+
     def _lookup_gw_creds(target_url: str) -> tuple[str, str]:
         tu = (target_url or "").strip().rstrip("/")
         if tu:
@@ -4525,16 +4627,18 @@ def create_app(
                 for hlid, hrec in active_broker_leases.items():
                     hmode = str(hrec.get("mode") or "vpn")
                     if hmode == "dataimpulse":
+                        c_tag = "[BYOP]" if hrec.get("own_proxy") else "[DI]"
                         ls_list.append({
                             "lease_id": hlid,
-                            "client": f"[DI] {hrec.get('owner')}:{hrec.get('vps_id')}",
+                            "client": f"{c_tag} {hrec.get('owner')}:{hrec.get('vps_id')}",
                             "tenant": hrec.get("owner"),
                             "count": int(hrec.get("count") or 0),
                             "active_proxies": int(hrec.get("count") or 0),
                             "slots": [],
                             "rem_ttl_s": max(0, int(float(hrec.get("expires_at") or 0.0) - now_w)),
                             "mode": "dataimpulse",
-                            "gateway_url": "hybrid:dataimpulse",
+                            "own_proxy": bool(hrec.get("own_proxy")),
+                            "gateway_url": "vip:byop" if hrec.get("own_proxy") else "hybrid:dataimpulse",
                         })
                     elif hmode == "hybrid":
                         vcnt = _lease_vpn_count(hrec)
@@ -4710,6 +4814,12 @@ def create_app(
 
     @app.post("/api/v1/vpn/hybrid", dependencies=[Depends(require_owner_auth)])
     async def set_vpn_hybrid(body: HybridProxyBody):
+        rm = str(body.region_mode or "").strip().lower()
+        if rm not in ("all", "sea"):
+            raise HTTPException(status_code=400, detail="region_mode must be 'all' or 'sea'")
+        pr = str(body.protocol or "").strip().lower()
+        if pr not in ("socks5", "http"):
+            raise HTTPException(status_code=400, detail="protocol must be 'socks5' or 'http'")
         cleaned_pins: list[str] | None = None
         if body.proxy_only_vps is not None:
             cleaned_pins = []
@@ -4727,6 +4837,8 @@ def create_app(
             hybrid_cfg["per_node_vpn_pct"] = int(body.per_node_vpn_pct)
             hybrid_cfg["quota_limit_gb"] = round(float(body.quota_limit_gb), 4)
             hybrid_cfg["plan_limit_mbps"] = round(float(body.plan_limit_mbps), 2)
+            hybrid_cfg["region_mode"] = rm
+            hybrid_cfg["protocol"] = pr
             if cleaned_pins is not None:
                 hybrid_cfg["proxy_only_vps"] = cleaned_pins
             if body.clear_proxies:
@@ -4740,7 +4852,10 @@ def create_app(
                         seen_p.add(u)
                         parsed.append(u)
                 if not parsed:
-                    raise HTTPException(status_code=400, detail="No valid proxy lines (use host:port:user:pass or http://user:pass@host:port)")
+                    raise HTTPException(
+                        status_code=400,
+                        detail="No valid proxy lines (use host:port:user:pass, socks5:host:port:user:pass, or http:// / socks5:// URL)",
+                    )
                 hybrid_cfg["proxies"] = parsed
             if body.api_token is not None and body.api_token.strip():
                 hybrid_cfg["api_token"] = body.api_token.strip()
@@ -4762,6 +4877,80 @@ def create_app(
                     hybrid_cfg["alert_80_sent"] = False
             _save_hybrid_cfg_locked()
             return {"ok": True, **_hybrid_public_view_locked()}
+
+    async def _build_vip_proxy_view(target_u: str, target_rec: dict, cfg: dict) -> dict:
+        used_vps = await db.count_nodes(target_u)
+        async with broker_lock:
+            _prune_expired_broker_leases_locked(time.time())
+            vip_leases = [v for v in active_broker_leases.values() if v.get("owner") == target_u]
+            act_leases = len(vip_leases)
+            act_slots = sum(int(v.get("count") or 0) for v in vip_leases)
+        proxies = list(cfg.get("proxies") or [])
+        return {
+            "ok": True,
+            "username": target_u,
+            "proxy_count": len(proxies),
+            "proxies_masked": [_mask_hybrid_proxy(u) for u in proxies[:20]],
+            "protocol": str(cfg.get("protocol") or "socks5"),
+            "region_mode": str(cfg.get("region_mode") or "all"),
+            "max_vps": int(target_rec.get("max_vps") or 0),
+            "used_vps": used_vps,
+            "max_vpn_slots": int(target_rec.get("max_vpn_slots") or 0),
+            "active_leases": act_leases,
+            "active_slots": act_slots,
+        }
+
+    @app.get("/api/v1/vip/proxy")
+    async def get_vip_proxy(username: str | None = None, user: dict = Depends(require_ui_auth)):
+        if _is_owner(user) and username and username.strip():
+            target_u = username.strip()
+            target_rec = await db.get_user(target_u)
+            if target_rec is None:
+                raise HTTPException(status_code=404, detail="User not found")
+        else:
+            target_u = str(user["username"])
+            target_rec = await db.get_user(target_u) or user
+        cfg = await db.get_user_proxy_cfg(target_u)
+        return await _build_vip_proxy_view(target_u, target_rec, cfg)
+
+    @app.post("/api/v1/vip/proxy")
+    async def set_vip_proxy(body: VipProxyBody, user: dict = Depends(require_ui_auth)):
+        proto = str(body.protocol or "").strip().lower()
+        if proto not in ("socks5", "http"):
+            raise HTTPException(status_code=400, detail="protocol must be 'socks5' or 'http'")
+        reg = str(body.region_mode or "").strip().lower()
+        if reg not in ("all", "sea"):
+            raise HTTPException(status_code=400, detail="region_mode must be 'all' or 'sea'")
+        if _is_owner(user) and body.username and body.username.strip():
+            target_u = body.username.strip()
+            target_rec = await db.get_user(target_u)
+            if target_rec is None:
+                raise HTTPException(status_code=404, detail="User not found")
+        else:
+            target_u = str(user["username"])
+            target_rec = await db.get_user(target_u) or user
+        cur_cfg = await db.get_user_proxy_cfg(target_u)
+        new_proxies = list(cur_cfg.get("proxies") or [])
+        if body.clear_proxies:
+            new_proxies = []
+        elif body.proxies_text is not None and body.proxies_text.strip():
+            parsed: list[str] = []
+            seen_p: set[str] = set()
+            for ln in body.proxies_text.splitlines():
+                u = _parse_hybrid_proxy_line(ln)
+                if u and u not in seen_p:
+                    seen_p.add(u)
+                    parsed.append(u)
+            if not parsed:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No valid proxy lines (use host:port:user:pass, socks5:host:port:user:pass, or http:// / socks5:// URL)",
+                )
+            new_proxies = parsed
+        saved = await db.set_user_proxy_cfg(target_u, {"proxies": new_proxies, "protocol": proto, "region_mode": reg})
+        if saved is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        return await _build_vip_proxy_view(target_u, target_rec, saved)
 
     @app.post("/api/v1/vpn/gateway/expiry", dependencies=[Depends(require_owner_auth)])
     async def set_vpn_provider_expiry(body: GatewayProviderExpiryBody):
@@ -5565,6 +5754,10 @@ def create_app(
             await _distribute_vpn_shards(dedup_ids, body.vpn_folders, sync_now=False)
 
         is_vip_caller = user is not None and not _is_owner(user)
+        vip_byop = False
+        if is_vip_caller:
+            vp_cfg_j = await db.get_user_proxy_cfg(_tenant_of(user))
+            vip_byop = bool(vp_cfg_j.get("proxies"))
         has_w_arg = any(a in ("--workers", "-w") or a.startswith(("--workers=", "-w=")) for a in validated_args)
         has_t_arg = any(a == "--tabs" or a.startswith("--tabs=") for a in validated_args)
         has_b_arg = any(a == "--browsers" or a.startswith("--browsers=") for a in validated_args)
@@ -5574,8 +5767,8 @@ def create_app(
         eff_w_chk = 0
         if w_raw in ("0", "auto", ""):
             if is_vip_caller and not has_w_arg:
-                w_val = "4"
-                eff_w_chk = 4
+                w_val = "8" if vip_byop else "4"
+                eff_w_chk = int(w_val)
             else:
                 w_val = "auto"
         else:
@@ -5585,22 +5778,35 @@ def create_app(
             eff_w_chk = int(w_val)
         if is_vip_caller:
             if not has_t_arg:
-                validated_args = [*validated_args, "--tabs", "2"]
+                validated_args = [*validated_args, "--tabs", "1" if vip_byop else "2"]
                 if eff_two_tab is None:
-                    eff_two_tab = True
+                    eff_two_tab = False if vip_byop else True
             if not has_b_arg:
-                validated_args = [*validated_args, "--browsers", "4"]
+                validated_args = [*validated_args, "--browsers", "8" if vip_byop else "4"]
         arg_w_chk = _extract_workers_from_args(validated_args)
         if arg_w_chk is not None:
             eff_w_chk = max(eff_w_chk, arg_w_chk)
-        if eff_w_chk > 0 and is_vip_caller:
-            max_vpn_slots = int(user.get("max_vpn_slots") or 0)
-            req_w = eff_w_chk * max(1, len(dedup_ids))
-            if req_w > max_vpn_slots:
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"Requested workers ({req_w}) exceed VPN slot quota ({max_vpn_slots})",
-                )
+        if is_vip_caller:
+            if vip_byop:
+                max_vps_j = int(user.get("max_vps") or 0)
+                if len(dedup_ids) > max_vps_j:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Requested VPS ({len(dedup_ids)}) exceed VPS quota ({max_vps_j})",
+                    )
+                if eff_w_chk > 16:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"BYOP per-VPS workers ({eff_w_chk}) exceed max 16",
+                    )
+            elif eff_w_chk > 0:
+                max_vpn_slots = int(user.get("max_vpn_slots") or 0)
+                req_w = eff_w_chk * max(1, len(dedup_ids))
+                if req_w > max_vpn_slots:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Requested workers ({req_w}) exceed VPN slot quota ({max_vpn_slots})",
+                    )
         stem_src = body.output_name_override or body.filename or (os.path.basename(local_path) if local_path else "")
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(stem_src)[0]).strip("._-")[:40]
         pfx = stem[:24] if (stem and stem[0].isalnum() and not stem.startswith("manual_")) else "job"
@@ -7555,6 +7761,8 @@ def create_app(
             broker_reconcile_state["last_t"] = now_m
             snap_started = time.time()
             pool = _resolve_gw_pool()
+            if _proxy_only_no_gw(pool):
+                return
             if len(pool) > 1:
                 results = await _fetch_pool_statuses(pool, timeout_s=5.0)
             else:
@@ -7642,6 +7850,7 @@ def create_app(
                             max(0, int(cur_rec.get("last_rx") or 0)),
                             now_w,
                             str(cur_rec.get("vps_id") or ""),
+                            bool(cur_rec.get("own_proxy")),
                         )
                 merged.update(rebuilt)
                 active_broker_leases.clear()
@@ -7723,11 +7932,15 @@ def create_app(
     async def agent_vpn_status(vps_id: str = Depends(require_agent_auth)):
         eff_owner, u_rec = await _broker_owner_and_user(vps_id)
         is_own = bool(u_rec and str(u_rec.get("role") or "") == "owner") or (eff_owner == resolved_user)
+        if not is_own:
+            vp_cfg_st = await db.get_user_proxy_cfg(eff_owner)
+            if vp_cfg_st.get("proxies"):
+                return {"ok": True, "max_slots": 32, "active_slots": 0, "hybrid_enabled": True, "own_proxy": True}
         async with broker_lock:
             hyb_ready = bool(hybrid_cfg.get("enabled") and hybrid_cfg.get("proxies") and not _hybrid_quota_exceeded_locked())
         pool = _resolve_gw_pool()
         gw_ok = True
-        if not pool and hyb_ready and getattr(app.state, "gw_http_call", None) is None:
+        if _proxy_only_no_gw(pool) and hyb_ready:
             gw_ok = False
             gw_max = gw_active = 0
         elif len(pool) > 1:
@@ -7787,6 +8000,87 @@ def create_app(
         eff_owner, u_rec = await _broker_owner_and_user(vps_id)
         is_own = bool(u_rec and str(u_rec.get("role") or "") == "owner") or (eff_owner == resolved_user)
         replace_flag = bool(body.get("replace_client"))
+        if not is_own:
+            vp_cfg = await db.get_user_proxy_cfg(eff_owner)
+            if vp_cfg.get("proxies"):
+                if count > 32:
+                    raise HTTPException(status_code=403, detail=f"BYOP per-VPS slot limit is 32 (requested {count})")
+                try:
+                    ttl_v = max(30, min(600, int(body.get("ttl_s", 600))))
+                except (TypeError, ValueError):
+                    ttl_v = 600
+                max_vps_u = int((u_rec or {}).get("max_vps") or 0)
+                old_vpn_rel: list[tuple[str, str]] = []
+                async with broker_lock:
+                    _prune_expired_broker_leases_locked(time.time())
+                    active_vids = {
+                        str(v.get("vps_id") or "")
+                        for v in active_broker_leases.values()
+                        if v.get("owner") == eff_owner and v.get("vps_id")
+                    }
+                    if vps_id not in active_vids and len(active_vids) >= max_vps_u:
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"VIP VPS lease limit reached ({len(active_vids)}/{max_vps_u})",
+                        )
+                    vip_proxies = [
+                        _mint_hybrid_slot_proxy(
+                            vp_cfg["proxies"],
+                            i,
+                            region_mode=vp_cfg.get("region_mode"),
+                            protocol=vp_cfg.get("protocol"),
+                            track_stats=False,
+                        )
+                        for i in range(count)
+                    ]
+                    if replace_flag:
+                        for old_lid in [
+                            k for k, v in active_broker_leases.items()
+                            if v.get("owner") == eff_owner and v.get("vps_id") == vps_id
+                        ]:
+                            prev_rec = _pop_broker_lease_locked(old_lid)
+                            if prev_rec and prev_rec.get("mode") != "dataimpulse":
+                                old_vpn_rel.append((old_lid, str(prev_rec.get("gw_url") or "")))
+                    vip_lid = f"di_vip_{secrets.token_hex(8)}"
+                    now_c = time.time()
+                    vip_exp = now_c + float(ttl_v)
+                    active_broker_leases[vip_lid] = {
+                        "owner": eff_owner,
+                        "vps_id": vps_id,
+                        "count": len(vip_proxies),
+                        "vpn_count": 0,
+                        "di_slots": vip_proxies,
+                        "expires_at": vip_exp,
+                        "created_at": now_c,
+                        "gw_url": "vip:byop",
+                        "mode": "dataimpulse",
+                        "own_proxy": True,
+                        "slots": vip_proxies,
+                        "last_tx": 0,
+                        "last_rx": 0,
+                    }
+                    _save_broker_leases_locked()
+                pool_v = _resolve_gw_pool()
+                for old_lid, prev_g in old_vpn_rel:
+                    tu, tt = _lookup_gw_creds(prev_g) if prev_g else ("", "")
+                    with contextlib.suppress(Exception):
+                        await _gw_http_call(
+                            "POST", "/release", {"lease_id": old_lid}, timeout_s=10.0, retries=1,
+                            gw_url_override=(tu if len(pool_v) > 1 and tu else ""),
+                            gw_tok_override=(tt if len(pool_v) > 1 and tu else ""),
+                        )
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "lease_id": vip_lid,
+                        "proxies": vip_proxies,
+                        "slot_modes": ["dataimpulse"] * len(vip_proxies),
+                        "expires_at": vip_exp,
+                        "mode": "dataimpulse",
+                        "own_proxy": True,
+                        "metered": True,
+                    },
+                )
         reserved_pending = False
         reserved_vpn = 0
         try:
@@ -7847,7 +8141,7 @@ def create_app(
                 else:
                     vpn_budget = None
                 if hyb_enabled:
-                    if not pool and getattr(app.state, "gw_http_call", None) is None:
+                    if _proxy_only_no_gw(pool):
                         vpn_req = 0
                     else:
                         node_vpn_cap = _per_node_vpn_target_locked(count, vps_id=vps_id)
@@ -8156,14 +8450,16 @@ def create_app(
         mode_cur = str(rec_cur.get("mode") or "vpn")
         if mode_cur == "dataimpulse" or lid.startswith("di_"):
             alerts_hb: list[str] = []
+            is_own_proxy = False
             async with broker_lock:
                 rec2 = active_broker_leases.get(lid)
                 alerts_hb = _record_lease_traffic_locked(lid, vps_id, body, rec=rec2)
+                is_own_proxy = bool(rec2 and rec2.get("own_proxy"))
                 if rec2 is None:
                     res_404 = JSONResponse(status_code=404, content={"ok": False, "error": "lease closed"})
                     quota_hit = False
                     new_exp = 0.0
-                elif _hybrid_quota_exceeded_locked():
+                elif (not is_own_proxy) and _hybrid_quota_exceeded_locked():
                     _pop_broker_lease_locked(lid)
                     _save_broker_leases_locked()
                     res_404 = None
@@ -8194,14 +8490,16 @@ def create_app(
                 )
             pool_hb = _resolve_gw_pool()
             now_hb = time.time()
-            if pool_hb and abs(now_hb - float(_gw_cap_cache.get("updated_at") or 0.0)) >= 15.0:
+            if (not is_own_proxy) and pool_hb and abs(now_hb - float(_gw_cap_cache.get("updated_at") or 0.0)) >= 15.0:
                 await _refresh_gw_cap(pool_hb, timeout_s=3.0)
             promote = False
             async with broker_lock:
                 rec_p = active_broker_leases.get(lid)
-                if rec_p is not None and pool_hb:
+                if rec_p is not None and pool_hb and not rec_p.get("own_proxy"):
                     promote = _should_promote_to_vpn_locked(rec_p, time.time())
             resp_di: dict[str, object] = {"ok": True, "expires_at": new_exp, "mode": "dataimpulse"}
+            if is_own_proxy:
+                resp_di["own_proxy"] = True
             if promote:
                 resp_di["promote_to_vpn"] = True
             return JSONResponse(status_code=200, content=resp_di)
@@ -8326,14 +8624,17 @@ def create_app(
         rec_cur = active_broker_leases.get(lid) or {}
         mode_cur = str(rec_cur.get("mode") or "vpn")
         if mode_cur == "dataimpulse" or lid.startswith("di_"):
+            vp_cfg_r = (await db.get_user_proxy_cfg(eff_owner)) if (rec_cur.get("own_proxy") or lid.startswith("di_vip_")) else None
             alerts_r: list[str] = []
             resp_r: JSONResponse | None = None
             async with broker_lock:
                 rec2 = active_broker_leases.get(lid)
                 alerts_r = _record_lease_traffic_locked(lid, vps_id, body, rec=rec2)
+                is_own_proxy = bool(rec2 and rec2.get("own_proxy"))
+                src_proxies = (vp_cfg_r or {}).get("proxies") if is_own_proxy else hybrid_cfg.get("proxies")
                 if rec2 is None:
                     resp_r = JSONResponse(status_code=404, content={"ok": False, "error": "lease closed"})
-                elif _hybrid_quota_exceeded_locked():
+                elif (not is_own_proxy) and _hybrid_quota_exceeded_locked():
                     _pop_broker_lease_locked(lid)
                     _save_broker_leases_locked()
                     resp_r = JSONResponse(
@@ -8344,20 +8645,29 @@ def create_app(
                             "error_code": "quota_exceeded",
                         },
                     )
-                elif not hybrid_cfg.get("proxies"):
-                    resp_r = JSONResponse(status_code=503, content={"ok": False, "error": "Hybrid DataImpulse proxies not configured"})
+                elif not src_proxies:
+                    err_px = "VIP BYOP proxies not configured" if is_own_proxy else "Hybrid DataImpulse proxies not configured"
+                    resp_r = JSONResponse(status_code=503, content={"ok": False, "error": err_px})
                 else:
                     old_px = str(body.get("proxy") or "").strip()
                     slots_l = list(rec2.get("slots") or [])
                     rot_target = old_px if old_px else (slots_l[0] if slots_l else "")
-                    if rot_target:
-                        _record_tprx_rotation(
-                            rot_target,
-                            reason=str(body.get("reason") or ""),
-                            error=str(body.get("error") or ""),
-                            status_code=body.get("status_code"),
+                    if is_own_proxy:
+                        new_px = _mint_hybrid_slot_proxy(
+                            src_proxies,
+                            region_mode=(vp_cfg_r or {}).get("region_mode"),
+                            protocol=(vp_cfg_r or {}).get("protocol"),
+                            track_stats=False,
                         )
-                    new_px = _mint_hybrid_slot_proxy(hybrid_cfg["proxies"])
+                    else:
+                        if rot_target:
+                            _record_tprx_rotation(
+                                rot_target,
+                                reason=str(body.get("reason") or ""),
+                                error=str(body.get("error") or ""),
+                                status_code=body.get("status_code"),
+                            )
+                        new_px = _mint_hybrid_slot_proxy(src_proxies)
                     if old_px and old_px in slots_l:
                         slots_l[slots_l.index(old_px)] = new_px
                     elif slots_l:
@@ -8369,7 +8679,10 @@ def create_app(
                     new_exp = time.time() + 420.0
                     rec2["expires_at"] = new_exp
                     _save_broker_leases_locked()
-                    resp_r = JSONResponse(status_code=200, content={"ok": True, "proxy": new_px, "expires_at": new_exp, "mode": "dataimpulse"})
+                    rot_payload: dict[str, object] = {"ok": True, "proxy": new_px, "expires_at": new_exp, "mode": "dataimpulse"}
+                    if is_own_proxy:
+                        rot_payload["own_proxy"] = True
+                    resp_r = JSONResponse(status_code=200, content=rot_payload)
             await _fire_tg_alerts(alerts_r)
             return resp_r
 

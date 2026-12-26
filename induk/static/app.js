@@ -32,6 +32,7 @@ const state = {
   bwSample: { key: "", t: 0, bytes: 0, kbps: 0, rateT: 0 },
   lastJobProbeAt: 0,
   gwData: null,
+  vipProxyData: null,
   ws: null,
   wsReconnectTimer: null,
   wsPingTimer: null,
@@ -81,7 +82,7 @@ function headers(extra = {}) {
 }
 
 const LAYOUT_KEY = "ufas_layout_v1";
-const DEFAULT_CARD_ORDER = ["kpi", "traffic3d", "live", "vps", "autoloop", "files", "outputs", "gw", "setup", "users", "updates"];
+const DEFAULT_CARD_ORDER = ["kpi", "traffic3d", "live", "vps", "autoloop", "files", "outputs", "gw", "vip-proxy", "setup", "users", "updates"];
 const DEFAULT_CARD_SPANS = { kpi: 2, traffic3d: 2, files: 2 };
 let dragCardId = "";
 let _masonryRaf = 0;
@@ -186,8 +187,12 @@ function setAuthUi(loggedIn) {
   state.authed = Boolean(loggedIn);
   document.body.classList.toggle("authed", state.authed);
   const isOwner = state.authed && state.role === "owner";
+  const isVip = state.authed && state.role !== "owner";
   document.querySelectorAll('[data-owner-only="1"]').forEach((el) => {
     el.classList.toggle("hidden", !isOwner);
+  });
+  document.querySelectorAll('[data-vip-only="1"]').forEach((el) => {
+    el.classList.toggle("hidden", !isVip);
   });
   $("logout-btn").classList.toggle("hidden", !state.authed);
   $("logout-btn").textContent = state.username ? `Logout (${state.username})` : "Logout";
@@ -258,7 +263,6 @@ function clearAuth(label = "Login required") {
   state.vpsOwnerFilter = "all";
   state.provMode = "ssh";
   stopProvPoll();
-  if (typeof stopGwProvPoll === "function") stopGwProvPoll();
   if (state.ws) { state.ws.close(); state.ws = null; }
   state.nodes = [];
   state.jobs = [];
@@ -267,6 +271,7 @@ function clearAuth(label = "Login required") {
   state.comboFilename = "";
   state.batchPerVps = null;
   state.gwData = null;
+  state.vipProxyData = null;
   state.latestVersion = null;
   state.latestClientVersion = null;
   state.updBatch.clear();
@@ -296,20 +301,17 @@ function clearAuth(label = "Login required") {
   _lastLogRenderKey = "";
   if (typeof fmCloseViewer === "function") fmCloseViewer();
   if (typeof setReplaceMode === "function") setReplaceMode("");
-  for (const id of ["prov-log", "prov-queue-box", "vps-tbody", "upd-tbody", "users-tbody", "gw-providers", "gw-leases", "gw-pool-list", "gw-logs", "gw-msg", "gw-prov-log", "gw-auth-msg", "gw-auth-list", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-log", "do-result", "auto-idle-msg", "auto-idle-timers", "auto-idle-tbody"]) {
+  for (const id of ["prov-log", "prov-queue-box", "vps-tbody", "upd-tbody", "users-tbody", "gw-leases", "gw-logs", "gw-msg", "vip-proxy-stats", "vip-proxy-msg", "bank-tbody", "fm-srv-tbody", "fm-out-tbody", "sk-top-hits", "live-logs", "sys-msg", "fm-msg", "upd-msg", "user-msg", "bank-rc-note", "do-msg", "do-log", "do-result", "auto-idle-msg", "auto-idle-timers", "auto-idle-tbody"]) {
     const el = $(id);
     if (el) el.innerHTML = "";
   }
-  for (const id of ["prov-pass", "prov-key", "bank-rc-file", "bank-search", "bank-min-skins", "user-new-name", "user-new-pass", "do-token", "gw-tok-in", "gw-url-in", "gw-prov-pass", "gw-prov-key", "gw-auth-user", "gw-auth-pass", "gw-auth-txt", "gw-auth-file"]) {
+  for (const id of ["prov-pass", "prov-key", "bank-rc-file", "bank-search", "bank-min-skins", "user-new-name", "user-new-pass", "do-token", "hyb-proxies", "vip-proxy-text"]) {
     const el = $(id);
     if (el) el.value = "";
   }
-  if ($("gw-auth-days")) $("gw-auth-days").value = "0";
-  if ($("gw-auth-box")) $("gw-auth-box").open = false;
   _hybHydrated = false;
-  _gwPureProxyOpened = false;
-  _gwShowLegacy = false;
-  for (const bid of ["do-create-btn", "prov-btn", "gw-prov-btn"]) {
+  _vipProxyHydrated = false;
+  for (const bid of ["do-create-btn", "prov-btn"]) {
     if ($(bid)) $(bid).disabled = false;
   }
   if ($("prov-mode")) $("prov-mode").value = "ssh";
@@ -1120,191 +1122,49 @@ function _renderGwLogs(logs) {
   }).join("");
 }
 
-function _renderGwPool(d) {
-  const poolEl = $("gw-pool-list");
-  if (!poolEl) return;
-  const gws = d && Array.isArray(d.gateways) ? d.gateways : [];
-  poolEl.innerHTML = gws.length > 1
-    ? gws.map((g) => `<div class="gw-pool-row">
-        <div class="gw-pool-info">
-          <code>${esc(g.url)}</code>
-          <span class="muted"><b>${num(g.active_slots)}/${num(g.max_slots)}</b> · ${g.ok ? `<span class="ok">ok</span>` : `<span class="err gw-fw">OFFLINE</span>`}</span>
-        </div>
-        <button type="button" class="gw-rm-btn btn-sm danger" data-gw-url="${esc(g.url)}">Remove</button>
-      </div>`).join("")
-    : "";
-  poolEl.querySelectorAll(".gw-rm-btn").forEach((b) => {
-    b.onclick = () => window.removeGwFromPool(b.dataset.gwUrl);
-  });
-}
-
-function _renderGwLeases(leases, emptyText) {
-  const el = $("gw-leases");
-  if (!el) return;
-  const ls = Array.isArray(leases) ? leases : [];
-  if (!ls.length) {
-    el.innerHTML = `<span class="muted">${esc(emptyText || "No active leases.")}</span>`;
-    return;
-  }
-  el.innerHTML = ls.map((x) => {
-    const modeTxt = x.mode === "dataimpulse"
-      ? "<b>Full Proxy</b>"
-      : x.mode === "hybrid"
-        ? `<b>Hybrid (${num(x.vpn_count)} VPN + ${num(x.di_count)} Proxy)</b>`
-        : `slot ${x.slots && x.slots.length ? `${num(x.slots[0])}-${num(x.slots[x.slots.length - 1])}` : "-"}`;
-    return `<div class="gw-lease-row">
-      <div class="gw-lease-main">
-        <code>${esc(x.client || x.lease_id)}</code>
-        <span class="gw-lease-meta"><b>${num(x.active_proxies)}/${num(x.count)}</b> ok · ${modeTxt}</span>
-      </div>
-      <div class="gw-lease-right">
-        <span class="al-seen-pill gw-ttl-chip">exp ${esc(_fmtSec(x.rem_ttl_s))}</span>
-        <button type="button" class="gw-rel-btn btn-sm danger" data-lease-id="${esc(x.lease_id)}">Release</button>
-      </div>
-    </div>`;
-  }).join("");
-  el.querySelectorAll(".gw-rel-btn").forEach((b) => {
-    b.onclick = () => window.releaseGwLease(b.dataset.leaseId);
-  });
-}
-
-function _setGwStatus(isOn, txt) {
-  const pill = $("gw-status-pill");
-  const pillTxt = $("gw-status-txt");
-  if (pill) {
-    pill.classList.toggle("on", Boolean(isOn));
-    pill.classList.toggle("off", !isOn);
-  }
-  if (pillTxt) pillTxt.textContent = txt || (isOn ? "ONLINE" : "OFFLINE");
-}
-
-let _gwPureProxyOpened = false;
-let _gwShowLegacy = false;
-
-function _syncGwLegacyVisibility(isProxyOnly, hasLogs) {
-  const showLegacy = !isProxyOnly || _gwShowLegacy;
-  const legBtn = $("gw-legacy-btn");
-  if (legBtn) {
-    legBtn.classList.toggle("hidden", !isProxyOnly);
-    legBtn.textContent = _gwShowLegacy ? "Hide GW" : "Legacy GW";
-  }
-  for (const id of ["gw-connect-bar", "gw-auth-box", "gw-prov-box"]) {
-    const el = $(id);
-    if (el) el.classList.toggle("hidden", !showLegacy);
-  }
-  const showLogs = showLegacy || hasLogs;
-  if ($("gw-logs-panel")) $("gw-logs-panel").classList.toggle("hidden", !showLogs);
-  if ($("gw-panels")) $("gw-panels").classList.toggle("single", !showLogs);
+function _syncGwLogsVisibility(hasLogs) {
+  if ($("gw-logs-panel")) $("gw-logs-panel").classList.toggle("hidden", !hasLogs);
+  if ($("gw-panels")) $("gw-panels").classList.toggle("single", !hasLogs);
 }
 
 function renderGateway() {
   const d = state.gwData;
   const relAllBtn = $("gw-rel-all-btn");
-  if ($("gw-url-in") && d && d.gateway_url && document.activeElement !== $("gw-url-in")) {
-    $("gw-url-in").value = d.gateway_url;
-  }
   if (!d || !d.ok) {
-    _gwPureProxyOpened = false;
-    _gwShowLegacy = false;
-    _syncGwLegacyVisibility(false, true);
     const unconf = Boolean(d && d.configured === false);
     _setGwStatus(false, unconf ? "UNCONFIGURED" : "OFFLINE");
-    $("gw-meta").textContent = unconf ? "Gateway not configured" : "Gateway offline / disconnected";
-    $("gw-providers").innerHTML = "";
-    _renderGwPool(d);
+    if ($("gw-meta")) $("gw-meta").textContent = unconf ? "Proxy pool not configured" : "Proxy broker offline";
     const offLs = (d && d.leases) || [];
-    _renderGwLeases(offLs, "No active leases.");
+    _renderGwLeases(offLs, "No active proxy leases.");
     if (relAllBtn) relAllBtn.classList.toggle("hidden", !offLs.length);
     if (d && d.hybrid) renderHybridBox(d.hybrid);
-    _renderGwLogs(d && d.logs);
+    const offLogs = (d && Array.isArray(d.logs)) ? d.logs : [];
+    _syncGwLogsVisibility(offLogs.length > 0);
+    _renderGwLogs(offLogs);
     scheduleMasonry();
     return;
   }
-  if (d.mode === "proxy_only") {
-    const hyb = d.hybrid || {};
-    const ls = d.leases || [];
-    const logs = Array.isArray(d.logs) ? d.logs : [];
-    _setGwStatus(true, "PURE PROXY");
-    _syncGwLegacyVisibility(true, logs.length > 0);
-    const hybBox = $("gw-hybrid-box");
-    if (hybBox && !_gwPureProxyOpened) {
-      hybBox.open = true;
-      _gwPureProxyOpened = true;
-    }
-    const actPx = num(hyb.active_hybrid_slots);
-    const actLs = num(hyb.active_hybrid_leases);
-    const totMbps = num(hyb.total_mbps);
-    const limMbps = num(hyb.plan_limit_mbps);
-    const rateTxt = (totMbps > 0 || limMbps > 0)
-      ? ` · ${totMbps.toFixed(2)}${limMbps > 0 ? `/${Number.isInteger(limMbps) ? limMbps.toFixed(0) : limMbps.toFixed(1)}` : ""} Mbps`
-      : "";
-    $("gw-meta").textContent = `Pure Proxy Active — Gateway Retired · ${actPx} slots (${actLs} leases)${rateTxt}`;
-    $("gw-providers").innerHTML = "";
-    _renderGwPool(d);
-    if (relAllBtn) relAllBtn.classList.toggle("hidden", !ls.length);
-    _renderGwLeases(ls, "No active proxy leases.");
-    renderHybridBox(hyb);
-    _renderGwLogs(logs);
-    scheduleMasonry();
-    return;
-  }
-  _gwPureProxyOpened = false;
-  _gwShowLegacy = false;
-  _syncGwLegacyVisibility(false, true);
-  _setGwStatus(true, "ONLINE");
-  const act = num(d.active_slots);
-  const mx = num(d.max_slots);
-  const pct = mx > 0 ? Math.round((act / mx) * 100) : 0;
-  const fresh = d.fresh_configs != null ? `${num(d.fresh_configs).toLocaleString()}/${num(d.unique_configs).toLocaleString()} fresh` : "";
-  const nodes = state.nodes || [];
-  const anyActiveNode = nodes.some((n) => ["RUNNING", "STARTING", "ROTATING"].includes(String(n.effective_state || "").toUpperCase()));
-  const orphanWarn = act > 0 && nodes.length > 0 && !anyActiveNode ? " · ⚠ All VPS IDLE (stuck lease?)" : "";
-  const blkTot = num(d.waf_blocked_configs);
-  const blkTag = blkTot > 0 ? ` · ${blkTot.toLocaleString()} 405blk` : "";
-  $("gw-meta").textContent = `Slots ${act}/${mx} (${pct}%) · up ${_fmtSec(d.uptime_s)}${fresh ? " · " + fresh : ""}${blkTag}${orphanWarn}`;
-  const provs = d.providers || [];
-  $("gw-providers").innerHTML = provs.map((p) => {
-    const cap = num(p.cap);
-    const pa = num(p.active);
-    const w = cap > 0 ? Math.min(100, (pa / cap) * 100) : 0;
-    const provKey = String(p.provider || "").trim().toLowerCase();
-    const blk405 = num(p.blocked_405);
-    const sub = (num(p.ready) > 0
-      ? `fresh ${num(p.ready).toLocaleString()}/${num(p.total).toLocaleString()}`
-      : (num(p.next_cd_s) > 0 ? `cd ${num(p.total).toLocaleString()} (${_fmtSec(p.next_cd_s)})` : `cd ${num(p.total).toLocaleString()}`))
-      + (blk405 > 0 ? ` · 405:${blk405}` : "");
-    let expHtml = `<span class="muted">exp —</span>`;
-    if (num(p.expires_at) > 0) {
-      const rem = num(p.rem_expire_s);
-      const dt = new Date(num(p.expires_at) * 1000).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
-      if (rem <= 0) {
-        expHtml = `<span class="err gw-fw">EXPIRED (${esc(dt)})</span>`;
-      } else if (rem <= 86400) {
-        expHtml = `<span class="warn">exp ${esc(_fmtSec(rem))} (${esc(dt)})</span>`;
-      } else {
-        expHtml = `<span class="muted">exp ${esc(_fmtSec(rem))} (${esc(dt)})</span>`;
-      }
-    }
-    return `<div class="kpi gw-prov-kpi">
-      <div class="gw-prov-top">
-        <span class="k-lbl">${esc(String(p.provider || "").toUpperCase())}</span>
-        <button type="button" class="gw-exp-btn" data-prov="${esc(provKey)}">Set</button>
-      </div>
-      <strong>${pa}${cap > 0 ? "/" + cap : ""}</strong>
-      <div class="pbar gw-pbar"><span style="width:${w.toFixed(0)}%"></span></div>
-      <span class="muted gw-prov-sub">${esc(sub)}</span>
-      <div class="gw-prov-exp">${expHtml}</div>
-    </div>`;
-  }).join("");
-  document.querySelectorAll(".gw-exp-btn").forEach((b) => {
-    b.onclick = () => window.setGwProviderExpiry(b.dataset.prov);
-  });
+  const hyb = d.hybrid || {};
   const ls = d.leases || [];
+  const logs = Array.isArray(d.logs) ? d.logs : [];
+  const regLbl = String(hyb.region_mode || "all").toLowerCase() === "sea" ? "SEA" : "ALL REGIONS";
+  const protoLbl = String(hyb.protocol || "socks5").toLowerCase() === "http" ? "HTTP" : "SOCKS5";
+  _setGwStatus(true, hyb.enabled ? "PURE PROXY" : "PROXY OFF");
+  _syncGwLogsVisibility(logs.length > 0);
+  const actPx = num(hyb.active_hybrid_slots);
+  const actLs = num(hyb.active_hybrid_leases);
+  const totMbps = num(hyb.total_mbps);
+  const limMbps = num(hyb.plan_limit_mbps);
+  const rateTxt = (totMbps > 0 || limMbps > 0)
+    ? ` · ${totMbps.toFixed(2)}${limMbps > 0 ? `/${Number.isInteger(limMbps) ? limMbps.toFixed(0) : limMbps.toFixed(1)}` : ""} Mbps`
+    : "";
+  if ($("gw-meta")) {
+    $("gw-meta").textContent = `${protoLbl} · ${regLbl} · ${actPx} slots (${actLs} leases)${rateTxt}`;
+  }
   if (relAllBtn) relAllBtn.classList.toggle("hidden", !ls.length);
-  _renderGwPool(d);
-  _renderGwLeases(ls, "No active leases.");
-  renderHybridBox(d.hybrid);
-  _renderGwLogs(d.logs);
+  _renderGwLeases(ls, "No active proxy leases.");
+  renderHybridBox(hyb);
+  _renderGwLogs(logs);
   scheduleMasonry();
 }
 
@@ -1329,7 +1189,7 @@ function _fmtCountryStats(cs) {
     const wPart = e.e405 > 0 ? `/${num(e.e405)}x405` : "";
     return `<span class="hyb-cc-chip"><b>${esc(e.cc)}</b> ${num(e.mints)}${rotPart}${wPart}</span>`;
   }).join("");
-  return `<div class="hyb-country-row"><span class="muted">SEA:</span>${chips}</div>`;
+  return `<div class="hyb-country-row"><span class="muted">Regions:</span>${chips}</div>`;
 }
 
 function renderHybridBox(h) {
@@ -1340,12 +1200,14 @@ function renderHybridBox(h) {
   const rxB = num(h.used_bytes_rx);
   const limGb = Number(h.quota_limit_gb || 0);
   const limTxt = limGb > 0 ? ` / ${limGb} GB (${Math.min(100, (usedTot / (limGb * 1e9)) * 100).toFixed(1)}%)` : " (unlimited)";
-  const isPure = (state.gwData && state.gwData.mode === "proxy_only") || num(h.max_vpn_slots, 0) < 0;
+  const regionMode = String(h.region_mode || "all").toLowerCase() === "sea" ? "sea" : "all";
+  const protocol = String(h.protocol || "socks5").toLowerCase() === "http" ? "http" : "socks5";
   const badge = h.enabled
     ? (h.quota_exceeded
       ? `<span class="err gw-fw">QUOTA LIMIT</span>`
-      : `<span class="ok gw-fw">${isPure ? "PURE PROXY ON" : "HYBRID ON"}</span>`)
+      : `<span class="ok gw-fw">PURE PROXY ON</span>`)
     : `<span class="muted gw-fw">OFF</span>`;
+  const modePill = `<span class="hyb-mode-pill">${esc(protocol.toUpperCase())} · ${regionMode === "sea" ? "SEA" : "ALL REGIONS"}</span>`;
   const txMbps = num(h.tx_mbps);
   const rxMbps = num(h.rx_mbps);
   const totMbps = num(h.total_mbps, txMbps + rxMbps);
@@ -1356,48 +1218,20 @@ function renderHybridBox(h) {
   const liveLine = `Live: <b>${txMbps.toFixed(1)} + ${rxMbps.toFixed(1)} = <span class="${bwCls}">${totMbps.toFixed(2)} Mbps</span></b>${esc(limMbpsLbl)}`;
   const pList = (h.proxies_masked || []).map((x) => `<code>${esc(x)}</code>`).join(", ") || "none";
   const ccHtml = _fmtCountryStats(h.country_stats);
-  stEl.innerHTML = `${badge} · Active Proxy: <b>${num(h.active_hybrid_slots)}</b> slots (${num(h.active_hybrid_leases)} leases) · Traffic: <b>${esc(_fmtBytes(usedTot))}</b>${esc(limTxt)} <span class="muted">(TX ${esc(_fmtBytes(txB))} / RX ${esc(_fmtBytes(rxB))})</span><br>${liveLine} · Proxies (${num(h.proxy_count)}): ${pList}${ccHtml}`;
+  stEl.innerHTML = `${badge} ${modePill} · Active Proxy: <b>${num(h.active_hybrid_slots)}</b> slots (${num(h.active_hybrid_leases)} leases) · Traffic: <b>${esc(_fmtBytes(usedTot))}</b>${esc(limTxt)} <span class="muted">(TX ${esc(_fmtBytes(txB))} / RX ${esc(_fmtBytes(rxB))})</span><br>${liveLine} · Proxies (${num(h.proxy_count)}): ${pList}${ccHtml}`;
   if (!_hybHydrated) {
     _hybHydrated = true;
     if ($("hyb-enabled")) $("hyb-enabled").checked = !!h.enabled;
+    if ($("hyb-region-mode")) $("hyb-region-mode").value = regionMode;
+    if ($("hyb-protocol")) $("hyb-protocol").value = protocol;
     if ($("hyb-max-vpn")) $("hyb-max-vpn").value = String(num(h.max_vpn_slots, 0));
     if ($("hyb-quota-gb")) $("hyb-quota-gb").value = String(limGb);
     if ($("hyb-plan-mbps")) $("hyb-plan-mbps").value = String(limMbps);
   }
 }
 
-window.setGwProviderExpiry = async (prov) => {
-  if (!prov) return;
-  const raw = prompt(`Set expire untuk ${prov.toUpperCase()}:\n• Jumlah hari (contoh: 3, 7, 30)\n• Atau tanggal (YYYY-MM-DD / YYYY-MM-DD HH:MM)\n• 0 atau kosong untuk hapus`, "");
-  if (raw === null) return;
-  const s = raw.trim();
-  const payload = { provider: prov };
-  if (!s || s === "0") {
-    payload.days = 0;
-  } else if (/^\d+(?:\.\d+)?$/.test(s)) {
-    const d = Number(s);
-    if (!Number.isFinite(d) || d < 0 || d > 3650) { alert("Hari harus 0..3650"); return; }
-    payload.days = d;
-  } else if (/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$/.test(s)) {
-    const ms = Date.parse(s.includes("T") || s.includes(" ") ? s.replace(" ", "T") : `${s}T23:59:59`);
-    if (!Number.isFinite(ms)) { alert("Format tanggal tidak valid"); return; }
-    payload.expires_at = Math.round(ms / 1000);
-  } else {
-    alert("Input tidak valid. Masukkan angka hari (contoh 7) atau YYYY-MM-DD.");
-    return;
-  }
-  try {
-    await api("/api/v1/vpn/gateway/expiry", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    await loadGateway();
-  } catch (e) { alert(e.message); }
-};
-
 window.releaseGwLease = async (leaseId) => {
-  if (!leaseId || !confirm(`Release VPN lease ${leaseId.slice(0, 8)}..?`)) return;
+  if (!leaseId || !confirm(`Release proxy lease ${leaseId.slice(0, 8)}..?`)) return;
   try {
     const res = await api("/api/v1/vpn/gateway/release", {
       method: "POST",
@@ -1409,21 +1243,23 @@ window.releaseGwLease = async (leaseId) => {
   } catch (e) { alert(e.message); }
 };
 
-$("gw-rel-all-btn").onclick = async () => {
-  if (!confirm("Release ALL active VPN leases on the gateway?")) return;
-  const btn = $("gw-rel-all-btn");
-  btn.disabled = true;
-  try {
-    const res = await api("/api/v1/vpn/gateway/release", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ all: true }),
-    });
-    $("sys-msg").textContent = `Released ${res.released_leases.length} leases (${res.released_slots} slots).`;
-    await loadGateway();
-  } catch (e) { alert(e.message); }
-  finally { btn.disabled = false; }
-};
+if ($("gw-rel-all-btn")) {
+  $("gw-rel-all-btn").onclick = async () => {
+    if (!confirm("Release ALL active proxy leases?")) return;
+    const btn = $("gw-rel-all-btn");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/v1/vpn/gateway/release", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ all: true }),
+      });
+      $("sys-msg").textContent = `Released ${res.released_leases.length} leases (${res.released_slots} slots).`;
+      await loadGateway();
+    } catch (e) { alert(e.message); }
+    finally { btn.disabled = false; }
+  };
+}
 
 async function loadGateway() {
   if (!state.authed || state.role !== "owner") return;
@@ -1434,82 +1270,6 @@ async function loadGateway() {
   } catch (_) {}
 }
 
-if ($("gw-switch-btn")) {
-  $("gw-switch-btn").onclick = async () => {
-    const u = ($("gw-url-in") && $("gw-url-in").value || "").trim();
-    const t = ($("gw-tok-in") && $("gw-tok-in").value || "").trim();
-    if (!u) {
-      if ($("gw-msg")) $("gw-msg").textContent = "Enter new Gateway URL first.";
-      return;
-    }
-    const btn = $("gw-switch-btn");
-    btn.disabled = true;
-    try {
-      const res = await api("/api/v1/vpn/gateway/switch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ gateway_url: u, gateway_token: t, verify: true }),
-      });
-      if ($("gw-tok-in")) $("gw-tok-in").value = "";
-      if ($("gw-msg")) $("gw-msg").textContent = `Switched to ${res.gateway_url} ✓`;
-      await loadGateway();
-    } catch (e) {
-      if ($("gw-msg")) $("gw-msg").textContent = `Switch failed: ${e.message}`;
-    } finally {
-      btn.disabled = false;
-    }
-  };
-}
-
-window.removeGwFromPool = async (gwUrl) => {
-  if (!gwUrl || !confirm(`Remove ${gwUrl} from gateway pool?`)) return;
-  try {
-    await api("/api/v1/vpn/gateway/remove", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ gateway_url: gwUrl, decommission: false }),
-    });
-    if ($("gw-msg")) $("gw-msg").textContent = `Removed ${gwUrl} from pool.`;
-    await loadGateway();
-  } catch (e) {
-    if ($("gw-msg")) $("gw-msg").textContent = `Remove failed: ${e.message}`;
-  }
-};
-
-if ($("gw-add-btn")) {
-  $("gw-add-btn").onclick = async () => {
-    const u = ($("gw-url-in") && $("gw-url-in").value || "").trim();
-    const t = ($("gw-tok-in") && $("gw-tok-in").value || "").trim();
-    if (!u) {
-      if ($("gw-msg")) $("gw-msg").textContent = "Enter Gateway URL to add.";
-      return;
-    }
-    const btn = $("gw-add-btn");
-    btn.disabled = true;
-    try {
-      const res = await api("/api/v1/vpn/gateway/add", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ gateway_url: u, gateway_token: t, verify: true }),
-      });
-      if ($("gw-tok-in")) $("gw-tok-in").value = "";
-      if ($("gw-msg")) $("gw-msg").textContent = `Pool updated (${res.count} gateways) ✓`;
-      await loadGateway();
-    } catch (e) {
-      if ($("gw-msg")) $("gw-msg").textContent = `Add failed: ${e.message}`;
-    } finally {
-      btn.disabled = false;
-    }
-  };
-}
-
-if ($("gw-legacy-btn")) {
-  $("gw-legacy-btn").onclick = () => {
-    _gwShowLegacy = !_gwShowLegacy;
-    renderGateway();
-  };
-}
-
 function _readHybridFormPayload(extra = {}) {
   const rawMaxVpn = parseInt(($("hyb-max-vpn") && $("hyb-max-vpn").value) ?? "0", 10);
   const maxVpnSlots = Number.isFinite(rawMaxVpn) ? Math.max(-1, Math.min(1000, rawMaxVpn)) : 0;
@@ -1517,11 +1277,15 @@ function _readHybridFormPayload(extra = {}) {
   const quotaLimitGb = Number.isFinite(rawQuota) ? Math.max(0, rawQuota) : 0;
   const rawPlanMbps = parseFloat(($("hyb-plan-mbps") && $("hyb-plan-mbps").value) ?? "0");
   const planLimitMbps = Number.isFinite(rawPlanMbps) ? Math.max(0, Math.min(10000, rawPlanMbps)) : 0;
+  const regionMode = ($("hyb-region-mode") && $("hyb-region-mode").value) === "sea" ? "sea" : "all";
+  const protocol = ($("hyb-protocol") && $("hyb-protocol").value) === "http" ? "http" : "socks5";
   return {
     enabled: !!($("hyb-enabled") && $("hyb-enabled").checked),
     max_vpn_slots: maxVpnSlots,
     quota_limit_gb: quotaLimitGb,
     plan_limit_mbps: planLimitMbps,
+    region_mode: regionMode,
+    protocol,
     ...extra,
   };
 }
@@ -1542,7 +1306,9 @@ if ($("hyb-save-btn")) {
       if ($("hyb-proxies")) $("hyb-proxies").value = "";
       _hybHydrated = false;
       renderHybridBox(res);
-      if ($("hyb-msg")) $("hyb-msg").textContent = `Hybrid saved (${res.enabled ? "ON" : "OFF"}, ${res.proxy_count} proxy) ✓`;
+      const pLbl = String(res.protocol || payload.protocol || "socks5").toUpperCase();
+      const rLbl = (res.region_mode || payload.region_mode) === "sea" ? "SEA" : "ALL";
+      if ($("hyb-msg")) $("hyb-msg").textContent = `Proxy saved (${res.enabled ? "ON" : "OFF"}, ${res.proxy_count} proxy · ${pLbl} · ${rLbl}) ✓`;
       await loadGateway();
     } catch (e) {
       if ($("hyb-msg")) $("hyb-msg").textContent = `Save failed: ${e.message}`;
@@ -1569,324 +1335,100 @@ if ($("hyb-reset-btn")) {
   };
 }
 
-function _readFileAsBase64(file) {
-  return new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => {
-      const s = String(r.result || "");
-      const idx = s.indexOf(",");
-      resolve(idx >= 0 ? s.slice(idx + 1) : s);
-    };
-    r.onerror = () => reject(new Error("Gagal membaca file"));
-    r.readAsDataURL(file);
-  });
-}
-
-function _renderGwAuthList(auths) {
-  const el = $("gw-auth-list");
-  if (!el) return;
-  const rows = Array.isArray(auths) ? auths : [];
-  if (!rows.length) {
-    el.innerHTML = `<span class="muted">Belum ada auth VPN aktif.</span>`;
-    scheduleMasonry();
-    return;
+let _vipProxyHydrated = false;
+function renderVipProxy(d) {
+  const stEl = $("vip-proxy-stats");
+  if (!stEl || !d) return;
+  const usedVps = num(d.used_vps, (state.nodes || []).length);
+  const maxVps = num(d.max_vps, state.maxVps);
+  const cnt = num(d.proxy_count, 0);
+  const actSlots = num(d.active_slots, 0);
+  const actLeases = num(d.active_leases, 0);
+  const reg = String(d.region_mode || "all").toLowerCase() === "sea" ? "sea" : "all";
+  const proto = String(d.protocol || "socks5").toLowerCase() === "http" ? "http" : "socks5";
+  const masked = (Array.isArray(d.proxies_masked) ? d.proxies_masked : []).map((x) => `<code>${esc(x)}</code>`).join(", ") || "none";
+  const badge = cnt > 0
+    ? `<span class="ok gw-fw">BYOP ON</span>`
+    : `<span class="muted gw-fw">NO PROXY</span>`;
+  const modePill = `<span class="hyb-mode-pill">${esc(proto.toUpperCase())} · ${reg === "sea" ? "SEA" : "ALL REGIONS"}</span>`;
+  stEl.innerHTML = `${badge} ${modePill} · VPS: <b>${usedVps}/${maxVps}</b> · Active: <b>${actSlots}</b> slots (${actLeases} leases) · Proxies (${cnt}): ${masked}`;
+  if (!_vipProxyHydrated) {
+    _vipProxyHydrated = true;
+    if ($("vip-proxy-region")) $("vip-proxy-region").value = reg;
+    if ($("vip-proxy-protocol")) $("vip-proxy-protocol").value = proto;
   }
-  const stCls = { OK: "RUNNING", AUTH_FAILED: "ERROR", EXPIRED: "ERROR", TIMEOUT: "DROP" };
-  el.innerHTML = `<div class="table-wrap" role="region" aria-label="VPN Auth List" tabindex="0">
-    <table>
-      <thead>
-        <tr>
-          <th>Folder</th>
-          <th>Provider</th>
-          <th>User</th>
-          <th>OVPN</th>
-          <th>Slot</th>
-          <th>Status</th>
-          <th>Expire</th>
-          <th>Aksi</th>
-        </tr>
-      </thead>
-      <tbody>${rows.map((a) => {
-        const st = String(a && a.status || "UNKNOWN").toUpperCase();
-        const badgeCls = stCls[st] || "IDLE";
-        const expAt = num(a && a.expire_at);
-        const rem = num(a && a.rem_expire_s);
-        const expTxt = expAt > 0
-          ? (rem <= 0 ? `<span class="err gw-fw">expired</span>` : `<span>exp ${esc(_fmtSec(rem))}</span>`)
-          : `<span class="muted">—</span>`;
-        const gwTag = a && a.gateway_url ? `<div class="muted gw-auth-gw">${esc(a.gateway_url)}</div>` : "";
-        return `<tr>
-          <td><code>${esc(a && a.name)}</code>${gwTag}</td>
-          <td><b>${esc(String(a && a.provider || "").toUpperCase())}</b></td>
-          <td><code>${esc(a && a.user_masked || "***")}</code></td>
-          <td>${num(a && a.ovpn_count)}</td>
-          <td><b>${num(a && a.active)}/${num(a && a.cap)}</b></td>
-          <td><span class="badge ${badgeCls}">${esc(st)}</span></td>
-          <td>${expTxt}</td>
-          <td><button type="button" class="gw-auth-rm-btn btn-sm danger" data-auth-name="${esc(a && a.name)}" data-gw-url="${esc((a && a.gateway_url) || "")}">Hapus</button></td>
-        </tr>`;
-      }).join("")}</tbody>
-    </table>
-  </div>`;
-  el.querySelectorAll(".gw-auth-rm-btn").forEach((b) => {
-    b.onclick = async () => {
-      const name = b.dataset.authName || "";
-      const gwUrl = b.dataset.gwUrl || "";
-      if (!name || !confirm(`Hapus auth ${name}?`)) return;
-      b.disabled = true;
-      try {
-        await api("/api/v1/vpn/gateway/auths/remove", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name, gateway_url: gwUrl }),
-        });
-        if ($("gw-auth-msg")) $("gw-auth-msg").textContent = `Auth ${name} dihapus ✓`;
-        await Promise.all([loadGwAuths(), loadGateway()]);
-      } catch (e) {
-        if ($("gw-auth-msg")) $("gw-auth-msg").textContent = `Hapus gagal: ${e.message}`;
-        b.disabled = false;
-      }
-    };
-  });
   scheduleMasonry();
 }
 
-async function loadGwAuths() {
-  if (!state.authed || state.role !== "owner" || !$("gw-auth-list")) return;
+async function loadVipProxy() {
+  if (!state.authed || state.role === "owner") return;
   try {
-    const res = await api("/api/v1/vpn/gateway/auths");
-    _renderGwAuthList(res.auths || []);
+    const data = await api("/api/v1/vip/proxy");
+    state.vipProxyData = data;
+    renderVipProxy(data);
   } catch (e) {
-    $("gw-auth-list").innerHTML = `<span class="err">${esc(e.message)}</span>`;
-    scheduleMasonry();
+    if ($("vip-proxy-stats")) $("vip-proxy-stats").textContent = `Proxy status unavailable: ${e.message}`;
   }
 }
 
-if ($("gw-auth-box")) {
-  $("gw-auth-box").addEventListener("toggle", () => {
-    if ($("gw-auth-box").open) loadGwAuths();
-    scheduleMasonry();
-  });
-}
-
-const _GW_PROV_ALIASES = {
-  nordvpn: "nord",
-  protonvpn: "proton",
-  piavpn: "pia",
-  surfsharkvpn: "surfshark",
-  expressvpn: "express",
-  cyberghostvpn: "cyberghost",
-  hmavpn: "hma",
-};
-
-function _parseGwAuthTxt(rawText) {
-  const lines = String(rawText || "").replace(/^\uFEFF/, "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-  if (!lines.length) throw new Error("File .txt kosong.");
-  if (lines.length % 3 !== 0) {
-    throw new Error(`Format .txt harus 3 baris per akun (Provider / user / pass); terbaca ${lines.length} baris.`);
-  }
-  const entries = [];
-  for (let i = 0; i < lines.length; i += 3) {
-    const rawProv = lines[i].toLowerCase();
-    const provider = _GW_PROV_ALIASES[rawProv] || rawProv;
-    if (!/^[a-z0-9][a-z0-9_-]{1,20}$/.test(provider)) {
-      throw new Error(`Baris ${i + 1}: provider "${lines[i]}" tidak valid.`);
-    }
-    entries.push({ provider, username: lines[i + 1], password: lines[i + 2] });
-  }
-  return entries;
-}
-
-async function _buildGwAuthOvpnPayload(files) {
-  if (!files || !files.length) return {};
-  const zips = files.filter((f) => f.name.toLowerCase().endsWith(".zip"));
-  if (zips.length > 1 || (zips.length === 1 && files.length > 1)) {
-    throw new Error("Pilih 1 file .zip saja atau file .ovpn saja.");
-  }
-  if (zips.length === 1) {
-    return { ovpn_zip_b64: await _readFileAsBase64(zips[0]) };
-  }
-  return { ovpn_files: await Promise.all(files.map(async (f) => ({ name: f.name, content: await f.text() }))) };
-}
-
-if ($("gw-auth-add-btn")) {
-  $("gw-auth-add-btn").onclick = async () => {
-    const provider = ($("gw-auth-prov") && $("gw-auth-prov").value || "").trim().toLowerCase();
-    const username = ($("gw-auth-user") && $("gw-auth-user").value || "").trim();
-    const password = ($("gw-auth-pass") && $("gw-auth-pass").value || "").trim();
-    const expireDays = Math.max(0, Math.min(3650, num($("gw-auth-days") && $("gw-auth-days").value, 0)));
-    const txtInput = $("gw-auth-txt");
-    const txtFile = txtInput && txtInput.files && txtInput.files[0] ? txtInput.files[0] : null;
-    const fileInput = $("gw-auth-file");
-    const files = fileInput && fileInput.files ? [...fileInput.files] : [];
-    const msgEl = $("gw-auth-msg");
-    if (!txtFile && (!provider || !username || !password)) {
-      if (msgEl) msgEl.textContent = "Isi provider, username, dan password atau pilih file .txt.";
+if ($("vip-proxy-save-btn")) {
+  $("vip-proxy-save-btn").onclick = async () => {
+    const btn = $("vip-proxy-save-btn");
+    const msgEl = $("vip-proxy-msg");
+    const rawText = ($("vip-proxy-text") && $("vip-proxy-text").value || "").trim();
+    const regionMode = ($("vip-proxy-region") && $("vip-proxy-region").value) === "sea" ? "sea" : "all";
+    const protocol = ($("vip-proxy-protocol") && $("vip-proxy-protocol").value) === "http" ? "http" : "socks5";
+    const curCnt = num(state.vipProxyData && state.vipProxyData.proxy_count, 0);
+    if (!rawText && curCnt === 0) {
+      if (msgEl) msgEl.textContent = "Paste proxy lines first.";
       return;
     }
-    const btn = $("gw-auth-add-btn");
     btn.disabled = true;
     try {
-      const ovpnExtra = await _buildGwAuthOvpnPayload(files);
-      if (txtFile) {
-        if (txtFile.size > 1024 * 1024) throw new Error("File .txt melebihi 1 MB.");
-        const entries = _parseGwAuthTxt(await txtFile.text());
-        let okCount = 0;
-        const fails = [];
-        const seededProv = new Set();
-        for (let i = 0; i < entries.length; i++) {
-          const ent = entries[i];
-          if (msgEl) msgEl.textContent = `[${i + 1}/${entries.length}] Menambah ${ent.provider} (${ent.username})...`;
-          const payload = {
-            provider: ent.provider,
-            username: ent.username,
-            password: ent.password,
-            expire_days: expireDays,
-            ...(ovpnExtra && !seededProv.has(ent.provider) ? ovpnExtra : {}),
-          };
-          try {
-            await api("/api/v1/vpn/gateway/auths/add", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(payload),
-            });
-            okCount++;
-            seededProv.add(ent.provider);
-          } catch (e) {
-            fails.push(`${ent.provider}/${ent.username}: ${e.message}`);
-          }
-        }
-        txtInput.value = "";
-        if ($("gw-auth-days")) $("gw-auth-days").value = "0";
-        if (fileInput) fileInput.value = "";
-        if (msgEl) {
-          msgEl.textContent = fails.length
-            ? `Bulk: ${okCount}/${entries.length} OK · Gagal (${fails.length}): ${fails.slice(0, 3).join("; ")}${fails.length > 3 ? " ..." : ""}`
-            : `Bulk selesai: ${okCount}/${entries.length} ditambahkan ✓`;
-        }
-        await Promise.all([loadGwAuths(), loadGateway()]);
-        return;
-      }
-
-      if (msgEl) msgEl.textContent = "Memverifikasi login VPN & menambah auth...";
-      const payload = { provider, username, password, expire_days: expireDays, ...ovpnExtra };
-      const res = await api("/api/v1/vpn/gateway/auths/add", {
+      const payload = { region_mode: regionMode, protocol };
+      if (rawText) payload.proxies_text = rawText;
+      const res = await api("/api/v1/vip/proxy", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if ($("gw-auth-user")) $("gw-auth-user").value = "";
-      if ($("gw-auth-pass")) $("gw-auth-pass").value = "";
-      if ($("gw-auth-days")) $("gw-auth-days").value = "0";
-      if (fileInput) fileInput.value = "";
-      if (msgEl) msgEl.textContent = `Ditambahkan: ${res.dir || provider} (${num(res.ovpn_count)} .ovpn, probe: ${res.probe || "OK"}) ✓`;
-      await Promise.all([loadGwAuths(), loadGateway()]);
+      state.vipProxyData = res;
+      if ($("vip-proxy-text")) $("vip-proxy-text").value = "";
+      _vipProxyHydrated = false;
+      renderVipProxy(res);
+      const pLbl = String(res.protocol || protocol).toUpperCase();
+      const rLbl = (res.region_mode || regionMode) === "sea" ? "SEA" : "ALL";
+      if (msgEl) msgEl.textContent = `Saved (${num(res.proxy_count)} proxy · ${pLbl} · ${rLbl}) ✓`;
     } catch (e) {
-      if (msgEl) msgEl.textContent = `Tambah gagal: ${e.message}`;
+      if (msgEl) msgEl.textContent = `Save failed: ${e.message}`;
     } finally {
       btn.disabled = false;
     }
   };
 }
 
-if ($("gw-auth-check-btn")) {
-  $("gw-auth-check-btn").onclick = async () => {
-    const btn = $("gw-auth-check-btn");
-    const msgEl = $("gw-auth-msg");
+if ($("vip-proxy-clear-btn")) {
+  $("vip-proxy-clear-btn").onclick = async () => {
+    if (!confirm("Clear all saved personal proxies?")) return;
+    const btn = $("vip-proxy-clear-btn");
+    const msgEl = $("vip-proxy-msg");
+    const regionMode = ($("vip-proxy-region") && $("vip-proxy-region").value) === "sea" ? "sea" : "all";
+    const protocol = ($("vip-proxy-protocol") && $("vip-proxy-protocol").value) === "http" ? "http" : "socks5";
     btn.disabled = true;
-    if (msgEl) msgEl.textContent = "Mengecek semua auth VPN (live probe)...";
     try {
-      const res = await api("/api/v1/vpn/gateway/auths/check", {
+      const res = await api("/api/v1/vip/proxy", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ force: true }),
+        body: JSON.stringify({ clear_proxies: true, region_mode: regionMode, protocol }),
       });
-      const chkN = Array.isArray(res.checked) ? res.checked.length : 0;
-      const rmList = (Array.isArray(res.removed) ? res.removed : []).map((x) => (typeof x === "string" ? x : (x && x.name) || "")).filter(Boolean);
-      if (msgEl) msgEl.textContent = `Dicek: ${chkN}, Dihapus: ${rmList.length}${rmList.length ? ` (${rmList.join(", ")})` : ""} ✓`;
-      await Promise.all([loadGwAuths(), loadGateway()]);
+      state.vipProxyData = res;
+      if ($("vip-proxy-text")) $("vip-proxy-text").value = "";
+      _vipProxyHydrated = false;
+      renderVipProxy(res);
+      if (msgEl) msgEl.textContent = "Cleared saved proxies ✓";
     } catch (e) {
-      if (msgEl) msgEl.textContent = `Cek gagal: ${e.message}`;
+      if (msgEl) msgEl.textContent = `Clear failed: ${e.message}`;
     } finally {
-      btn.disabled = false;
-    }
-  };
-}
-
-let gwProvPollTimer = null;
-let gwProvPollInitTimer = null;
-function stopGwProvPoll() {
-  if (gwProvPollTimer) { clearInterval(gwProvPollTimer); gwProvPollTimer = null; }
-  if (gwProvPollInitTimer) { clearTimeout(gwProvPollInitTimer); gwProvPollInitTimer = null; }
-}
-function startGwProvPoll() {
-  stopGwProvPoll();
-  const poll = async () => {
-    try {
-      const st = await api("/api/v1/vps/provision/vpn-gateway/logs");
-      const box = $("gw-prov-log");
-      if (box && st.lines && st.lines.length) {
-        box.textContent = st.lines.join("\n") + "\n";
-        box.scrollTop = box.scrollHeight;
-      }
-      if (st.status === "done" || st.status === "ok" || st.status === "error" || st.status === "idle") {
-        stopGwProvPoll();
-        if ($("gw-prov-btn")) $("gw-prov-btn").disabled = false;
-        if (st.status === "done" || st.status === "ok") {
-          if ($("gw-msg")) $("gw-msg").textContent = "Gateway provisioned & active ✓";
-          await loadGateway();
-        } else if (st.status === "error" && $("gw-msg")) {
-          $("gw-msg").textContent = "Gateway setup failed (check log below).";
-        }
-      }
-    } catch (_) {}
-  };
-  gwProvPollTimer = setInterval(poll, 1500);
-  gwProvPollInitTimer = setTimeout(() => { gwProvPollInitTimer = null; poll(); }, 350);
-}
-
-if ($("gw-prov-btn")) {
-  $("gw-prov-btn").onclick = async () => {
-    const host = ($("gw-prov-host") && $("gw-prov-host").value || "").trim();
-    const port = num($("gw-prov-port") && $("gw-prov-port").value, 22) || 22;
-    const username = ($("gw-prov-user") && $("gw-prov-user").value || "root").trim() || "root";
-    const maxSlots = num($("gw-prov-slots") && $("gw-prov-slots").value, 80) || 80;
-    const password = ($("gw-prov-pass") && $("gw-prov-pass").value) || "";
-    const privateKey = ($("gw-prov-key") && $("gw-prov-key").value) || "";
-    const autoSwitch = Boolean($("gw-prov-autoswitch") && $("gw-prov-autoswitch").checked);
-    if (!host) {
-      if ($("gw-msg")) $("gw-msg").textContent = "Enter new Gateway VPS IP/Host first.";
-      return;
-    }
-    if (!password.trim() && !privateKey.trim()) {
-      if ($("gw-msg")) $("gw-msg").textContent = "Enter SSH Password or Private Key.";
-      return;
-    }
-    const btn = $("gw-prov-btn");
-    btn.disabled = true;
-    stopGwProvPoll();
-    if ($("gw-prov-log")) $("gw-prov-log").textContent = `Starting Gateway VPS setup on ${host}...\n`;
-    if ($("gw-msg")) $("gw-msg").textContent = `Provisioning ${host}...`;
-    try {
-      await api("/api/v1/vpn/gateway/provision", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          host,
-          port,
-          username,
-          password,
-          private_key: privateKey,
-          max_slots: maxSlots,
-          auto_switch: autoSwitch,
-        }),
-      });
-      if ($("gw-prov-pass")) $("gw-prov-pass").value = "";
-      if ($("gw-prov-key")) $("gw-prov-key").value = "";
-      startGwProvPoll();
-    } catch (e) {
-      if ($("gw-prov-log")) $("gw-prov-log").textContent += `ERROR: ${e.message}\n`;
-      if ($("gw-msg")) $("gw-msg").textContent = `Setup failed: ${e.message}`;
       btn.disabled = false;
     }
   };
@@ -1903,7 +1445,12 @@ function renderUsers() {
   tb.innerHTML = rows.map((u) => {
     const isOwner = u.role === "owner";
     const usedVps = (state.nodes || []).filter((n) => String(n.owner_user || "") === u.username).length;
-    const quotas = isOwner ? `Unlimited (${usedVps} VPS)` : `${num(u.max_vpn_slots, 0)} VPN / ${usedVps}/${num(u.max_vps, 0)} VPS`;
+    const maxSlots = num(u.max_vpn_slots, 0);
+    const ownCnt = num(u.own_proxy_count, 0);
+    const vpnLbl = maxSlots === 0
+      ? (ownCnt > 0 ? "BYOP" : "0 VPN (BYOP)")
+      : `${maxSlots} VPN`;
+    const quotas = isOwner ? `Unlimited (${usedVps} VPS)` : `${vpnLbl} / ${usedVps}/${num(u.max_vps, 0)} VPS`;
     const expTxt = u.expires_at ? new Date(num(u.expires_at) * 1000).toLocaleDateString() : "Never";
     const stCls = u.status === "active" ? "UP_TO_DATE" : "ERROR";
     const stLbl = u.status === "active" ? "Active" : "Suspended";
@@ -1980,7 +1527,7 @@ async function loadVps() {
   state.latestClientVersion = data.latest_client_version || null;
   _syncBatchFromSnapshot();
   renderAll();
-  await Promise.all([loadJobs(), loadGateway(), loadUsers(), loadFileManager(true), loadDoJobs(), loadAutoIdle(true)]);
+  await Promise.all([loadJobs(), loadGateway(), loadUsers(), loadVipProxy(), loadFileManager(true), loadDoJobs(), loadAutoIdle(true)]);
 }
 
 function scheduleFmRefresh(delayMs = 350) {
@@ -2080,14 +1627,7 @@ async function connectWs() {
       if (window.Traffic3D) window.Traffic3D.pushEvent({ kind: "job_output_ready", vpsId: msg.vps_id || "", label: msg.job_id || "Output synced" });
     }
     else if (msg.type === "provision_log") {
-      if (msg.vps_id === "vpn-gateway") {
-        const gbox = $("gw-prov-log");
-        if (gbox) {
-          gbox.textContent += msg.line + "\n";
-          gbox.scrollTop = gbox.scrollHeight;
-        }
-        return;
-      }
+      if (msg.vps_id === "vpn-gateway") return;
       const pvid = msg.vps_id || state.provTarget || "setup";
       let rec = state.provActive.get(pvid);
       if (!rec) {
@@ -4146,6 +3686,9 @@ if ($("user-new-tier")) {
     } else if (t === "vip40") {
       if ($("user-new-slots")) $("user-new-slots").value = "40";
       if ($("user-new-vps")) $("user-new-vps").value = "8";
+    } else if (t === "vip_byop") {
+      if ($("user-new-slots")) $("user-new-slots").value = "0";
+      if ($("user-new-vps") && num($("user-new-vps").value, 0) < 1) $("user-new-vps").value = "4";
     } else if (t === "custom" && $("user-new-slots")) {
       $("user-new-slots").focus();
     }
@@ -4157,6 +3700,7 @@ const _syncTierFromSlots = () => {
   const v = num($("user-new-vps").value, 0);
   if (s === 20 && v === 4) $("user-new-tier").value = "vip20";
   else if (s === 40 && v === 8) $("user-new-tier").value = "vip40";
+  else if (s === 0) $("user-new-tier").value = "vip_byop";
   else $("user-new-tier").value = "custom";
 };
 if ($("user-new-slots")) $("user-new-slots").addEventListener("input", _syncTierFromSlots);
@@ -4166,13 +3710,16 @@ if ($("user-create-btn")) {
   $("user-create-btn").onclick = async () => {
     const uname = ($("user-new-name") && $("user-new-name").value.trim()) || "";
     const pw = ($("user-new-pass") && $("user-new-pass").value) || "";
-    const tier = ($("user-new-tier") && $("user-new-tier").value) || "vip20";
-    const slots = Math.floor(num($("user-new-slots") && $("user-new-slots").value, tier === "vip40" ? 40 : 20));
-    const vpsLim = Math.floor(num($("user-new-vps") && $("user-new-vps").value, tier === "vip40" ? 8 : 4));
+    const tierRaw = ($("user-new-tier") && $("user-new-tier").value) || "vip20";
+    const apiTier = tierRaw === "vip_byop" ? "custom" : tierRaw;
+    const rawSlots = $("user-new-slots") ? $("user-new-slots").value : "";
+    const defSlots = tierRaw === "vip40" ? 40 : (tierRaw === "vip_byop" ? 0 : 20);
+    const slots = Math.floor(num(rawSlots === "" ? defSlots : rawSlots, defSlots));
+    const vpsLim = Math.floor(num($("user-new-vps") && $("user-new-vps").value, tierRaw === "vip40" ? 8 : 4));
     const days = Number(($("user-new-days") && $("user-new-days").value) || 0);
     if (!uname || pw.length < 8) return alert("Enter a valid username and password (min 8 chars).");
-    if (slots < 1 || slots > 500 || vpsLim < 1 || vpsLim > 500) return alert("VPN Slots and Max VPS must be 1..500.");
-    if (slots < vpsLim * 5) return alert(`Minimal 5 slot VPN per VPS (${vpsLim} VPS butuh minimal ${vpsLim * 5} slot VPN).`);
+    if (slots < 0 || slots > 500 || vpsLim < 1 || vpsLim > 500) return alert("VPN Slots must be 0..500 and Max VPS must be 1..500.");
+    if (slots > 0 && slots < vpsLim * 5) return alert(`Minimal 5 slot VPN per VPS (${vpsLim} VPS butuh minimal ${vpsLim * 5} slot VPN), atau 0 untuk BYOP.`);
     const btn = $("user-create-btn");
     btn.disabled = true;
     try {
@@ -4182,7 +3729,7 @@ if ($("user-create-btn")) {
         body: JSON.stringify({
           username: uname,
           password: pw,
-          tier,
+          tier: apiTier,
           max_vpn_slots: slots,
           max_vps: vpsLim,
           expires_days: days,
@@ -4190,7 +3737,8 @@ if ($("user-create-btn")) {
       });
       if ($("user-new-name")) $("user-new-name").value = "";
       if ($("user-new-pass")) $("user-new-pass").value = "";
-      if ($("user-msg")) $("user-msg").textContent = `Created ${res.user.username} (${res.user.max_vpn_slots} VPN / ${res.user.max_vps} VPS)`;
+      const vpnTxt = res.user.max_vpn_slots === 0 ? "BYOP" : `${res.user.max_vpn_slots} VPN`;
+      if ($("user-msg")) $("user-msg").textContent = `Created ${res.user.username} (${vpnTxt} / ${res.user.max_vps} VPS)`;
       await loadUsers();
     } catch (e) {
       alert(e.message);
@@ -4220,24 +3768,24 @@ if ($("users-tbody")) {
       } else if (act === "slots" && target) {
         const curSlots = num(target.max_vpn_slots, 20);
         const curVps = num(target.max_vps, 5);
-        const ns = prompt(`Max VPN Slots for ${uname} (1-500):`, String(curSlots));
+        const ns = prompt(`Max VPN Slots for ${uname} (0-500, 0 = BYOP):`, String(curSlots));
         if (ns === null) return;
         const nv = prompt(`Max VPS Nodes for ${uname} (1-500):`, String(curVps));
         if (nv === null) return;
         const slotsVal = Math.floor(Number(ns));
         const vpsVal = Math.floor(Number(nv));
-        if (!Number.isFinite(slotsVal) || slotsVal < 1 || slotsVal > 500 || !Number.isFinite(vpsVal) || vpsVal < 1 || vpsVal > 500) {
-          return alert("VPN Slots and Max VPS must be numbers between 1 and 500.");
+        if (!Number.isFinite(slotsVal) || slotsVal < 0 || slotsVal > 500 || !Number.isFinite(vpsVal) || vpsVal < 1 || vpsVal > 500) {
+          return alert("VPN Slots must be 0..500 and Max VPS must be 1..500.");
         }
-        if (slotsVal < vpsVal * 5) {
-          return alert(`Minimal 5 slot VPN per VPS (${vpsVal} VPS butuh minimal ${vpsVal * 5} slot VPN).`);
+        if (slotsVal > 0 && slotsVal < vpsVal * 5) {
+          return alert(`Minimal 5 slot VPN per VPS (${vpsVal} VPS butuh minimal ${vpsVal * 5} slot VPN), atau 0 untuk BYOP.`);
         }
         await api(`/api/v1/users/${encodeURIComponent(uname)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ tier: "custom", max_vpn_slots: slotsVal, max_vps: vpsVal }),
         });
-        if ($("user-msg")) $("user-msg").textContent = `Updated ${uname}: ${slotsVal} VPN / ${vpsVal} VPS`;
+        if ($("user-msg")) $("user-msg").textContent = slotsVal === 0 ? `Updated ${uname}: BYOP (0 VPN) / ${vpsVal} VPS` : `Updated ${uname}: ${slotsVal} VPN / ${vpsVal} VPS`;
         await loadUsers();
       } else if (act === "pw") {
         const npw = prompt(`New password for ${uname} (min 8 chars):`);

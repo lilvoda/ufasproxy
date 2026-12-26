@@ -292,3 +292,136 @@ def test_broker_lease_persists_and_reconciles_across_induk_restart(tmp_path: Pat
         gw_leases.clear()
         r_pruned = c3.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": "missing-after-clear"}, headers=h_v4)
         assert r_pruned.status_code == 404
+
+
+def test_vip_custom_zero_slots_byop_isolation_and_vps_limits(tmp_path: Path, monkeypatch):
+    for k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+    data_dir = tmp_path / "d_byop"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+
+    with TestClient(app) as client:
+        o_tok = client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]
+        oh = {"X-UI-Token": o_tok}
+
+        # Non-custom 0 slots or insufficient custom >0 slots rejected; custom 0 slots accepted
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "bad20", "password": "VipPass123!", "tier": "vip20", "max_vpn_slots": 0, "max_vps": 1},
+            headers=oh,
+        ).status_code == 400
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "bad_c", "password": "VipPass123!", "tier": "custom", "max_vpn_slots": 4, "max_vps": 1},
+            headers=oh,
+        ).status_code == 400
+        r_u = client.post(
+            "/api/v1/users",
+            json={"username": "vip_byop", "password": "VipByopPass1!", "tier": "custom", "max_vpn_slots": 0, "max_vps": 2},
+            headers=oh,
+        )
+        assert r_u.status_code == 201 and r_u.json()["user"]["max_vpn_slots"] == 0 and r_u.json()["user"]["own_proxy_count"] == 0
+        vh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "vip_byop", "password": "VipByopPass1!"}).json()["token"]}
+
+        # Assign 2 VPS to vip_byop
+        t_v1 = client.post("/api/v1/vps", json={"vps_id": "byop-1", "owner_user": "vip_byop"}, headers=oh).json()["agent_token"]
+        t_v2 = client.post("/api/v1/vps", json={"vps_id": "byop-2", "owner_user": "vip_byop"}, headers=oh).json()["agent_token"]
+        ah1 = {"Authorization": f"Bearer {t_v1}"}
+        ah2 = {"Authorization": f"Bearer {t_v2}"}
+
+        # Before configuring BYOP, custom 0-slot VIP still blocked by VPN slot quota (0)
+        assert client.post(
+            "/api/v1/commands/bulk",
+            json={"vps_ids": ["byop-1"], "type": "START", "payload": {}},
+            headers=vh,
+        ).status_code == 403
+        assert client.post(
+            "/api/v1/jobs/dispatch",
+            json={"vps_ids": ["byop-1"], "combo_text": "u1:p1"},
+            headers=vh,
+        ).status_code == 403
+
+        # Configure BYOP via /api/v1/vip/proxy (VIP strictly manages self even if ?username=lilvoda)
+        g0 = client.get("/api/v1/vip/proxy?username=lilvoda", headers=vh)
+        assert g0.status_code == 200 and g0.json()["username"] == "vip_byop" and g0.json()["proxy_count"] == 0
+        p_set = client.post(
+            "/api/v1/vip/proxy",
+            json={
+                "username": "lilvoda",
+                "proxies_text": "gw.tprx.io:8080:vipu-rotate:vippw",
+                "protocol": "socks5",
+                "region_mode": "all",
+            },
+            headers=vh,
+        )
+        assert p_set.status_code == 200
+        pd = p_set.json()
+        assert pd["username"] == "vip_byop" and pd["proxy_count"] == 1 and pd["max_vps"] == 2 and pd["used_vps"] == 2
+        assert "***" in pd["proxies_masked"][0]
+        assert client.get("/api/v1/auth/me", headers=vh).json()["own_proxy_count"] == 1
+
+        # Owner has exhausted hybrid quota -> BYOP VIP MUST bypass it completely
+        assert client.post(
+            "/api/v1/vpn/hybrid",
+            json={"enabled": True, "proxies_text": "gw.dataimpulse.com:823:o:p", "quota_limit_gb": 0.0001},
+            headers=oh,
+        ).status_code == 200
+        app.state.hybrid_cfg["used_bytes_rx"] = 500_000
+
+        st1 = client.get("/api/v1/agent/vpn/status", headers=ah1)
+        assert st1.status_code == 200 and st1.json()["own_proxy"] is True
+
+        # Per-VPS limit 32 enforced
+        assert client.post("/api/v1/agent/vpn/lease", json={"count": 33}, headers=ah1).status_code == 403
+
+        l1 = client.post("/api/v1/agent/vpn/lease", json={"count": 8, "ttl_s": 300}, headers=ah1)
+        assert l1.status_code == 200
+        d1 = l1.json()
+        assert d1["mode"] == "dataimpulse" and d1["own_proxy"] is True and d1["lease_id"].startswith("di_vip_")
+        assert len(d1["proxies"]) == 8
+        assert all(p.startswith("socks5://vipu-session-") and "@gw.tprx.io:1080" in p and "-country-" not in p for p in d1["proxies"])
+
+        # Heartbeat, rotate, and release do NOT leak bytes into owner's hybrid_cfg
+        assert client.post(
+            "/api/v1/agent/vpn/heartbeat",
+            json={"lease_id": d1["lease_id"], "traffic_total": {"tx": 200_000, "rx": 300_000}},
+            headers=ah1,
+        ).status_code == 200
+        r_rot = client.post(
+            "/api/v1/agent/vpn/rotate",
+            json={"lease_id": d1["lease_id"], "proxy": d1["proxies"][0], "traffic_total": {"tx": 250_000, "rx": 350_000}},
+            headers=ah1,
+        )
+        assert r_rot.status_code == 200 and r_rot.json()["proxy"] != d1["proxies"][0] and r_rot.json()["own_proxy"] is True
+        assert client.post(
+            "/api/v1/agent/vpn/release",
+            json={"lease_id": d1["lease_id"], "traffic_total": {"tx": 300_000, "rx": 400_000}},
+            headers=ah1,
+        ).status_code == 200
+        # Trailing release 404 also skips owner hybrid_cfg
+        assert client.post(
+            "/api/v1/agent/vpn/release",
+            json={"lease_id": d1["lease_id"], "traffic_total": {"tx": 350_000, "rx": 450_000}},
+            headers=ah1,
+        ).status_code == 404
+        assert app.state.hybrid_cfg["used_bytes_tx"] == 0 and app.state.hybrid_cfg["used_bytes_rx"] == 500_000
+
+        # Re-lease on already leased v1 works; leasing 2/2 VPS works; exceeding max_vps blocked if shrunk
+        assert client.post("/api/v1/agent/vpn/lease", json={"count": 4, "replace_client": True}, headers=ah1).status_code == 200
+        assert client.post("/api/v1/agent/vpn/lease", json={"count": 4, "replace_client": True}, headers=ah1).status_code == 200
+        assert client.patch("/api/v1/users/vip_byop", json={"max_vps": 1}, headers=oh).status_code == 200
+        assert client.post("/api/v1/agent/vpn/lease", json={"count": 4}, headers=ah2).status_code == 403
+        assert client.patch("/api/v1/users/vip_byop", json={"max_vps": 2}, headers=oh).status_code == 200
+
+        # Bulk START & jobs/dispatch work for BYOP VIP with defaults (8w, 1t, 8b) and enforce <= 16w & max_vps
+        r_blk = client.post("/api/v1/commands/bulk", json={"vps_ids": ["byop-1", "byop-2"], "type": "START", "payload": {}}, headers=vh)
+        assert r_blk.status_code == 200
+        r_blk_17 = client.post("/api/v1/commands/bulk", json={"vps_ids": ["byop-1"], "type": "START", "payload": {"workers": 17}}, headers=vh)
+        assert r_blk_17.status_code == 403
+        r_dsp = client.post("/api/v1/jobs/dispatch", json={"vps_ids": ["byop-1", "byop-2"], "combo_text": "u1:p1\nu2:p2"}, headers=vh)
+        assert r_dsp.status_code == 200
+        r_dsp_17 = client.post("/api/v1/jobs/dispatch", json={"vps_ids": ["byop-1"], "combo_text": "u1:p1", "workers": 17}, headers=vh)
+        assert r_dsp_17.status_code == 403
+        # Owner can clear VIP proxies via ?username= / body.username
+        r_clr = client.post("/api/v1/vip/proxy", json={"username": "vip_byop", "clear_proxies": True}, headers=oh)
+        assert r_clr.status_code == 200 and r_clr.json()["proxy_count"] == 0

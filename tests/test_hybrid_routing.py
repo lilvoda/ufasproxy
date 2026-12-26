@@ -1044,6 +1044,8 @@ def test_trueproxies_strips_rotate_and_mints_sticky_sea_session(tmp_path: Path, 
                 ),
                 "max_vpn_slots": -1,
                 "quota_limit_gb": 0.0,
+                "region_mode": "sea",
+                "protocol": "http",
             },
             headers=oh,
         )
@@ -1157,7 +1159,8 @@ def test_lookup_uses_trueproxies_when_pool_empty_and_bypasses_when_no_proxy(tmp_
         assert r1.status_code == 200 and r1.json()["info_res"] == {"status": "success"}
         active_px = [u for u in seen_px if u]
         assert len(active_px) == 1
-        assert "gw.tprx.io:8080" in active_px[0] and "-session-" in active_px[0]
+        assert active_px[0].startswith("socks5://") and "gw.tprx.io:1080" in active_px[0]
+        assert "-session-" in active_px[0] and "-country-" not in active_px[0]
         assert not any("dataimpulse" in u for u in active_px)
 
         # Lookup failure (None) triggers fail_streak >= 1 -> next call rotates to a fresh -session-<sid>
@@ -1170,7 +1173,7 @@ def test_lookup_uses_trueproxies_when_pool_empty_and_bypasses_when_no_proxy(tmp_
         active_px2 = [u for u in seen_px if u]
         assert len(active_px2) == 3
         assert active_px2[0] == active_px2[1]
-        assert active_px2[2] != active_px2[0] and "gw.tprx.io:8080" in active_px2[2]
+        assert active_px2[2] != active_px2[0] and active_px2[2].startswith("socks5://") and "gw.tprx.io:1080" in active_px2[2]
 
     # 2) Empty pool + only DataImpulse (no lookup-capable proxy) + INDUK_LOOKUP_ALLOW_DIRECT=1 -> fast direct bypass
     seen_px.clear()
@@ -1257,7 +1260,13 @@ def test_trueproxies_country_penalty_shifts_selection_and_falls_back(tmp_path: P
         oh, ah = _setup_owner_and_nodes(client, ["cc1"])
         assert client.post(
             "/api/v1/vpn/hybrid",
-            json={"enabled": True, "proxies_text": "gw.tprx.io:8080:u_cc-rotate:p_cc", "max_vpn_slots": -1},
+            json={
+                "enabled": True,
+                "proxies_text": "gw.tprx.io:8080:u_cc-rotate:p_cc",
+                "max_vpn_slots": -1,
+                "region_mode": "sea",
+                "protocol": "http",
+            },
             headers=oh,
         ).status_code == 200
 
@@ -1297,3 +1306,66 @@ def test_trueproxies_country_penalty_shifts_selection_and_falls_back(tmp_path: P
         cs = hv["country_stats"]
         assert cs["sg"]["errors_405"] >= 2 and cs["sg"]["rotations"] >= 2
         assert cs["th"]["mints"] >= 1 and cs["vn"]["mints"] >= 1 and cs["ph"]["mints"] >= 1
+
+
+def test_trueproxies_default_all_region_socks5_and_validation(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_tprx_all"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["tp_all"])
+        # Invalid region_mode / protocol rejected with 400
+        assert client.post("/api/v1/vpn/hybrid", json={"enabled": True, "region_mode": "eu"}, headers=oh).status_code == 400
+        assert client.post("/api/v1/vpn/hybrid", json={"enabled": True, "protocol": "ftp"}, headers=oh).status_code == 400
+
+        r_cfg = client.post(
+            "/api/v1/vpn/hybrid",
+            json={
+                "enabled": True,
+                "proxies_text": (
+                    "gw.tprx.io:8080:ol8hcwgzk1l7-rotate:pw1\n"
+                    "socks5:gw.tprx.io:10808:ol8hcwgzk1l7-rotate:pw2\n"
+                    "socks5h://ol8hcwgzk1l7-country-jp-rotate:pw3@gw.tprx.io:1080\n"
+                    "http://ol8hcwgzk1l7-city-tokyo-rotate:pw4@gw.tprx.io:8080"
+                ),
+                "max_vpn_slots": -1,
+            },
+            headers=oh,
+        )
+        assert r_cfg.status_code == 200
+        hd = r_cfg.json()
+        assert hd["region_mode"] == "all" and hd["protocol"] == "socks5" and hd["proxy_count"] == 4
+
+        rl = client.post("/api/v1/agent/vpn/lease", json={"count": 4, "ttl_s": 300}, headers=ah["tp_all"])
+        assert rl.status_code == 200
+        pxs = rl.json()["proxies"]
+        assert len(pxs) == 4
+        # 8080 -> socks5 :1080 global (no -country-), 10808 kept untouched, explicit -country-jp & -city-tokyo preserved
+        assert pxs[0].startswith("socks5://ol8hcwgzk1l7-session-") and "@gw.tprx.io:1080" in pxs[0] and "-country-" not in pxs[0]
+        assert pxs[1].startswith("socks5://ol8hcwgzk1l7-session-") and "@gw.tprx.io:10808" in pxs[1] and "-country-" not in pxs[1]
+        assert pxs[2].startswith("socks5://") and "-country-jp-session-" in pxs[2] and "@gw.tprx.io:1080" in pxs[2]
+        assert pxs[3].startswith("socks5://") and "-city-tokyo-session-" in pxs[3] and "@gw.tprx.io:1080" in pxs[3]
+
+        # Rotate global slot with 405 records under "global"
+        r_rot = client.post(
+            "/api/v1/agent/vpn/rotate",
+            json={"lease_id": rl.json()["lease_id"], "proxy": pxs[0], "reason": "waf_blocked", "status_code": 405},
+            headers=ah["tp_all"],
+        )
+        assert r_rot.status_code == 200 and r_rot.json()["proxy"] != pxs[0]
+        hv = client.get("/api/v1/vpn/hybrid", headers=oh).json()
+        assert hv["country_stats"]["global"]["mints"] >= 3
+        assert hv["country_stats"]["global"]["errors_405"] >= 1
+
+        # Switching to protocol="http" converts socks5:1080 -> http:8080 while keeping 10808 untouched
+        assert client.post(
+            "/api/v1/vpn/hybrid",
+            json={"enabled": True, "region_mode": "all", "protocol": "http"},
+            headers=oh,
+        ).status_code == 200
+        rl_h = client.post("/api/v1/agent/vpn/lease", json={"count": 4, "ttl_s": 300}, headers=ah["tp_all"]).json()
+        by_pw = {p.split(":pw")[1].split("@")[0]: p for p in rl_h["proxies"]}
+        assert by_pw["1"].startswith("http://") and "@gw.tprx.io:8080" in by_pw["1"]
+        assert by_pw["2"].startswith("http://") and "@gw.tprx.io:10808" in by_pw["2"]
+        assert by_pw["3"].startswith("http://") and "@gw.tprx.io:8080" in by_pw["3"]
+        assert by_pw["4"].startswith("http://") and "@gw.tprx.io:8080" in by_pw["4"]

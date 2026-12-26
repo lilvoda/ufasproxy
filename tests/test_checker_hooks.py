@@ -2727,11 +2727,18 @@ def test_smart_405_blocked_dom_telemetry_and_metered_rotation(monkeypatch):
         async def _fast_sleep(_s):
             return None
 
+        sync_rot_calls = []
+
+        async def _rec_sync_rot(px):
+            sync_rot_calls.append(px)
+            return True
+
         monkeypatch.setattr(obv.asyncio, "sleep", _fast_sleep)
         monkeypatch.setattr(obv, "_METER_PROXY", type("_MP", (), {"port": 44001})())
         monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda px, force=False, reason="": rot_calls.append((px, force, reason)))
+        monkeypatch.setattr(obv, "_rotate_metered_slot_now", _rec_sync_rot)
 
-        # Page itself loads 405 block DOM -> detected immediately, increments waf_blocked & rotates metered slot
+        # Page itself loads 405 block DOM -> detected immediately, increments waf_blocked & rotates metered slot once per retry (no duplicate bg rot)
         q = _Q()
         q.put_nowait(("acct1", "Pass123!"))
         obv._PERF.configure_workers(min_w=1, start_w=1, max_w=1, auto_scale=False)
@@ -2741,7 +2748,8 @@ def test_smart_405_blocked_dom_telemetry_and_metered_rotation(monkeypatch):
             pass
         assert obv.stats["waf_blocked"] >= 1
         assert obv.stats["waf"] >= 1
-        assert any(r[2] == "waf_blocked" and r[1] is True for r in rot_calls)
+        assert rot_calls == []
+        assert len(sync_rot_calls) >= 1
         assert not any("405 BLOCKED" in ln or "IP blocked" in ln for ln in obv._LIVE_LOGS)
         _, tag, desc, _, _, _ = obv._PERF.evaluate()
         assert tag == "405BLK" and desc == "405 IP Blocked"
@@ -2755,4 +2763,513 @@ def test_smart_405_blocked_dom_telemetry_and_metered_rotation(monkeypatch):
         obv._VPNPOOL_CFG.update(prev_cfg)
         obv._PROXY_FAILS.clear()
         obv._PROXY_LOAD.clear()
+
+
+def test_local_metering_proxy_socks5_upstream_and_407():
+    import asyncio as _asyncio
+    import base64 as _base64
+    import ipaddress as _ipaddress
+    import struct as _struct
+    import old_browser_vpn as obv
+
+    up_def = obv._LocalMeteringProxy._parse_upstream("socks5://u1:p1@gw.example")
+    assert up_def is not None and up_def["scheme"] == "socks5" and up_def["port"] == 1080
+    assert up_def["user"] == "u1" and up_def["pass"] == "p1"
+    up_5h = obv._LocalMeteringProxy._parse_upstream("socks5h://gw.example")
+    assert up_5h is not None and up_5h["scheme"] == "socks5h" and up_5h["port"] == 1080
+
+    prev_stats = dict(obv.stats)
+
+    async def _run():
+        # Local echo target server
+        async def _echo(reader, writer):
+            try:
+                while True:
+                    data = await reader.read(4096)
+                    if not data:
+                        break
+                    writer.write(data)
+                    await writer.drain()
+            except Exception:
+                pass
+            finally:
+                writer.close()
+
+        echo_srv = await _asyncio.start_server(_echo, "127.0.0.1", 0)
+        echo_port = echo_srv.sockets[0].getsockname()[1]
+
+        # Lightweight mock SOCKS5 server (RFC 1928 + RFC 1929)
+        socks_stats = {"reqs": []}
+
+        async def _mock_socks5(reader, writer):
+            tgt_w = None
+            try:
+                ver_n = await reader.readexactly(2)
+                assert ver_n[0] == 5
+                methods = await reader.readexactly(ver_n[1])
+                if 2 in methods:
+                    writer.write(b"\x05\x02")
+                    await writer.drain()
+                    av = await reader.readexactly(2)
+                    u = (await reader.readexactly(av[1])).decode("utf-8")
+                    pl = (await reader.readexactly(1))[0]
+                    p = (await reader.readexactly(pl)).decode("utf-8")
+                    if (u, p) != ("u_ok", "p_ok"):
+                        writer.write(b"\x01\x01")
+                        await writer.drain()
+                        return
+                    writer.write(b"\x01\x00")
+                    await writer.drain()
+                else:
+                    writer.write(b"\x05\x00")
+                    await writer.drain()
+
+                hdr = await reader.readexactly(4)
+                atyp = hdr[3]
+                if atyp == 1:
+                    t_host = str(_ipaddress.IPv4Address(await reader.readexactly(4)))
+                elif atyp == 3:
+                    ln = (await reader.readexactly(1))[0]
+                    t_host = (await reader.readexactly(ln)).decode("ascii")
+                elif atyp == 4:
+                    t_host = str(_ipaddress.IPv6Address(await reader.readexactly(16)))
+                else:
+                    writer.write(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                    await writer.drain()
+                    return
+                t_port = _struct.unpack("!H", await reader.readexactly(2))[0]
+                socks_stats["reqs"].append((atyp, t_host, t_port))
+                if t_host == "accountmtapi.mobilelegends.com":
+                    writer.write(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+                    await writer.drain()
+                    return
+
+                tgt_r, tgt_w = await _asyncio.open_connection("127.0.0.1", echo_port)
+                writer.write(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + _struct.pack("!H", echo_port))
+                await writer.drain()
+
+                async def _pipe(src, dst):
+                    try:
+                        while True:
+                            chunk = await src.read(4096)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+                            await dst.drain()
+                    except Exception:
+                        pass
+
+                await _asyncio.gather(_pipe(reader, tgt_w), _pipe(tgt_r, writer))
+            except Exception:
+                pass
+            finally:
+                for w in (tgt_w, writer):
+                    if w is not None:
+                        try:
+                            w.close()
+                        except Exception:
+                            pass
+
+        socks_srv = await _asyncio.start_server(_mock_socks5, "127.0.0.1", 0)
+        socks_port = socks_srv.sockets[0].getsockname()[1]
+
+        mp = obv._LocalMeteringProxy()
+        await mp.start()
+        prev_mp = obv._METER_PROXY
+        obv._METER_PROXY = mp
+        try:
+            # 1. Successful SOCKS5 tunnel + TX/RX byte metering
+            loc_ok = mp.register_slot(f"socks5://u_ok:p_ok@127.0.0.1:{socks_port}")
+            assert obv._is_metered_slot_url(loc_ok) is True
+            p_ok = obv.parse_proxy(loc_ok)
+            assert obv._is_metered_slot_url(p_ok) is True
+            auth_ok = _base64.b64encode(f"{p_ok['username']}:{p_ok['password']}".encode()).decode()
+
+            r, w = await _asyncio.open_connection("127.0.0.1", mp.port)
+            w.write(
+                f"CONNECT mtacc.mobilelegends.com:443 HTTP/1.1\r\n"
+                f"Host: mtacc.mobilelegends.com:443\r\n"
+                f"Proxy-Authorization: Basic {auth_ok}\r\n\r\n".encode()
+            )
+            await w.drain()
+            resp_head = await r.readuntil(b"\r\n\r\n")
+            assert b"200 Connection Established" in resp_head
+            payload = b"hello-socks5-meter"
+            w.write(payload)
+            await w.drain()
+            echoed = await r.readexactly(len(payload))
+            assert echoed == payload
+            w.close()
+
+            # Expected SOCKS5 handshake bytes for mtacc.mobilelegends.com:443:
+            # TX: greeting(3) + auth(1+1+4+1+4=11) + connect(4+1+25+2=32) + payload(18) = 64
+            # RX: sel(2) + auth_resp(2) + reply(10) + payload(18) = 32
+            assert mp.tx_bytes == 3 + 11 + (4 + 1 + len(b"mtacc.mobilelegends.com") + 2) + len(payload)
+            assert mp.rx_bytes == 2 + 2 + 10 + len(payload)
+            assert mp.host_bytes["mtacc.mobilelegends.com"]["tx"] == mp.tx_bytes
+            assert mp.host_bytes["mtacc.mobilelegends.com"]["rx"] == mp.rx_bytes
+            assert socks_stats["reqs"][-1] == (3, "mtacc.mobilelegends.com", 443)
+
+            # 2. Bad SOCKS5 credentials -> HTTP 407 + upstream_407s += 1
+            loc_bad = mp.register_slot(f"socks5h://bad:wrong@127.0.0.1:{socks_port}")
+            p_bad = obv.parse_proxy(loc_bad)
+            auth_bad = _base64.b64encode(f"{p_bad['username']}:{p_bad['password']}".encode()).decode()
+            r2, w2 = await _asyncio.open_connection("127.0.0.1", mp.port)
+            w2.write(
+                f"CONNECT mtacc.mobilelegends.com:443 HTTP/1.1\r\n"
+                f"Host: mtacc.mobilelegends.com:443\r\n"
+                f"Proxy-Authorization: Basic {auth_bad}\r\n\r\n".encode()
+            )
+            await w2.drain()
+            resp_407 = await r2.read(256)
+            w2.close()
+            assert b"407 Proxy Authentication Required" in resp_407
+            assert getattr(mp, "upstream_407s", 0) == 1
+
+            # 3. SOCKS5 CONNECT rejected (rep[1] != 0) -> HTTP 502 Bad Gateway
+            r3, w3 = await _asyncio.open_connection("127.0.0.1", mp.port)
+            w3.write(
+                f"CONNECT accountmtapi.mobilelegends.com:443 HTTP/1.1\r\n"
+                f"Host: accountmtapi.mobilelegends.com:443\r\n"
+                f"Proxy-Authorization: Basic {auth_ok}\r\n\r\n".encode()
+            )
+            await w3.drain()
+            resp_502 = await r3.read(256)
+            w3.close()
+            assert b"502 Bad Gateway" in resp_502
+        finally:
+            obv._METER_PROXY = prev_mp
+            await mp.stop()
+            socks_srv.close()
+            echo_srv.close()
+
+    try:
+        _asyncio.run(_run())
+    finally:
+        obv.stats.clear()
+        obv.stats.update(prev_stats)
+
+
+def test_info_open_http_connect_socket_socks5_and_bad_auth():
+    import ipaddress as _ipaddress
+    import socket as _socket
+    import struct as _struct
+    import threading as _threading
+    import pytest as _pytest
+    import info as _info
+
+    stop_evt = _threading.Event()
+    seen_targets = []
+
+    def _recv_n(conn, n):
+        buf = bytearray()
+        while len(buf) < n:
+            c = conn.recv(n - len(buf))
+            if not c:
+                raise EOFError
+            buf.extend(c)
+        return bytes(buf)
+
+    def _echo_loop(srv_sock):
+        while not stop_evt.is_set():
+            try:
+                conn, _ = srv_sock.accept()
+            except Exception:
+                break
+            def _h(c=conn):
+                try:
+                    while True:
+                        d = c.recv(4096)
+                        if not d:
+                            break
+                        c.sendall(d)
+                except Exception:
+                    pass
+                finally:
+                    c.close()
+            _threading.Thread(target=_h, daemon=True).start()
+
+    echo_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    echo_sock.bind(("127.0.0.1", 0))
+    echo_sock.listen(8)
+    echo_sock.settimeout(0.2)
+    echo_port = echo_sock.getsockname()[1]
+    _threading.Thread(target=_echo_loop, args=(echo_sock,), daemon=True).start()
+
+    def _socks_loop(srv_sock):
+        while not stop_evt.is_set():
+            try:
+                conn, _ = srv_sock.accept()
+            except Exception:
+                break
+            def _h(c=conn):
+                tgt = None
+                try:
+                    c.settimeout(3.0)
+                    ver_n = _recv_n(c, 2)
+                    methods = _recv_n(c, ver_n[1])
+                    if 2 in methods:
+                        c.sendall(b"\x05\x02")
+                        av = _recv_n(c, 2)
+                        u = _recv_n(c, av[1]).decode("utf-8")
+                        pl = _recv_n(c, 1)[0]
+                        p = _recv_n(c, pl).decode("utf-8")
+                        if (u, p) != ("u_ok", "p_ok"):
+                            c.sendall(b"\x01\x01")
+                            return
+                        c.sendall(b"\x01\x00")
+                    else:
+                        c.sendall(b"\x05\x00")
+                    hdr = _recv_n(c, 4)
+                    atyp = hdr[3]
+                    if atyp == 1:
+                        th = str(_ipaddress.IPv4Address(_recv_n(c, 4)))
+                    elif atyp == 3:
+                        ln = _recv_n(c, 1)[0]
+                        th = _recv_n(c, ln).decode("ascii")
+                    elif atyp == 4:
+                        th = str(_ipaddress.IPv6Address(_recv_n(c, 16)))
+                    else:
+                        c.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                        return
+                    tp = _struct.unpack("!H", _recv_n(c, 2))[0]
+                    seen_targets.append((atyp, th, tp))
+                    if th == "refused.invalid":
+                        c.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+                        return
+                    tgt = _socket.create_connection(("127.0.0.1", echo_port), timeout=2.0)
+                    c.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + _struct.pack("!H", echo_port))
+                    def _fwd(a, b):
+                        try:
+                            while True:
+                                buf = a.recv(4096)
+                                if not buf:
+                                    break
+                                b.sendall(buf)
+                        except Exception:
+                            pass
+                        finally:
+                            try:
+                                b.shutdown(_socket.SHUT_WR)
+                            except Exception:
+                                pass
+                    t1 = _threading.Thread(target=_fwd, args=(c, tgt), daemon=True)
+                    t2 = _threading.Thread(target=_fwd, args=(tgt, c), daemon=True)
+                    t1.start()
+                    t2.start()
+                    t1.join(timeout=2.0)
+                    t2.join(timeout=2.0)
+                except Exception:
+                    pass
+                finally:
+                    for s in (tgt, c):
+                        if s is not None:
+                            try:
+                                s.close()
+                            except Exception:
+                                pass
+            _threading.Thread(target=_h, daemon=True).start()
+
+    socks_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    socks_sock.bind(("127.0.0.1", 0))
+    socks_sock.listen(8)
+    socks_sock.settimeout(0.2)
+    socks_port = socks_sock.getsockname()[1]
+    _threading.Thread(target=_socks_loop, args=(socks_sock,), daemon=True).start()
+
+    try:
+        # IPv4, domain (socks5h), and IPv6 targets all succeed
+        s1 = _info._open_http_connect_socket(f"socks5://u_ok:p_ok@127.0.0.1:{socks_port}", "127.0.0.1", echo_port, 3.0)
+        try:
+            s1.sendall(b"ping-v4")
+            assert _recv_n(s1, 7) == b"ping-v4"
+        finally:
+            s1.close()
+
+        s2 = _info._open_http_connect_socket(f"socks5h://u_ok:p_ok@127.0.0.1:{socks_port}", "game.example.com", 9001, 3.0)
+        try:
+            s2.sendall(b"ping-dom")
+            assert _recv_n(s2, 8) == b"ping-dom"
+        finally:
+            s2.close()
+
+        s3 = _info._open_http_connect_socket(f"socks5://u_ok:p_ok@127.0.0.1:{socks_port}", "::1", 9002, 3.0)
+        s3.close()
+
+        assert seen_targets == [(1, "127.0.0.1", echo_port), (3, "game.example.com", 9001), (4, "::1", 9002)]
+
+        # Bad auth raises ConnectionError
+        with _pytest.raises(ConnectionError):
+            _info._open_http_connect_socket(f"socks5://bad:wrong@127.0.0.1:{socks_port}", "127.0.0.1", echo_port, 3.0)
+
+        # Rejected CONNECT raises ConnectionError
+        with _pytest.raises(ConnectionError):
+            _info._open_http_connect_socket(f"socks5://u_ok:p_ok@127.0.0.1:{socks_port}", "refused.invalid", 443, 3.0)
+    finally:
+        stop_evt.set()
+        echo_sock.close()
+        socks_sock.close()
+
+
+def test_metered_waf_ip_blocked_rotates_once_and_405_backoff(monkeypatch):
+    import asyncio as _asyncio
+    import time as _time
+    import old_browser_vpn as obv
+
+    class _Q(_asyncio.Queue):
+        def __init__(self):
+            super().__init__()
+            self.pending = 0
+
+        def put_nowait(self, item):
+            super().put_nowait(item)
+            self.pending += 1
+
+        def task_done(self):
+            self.pending = max(0, self.pending - 1)
+            super().task_done()
+
+    prev_stats = dict(obv.stats)
+    prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
+    prev_fails = dict(obv._PROXY_FAILS)
+    prev_streak = dict(obv._PROXY_WAF_STREAK)
+    prev_load = dict(obv._PROXY_LOAD)
+    prev_mp = obv._METER_PROXY
+
+    async def _run():
+        px_di = {"server": "http://127.0.0.1:44002", "username": "m1", "password": "tok"}
+        obv._METER_PROXY = type("_MP", (), {"port": 44002})()
+
+        # Case A: waf_ip_blocked in _tab_loop rotates metered slot EXACTLY ONCE (not twice!)
+        block_first = [True]
+
+        class _P:
+            def __init__(self):
+                self.url = obv.LOGIN_PAGE
+            def set_default_timeout(self, ms): pass
+            async def goto(self, url, **kw): return None
+            async def wait_for_selector(self, *a, **kw): return None
+            async def evaluate(self, js, *a):
+                if "#block_message" in js or "405 not allowed" in js:
+                    return block_first[0]
+                if 'input[type="password"]' in js:
+                    return not block_first[0]
+                return False
+            async def unroute_all(self, **kw): pass
+            async def close(self): pass
+
+        class _Ctx:
+            async def route(self, pat, fn): pass
+            async def add_init_script(self, js): pass
+            async def new_page(self): return _P()
+            async def unroute_all(self, **kw): pass
+            async def close(self): pass
+
+        class _Browser:
+            def is_connected(self): return True
+            async def new_context(self, **kw): return _Ctx()
+
+        bg_rots = []
+        sync_rots = []
+        sleeps = []
+
+        async def _sync_rot(px):
+            sync_rots.append(px)
+            block_first[0] = False
+            return True
+
+        _orig_sleep = _asyncio.sleep
+
+        async def _spy_sleep(sec):
+            sleeps.append(float(sec))
+            await _orig_sleep(0)
+
+        async def _fake_handle(kind, res_data, u, pw, dec_d, info_res=None):
+            return None
+
+        obv._VPNPOOL_CFG.update({
+            "api_url": "http://induk.local/api/v1/agent/vpn",
+            "api_token": "tok",
+            "api_lease_id": "di_single_rot",
+            "api_lease_dead": False,
+            "proxy_urls": {(px_di["server"], px_di["username"]): "socks5://u:p@127.0.0.1:1080"},
+            "dead_proxies": set(),
+            "rotating": set(),
+            "cooldown": {},
+        })
+
+        monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda px, force=False, reason="": bg_rots.append((px, force, reason)))
+        monkeypatch.setattr(obv, "_rotate_metered_slot_now", _sync_rot)
+        monkeypatch.setattr(obv.asyncio, "sleep", _spy_sleep)
+        monkeypatch.setattr(obv, "handle_result", _fake_handle)
+        monkeypatch.setattr(obv, "print_progress", lambda: None)
+        monkeypatch.setattr(obv.random, "uniform", lambda a, b: 1.0)
+
+        # Case A1: ensure_slider_cleared sees 405 block DOM on t=0 -> rotates ONCE via _rotate_metered_slot_now on t=1
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_WAF_STREAK.clear()
+        obv._PERF.reset(_time.monotonic())
+        q_dom = _Q()
+        q_dom.put_nowait(("u_dom", "p_dom"))
+        block_first[0] = True
+        outcomes_dom = iter([("INVALID", {"code": 1001})])
+
+        async def _login_ok(p, ctx, u, pw, wid, **kw):
+            return next(outcomes_dom)
+
+        monkeypatch.setattr(obv, "do_login_via_browser", _login_ok)
+        obv._PERF.configure_workers(min_w=1, start_w=1, max_w=1, auto_scale=False)
+        await obv.run_worker(0, [], q_dom, _Browser(), None, base_proxy_info=px_di, proxy_pool=[px_di], tabs_per_ctx=1)
+        assert bg_rots == []
+        assert len(sync_rots) == 1
+
+        # Case A2: _tab_loop gets waf_ip_blocked -> rotates ONCE, and consecutive 405s trigger 0 -> 1.5 -> 3.0 -> 6.0 -> 8.0 backoff, resetting on INVALID
+        bg_rots.clear()
+        sync_rots.clear()
+        sleeps.clear()
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_WAF_STREAK.clear()
+        obv._PERF.reset(_time.monotonic())
+        block_first[0] = False
+
+        seq_405 = iter([
+            ("WAF", {"message": "waf_ip_blocked"}),  # 1st 405 -> 0s sleep
+            ("WAF", {"message": "waf_post_405"}),    # 2nd 405 -> 1.5s sleep
+            ("WAF", {"message": "waf_ip_blocked"}),  # 3rd 405 -> 3.0s sleep
+            ("WAF", {"message": "waf_ip_blocked"}),  # 4th 405 -> 6.0s sleep
+            ("WAF", {"message": "waf_ip_blocked"}),  # 5th 405 -> 8.0s cap
+            ("INVALID", {"code": 1001}),             # resets consec_405 -> 0
+            ("WAF", {"message": "waf_ip_blocked"}),  # 1st after reset -> 0s sleep again
+            ("INVALID", {"code": 1001}),
+        ])
+
+        async def _login_405(p, ctx, u, pw, wid, **kw):
+            return next(seq_405)
+
+        monkeypatch.setattr(obv, "do_login_via_browser", _login_405)
+        q_405 = _Q()
+        q_405.put_nowait(("u_405a", "p_405a"))
+        q_405.put_nowait(("u_405b", "p_405b"))
+        await obv.run_worker(0, [], q_405, _Browser(), None, base_proxy_info=px_di, proxy_pool=[px_di], tabs_per_ctx=1)
+
+        assert bg_rots == []
+        # 5 waf_ip_blocked rotations (the 1st waf_post_405 on u_405b uses waf_refresh without rotating)
+        assert len(sync_rots) == 5
+        assert [s for s in sleeps if s in (1.5, 3.0, 6.0, 8.0)] == [1.5, 3.0, 6.0, 8.0]
+
+    try:
+        _asyncio.run(_run())
+    finally:
+        obv._METER_PROXY = prev_mp
+        obv.stats.clear()
+        obv.stats.update(prev_stats)
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(prev_cfg)
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_FAILS.update(prev_fails)
+        obv._PROXY_WAF_STREAK.clear()
+        obv._PROXY_WAF_STREAK.update(prev_streak)
+        obv._PROXY_LOAD.clear()
+        obv._PROXY_LOAD.update(prev_load)
+
 

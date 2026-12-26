@@ -1,5 +1,6 @@
 import base64
 import datetime
+import ipaddress
 import os
 import time
 import random
@@ -485,14 +486,80 @@ def set_lookup_proxy(proxy_url: str) -> str:
     return prev
 
 
+def _recv_exact_sock(sock: socket.socket, n: int) -> bytes:
+    """Receive exactly n bytes from a blocking TCP socket or raise ConnectionError."""
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("Proxy closed during SOCKS5 handshake")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 def _open_http_connect_socket(proxy_url: str, target_host: str, target_port: int, timeout_s: float) -> socket.socket:
-    """Connect TCP socket to target_host:target_port through an HTTP CONNECT proxy."""
+    """Connect TCP socket to target_host:target_port through an HTTP CONNECT or SOCKS5 proxy."""
     pr = urllib.parse.urlsplit(proxy_url)
-    if not pr.hostname or not pr.port:
+    scheme = (pr.scheme or "").lower()
+    port = pr.port or (1080 if scheme in ("socks5", "socks5h") else None)
+    if not pr.hostname or not port:
         raise ValueError(f"Invalid proxy URL: {proxy_url!r}")
-    sock = socket.create_connection((pr.hostname, int(pr.port)), timeout=timeout_s)
+    sock = socket.create_connection((pr.hostname, int(port)), timeout=timeout_s)
     try:
         sock.settimeout(timeout_s)
+        if scheme in ("socks5", "socks5h"):
+            usr = urllib.parse.unquote(pr.username or "")
+            pwd = urllib.parse.unquote(pr.password or "")
+            has_creds = bool(usr or pwd)
+            sock.sendall(b"\x05\x01\x02" if has_creds else b"\x05\x01\x00")
+            sel = _recv_exact_sock(sock, 2)
+            if sel[0] != 5:
+                raise ConnectionError(f"Invalid SOCKS5 version: {sel[0]}")
+            method = sel[1]
+            if method == 0x02:
+                if not has_creds and pr.username is None:
+                    raise ConnectionError("SOCKS5 proxy requires authentication")
+                ub = usr.encode("utf-8")
+                pb = pwd.encode("utf-8")
+                if len(ub) > 255 or len(pb) > 255:
+                    raise ValueError("SOCKS5 credentials exceed 255 bytes")
+                sock.sendall(b"\x01" + bytes([len(ub)]) + ub + bytes([len(pb)]) + pb)
+                aresp = _recv_exact_sock(sock, 2)
+                if aresp[0] != 1 or aresp[1] != 0:
+                    raise ConnectionError("SOCKS5 authentication failed")
+            elif method == 0xFF:
+                raise ConnectionError("SOCKS5 proxy rejected authentication methods")
+            elif method != 0x00:
+                raise ConnectionError(f"Unsupported SOCKS5 auth method: {method}")
+
+            clean_host = (target_host or "").strip().strip("[]")
+            try:
+                ip_obj = ipaddress.ip_address(clean_host)
+                addr_part = (b"\x01" if ip_obj.version == 4 else b"\x04") + ip_obj.packed
+            except ValueError:
+                hb = clean_host.encode("idna")
+                if not hb or len(hb) > 255:
+                    raise ValueError("Invalid target hostname for SOCKS5")
+                addr_part = b"\x03" + bytes([len(hb)]) + hb
+            sock.sendall(b"\x05\x01\x00" + addr_part + struct.pack("!H", int(target_port)))
+
+            rep = _recv_exact_sock(sock, 4)
+            if rep[0] != 5:
+                raise ConnectionError(f"Invalid SOCKS5 reply version: {rep[0]}")
+            atyp = rep[3]
+            if atyp == 1:
+                _recv_exact_sock(sock, 6)
+            elif atyp == 3:
+                ln = _recv_exact_sock(sock, 1)[0]
+                _recv_exact_sock(sock, ln + 2)
+            elif atyp == 4:
+                _recv_exact_sock(sock, 18)
+            else:
+                raise ConnectionError(f"Invalid SOCKS5 ATYP: {atyp}")
+            if rep[1] != 0:
+                raise ConnectionError(f"SOCKS5 CONNECT rejected with code {rep[1]}")
+            return sock
+
         hdrs = [
             f"CONNECT {target_host}:{int(target_port)} HTTP/1.1",
             f"Host: {target_host}:{int(target_port)}",

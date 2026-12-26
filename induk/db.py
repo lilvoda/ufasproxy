@@ -77,7 +77,26 @@ def _verify_password(password: str, stored_hash: str) -> bool:
 _DUMMY_PASSWORD_HASH = _hash_password("ufasproxy-timing-guard-placeholder")
 
 
+def _parse_own_proxy_cfg(raw_val: object) -> dict:
+    default = {"proxies": [], "protocol": "socks5", "region_mode": "all"}
+    try:
+        obj = json.loads(str(raw_val or "{}"))
+    except Exception:
+        return default
+    if not isinstance(obj, dict):
+        return default
+    proxies = [str(x).strip() for x in (obj.get("proxies") or []) if isinstance(x, str) and str(x).strip()]
+    proto = str(obj.get("protocol") or "socks5").strip().lower()
+    if proto not in ("socks5", "http"):
+        proto = "socks5"
+    region = str(obj.get("region_mode") or "all").strip().lower()
+    if region not in ("all", "sea"):
+        region = "all"
+    return {"proxies": proxies, "protocol": proto, "region_mode": region}
+
+
 def _user_row_to_dict(row: sqlite3.Row, include_hash: bool = False) -> dict:
+    op_cfg = _parse_own_proxy_cfg(row["own_proxy_cfg"]) if "own_proxy_cfg" in row.keys() else {"proxies": []}
     d = {
         "username": str(row["username"]),
         "role": str(row["role"]),
@@ -88,6 +107,7 @@ def _user_row_to_dict(row: sqlite3.Row, include_hash: bool = False) -> dict:
         "status": str(row["status"]),
         "expires_at": float(row["expires_at"] or 0.0),
         "token_version": int(row["token_version"] or 1),
+        "own_proxy_count": len(op_cfg["proxies"]),
         "created_at": float(row["created_at"]),
         "updated_at": float(row["updated_at"]),
     }
@@ -206,6 +226,7 @@ CREATE TABLE IF NOT EXISTS users (
     status TEXT NOT NULL DEFAULT 'active',
     expires_at REAL NOT NULL DEFAULT 0,
     token_version INTEGER NOT NULL DEFAULT 1,
+    own_proxy_cfg TEXT NOT NULL DEFAULT '{}',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -271,6 +292,8 @@ class IndukDB:
         ucols = {str(r[1]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
         if ucols and "token_version" not in ucols:
             conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
+        if ucols and "own_proxy_cfg" not in ucols:
+            conn.execute("ALTER TABLE users ADD COLUMN own_proxy_cfg TEXT NOT NULL DEFAULT '{}'")
         for tbl in ("nodes", "jobs", "hits"):
             tcols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
             if tcols and "owner_user" not in tcols:
@@ -1954,7 +1977,7 @@ class IndukDB:
         preset = TIER_PRESETS[tkey]
         slots = int(preset["max_vpn_slots"]) if max_vpn_slots is None else int(max_vpn_slots)
         vps_lim = int(preset["max_vps"]) if max_vps is None else int(max_vps)
-        if vps_lim < 1 or slots < vps_lim * 5:
+        if vps_lim < 1 or slots < 0 or (slots > 0 and slots < vps_lim * 5) or (slots == 0 and tkey != "custom"):
             raise ValueError(f"VIP requires at least 5 VPN slots per VPS (min {max(1, vps_lim) * 5} VPN slots for {vps_lim} VPS)")
         exp_val = max(0.0, float(expires_at or 0.0))
         tg_chat = (telegram_chat_id or "").strip()[:64]
@@ -2010,6 +2033,7 @@ class IndukDB:
             if row is None:
                 return None
             is_owner = str(row["role"]) == "owner"
+            eff_tier = str(row["tier"] or "vip20").strip().lower()
             eff_slots = int(row["max_vpn_slots"] or 0)
             eff_vps = int(row["max_vps"] or 0)
             quota_changed = False
@@ -2029,6 +2053,7 @@ class IndukDB:
                 elif tkey not in ("vip20", "vip40", "custom"):
                     raise ValueError("Tier must be 'vip20', 'vip40', or 'custom'")
                 else:
+                    eff_tier = tkey
                     sets.append("tier = ?")
                     vals.append(tkey)
                     if tkey != "custom":
@@ -2052,7 +2077,9 @@ class IndukDB:
                 sets.append("max_vps = ?")
                 vals.append(eff_vps)
                 quota_changed = True
-            if not is_owner and quota_changed and (eff_vps < 1 or eff_slots < eff_vps * 5):
+            if not is_owner and quota_changed and (
+                eff_vps < 1 or eff_slots < 0 or (eff_slots > 0 and eff_slots < eff_vps * 5) or (eff_slots == 0 and eff_tier != "custom")
+            ):
                 raise ValueError(f"VIP requires at least 5 VPN slots per VPS (min {max(1, eff_vps) * 5} VPN slots for {eff_vps} VPS)")
             if status is not None:
                 st = status.strip().lower()
@@ -2083,6 +2110,39 @@ class IndukDB:
                     conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE username = ?", vals)
             new_row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
             return _user_row_to_dict(new_row) if new_row is not None else None
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def get_user_proxy_cfg(self, username: str) -> dict:
+        uname = (username or "").strip()
+        if not uname:
+            return _parse_own_proxy_cfg("{}")
+
+        def _op() -> dict:
+            row = self._ensure_conn().execute("SELECT own_proxy_cfg FROM users WHERE username = ?", (uname,)).fetchone()
+            return _parse_own_proxy_cfg(row["own_proxy_cfg"] if row is not None else "{}")
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def set_user_proxy_cfg(self, username: str, cfg: dict) -> dict | None:
+        uname = (username or "").strip()
+        if not uname:
+            return None
+        norm = _parse_own_proxy_cfg(json.dumps(cfg if isinstance(cfg, dict) else {}))
+
+        def _op() -> dict | None:
+            conn = self._ensure_conn()
+            row = conn.execute("SELECT username FROM users WHERE username = ?", (uname,)).fetchone()
+            if row is None:
+                return None
+            with conn:
+                conn.execute(
+                    "UPDATE users SET own_proxy_cfg = ?, updated_at = ? WHERE username = ?",
+                    (json.dumps(norm, separators=(",", ":")), time.time(), uname),
+                )
+            return norm
 
         async with self._lock:
             return await asyncio.to_thread(_op)

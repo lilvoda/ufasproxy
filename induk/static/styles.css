@@ -584,11 +584,24 @@ body.authed .dash-card:nth-child(n+2) { animation-delay: 20ms; }
 }
 #sec-outputs #restore-btn { box-shadow: inset 0 1px 0 rgba(248, 113, 113, 0.16); }
 
-#gw-card {
+#gw-card, #vip-proxy-card {
   --card-accent: rgba(52, 211, 153, 0.13);
   border-radius: 18px;
 }
-#gw-card .win-bar { border-bottom-color: rgba(52, 211, 153, 0.2); }
+#gw-card .win-bar, #vip-proxy-card .win-bar { border-bottom-color: rgba(52, 211, 153, 0.2); }
+.hyb-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent-bright);
+  background: rgba(45, 212, 191, 0.12);
+  border: 1px solid rgba(45, 212, 191, 0.3);
+  margin-left: 4px;
+}
 .gw-hero { padding: 8px 11px; }
 .gw-hero-actions { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 .gw-meta-txt { font-family: var(--font-mono); font-size: 11.5px; font-variant-numeric: tabular-nums; }
