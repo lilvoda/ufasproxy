@@ -2633,16 +2633,14 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
             await page.mouse.down()
             await asyncio.sleep(R(0.05, 0.08) if _USING_PATCHRIGHT else R(0.02, 0.04))
             steps = 14 if _USING_PATCHRIGHT else 12
-            _target = dist + (2 if _USING_PATCHRIGHT else 0)
             for si in range(1, steps + 1):
                 t = si / steps
                 e = 1.0 - (1.0 - t) ** 2.2
                 wy = math.sin(t * math.pi) * R(0.8, 2.2) + R(-0.5, 0.5)
                 jx = R(-0.6, 0.6) if (not _USING_PATCHRIGHT or si < steps) else 0.0
-                await page.mouse.move(sx + _target * e + jx, sy + wy)
+                await page.mouse.move(sx + dist * e + jx, sy + wy)
                 await asyncio.sleep(R(0.011, 0.022) if _USING_PATCHRIGHT else R(0.010, 0.022))
-            if not _USING_PATCHRIGHT:
-                await page.mouse.move(sx + dist, sy + R(-0.4, 0.4))
+            await page.mouse.move(sx + dist, sy + R(-0.4, 0.4))
             await asyncio.sleep(R(0.05, 0.08) if _USING_PATCHRIGHT else R(0.02, 0.04))
             await page.mouse.up()
             return True

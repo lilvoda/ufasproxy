@@ -3505,7 +3505,7 @@ def test_patchright_human_drag_clearance_and_early_snapback_exit(monkeypatch):
 
     ok_drag = _asyncio.run(obv._human_drag(_DragPage(), None, 100.0, 200.0, 280.0))
     assert ok_drag is True
-    assert moves[-1][0] == 100.0 + 282.0  # +2px clearance without backward snap
+    assert moves[-1][0] == 100.0 + 280.0  # settles at exact dist without F008 overshoot
 
     # Early snapback exit: knob returns to left (x - tx < 15) with no verdict -> skips 13s wait
     class _SnapPage:
