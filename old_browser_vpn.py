@@ -2656,7 +2656,7 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
     try:
         if not (_PLAT['is_android'] or _PLAT['is_termux_native']):
             R = lambda a, b: a + random.random() * (b - a)
-            if fast and not _USING_STEALTH_PATCH:
+            if fast and not _USING_STEALTH_PATCH and not _USING_PATCHRIGHT:
                 # ponytail: CloakBrowser humanize=True + _FAST_HUMAN_CONFIG generates curved Bezier motion in one move (~0.45s)
                 await page.mouse.move(sx + R(-1.5, 1.5), sy + R(-1.5, 1.5))
                 await page.mouse.down()
@@ -5008,6 +5008,19 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                             await page.wait_for_load_state('networkidle', timeout=5000)
                     await email_input.fill(user)
                     await pwd_input.fill(passw)
+                    # Verify full input text survived multi-window OS focus shifts on WinGUI Chrome CDP
+                    await page.evaluate("""([u, p]) => {
+                        const ei = document.querySelector('input[type="text"], input[type="email"]') || document.querySelectorAll('input')[0];
+                        const pi = document.querySelector('input[type="password"]') || document.querySelectorAll('input')[1];
+                        const setVal = (el, v) => {
+                            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                            if (setter) setter.call(el, v); else el.value = v;
+                            el.dispatchEvent(new Event('input', {bubbles: true}));
+                            el.dispatchEvent(new Event('change', {bubbles: true}));
+                        };
+                        if (ei && ei.value !== u) setVal(ei, u);
+                        if (pi && pi.value !== p) setVal(pi, p);
+                    }""", [user, passw])
                     await asyncio.sleep(0.05)
                     btn = await page.query_selector('.content-but')
                     if btn:
@@ -9781,11 +9794,13 @@ async def async_main():
                         vpn_good = list(await test_proxies(vpn_raw, concurrency=16, timeout_s=8, max_ping_ms=8000, allow_waf_fallback=True))
                 di_good = []
                 if di_raw:
-                    # Save DataImpulse quota on startup: probe only 1 metered slot once instead of all N slots
+                    # Save DataImpulse quota on startup: probe 1 metered slot at a time (up to 3 fallbacks on >10s exit nodes)
                     p_out(f"{c(CYAN)}[*] Verifying DataImpulse metered proxy (1 lightweight probe)...{W}")
-                    ranked = await test_proxies([di_raw[0]], concurrency=1, timeout_s=6.0, max_ping_ms=6000, allow_waf_fallback=True)
-                    if ranked:
-                        di_good = [(rp, parse_proxy(rp)) for rp in di_raw if parse_proxy(rp)]
+                    for _di_cand in di_raw[:min(3, len(di_raw))]:
+                        ranked = await test_proxies([_di_cand], concurrency=1, timeout_s=10.0, max_ping_ms=10000, allow_waf_fallback=True)
+                        if ranked:
+                            di_good = [(rp, parse_proxy(rp)) for rp in di_raw if parse_proxy(rp)]
+                            break
                 fast_cap = vpn_good + di_good
                 if fast_cap:
                     if vpn_good and di_good:

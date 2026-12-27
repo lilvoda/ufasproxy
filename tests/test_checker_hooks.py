@@ -3534,6 +3534,7 @@ def test_patchright_human_drag_clearance_and_early_snapback_exit(monkeypatch):
 def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
     import asyncio as _asyncio
     import types as _types
+    real_human_drag = obv._human_drag
 
     # 1. _solve_waf_impl waits for in-flight verify.captcha when ver_req_evt fires instead of snapback-aborting at 0.4s
     class _InFlightPage:
@@ -3666,6 +3667,26 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
         # 2c. _get_metered_boot_sem caps concurrent cold boots at 2 per loop
         sem = obv._get_metered_boot_sem()
         assert sem._value == 2
+
+        # 2d. _human_drag under _USING_PATCHRIGHT ignores fast=True teleport and emits multi-step trajectory
+        moves = []
+        class _MouseSpy:
+            async def move(self, x, y): moves.append((x, y))
+            async def down(self): pass
+            async def up(self): pass
+        class _DragPage:
+            mouse = _MouseSpy()
+        saved_pr_d = obv._USING_PATCHRIGHT
+        saved_sp_d = obv._USING_STEALTH_PATCH
+        obv._USING_PATCHRIGHT = True
+        obv._USING_STEALTH_PATCH = False
+        try:
+            ok_drag = await real_human_drag(_DragPage(), None, 100.0, 200.0, 180.0, fast=True)
+            assert ok_drag is True
+            assert len(moves) >= 14
+        finally:
+            obv._USING_PATCHRIGHT = saved_pr_d
+            obv._USING_STEALTH_PATCH = saved_sp_d
 
     _asyncio.run(_run_login_guards())
 
