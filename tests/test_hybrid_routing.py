@@ -1385,11 +1385,24 @@ def test_trueproxies_default_all_region_socks5_and_validation(tmp_path: Path, mo
 
 
 def test_global_proxy_formats_templates_auto_protocol_lookup_and_rotation(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
     _clear_gw_env(monkeypatch)
     data_dir = tmp_path / "d_global_px"
-    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
     seen_lookup: list[str] = []
-    app.state.lookup_proxy_fn = lambda guid, sess, upas, px: (seen_lookup.append(px or ""), {"status": "success"})[1]
+
+    class _FakeDM:
+        def __init__(self, _path: str = ""):
+            self.devices = ["d1"]
+
+    fake_info = types.ModuleType("info")
+    fake_info.DeviceManager = _FakeDM  # type: ignore[attr-defined]
+    fake_info.set_lookup_proxy = lambda u: seen_lookup.append(u or "")  # type: ignore[attr-defined]
+    fake_info.get_full_upas_info = lambda *a, **kw: {"status": "success"}  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "info", fake_info)
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
 
     with TestClient(app) as client:
         oh, ah = _setup_owner_and_nodes(client, ["gp1"])
