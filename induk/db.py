@@ -87,7 +87,7 @@ def _parse_own_proxy_cfg(raw_val: object) -> dict:
         return default
     proxies = [str(x).strip() for x in (obj.get("proxies") or []) if isinstance(x, str) and str(x).strip()]
     proto = str(obj.get("protocol") or "socks5").strip().lower()
-    if proto not in ("socks5", "http", "https"):
+    if proto not in ("auto", "socks5", "http", "https"):
         proto = "socks5"
     region = str(obj.get("region_mode") or "all").strip().lower()
     if region not in ("all", "sea"):

@@ -980,10 +980,18 @@ def create_app(
     _hybrid_cfg_path = os.path.join(base_data, "hybrid_proxy.json")
     _hybrid_rr = [0]
 
-    def _parse_hybrid_proxy_line(raw: str) -> str:
-        s = (raw or "").strip()
+    _VALID_PROXY_PROTOCOLS = ("auto", "socks5", "http", "https")
+    _SESSION_PLACEHOLDER_RE = re.compile(r"(?:\{(?:rand|random|sid|session)\}|<(?:sid|session)>|\[(?:rand|session)\])", re.I)
+    _STICKY_SUFFIX_RE = re.compile(r"((?:^|[-_])(?:session|sessid|sid)[-_])[a-z0-9]+(?=$|[-_])", re.I)
+
+    def _parse_hybrid_proxy_line(raw: str, default_scheme: str = "http") -> str:
+        s = (raw or "").strip().strip('"').strip("'")
         if not s or s.startswith("#"):
             return ""
+        s = re.split(r"\s+#", s, maxsplit=1)[0].strip()
+        if not s:
+            return ""
+        scheme_s = default_scheme if default_scheme in ("http", "https", "socks5", "socks5h") else "http"
         if "://" in s:
             try:
                 u = urlparse(s)
@@ -992,27 +1000,41 @@ def create_app(
             except Exception:
                 return ""
             return ""
-        if s.lower().startswith(("socks5:", "socks5h:")):
-            sparts = s.split(":", 4)
-            scheme_s = sparts[0].lower()
-            if len(sparts) == 5 and sparts[2].isdigit():
-                host, port, usr, pwd = sparts[1].strip(), int(sparts[2]), sparts[3].strip(), sparts[4].strip()
+        if "\t" in s:
+            s = s.replace("\t", ":")
+        if ":" not in s and "," in s:
+            s = s.replace(",", ":")
+        low_s = s.lower()
+        for pref in ("socks5h:", "socks5:", "https:", "http:"):
+            if low_s.startswith(pref):
+                scheme_s = pref[:-1]
+                s = s[len(pref):].strip()
+                break
+        if "@" in s and not s.startswith("["):
+            creds, hostpart = s.rsplit("@", 1)
+            hp = hostpart.split("/", 1)[0].rsplit(":", 1)
+            if len(hp) == 2 and hp[1].isdigit():
+                host, port = hp[0].strip(), int(hp[1])
+                up = creds.split(":", 1)
+                usr, pwd = up[0].strip(), (up[1].strip() if len(up) > 1 else "")
                 if host and 1 <= port <= 65535:
-                    return f"{scheme_s}://{quote(usr, safe='')}:{quote(pwd, safe='')}@{host}:{port}"
-            if len(sparts) == 3 and sparts[2].isdigit():
-                host, port = sparts[1].strip(), int(sparts[2])
-                if host and 1 <= port <= 65535:
+                    if usr or pwd:
+                        return f"{scheme_s}://{quote(usr, safe='{}')}:{quote(pwd, safe='{}')}@{host}:{port}"
                     return f"{scheme_s}://{host}:{port}"
             return ""
         parts = s.split(":", 3)
         if len(parts) == 4 and parts[1].isdigit():
             host, port, usr, pwd = parts[0].strip(), int(parts[1]), parts[2].strip(), parts[3].strip()
             if host and 1 <= port <= 65535:
-                return f"http://{quote(usr, safe='')}:{quote(pwd, safe='')}@{host}:{port}"
+                return f"{scheme_s}://{quote(usr, safe='{}')}:{quote(pwd, safe='{}')}@{host}:{port}"
+        if len(parts) == 4 and parts[3].isdigit() and not parts[1].isdigit():
+            usr, pwd, host, port = parts[0].strip(), parts[1].strip(), parts[2].strip(), int(parts[3])
+            if host and 1 <= port <= 65535:
+                return f"{scheme_s}://{quote(usr, safe='{}')}:{quote(pwd, safe='{}')}@{host}:{port}"
         if len(parts) == 2 and parts[1].isdigit():
             host, port = parts[0].strip(), int(parts[1])
             if host and 1 <= port <= 65535:
-                return f"http://{host}:{port}"
+                return f"{scheme_s}://{host}:{port}"
         return ""
 
     def _mask_hybrid_proxy(u: str) -> str:
@@ -1050,7 +1072,7 @@ def create_app(
             return False
         if not host or "dataimpulse" in host:
             return False
-        return ("tprx." in host) or ("trueproxies" in host) or ("proxyrack" in host)
+        return True
 
     def _extract_proxy_country(proxy_url: str) -> tuple[bool, str]:
         try:
@@ -1131,6 +1153,7 @@ def create_app(
         region_mode: str | None = None,
         protocol: str | None = None,
         track_stats: bool = True,
+        avoid: str = "",
     ) -> str:
         if not proxies:
             return ""
@@ -1138,21 +1161,24 @@ def create_app(
         if eff_region not in ("all", "sea"):
             eff_region = "all"
         eff_proto = str(protocol or hybrid_cfg.get("protocol") or "socks5").strip().lower()
-        if eff_proto not in ("socks5", "http", "https"):
+        if eff_proto not in _VALID_PROXY_PROTOCOLS:
             eff_proto = "socks5"
         with _hybrid_mint_lock:
-            idx = _hybrid_rr[0] % len(proxies)
-            _hybrid_rr[0] = (_hybrid_rr[0] + 1) % max(1, len(proxies))
+            n_p = len(proxies)
+            idx = _hybrid_rr[0] % n_p
+            if avoid and n_p > 1 and proxies[idx] == avoid:
+                idx = (idx + 1) % n_p
+            _hybrid_rr[0] = (idx + 1) % max(1, n_p)
         base = proxies[idx]
         try:
             p = urlparse(base)
             host = (p.hostname or "").lower()
-            usr = p.username or ""
-            pwd = p.password or ""
+            usr = unquote(p.username) if p.username is not None else ""
+            pwd = unquote(p.password) if p.password is not None else ""
             if usr and pwd and ("dataimpulse" in host or "__" in usr):
                 clean_u = re.sub(r"__s\.[a-z0-9]+", "", usr, flags=re.I)
                 sid = secrets.token_hex(4)
-                return f"{p.scheme or 'http'}://{clean_u}__s.{sid}:{pwd}@{p.hostname}:{p.port}"
+                return f"{p.scheme or 'http'}://{quote(clean_u, safe='')}__s.{sid}:{quote(pwd, safe='')}@{p.hostname}:{p.port}"
             is_tprx = ("tprx." in host) or ("trueproxies" in host)
             if usr and pwd and ("proxyrack" in host or is_tprx):
                 clean_u = re.sub(r"(?:-rotate(?=-|$)|-session-[a-z0-9]+)", "", usr, flags=re.I)
@@ -1178,7 +1204,7 @@ def create_app(
                         clean_u = f"{clean_u}-country-{cc}"
                 scheme = (p.scheme or "http").lower()
                 port = p.port
-                if is_tprx:
+                if is_tprx and eff_proto != "auto":
                     if eff_proto == "socks5":
                         scheme = "socks5"
                         if port in (8080, 8443):
@@ -1194,7 +1220,20 @@ def create_app(
                 if port is None:
                     port = 1080 if scheme in ("socks5", "socks5h") else (8443 if scheme == "https" else 8080)
                 sid = secrets.token_hex(4)
-                return f"{scheme}://{clean_u}-session-{sid}:{pwd}@{p.hostname}:{port}"
+                return f"{scheme}://{quote(clean_u, safe='')}-session-{sid}:{quote(pwd, safe='')}@{p.hostname}:{port}"
+            # Generic / global proxy: fill {rand}/{sid}/{session} placeholders or refresh explicit -session-<id> suffixes
+            sid = secrets.token_hex(4)
+            new_u = _SESSION_PLACEHOLDER_RE.sub(sid, usr) if usr else ""
+            new_p = _SESSION_PLACEHOLDER_RE.sub(sid, pwd) if pwd else ""
+            if new_u and new_u == usr and _STICKY_SUFFIX_RE.search(new_u):
+                new_u = _STICKY_SUFFIX_RE.sub(rf"\g<1>{sid}", new_u, count=1)
+            if (new_u != usr) or (new_p != pwd):
+                scheme = (p.scheme or "http").lower()
+                port = p.port or (1080 if scheme in ("socks5", "socks5h") else (8443 if scheme == "https" else 8080))
+                h_fmt = f"[{p.hostname}]" if (p.hostname and ":" in p.hostname) else p.hostname
+                if new_u or new_p:
+                    return f"{scheme}://{quote(new_u, safe='')}:{quote(new_p, safe='')}@{h_fmt}:{port}"
+                return f"{scheme}://{h_fmt}:{port}"
         except Exception:
             pass
         return base
@@ -1236,7 +1275,7 @@ def create_app(
             rm = str(raw.get("region_mode") or "all").strip().lower()
             out["region_mode"] = rm if rm in ("all", "sea") else "all"
             pr = str(raw.get("protocol") or "socks5").strip().lower()
-            out["protocol"] = pr if pr in ("socks5", "http", "https") else "socks5"
+            out["protocol"] = pr if pr in _VALID_PROXY_PROTOCOLS else "socks5"
             out["used_bytes_tx"] = max(0, int(raw.get("used_bytes_tx") or 0))
             out["used_bytes_rx"] = max(0, int(raw.get("used_bytes_rx") or 0))
             out["reset_at"] = float(raw.get("reset_at") or 0.0)
@@ -1798,7 +1837,7 @@ def create_app(
                     return True, px
                 if failed and px:
                     _record_tprx_rotation(px, reason="lookup_fail")
-                new_px = _mint_hybrid_slot_proxy(lookup_proxies)
+                new_px = _mint_hybrid_slot_proxy(lookup_proxies, avoid=(px if failed else ""))
                 if new_px:
                     _lookup_proxy_state.update({
                         "gw_url": "hybrid:lookup",
@@ -4821,8 +4860,8 @@ def create_app(
         if rm not in ("all", "sea"):
             raise HTTPException(status_code=400, detail="region_mode must be 'all' or 'sea'")
         pr = str(body.protocol or "").strip().lower()
-        if pr not in ("socks5", "http", "https"):
-            raise HTTPException(status_code=400, detail="protocol must be 'socks5', 'http', or 'https'")
+        if pr not in _VALID_PROXY_PROTOCOLS:
+            raise HTTPException(status_code=400, detail="protocol must be 'auto', 'socks5', 'http', or 'https'")
         cleaned_pins: list[str] | None = None
         if body.proxy_only_vps is not None:
             cleaned_pins = []
@@ -4849,15 +4888,16 @@ def create_app(
             elif body.proxies_text is not None and body.proxies_text.strip():
                 parsed = []
                 seen_p = set()
+                def_scheme_h = pr if pr in ("http", "https", "socks5") else "http"
                 for ln in body.proxies_text.splitlines():
-                    u = _parse_hybrid_proxy_line(ln)
+                    u = _parse_hybrid_proxy_line(ln, default_scheme=def_scheme_h)
                     if u and u not in seen_p:
                         seen_p.add(u)
                         parsed.append(u)
                 if not parsed:
                     raise HTTPException(
                         status_code=400,
-                        detail="No valid proxy lines (use host:port:user:pass, socks5:host:port:user:pass, or http:// / socks5:// URL)",
+                        detail="No valid proxy lines (use host:port:user:pass, user:pass@host:port, user:pass:host:port, host:port, or http/https/socks5:// URL)",
                     )
                 hybrid_cfg["proxies"] = parsed
             if body.api_token is not None and body.api_token.strip():
@@ -4919,8 +4959,8 @@ def create_app(
     @app.post("/api/v1/vip/proxy")
     async def set_vip_proxy(body: VipProxyBody, user: dict = Depends(require_ui_auth)):
         proto = str(body.protocol or "").strip().lower()
-        if proto not in ("socks5", "http", "https"):
-            raise HTTPException(status_code=400, detail="protocol must be 'socks5', 'http', or 'https'")
+        if proto not in _VALID_PROXY_PROTOCOLS:
+            raise HTTPException(status_code=400, detail="protocol must be 'auto', 'socks5', 'http', or 'https'")
         reg = str(body.region_mode or "").strip().lower()
         if reg not in ("all", "sea"):
             raise HTTPException(status_code=400, detail="region_mode must be 'all' or 'sea'")
@@ -4939,15 +4979,16 @@ def create_app(
         elif body.proxies_text is not None and body.proxies_text.strip():
             parsed: list[str] = []
             seen_p: set[str] = set()
+            def_scheme_v = proto if proto in ("http", "https", "socks5") else "http"
             for ln in body.proxies_text.splitlines():
-                u = _parse_hybrid_proxy_line(ln)
+                u = _parse_hybrid_proxy_line(ln, default_scheme=def_scheme_v)
                 if u and u not in seen_p:
                     seen_p.add(u)
                     parsed.append(u)
             if not parsed:
                 raise HTTPException(
                     status_code=400,
-                    detail="No valid proxy lines (use host:port:user:pass, socks5:host:port:user:pass, or http:// / socks5:// URL)",
+                    detail="No valid proxy lines (use host:port:user:pass, user:pass@host:port, user:pass:host:port, host:port, or http/https/socks5:// URL)",
                 )
             new_proxies = parsed
         saved = await db.set_user_proxy_cfg(target_u, {"proxies": new_proxies, "protocol": proto, "region_mode": reg})
@@ -8661,6 +8702,7 @@ def create_app(
                             region_mode=(vp_cfg_r or {}).get("region_mode"),
                             protocol=(vp_cfg_r or {}).get("protocol"),
                             track_stats=False,
+                            avoid=rot_target,
                         )
                     else:
                         if rot_target:
@@ -8670,7 +8712,7 @@ def create_app(
                                 error=str(body.get("error") or ""),
                                 status_code=body.get("status_code"),
                             )
-                        new_px = _mint_hybrid_slot_proxy(src_proxies)
+                        new_px = _mint_hybrid_slot_proxy(src_proxies, avoid=rot_target)
                     if old_px and old_px in slots_l:
                         slots_l[slots_l.index(old_px)] = new_px
                     elif slots_l:

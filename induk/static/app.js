@@ -1170,7 +1170,7 @@ function renderGateway() {
 
 function _normProxyProto(v) {
   const s = String(v || "socks5").toLowerCase();
-  return (s === "http" || s === "https" || s === "socks5") ? s : "socks5";
+  return (s === "auto" || s === "http" || s === "https" || s === "socks5") ? s : "socks5";
 }
 
 let _hybHydrated = false;
@@ -1207,6 +1207,9 @@ function renderHybridBox(h) {
   const limTxt = limGb > 0 ? ` / ${limGb} GB (${Math.min(100, (usedTot / (limGb * 1e9)) * 100).toFixed(1)}%)` : " (unlimited)";
   const regionMode = String(h.region_mode || "all").toLowerCase() === "sea" ? "sea" : "all";
   const protocol = _normProxyProto(h.protocol);
+  if ($("hyb-summary")) {
+    $("hyb-summary").textContent = `Proxy Settings (${protocol.toUpperCase()} · ${num(h.proxy_count)} proxy · ${regionMode === "sea" ? "SEA" : "ALL"})`;
+  }
   const badge = h.enabled
     ? (h.quota_exceeded
       ? `<span class="err gw-fw">QUOTA LIMIT</span>`
@@ -1317,6 +1320,30 @@ if ($("hyb-save-btn")) {
       await loadGateway();
     } catch (e) {
       if ($("hyb-msg")) $("hyb-msg").textContent = `Save failed: ${e.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
+if ($("hyb-clear-btn")) {
+  $("hyb-clear-btn").onclick = async () => {
+    if (!confirm("Hapus semua proxy yang tersimpan di pool?")) return;
+    const btn = $("hyb-clear-btn");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/v1/vpn/hybrid", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(_readHybridFormPayload({ clear_proxies: true })),
+      });
+      if ($("hyb-proxies")) $("hyb-proxies").value = "";
+      _hybHydrated = false;
+      renderHybridBox(res);
+      if ($("hyb-msg")) $("hyb-msg").textContent = "Semua proxy dihapus ✓";
+      await loadGateway();
+    } catch (e) {
+      if ($("hyb-msg")) $("hyb-msg").textContent = `Clear failed: ${e.message}`;
     } finally {
       btn.disabled = false;
     }

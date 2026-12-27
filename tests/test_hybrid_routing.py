@@ -1382,3 +1382,67 @@ def test_trueproxies_default_all_region_socks5_and_validation(tmp_path: Path, mo
         assert by_pw_hs["2"].startswith("https://") and "@gw.tprx.io:10808" in by_pw_hs["2"]
         assert by_pw_hs["3"].startswith("https://") and "@gw.tprx.io:8443" in by_pw_hs["3"]
         assert by_pw_hs["4"].startswith("https://") and "@gw.tprx.io:8443" in by_pw_hs["4"]
+
+
+def test_global_proxy_formats_templates_auto_protocol_lookup_and_rotation(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_global_px"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    seen_lookup: list[str] = []
+    app.state.lookup_proxy_fn = lambda guid, sess, upas, px: (seen_lookup.append(px or ""), {"status": "success"})[1]
+
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["gp1"])
+        # Accepts user:pass@host:port, user:pass:host:port, host:port:user:pass, template {rand}, IP whitelist, and explicit socks5:// with protocol=auto
+        r_cfg = client.post(
+            "/api/v1/vpn/hybrid",
+            json={
+                "enabled": True,
+                "protocol": "auto",
+                "region_mode": "all",
+                "max_vpn_slots": -1,
+                "proxies_text": "\n".join([
+                    "userA:passA@gate.decodo.com:7000 # comment",
+                    "socks5://brd-cust-session-{rand}:sec123@brd.superproxy.io:22225",
+                    "10.20.30.40:3128",
+                    "u_ipr:p_ipr:geo.iproyal.com:12321",
+                    "socks5:5.6.7.8:1080:u_st:p_st",
+                ]),
+            },
+            headers=oh,
+        )
+        assert r_cfg.status_code == 200 and r_cfg.json()["proxy_count"] == 5 and r_cfg.json()["protocol"] == "auto"
+
+        rl = client.post("/api/v1/agent/vpn/lease", json={"count": 5, "ttl_s": 300}, headers=ah["gp1"])
+        assert rl.status_code == 200
+        pxs = rl.json()["proxies"]
+        assert len(pxs) == 5
+        assert any(p == "http://userA:passA@gate.decodo.com:7000" for p in pxs)
+        brd = [p for p in pxs if "brd.superproxy.io:22225" in p]
+        assert len(brd) == 1 and brd[0].startswith("socks5://brd-cust-session-") and "{rand}" not in brd[0]
+        assert any(p == "http://10.20.30.40:3128" for p in pxs)
+        assert any(p == "http://u_ipr:p_ipr@geo.iproyal.com:12321" for p in pxs)
+        assert any(p == "socks5://u_st:p_st@5.6.7.8:1080" for p in pxs)
+
+        # Rotate avoids handing back the exact failing static proxy
+        r_rot = client.post(
+            "/api/v1/agent/vpn/rotate",
+            json={"lease_id": rl.json()["lease_id"], "proxy": pxs[0], "reason": "waf_blocked"},
+            headers=ah["gp1"],
+        )
+        assert r_rot.status_code == 200 and r_rot.json()["proxy"] != pxs[0]
+
+        # Any non-DataImpulse global proxy powers lookup-valid
+        r_lk = client.post("/api/v1/agent/lookup-valid", json={"guid": 77, "session": "s1", "upas": "u:p"}, headers=ah["gp1"])
+        assert r_lk.status_code == 200 and r_lk.json()["info_res"] == {"status": "success"}
+        assert len(seen_lookup) == 1 and seen_lookup[0] != ""
+
+        # Schemeless lines respect explicit protocol="socks5"
+        r_s5 = client.post(
+            "/api/v1/vpn/hybrid",
+            json={"enabled": True, "protocol": "socks5", "proxies_text": "1.2.3.4:1080:usr1:pwd1"},
+            headers=oh,
+        )
+        assert r_s5.status_code == 200
+        px_s5 = client.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah["gp1"]).json()["proxies"][0]
+        assert px_s5 == "socks5://usr1:pwd1@1.2.3.4:1080"
