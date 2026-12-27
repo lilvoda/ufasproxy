@@ -3531,6 +3531,216 @@ def test_patchright_human_drag_clearance_and_early_snapback_exit(monkeypatch):
     assert sp.drag_n == 3
 
 
+def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
+    import asyncio as _asyncio
+    import types as _types
+
+    # 1. _solve_waf_impl waits for in-flight verify.captcha when ver_req_evt fires instead of snapback-aborting at 0.4s
+    class _InFlightPage:
+        def __init__(self):
+            self.listeners = {}
+            self.drag_n = 0
+        def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+        def remove_listener(self, ev, fn):
+            if fn in self.listeners.get(ev, []):
+                self.listeners[ev].remove(fn)
+        async def emit(self, ev, arg):
+            for fn in list(self.listeners.get(ev, ())):
+                r = fn(arg)
+                if _asyncio.iscoroutine(r):
+                    await r
+        async def evaluate(self, js, *args):
+            if "rawMt" in js:
+                return {"x": 480.0, "y": 346.0, "w": 40.0, "h": 40.0, "mt": 280.0, "tx": 480.0}
+            if "vis" in js and "failed" in js:
+                return {"vis": True, "failed": False}
+            return None
+
+    saved_waf_solved = obv.stats["waf_solved"]
+    saved_pr = obv._USING_PATCHRIGHT
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+    monkeypatch.setattr(obv, "print_progress", lambda: None)
+
+    async def _run_inflight():
+        ip = _InFlightPage()
+        pending = []
+        async def _drag_req(*a, **kw):
+            ip.drag_n += 1
+            await ip.emit("request", _types.SimpleNamespace(url="https://sg-captcha.alicdn.com/verify.captcha"))
+            async def _late_t001():
+                await _asyncio.sleep(0.55)
+                await ip.emit("response", _types.SimpleNamespace(
+                    url="https://sg-captcha.alicdn.com/verify.captcha",
+                    headers={"content-type": "application/json"},
+                    text=lambda: _asyncio.sleep(0, result='{"Result":{"VerifyCode":"T001","VerifyResult":true}}'),
+                ))
+            pending.append(_asyncio.create_task(_late_t001()))
+            return True
+        monkeypatch.setattr(obv, "_human_drag", _drag_req)
+        try:
+            ok = await obv._solve_waf_impl(ip, None)
+            assert ok is True
+            assert ip.drag_n == 1
+        finally:
+            if pending:
+                await _asyncio.gather(*pending, return_exceptions=True)
+
+    try:
+        _asyncio.run(_run_inflight())
+    finally:
+        obv.stats["waf_solved"] = saved_waf_solved
+        obv._USING_PATCHRIGHT = saved_pr
+
+    # 2. do_login_via_browser skips redundant networkidle on _obv_warmed page and catches active WAF mask safely
+    async def _run_login_guards():
+        netidle_calls = []
+        class _FakeBtn:
+            async def get_attribute(self, k): return "content-but"
+            async def click(self, **kw): pass
+        class _FakeInput:
+            async def fill(self, v): pass
+        class _WarmPage:
+            url = obv.LOGIN_PAGE
+            _obv_warmed = True
+            def __init__(self):
+                self.listeners = {}
+                self.vis_before_click = False
+            def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+            def remove_listener(self, ev, fn):
+                if fn in self.listeners.get(ev, []):
+                    self.listeners[ev].remove(fn)
+            async def wait_for_load_state(self, state="load", timeout=5000):
+                netidle_calls.append(state)
+            async def wait_for_selector(self, sel, timeout=3500): return _FakeInput()
+            async def query_selector_all(self, sel): return [_FakeInput(), _FakeInput()]
+            async def query_selector(self, sel):
+                if ".content-but" in sel:
+                    return _FakeBtn()
+                return _FakeInput()
+            async def evaluate(self, js, *args):
+                if "vis" in js and "failed" in js:
+                    return {"vis": self.vis_before_click, "failed": False}
+                return False
+
+        wp = _WarmPage()
+        wp.vis_before_click = True
+        monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+        monkeypatch.setattr(obv, "solve_waf", lambda *a, **kw: _asyncio.sleep(0, result=False))
+        kind, res = await obv.do_login_via_browser(wp, None, "user1", "Pass123!", wid=0)
+        assert netidle_calls == []
+        assert kind == "WAF" and res["message"] == "waf_challenge_unsolved"
+
+    _asyncio.run(_run_login_guards())
+
+    # 3. _open_cdp_proxy_bridge + non-incognito contexts[0] path & 2-tab metered allowance
+    async def _run_bridge_and_worker():
+        seen_target = []
+        async def _up_srv(reader, writer):
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                seen_target.append(head.decode("latin-1").splitlines()[0])
+                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await writer.drain()
+            finally:
+                writer.close()
+        srv = await _asyncio.start_server(_up_srv, "127.0.0.1", 0)
+        uport = srv.sockets[0].getsockname()[1]
+        saved_mp = obv._METER_PROXY
+        saved_pb = obv._PROXY_BRIDGE
+        saved_px = obv.PROXY_ENABLED
+        saved_pr = obv._USING_PATCHRIGHT
+        saved_plat_termux = obv._PLAT["is_termux_native"]
+        mp = obv._LocalMeteringProxy()
+        await mp.start()
+        obv._METER_PROXY = mp
+        obv._PROXY_BRIDGE = None
+        try:
+            # Zero-auth port over _METER_PROXY metered slot
+            m_url = mp.register_slot(f"http://up:pw@127.0.0.1:{uport}")
+            px_url, ref = await obv._open_cdp_proxy_bridge(obv.parse_proxy(m_url))
+            bhost, bport_s = px_url.replace("http://", "").split(":")
+            r, w = await _asyncio.open_connection(bhost, int(bport_s))
+            w.write(b"CONNECT mtacc.mobilelegends.com:443 HTTP/1.1\r\nHost: mtacc.mobilelegends.com:443\r\n\r\n")
+            await w.drain()
+            resp = await r.read(128)
+            w.close()
+            assert b"200 Connection Established" in resp
+            assert seen_target and "CONNECT mtacc.mobilelegends.com:443" in seen_target[0]
+            ref[0].close_zero_auth_port(ref[1], remove_slot_user=ref[2])
+
+            # Non-incognito CDP default context uses b.contexts[0] and allows tabs_per_ctx=2 on metered slot
+            class _FakePage:
+                def set_default_timeout(self, ms): pass
+                async def goto(self, u, **kw): pass
+                async def wait_for_selector(self, s, **kw): pass
+                async def evaluate(self, js, *a):
+                    if "vis" in js and "failed" in js:
+                        return {"vis": False, "failed": False}
+                    return 'input[type="password"]' in js
+                async def unroute_all(self, **kw): pass
+                async def close(self): pass
+            class _FakeCtx:
+                def __init__(self):
+                    self.pages = [_FakePage()]
+                async def add_init_script(self, js): pass
+                async def new_page(self):
+                    p = _FakePage()
+                    self.pages.append(p)
+                    return p
+            created_proxies = []
+            closed_browsers = []
+            class _FakeCdpBrowser:
+                def __init__(self, px):
+                    self.contexts = [_FakeCtx()]
+                    self._px = px
+                def is_connected(self): return True
+                async def close(self): closed_browsers.append(self._px)
+            async def _fake_launch(headless=True, humanize=True, proxy_server=""):
+                created_proxies.append(proxy_server)
+                cb = _FakeCdpBrowser(proxy_server)
+                obv._BROWSER_META[cb] = (None, None)
+                return cb
+            monkeypatch.setattr(obv, "launch_browser_smart", _fake_launch)
+            monkeypatch.setattr(obv, "PROXY_ENABLED", True)
+            monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+            monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+
+            seen_wids = []
+            class _Q(_asyncio.Queue):
+                pending = 2
+                def task_done(self):
+                    super().task_done()
+                    self.pending = max(0, self.pending - 1)
+            q = _Q()
+            q.put_nowait(("acc1", "Pass123!"))
+            q.put_nowait(("acc2", "Pass123!"))
+            async def _fast_login(p, c, u, pw, wid=0, **kw):
+                seen_wids.append((wid, isinstance(c, _FakeCtx)))
+                return "INVALID", {"code": 1001, "message": "Error_PasswdError"}
+            monkeypatch.setattr(obv, "do_login_via_browser", _fast_login)
+            monkeypatch.setattr(obv, "handle_result", lambda *a, **kw: _asyncio.sleep(0, result=None))
+            monkeypatch.setattr(obv, "print_progress", lambda: None)
+
+            m_px = obv.parse_proxy(m_url)
+            await obv.run_worker(0, [], q, None, None, base_proxy_info=m_px, proxy_pool=[m_px], tabs_per_ctx=2, cdp_non_incognito=True)
+            assert len(seen_wids) == 2 and all(ok_c for _, ok_c in seen_wids)
+            assert len(created_proxies) == 1 and created_proxies[0].startswith("http://127.0.0.1:")
+            assert len(closed_browsers) == 1
+        finally:
+            await mp.stop()
+            if obv._PROXY_BRIDGE is not None:
+                await obv._PROXY_BRIDGE.stop()
+            obv._METER_PROXY = saved_mp
+            obv._PROXY_BRIDGE = saved_pb
+            obv.PROXY_ENABLED = saved_px
+            obv._USING_PATCHRIGHT = saved_pr
+            obv._PLAT["is_termux_native"] = saved_plat_termux
+            srv.close()
+
+    _asyncio.run(_run_bridge_and_worker())
+
+
+
 
 
 
