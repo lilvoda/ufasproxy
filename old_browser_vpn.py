@@ -15,6 +15,7 @@ import datetime
 from collections import deque
 import gc
 import hashlib
+import inspect
 import ipaddress
 import json
 import math
@@ -2705,7 +2706,7 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                 # Replicate CloakBrowser humanize curve: off-knob Bezier approach + smooth single-arc ballistic drag
                 ax0 = max(10.0, sx + R(-140.0, 160.0))
                 ay0 = max(10.0, sy + R(-240.0, -80.0))
-                app_steps = random.randint(12, 16)
+                app_steps = random.randint(8, 10)
                 cx_off = R(-28.0, 28.0)
                 cy_off = R(-22.0, 22.0)
                 tx_end = sx + R(-1.2, 1.2)
@@ -2716,11 +2717,11 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                     px = mt * mt * ax0 + 2 * mt * t * ((ax0 + tx_end) / 2 + cx_off) + t * t * tx_end
                     py = mt * mt * ay0 + 2 * mt * t * ((ay0 + ty_end) / 2 + cy_off) + t * t * ty_end
                     await page.mouse.move(px, py)
-                    await asyncio.sleep(R(0.008, 0.016))
-                await asyncio.sleep(R(0.015, 0.030))
+                    await asyncio.sleep(R(0.006, 0.012))
+                await asyncio.sleep(R(0.012, 0.024))
                 await page.mouse.down()
-                await asyncio.sleep(R(0.025, 0.045))
-                dsteps = random.randint(12, 16)
+                await asyncio.sleep(R(0.020, 0.036))
+                dsteps = random.randint(9, 11)
                 arc_amp = R(-5.0, 5.0)
                 span_x = (sx + dist) - tx_end
                 for i in range(1, dsteps + 1):
@@ -2728,8 +2729,8 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                     e = 1.0 - (1.0 - t) ** 2.4
                     dy = math.sin(t * math.pi) * arc_amp + (R(-0.25, 0.25) if i < dsteps else 0.0)
                     await page.mouse.move(tx_end + span_x * e, ty_end + dy)
-                    await asyncio.sleep(R(0.010, 0.020))
-                await asyncio.sleep(R(0.010, 0.022))
+                    await asyncio.sleep(R(0.008, 0.015))
+                await asyncio.sleep(R(0.008, 0.018))
                 await page.mouse.up()
                 return True
             if fast and not _USING_STEALTH_PATCH:
@@ -2838,8 +2839,9 @@ _SLIDER_BOX_JS = """() => {
                || s.parentElement;
     const tr = track ? track.getBoundingClientRect() : r;
     const inner = (track && track.clientWidth) ? track.clientWidth : tr.width;
+    const cLeft = (track && track.clientLeft) ? track.clientLeft : 0;
     const sw = s.offsetWidth || r.width;
-    const rawMt = Math.ceil(inner - sw);
+    const rawMt = Math.max(Math.ceil(inner - sw), Math.ceil((tr.x + cLeft + inner) - (r.x + r.width)));
     return { x: r.x, y: r.y, w: r.width, h: r.height, mt: rawMt > 20 ? rawMt : 185, tx: tr.x };
 }"""
 
@@ -4445,14 +4447,14 @@ def _build_proxy_host_resolver_rules() -> str:
 # ── Smart Browser Launcher (CloakBrowser Keyless / Termux / System Chromium) ─
 _CB_BIN_READY = False
 
-async def launch_browser_smart(headless=True, humanize=True, proxy_server: str = ''):
+async def launch_browser_smart(headless=True, humanize=True, proxy_server: str = '', disk_cache_dir: str = ''):
     global _LAUNCH_LOCK
     if _LAUNCH_LOCK is None:
         _LAUNCH_LOCK = asyncio.Lock()
     async with _LAUNCH_LOCK:
-        return await _launch_browser_smart_locked(headless=headless, humanize=humanize, proxy_server=proxy_server)
+        return await _launch_browser_smart_locked(headless=headless, humanize=humanize, proxy_server=proxy_server, disk_cache_dir=disk_cache_dir)
 
-async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_server: str = ''):
+async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_server: str = '', disk_cache_dir: str = ''):
     global _driver_pid, _pw_instance, _USING_STEALTH_PATCH, _USING_PATCHRIGHT, _USING_PATCHRIGHT_LINUX, _CB_BIN_READY, _CLOAKBROWSER_AVAILABLE
     is_root = (os.name != 'nt' and hasattr(os, 'geteuid') and os.geteuid() == 0)
     _bg_kill_args = [
@@ -4521,10 +4523,19 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
             '--no-first-run',
             '--no-default-browser-check',
             '--mute-audio',
+            '--disable-quic',
+            '--disable-background-networking',
+            '--disable-renderer-backgrounding',
+            '--disable-backgrounding-occluded-windows',
+            '--disable-extensions',
+            '--disable-sync',
+            '--no-pings',
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--enforce-webrtc-ip-permission-check',
             '--js-flags=--max-old-space-size=384',
         ]
+        if disk_cache_dir:
+            pr_args.append(f'--disk-cache-dir={disk_cache_dir}')
         if is_root or _PLAT['is_proot']:
             pr_args.insert(0, '--no-sandbox')
         if _PLAT['is_proot']:
@@ -5120,10 +5131,14 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                     async def _pr_fill_and_submit():
                         nonlocal email_input, pwd_input, _skip_initial_submit
                         if (not getattr(page, '_obv_warmed', False)) and hasattr(page, 'wait_for_load_state'):
+                            _vue_ready = False
                             with contextlib.suppress(Exception):
-                                await page.wait_for_load_state('load', timeout=8000)
-                            with contextlib.suppress(Exception):
-                                await page.wait_for_load_state('networkidle', timeout=2500)
+                                _vue_ready = bool(await page.evaluate("() => !!(document.querySelector('input[type=\"password\"]') && document.querySelector('.content-but')?.__vue__)"))
+                            if not _vue_ready:
+                                with contextlib.suppress(Exception):
+                                    await page.wait_for_load_state('load', timeout=2500)
+                                with contextlib.suppress(Exception):
+                                    await page.wait_for_load_state('networkidle', timeout=700)
                         _flk = fill_lock if fill_lock is not None else (_get_win_fill_lock() if _PLAT.get('is_win') else contextlib.nullcontext())
                         async with _flk:
                             for _ftry in range(3):
@@ -6670,7 +6685,7 @@ class _LocalMeteringProxy:
                 except ValueError:
                     pass
             t_host_key = (t_host or '').strip().strip('[]').rstrip('.').lower()
-            if self.enforce_allowlist and (_is_blocked_host_only(t_host_key) or not _is_metered_allowed_host(t_host_key)):
+            if (self.enforce_allowlist and (_is_blocked_host_only(t_host_key) or not _is_metered_allowed_host(t_host_key))) or (self.allow_cdn_direct and _is_blocked_host_only(t_host_key)):
                 writer.write(b'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
                 await writer.drain()
                 return
@@ -6800,7 +6815,7 @@ _PROXY_BRIDGE: _LocalMeteringProxy | None = None
 async def _get_proxy_bridge() -> _LocalMeteringProxy:
     global _PROXY_BRIDGE
     if _PROXY_BRIDGE is None:
-        _PROXY_BRIDGE = _LocalMeteringProxy(enforce_allowlist=False, allow_cdn_direct=False, track_stats=False)
+        _PROXY_BRIDGE = _LocalMeteringProxy(enforce_allowlist=False, allow_cdn_direct=True, track_stats=False)
         await _PROXY_BRIDGE.start()
     return _PROXY_BRIDGE
 
@@ -7136,6 +7151,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
     owned_cdp_b      = None
     owned_bridge_ref = None
     _use_cdp_def     = bool(cdp_non_incognito or _is_cdp_non_incognito_browser(browser))
+    worker_cache_dir = tempfile.mkdtemp(prefix=f"obv_cache_{os.getpid()}_{wid}_") if _use_cdp_def else ''
     pages: list      = [None] * n_tabs
     cur_browser      = browser
     pool_idx         = (wid + wave_idx * 7) % max(len(pool), 1)
@@ -7545,7 +7561,10 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     px_srv_arg = ''
                     if PROXY_ENABLED:
                         px_srv_arg, owned_bridge_ref = await _open_cdp_proxy_bridge(ctx_opts['proxy'])
-                    cdp_b = await launch_browser_smart(headless=HEADLESS, humanize=True, proxy_server=px_srv_arg)
+                    _launch_kw = {'headless': HEADLESS, 'humanize': True, 'proxy_server': px_srv_arg}
+                    if worker_cache_dir and 'disk_cache_dir' in inspect.signature(launch_browser_smart).parameters:
+                        _launch_kw['disk_cache_dir'] = worker_cache_dir
+                    cdp_b = await launch_browser_smart(**_launch_kw)
                     owned_cdp_b = cdp_b
                     b = cur_browser = cdp_b
                     if not cdp_b.contexts:
@@ -8405,6 +8424,8 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
             raise
     finally:
         await _close_ctx()
+        if worker_cache_dir:
+            shutil.rmtree(worker_cache_dir, ignore_errors=True)
 
 # ── Interactive CLI Menu (checker.js style) ──────────────────────────────────
 def ask(label: str, default: str = '') -> str:

@@ -3772,8 +3772,8 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
             d_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "D")
             u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
             drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
-            assert d_idx >= 11
-            assert 12 <= len(drag_pts) <= 16
+            assert d_idx >= 7
+            assert 9 <= len(drag_pts) <= 11
             assert all(drag_pts[i] < drag_pts[i + 1] for i in range(len(drag_pts) - 1))
             assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 2.0
         finally:
@@ -4185,6 +4185,23 @@ def test_patchright_high_rtt_waf_html_wait_and_linux_cpu_flags(monkeypatch):
             obv._USING_PATCHRIGHT = saved_pr
 
     _asyncio.run(_run())
+
+
+def test_patchright_perf_flags_bridge_and_slider_inner_edge(monkeypatch):
+    import asyncio as _asyncio
+    import old_browser_vpn as obv
+
+    assert "clientLeft" in obv._SLIDER_BOX_JS and "tr.x + cLeft + inner" in obv._SLIDER_BOX_JS
+    assert obv._LocalMeteringProxy().allow_cdn_direct is True
+    saved_pb = obv._PROXY_BRIDGE
+    obv._PROXY_BRIDGE = None
+    try:
+        pb = _asyncio.run(obv._get_proxy_bridge())
+        assert pb.allow_cdn_direct is True
+    finally:
+        if obv._PROXY_BRIDGE is not None:
+            _asyncio.run(obv._PROXY_BRIDGE.stop())
+        obv._PROXY_BRIDGE = saved_pb
 
 
 
