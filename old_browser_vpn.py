@@ -57,17 +57,7 @@ _lookup_exec = None
 _BG_TASKS: set[asyncio.Task] = set()
 _INIT_RESOLVER_HOSTS: set[str] = set()
 _BROWSER_MOUSE_LOCKS: "weakref.WeakKeyDictionary[object, asyncio.Lock]" = weakref.WeakKeyDictionary()
-_WINGUI_INPUT_LOCKS: "weakref.WeakKeyDictionary[object, asyncio.Lock]" = weakref.WeakKeyDictionary()
 _METERED_BOOT_SEMS: "weakref.WeakKeyDictionary[object, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
-
-def _get_wingui_input_lock() -> asyncio.Lock:
-    """Serialize brief WinGUI focus/fill/drag bursts across Chrome windows to prevent OS focus stealing."""
-    loop = asyncio.get_running_loop()
-    lk = _WINGUI_INPUT_LOCKS.get(loop)
-    if lk is None:
-        lk = asyncio.Lock()
-        _WINGUI_INPUT_LOCKS[loop] = lk
-    return lk
 
 def _get_metered_boot_sem() -> asyncio.Semaphore:
     """Limit concurrent cold context boots on metered 10 Mbps pools to avoid bandwidth stampedes."""
@@ -97,8 +87,6 @@ _FAST_HUMAN_CONFIG = {
 }
 
 def _get_browser_mouse_lock(browser) -> asyncio.Lock:
-    if _PLAT.get('is_win') and _USING_PATCHRIGHT:
-        return _get_wingui_input_lock()
     if browser is None:
         return asyncio.Lock()
     lk = _BROWSER_MOUSE_LOCKS.get(browser)
@@ -5023,62 +5011,66 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                                 await page.wait_for_load_state('load', timeout=12000)
                             with contextlib.suppress(Exception):
                                 await page.wait_for_load_state('networkidle', timeout=5000)
-                        _fill_lk = _get_wingui_input_lock() if _PLAT.get('is_win') else contextlib.nullcontext()
-                        async with _fill_lk:
-                            if hasattr(page, 'bring_to_front'):
-                                with contextlib.suppress(Exception):
-                                    await page.bring_to_front()
-                            for _ftry in range(3):
-                                inputs_cur = await page.query_selector_all('input')
-                                if len(inputs_cur) >= 2:
-                                    email_input = await page.query_selector('input[type="text"], input[type="email"]') or inputs_cur[0]
-                                    pwd_input = await page.query_selector('input[type="password"]') or inputs_cur[1]
+                        for _ftry in range(3):
+                            inputs_cur = await page.query_selector_all('input')
+                            if len(inputs_cur) >= 2:
+                                email_input = await page.query_selector('input[type="text"], input[type="email"]') or inputs_cur[0]
+                                pwd_input = await page.query_selector('input[type="password"]') or inputs_cur[1]
+                            if _ftry == 0 and hasattr(email_input, 'evaluate') and hasattr(page, 'keyboard') and hasattr(page.keyboard, 'insert_text'):
+                                # CDP Input.insertText injects directly into Blink without WinGUI focus-stealing
+                                await email_input.evaluate("el => { el.focus(); if (el.setSelectionRange) el.setSelectionRange(0, (el.value||'').length); else if (el.select) el.select(); }")
+                                await page.keyboard.insert_text(user)
+                                await pwd_input.evaluate("el => { el.focus(); if (el.setSelectionRange) el.setSelectionRange(0, (el.value||'').length); else if (el.select) el.select(); }")
+                                await page.keyboard.insert_text(passw)
+                            else:
                                 await email_input.fill(user)
                                 await pwd_input.fill(passw)
-                                await asyncio.sleep(0.06 if _ftry == 0 else 0.12)
-                                try:
-                                    if hasattr(email_input, 'input_value') and hasattr(pwd_input, 'input_value'):
-                                        if (await email_input.input_value()) == user and (await pwd_input.input_value()) == passw:
-                                            break
-                                    else:
+                            await asyncio.sleep(0.06 if _ftry == 0 else 0.12)
+                            try:
+                                if hasattr(email_input, 'input_value') and hasattr(pwd_input, 'input_value'):
+                                    if (await email_input.input_value()) == user and (await pwd_input.input_value()) == passw:
                                         break
-                                except Exception:
+                                else:
                                     break
-                            btn = await page.query_selector('.content-but')
-                            if btn:
-                                _cls = (await btn.get_attribute('class')) or ''
-                                if 'content-but-no' in _cls:
-                                    for _ in range(6):
-                                        try:
-                                            _e_ok = (not hasattr(email_input, 'input_value')) or (await email_input.input_value()) == user
-                                            _p_ok = (not hasattr(pwd_input, 'input_value')) or (await pwd_input.input_value()) == passw
-                                            if not (_e_ok and _p_ok):
-                                                await email_input.fill(user)
-                                                await pwd_input.fill(passw)
-                                            elif await page.evaluate(_client_err_js):
-                                                with contextlib.suppress(Exception):
-                                                    page._obv_warmed = True
-                                                return 'CLIENT_INVALID_FMT'
-                                        except Exception:
-                                            break
-                                        await asyncio.sleep(0.08)
-                                        _cls = (await btn.get_attribute('class')) or ''
-                                        if 'content-but-no' not in _cls:
-                                            break
-                                try:
-                                    await btn.click(timeout=3000)
-                                except Exception:
-                                    _st_clk = await page.evaluate(_SLIDER_STATE_JS)
-                                    if _st_clk and _st_clk.get('vis'):
-                                        api_result["had_waf"] = True
-                                        _skip_initial_submit = True
-                                    else:
-                                        raise
-                            else:
-                                await page.keyboard.press('Enter')
+                            except Exception:
+                                break
+                        _e_ok_pre = (not hasattr(email_input, 'input_value')) or (await email_input.input_value()) == user
+                        _p_ok_pre = (not hasattr(pwd_input, 'input_value')) or (await pwd_input.input_value()) == passw
+                        if not (_e_ok_pre and _p_ok_pre):
+                            return 'INPUT_NOT_READY'
+                        btn = await page.query_selector('.content-but')
+                        if btn:
+                            _cls = (await btn.get_attribute('class')) or ''
+                            if 'content-but-no' in _cls:
+                                for _ in range(6):
+                                    try:
+                                        if await page.evaluate(_client_err_js):
+                                            with contextlib.suppress(Exception):
+                                                page._obv_warmed = True
+                                            return 'CLIENT_INVALID_FMT'
+                                    except Exception:
+                                        break
+                                    await asyncio.sleep(0.08)
+                                    _cls = (await btn.get_attribute('class')) or ''
+                                    if 'content-but-no' not in _cls:
+                                        break
+                            try:
+                                await btn.click(timeout=3000)
+                            except Exception:
+                                _st_clk = await page.evaluate(_SLIDER_STATE_JS)
+                                if _st_clk and _st_clk.get('vis'):
+                                    api_result["had_waf"] = True
+                                    _skip_initial_submit = True
+                                else:
+                                    raise
+                        else:
+                            await page.keyboard.press('Enter')
                         return 'SUBMITTED'
-                    if await _pr_fill_and_submit() == 'CLIENT_INVALID_FMT':
+                    _pr_sub = await _pr_fill_and_submit()
+                    if _pr_sub == 'CLIENT_INVALID_FMT':
                         return 'INVALID', {'message': 'Client_InvalidLengthOrFormat'}
+                    if _pr_sub == 'INPUT_NOT_READY':
+                        return 'ERR', {'message': 'form_input_not_ready'}
                 else:
                     await email_input.click()
                     await asyncio.sleep(0.08)
@@ -5124,13 +5116,21 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                         _p_now = await pwd_input.input_value() if hasattr(pwd_input, 'input_value') else passw
                         _e_now = await email_input.input_value() if hasattr(email_input, 'input_value') else user
                         if _p_now != passw or _e_now != user:
-                            if await _pr_fill_and_submit() == 'CLIENT_INVALID_FMT':
+                            _pr_sub2 = await _pr_fill_and_submit()
+                            if _pr_sub2 == 'CLIENT_INVALID_FMT':
                                 return 'INVALID', {'message': 'Client_InvalidLengthOrFormat'}
+                            if _pr_sub2 == 'INPUT_NOT_READY':
+                                return 'ERR', {'message': 'form_input_not_ready'}
                             if not _skip_initial_submit and not req_sent.is_set() and not resp_event.is_set():
                                 with contextlib.suppress(asyncio.TimeoutError):
                                     await asyncio.wait_for(req_sent.wait(), timeout=1.5)
-                            if not req_sent.is_set() and not resp_event.is_set() and not api_result["json"] and not api_result["had_waf"] and await page.evaluate(_client_err_js):
-                                return 'INVALID', {'message': 'Client_InvalidPasswordRule'}
+                            _p_now2 = await pwd_input.input_value() if hasattr(pwd_input, 'input_value') else passw
+                            _e_now2 = await email_input.input_value() if hasattr(email_input, 'input_value') else user
+                            if not req_sent.is_set() and not resp_event.is_set() and not api_result["json"] and not api_result["had_waf"]:
+                                if _p_now2 != passw or _e_now2 != user:
+                                    return 'ERR', {'message': 'form_input_not_ready'}
+                                if await page.evaluate(_client_err_js):
+                                    return 'INVALID', {'message': 'Client_InvalidPasswordRule'}
                         else:
                             return 'INVALID', {'message': 'Client_InvalidPasswordRule'}
                     else:
@@ -6967,9 +6967,9 @@ def _needs_browser_drag_lock(shared_browser: bool, n_tabs: int) -> tuple[bool, b
     """Return (use_mouse_lock, bring_front): CDP touch & headless CloakBrowser isolate input per page."""
     if _PLAT.get('is_android') or _PLAT.get('is_termux_native'):
         return False, False
-    if HEADLESS and not _USING_STEALTH_PATCH and not (_PLAT.get('is_win') and _USING_PATCHRIGHT):
+    if HEADLESS and not _USING_STEALTH_PATCH:
         return False, False
-    return True, bool(shared_browser or n_tabs > 1 or (_PLAT.get('is_win') and _USING_PATCHRIGHT))
+    return True, bool(shared_browser or n_tabs > 1)
 
 
 # ── Worker Task Loop with Proxy & WAF Isolation ─────────────────────────────

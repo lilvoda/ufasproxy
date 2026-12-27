@@ -3703,14 +3703,56 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
         assert fill_counts["n"] == 2
         assert kind3 == "INVALID" and res3.get("message") == "Error_PasswdError"
 
-        # 2e. Windows WinGUI Patchright shares _get_wingui_input_lock() across browser handles & brings front
-        monkeypatch.setitem(obv._PLAT, "is_win", True)
-        monkeypatch.setitem(obv._PLAT, "is_android", False)
-        monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
-        monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
-        assert obv._get_browser_mouse_lock(object()) is obv._get_browser_mouse_lock(object())
-        assert obv._get_browser_mouse_lock(object()) is obv._get_wingui_input_lock()
-        assert obv._needs_browser_drag_lock(False, 1) == (True, True)
+        # 2e. CDP Input.insertText runs on real input handles and unready fill returns ERR instead of false INVALID
+        kb_calls = []
+        class _CdpInput:
+            def __init__(self, val): self._v = val
+            async def evaluate(self, js, *a): return None
+            async def fill(self, v): pass
+            async def input_value(self): return self._v
+        class _FakeKb:
+            def __init__(self, em, pw):
+                self._em = em; self._pw = pw
+            async def insert_text(self, txt):
+                kb_calls.append(txt)
+                if len(kb_calls) == 1: self._em._v = txt
+                elif len(kb_calls) == 2: self._pw._v = txt
+        em_i = _CdpInput(""); pw_i = _CdpInput("")
+        class _CdpPage(_SlowPage):
+            keyboard = _FakeKb(em_i, pw_i)
+            async def query_selector_all(self, sel): return [em_i, pw_i]
+            async def query_selector(self, sel):
+                if ".content-but" in sel: return _Btn3()
+                return pw_i if "password" in sel else em_i
+        wp4 = _CdpPage()
+        wp4.vis_before_click = False
+        class _Btn4:
+            async def get_attribute(self, k): return "content-but phonebut btn"
+            async def click(self, **kw):
+                async def _delayed():
+                    await _asyncio.sleep(0.05)
+                    class _Req: method = "POST"; url = "https://accountmtapi.mobilelegends.com/"; post_data = '{"op":"new_login_pwd"}'
+                    class _Resp:
+                        status = 200; url = "https://accountmtapi.mobilelegends.com/"; request = _Req()
+                        async def text(self): return '{"code":1001,"message":"Error_PasswdError"}'
+                    for fn in list(wp4.listeners.get("request", [])): fn(_Req())
+                    for fn in list(wp4.listeners.get("response", [])): await fn(_Resp())
+                _asyncio.create_task(_delayed())
+        wp4.query_selector = lambda sel: _asyncio.sleep(0, result=(_Btn4() if ".content-but" in sel else (pw_i if "password" in sel else em_i)))
+        kind4, res4 = await obv.do_login_via_browser(wp4, None, "user4", "TestPass123", wid=0)
+        assert kb_calls == ["user4", "TestPass123"]
+        assert kind4 == "INVALID" and res4.get("message") == "Error_PasswdError"
+
+        # If input_value never stabilizes, return retryable ERR instead of false Client_InvalidPasswordRule
+        class _DeadPwd:
+            async def fill(self, v): pass
+            async def input_value(self): return ""
+        dead_pw = _DeadPwd()
+        class _DeadPage(_SlowPage):
+            async def query_selector_all(self, sel): return [email_ok, dead_pw]
+            async def query_selector(self, sel): return _Btn3() if ".content-but" in sel else (dead_pw if "password" in sel else email_ok)
+        kind5, res5 = await obv.do_login_via_browser(_DeadPage(), None, "user1", "TestPass123", wid=0)
+        assert kind5 == "ERR" and res5.get("message") == "form_input_not_ready"
 
     _asyncio.run(_run_login_guards())
 
