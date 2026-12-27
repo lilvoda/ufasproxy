@@ -2938,8 +2938,8 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
             return 1.04 if cur_m < 1.0 else 0.96
 
         if _USING_PATCHRIGHT:
-            # Aliyun Captcha needs a brief beat after DOM mount for pointer/sensor init (~0.22-0.32s Bezier follows).
-            await asyncio.sleep(0.15)
+            # Aliyun Captcha needs a brief beat after DOM mount for pointer/sensor init.
+            await asyncio.sleep(0.35)
         mult = 1.0
         for _try_idx in range(3):
             if _try_idx > 0:
@@ -2972,7 +2972,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                                 break
                         if refreshed_box:
                             if _USING_PATCHRIGHT:
-                                await asyncio.sleep(0.15)
+                                await asyncio.sleep(0.35)
                             box = refreshed_box
                         elif cur_box:
                             box = cur_box
@@ -5120,7 +5120,9 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                         nonlocal email_input, pwd_input, _skip_initial_submit
                         if (not getattr(page, '_obv_warmed', False)) and hasattr(page, 'wait_for_load_state'):
                             with contextlib.suppress(Exception):
-                                await page.wait_for_load_state('load', timeout=2500)
+                                await page.wait_for_load_state('load', timeout=8000)
+                            with contextlib.suppress(Exception):
+                                await page.wait_for_load_state('networkidle', timeout=2500)
                         _flk = fill_lock if fill_lock is not None else (_get_win_fill_lock() if _PLAT.get('is_win') else contextlib.nullcontext())
                         async with _flk:
                             for _ftry in range(3):

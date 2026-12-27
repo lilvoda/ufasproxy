@@ -4112,7 +4112,7 @@ def test_patchright_early_slider_breakout_and_per_browser_fill_lock(monkeypatch)
             kind, res = await obv.do_login_via_browser(fp, None, "u@gmail.com", "Pass1234", wid=0, fill_lock=lk)
             dt = _time.monotonic() - t0
             assert used_lock["clicks"] == [True, True]
-            assert fp.load_states == ["load"]  # no slow networkidle wait
+            assert fp.load_states == ["load", "networkidle"]
             assert dt < 2.2, f"expected early slider breakout (<2.2s instead of 4.5s+ stalls), got {dt:.2f}s"
             assert kind == "INVALID" and res.get("message") == "Error_PasswdError"
         finally:
