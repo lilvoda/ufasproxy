@@ -1148,7 +1148,7 @@ function renderGateway() {
   const ls = d.leases || [];
   const logs = Array.isArray(d.logs) ? d.logs : [];
   const regLbl = String(hyb.region_mode || "all").toLowerCase() === "sea" ? "SEA" : "ALL REGIONS";
-  const protoLbl = String(hyb.protocol || "socks5").toLowerCase() === "http" ? "HTTP" : "SOCKS5";
+  const protoLbl = _normProxyProto(hyb.protocol).toUpperCase();
   _setGwStatus(true, hyb.enabled ? "PURE PROXY" : "PROXY OFF");
   _syncGwLogsVisibility(logs.length > 0);
   const actPx = num(hyb.active_hybrid_slots);
@@ -1166,6 +1166,11 @@ function renderGateway() {
   renderHybridBox(hyb);
   _renderGwLogs(logs);
   scheduleMasonry();
+}
+
+function _normProxyProto(v) {
+  const s = String(v || "socks5").toLowerCase();
+  return (s === "http" || s === "https" || s === "socks5") ? s : "socks5";
 }
 
 let _hybHydrated = false;
@@ -1201,7 +1206,7 @@ function renderHybridBox(h) {
   const limGb = Number(h.quota_limit_gb || 0);
   const limTxt = limGb > 0 ? ` / ${limGb} GB (${Math.min(100, (usedTot / (limGb * 1e9)) * 100).toFixed(1)}%)` : " (unlimited)";
   const regionMode = String(h.region_mode || "all").toLowerCase() === "sea" ? "sea" : "all";
-  const protocol = String(h.protocol || "socks5").toLowerCase() === "http" ? "http" : "socks5";
+  const protocol = _normProxyProto(h.protocol);
   const badge = h.enabled
     ? (h.quota_exceeded
       ? `<span class="err gw-fw">QUOTA LIMIT</span>`
@@ -1278,7 +1283,7 @@ function _readHybridFormPayload(extra = {}) {
   const rawPlanMbps = parseFloat(($("hyb-plan-mbps") && $("hyb-plan-mbps").value) ?? "0");
   const planLimitMbps = Number.isFinite(rawPlanMbps) ? Math.max(0, Math.min(10000, rawPlanMbps)) : 0;
   const regionMode = ($("hyb-region-mode") && $("hyb-region-mode").value) === "sea" ? "sea" : "all";
-  const protocol = ($("hyb-protocol") && $("hyb-protocol").value) === "http" ? "http" : "socks5";
+  const protocol = _normProxyProto($("hyb-protocol") && $("hyb-protocol").value);
   return {
     enabled: !!($("hyb-enabled") && $("hyb-enabled").checked),
     max_vpn_slots: maxVpnSlots,
@@ -1345,7 +1350,7 @@ function renderVipProxy(d) {
   const actSlots = num(d.active_slots, 0);
   const actLeases = num(d.active_leases, 0);
   const reg = String(d.region_mode || "all").toLowerCase() === "sea" ? "sea" : "all";
-  const proto = String(d.protocol || "socks5").toLowerCase() === "http" ? "http" : "socks5";
+  const proto = _normProxyProto(d.protocol);
   const masked = (Array.isArray(d.proxies_masked) ? d.proxies_masked : []).map((x) => `<code>${esc(x)}</code>`).join(", ") || "none";
   const badge = cnt > 0
     ? `<span class="ok gw-fw">BYOP ON</span>`
@@ -1377,7 +1382,7 @@ if ($("vip-proxy-save-btn")) {
     const msgEl = $("vip-proxy-msg");
     const rawText = ($("vip-proxy-text") && $("vip-proxy-text").value || "").trim();
     const regionMode = ($("vip-proxy-region") && $("vip-proxy-region").value) === "sea" ? "sea" : "all";
-    const protocol = ($("vip-proxy-protocol") && $("vip-proxy-protocol").value) === "http" ? "http" : "socks5";
+    const protocol = _normProxyProto($("vip-proxy-protocol") && $("vip-proxy-protocol").value);
     const curCnt = num(state.vipProxyData && state.vipProxyData.proxy_count, 0);
     if (!rawText && curCnt === 0) {
       if (msgEl) msgEl.textContent = "Paste proxy lines first.";
@@ -1413,7 +1418,7 @@ if ($("vip-proxy-clear-btn")) {
     const btn = $("vip-proxy-clear-btn");
     const msgEl = $("vip-proxy-msg");
     const regionMode = ($("vip-proxy-region") && $("vip-proxy-region").value) === "sea" ? "sea" : "all";
-    const protocol = ($("vip-proxy-protocol") && $("vip-proxy-protocol").value) === "http" ? "http" : "socks5";
+    const protocol = _normProxyProto($("vip-proxy-protocol") && $("vip-proxy-protocol").value);
     btn.disabled = true;
     try {
       const res = await api("/api/v1/vip/proxy", {

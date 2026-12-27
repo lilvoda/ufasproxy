@@ -4294,6 +4294,31 @@ def test_metered_slot_allows_up_to_6_tabs_per_context(monkeypatch):
     _asyncio.run(_run())
 
 
+def test_http_cache_seed_save_and_clone_filters_secrets_and_respects_ttl(tmp_path):
+    seed_dir = tmp_path / "seed"
+    w0_dir = tmp_path / "w0_cache"
+    w1_dir = tmp_path / "w1_cache"
+    (w0_dir / "Cache_Data").mkdir(parents=True)
+    (w0_dir / "Cache_Data" / "data_0").write_bytes(b"bundle-bytes")
+    (w0_dir / "Cookies").write_text("secret-cookie", encoding="utf-8")
+    (w0_dir / "Cache_Data" / "temp.tmp").write_text("partial", encoding="utf-8")
+
+    assert obv._save_http_cache_seed(str(w0_dir), seed_dir=str(seed_dir), ttl_s=3600.0) is True
+    assert (seed_dir / "Cache_Data" / "data_0").read_bytes() == b"bundle-bytes"
+    assert not (seed_dir / "Cookies").exists()
+    assert not (seed_dir / "Cache_Data" / "temp.tmp").exists()
+
+    # Fresh seed within TTL is not overwritten unnecessarily
+    (w0_dir / "Cache_Data" / "data_1").write_bytes(b"newer")
+    assert obv._save_http_cache_seed(str(w0_dir), seed_dir=str(seed_dir), ttl_s=3600.0) is False
+
+    # Cloning into empty worker dir populates cache; non-empty worker dir is left untouched
+    w1_dir.mkdir()
+    assert obv._seed_worker_cache_dir(str(w1_dir), seed_dir=str(seed_dir)) is True
+    assert (w1_dir / "Cache_Data" / "data_0").read_bytes() == b"bundle-bytes"
+    assert obv._seed_worker_cache_dir(str(w1_dir), seed_dir=str(seed_dir)) is False
+
+
 
 
 

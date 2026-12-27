@@ -1369,3 +1369,16 @@ def test_trueproxies_default_all_region_socks5_and_validation(tmp_path: Path, mo
         assert by_pw["2"].startswith("http://") and "@gw.tprx.io:10808" in by_pw["2"]
         assert by_pw["3"].startswith("http://") and "@gw.tprx.io:8080" in by_pw["3"]
         assert by_pw["4"].startswith("http://") and "@gw.tprx.io:8080" in by_pw["4"]
+
+        # Switching to protocol="https" converts 8080/1080 -> https:8443 while keeping 10808 untouched
+        assert client.post(
+            "/api/v1/vpn/hybrid",
+            json={"enabled": True, "region_mode": "all", "protocol": "https"},
+            headers=oh,
+        ).status_code == 200
+        rl_hs = client.post("/api/v1/agent/vpn/lease", json={"count": 4, "ttl_s": 300}, headers=ah["tp_all"]).json()
+        by_pw_hs = {p.split(":pw")[1].split("@")[0]: p for p in rl_hs["proxies"]}
+        assert by_pw_hs["1"].startswith("https://") and "@gw.tprx.io:8443" in by_pw_hs["1"]
+        assert by_pw_hs["2"].startswith("https://") and "@gw.tprx.io:10808" in by_pw_hs["2"]
+        assert by_pw_hs["3"].startswith("https://") and "@gw.tprx.io:8443" in by_pw_hs["3"]
+        assert by_pw_hs["4"].startswith("https://") and "@gw.tprx.io:8443" in by_pw_hs["4"]

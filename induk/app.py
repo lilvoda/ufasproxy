@@ -1138,7 +1138,7 @@ def create_app(
         if eff_region not in ("all", "sea"):
             eff_region = "all"
         eff_proto = str(protocol or hybrid_cfg.get("protocol") or "socks5").strip().lower()
-        if eff_proto not in ("socks5", "http"):
+        if eff_proto not in ("socks5", "http", "https"):
             eff_proto = "socks5"
         with _hybrid_mint_lock:
             idx = _hybrid_rr[0] % len(proxies)
@@ -1181,15 +1181,18 @@ def create_app(
                 if is_tprx:
                     if eff_proto == "socks5":
                         scheme = "socks5"
-                        if port == 8080:
+                        if port in (8080, 8443):
                             port = 1080
+                    elif eff_proto == "https":
+                        scheme = "https"
+                        if port in (1080, 8080):
+                            port = 8443
                     elif eff_proto == "http":
-                        if scheme in ("socks5", "socks5h"):
-                            scheme = "http"
-                        if port == 1080:
+                        scheme = "http"
+                        if port in (1080, 8443):
                             port = 8080
                 if port is None:
-                    port = 1080 if scheme in ("socks5", "socks5h") else 8080
+                    port = 1080 if scheme in ("socks5", "socks5h") else (8443 if scheme == "https" else 8080)
                 sid = secrets.token_hex(4)
                 return f"{scheme}://{clean_u}-session-{sid}:{pwd}@{p.hostname}:{port}"
         except Exception:
@@ -1233,7 +1236,7 @@ def create_app(
             rm = str(raw.get("region_mode") or "all").strip().lower()
             out["region_mode"] = rm if rm in ("all", "sea") else "all"
             pr = str(raw.get("protocol") or "socks5").strip().lower()
-            out["protocol"] = pr if pr in ("socks5", "http") else "socks5"
+            out["protocol"] = pr if pr in ("socks5", "http", "https") else "socks5"
             out["used_bytes_tx"] = max(0, int(raw.get("used_bytes_tx") or 0))
             out["used_bytes_rx"] = max(0, int(raw.get("used_bytes_rx") or 0))
             out["reset_at"] = float(raw.get("reset_at") or 0.0)
@@ -4818,8 +4821,8 @@ def create_app(
         if rm not in ("all", "sea"):
             raise HTTPException(status_code=400, detail="region_mode must be 'all' or 'sea'")
         pr = str(body.protocol or "").strip().lower()
-        if pr not in ("socks5", "http"):
-            raise HTTPException(status_code=400, detail="protocol must be 'socks5' or 'http'")
+        if pr not in ("socks5", "http", "https"):
+            raise HTTPException(status_code=400, detail="protocol must be 'socks5', 'http', or 'https'")
         cleaned_pins: list[str] | None = None
         if body.proxy_only_vps is not None:
             cleaned_pins = []
@@ -4916,8 +4919,8 @@ def create_app(
     @app.post("/api/v1/vip/proxy")
     async def set_vip_proxy(body: VipProxyBody, user: dict = Depends(require_ui_auth)):
         proto = str(body.protocol or "").strip().lower()
-        if proto not in ("socks5", "http"):
-            raise HTTPException(status_code=400, detail="protocol must be 'socks5' or 'http'")
+        if proto not in ("socks5", "http", "https"):
+            raise HTTPException(status_code=400, detail="protocol must be 'socks5', 'http', or 'https'")
         reg = str(body.region_mode or "").strip().lower()
         if reg not in ("all", "sea"):
             raise HTTPException(status_code=400, detail="region_mode must be 'all' or 'sea'")

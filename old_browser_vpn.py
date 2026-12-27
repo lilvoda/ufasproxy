@@ -518,6 +518,66 @@ async def _close_cdp_browser(b_obj) -> None:
 def _is_cdp_non_incognito_browser(b_obj) -> bool:
     return bool(_USING_PATCHRIGHT and not _PLAT['is_termux_native'] and b_obj is not None and b_obj in _BROWSER_META)
 
+_HTTP_CACHE_SEED_DIR = os.path.join(tempfile.gettempdir(), 'obv_http_seed_v1')
+_HTTP_CACHE_SEED_LOCK = threading.Lock()
+_HTTP_CACHE_SEED_TTL_S = 86400.0
+_CACHE_COPY_IGNORE = shutil.ignore_patterns('*.tmp', '*lock*', 'Lock', 'Cookies*', 'Session*')
+
+def _seed_worker_cache_dir(target_dir: str, seed_dir: str | None = None) -> bool:
+    """Clone shared static HTTP disk cache into an empty per-worker cache dir to skip cold bundle downloads."""
+    src = seed_dir or _HTTP_CACHE_SEED_DIR
+    if not target_dir or not src or not os.path.isdir(target_dir):
+        return False
+    try:
+        if any(os.scandir(target_dir)):
+            return False
+    except OSError:
+        return False
+    with _HTTP_CACHE_SEED_LOCK:
+        if not os.path.isdir(src):
+            return False
+        try:
+            if not any(os.scandir(src)):
+                return False
+            shutil.copytree(src, target_dir, dirs_exist_ok=True, ignore=_CACHE_COPY_IGNORE)
+            return True
+        except Exception:
+            return False
+
+def _save_http_cache_seed(src_dir: str, seed_dir: str | None = None, ttl_s: float = _HTTP_CACHE_SEED_TTL_S) -> bool:
+    """Atomically snapshot a closed worker's HTTP cache dir as the node-wide seed once per TTL."""
+    dst = seed_dir or _HTTP_CACHE_SEED_DIR
+    if not src_dir or not dst or not os.path.isdir(src_dir):
+        return False
+    try:
+        if not any(os.scandir(src_dir)):
+            return False
+    except OSError:
+        return False
+    with _HTTP_CACHE_SEED_LOCK:
+        try:
+            if os.path.isdir(dst) and any(os.scandir(dst)):
+                if (time.time() - os.path.getmtime(dst)) < ttl_s:
+                    return False
+            parent = os.path.dirname(dst)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_dst = f"{dst}.tmp.{os.getpid()}.{threading.get_ident()}"
+            old_dst = f"{dst}.old.{os.getpid()}.{threading.get_ident()}"
+            shutil.rmtree(tmp_dst, ignore_errors=True)
+            shutil.rmtree(old_dst, ignore_errors=True)
+            shutil.copytree(src_dir, tmp_dst, ignore=_CACHE_COPY_IGNORE)
+            if not any(os.scandir(tmp_dst)):
+                shutil.rmtree(tmp_dst, ignore_errors=True)
+                return False
+            if os.path.isdir(dst):
+                os.replace(dst, old_dst)
+            os.replace(tmp_dst, dst)
+            shutil.rmtree(old_dst, ignore_errors=True)
+            return True
+        except Exception:
+            return False
+
 def _alloc_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(('127.0.0.1', 0))
@@ -7208,6 +7268,9 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     await _close_cdp_browser(owned_cdp_b)
                 except Exception:
                     pass
+                # Snapshot only after Chrome exits cleanly so Windows Cache_Data locks are released.
+                if worker_cache_dir and (slider_cleared or stats.get('checked', 0) > 0):
+                    await asyncio.to_thread(_save_http_cache_seed, worker_cache_dir)
             if owned_bridge_ref is not None:
                 try:
                     _pb_obj, _pb_port, _pb_slot = owned_bridge_ref
@@ -7563,6 +7626,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         px_srv_arg, owned_bridge_ref = await _open_cdp_proxy_bridge(ctx_opts['proxy'])
                     _launch_kw = {'headless': HEADLESS, 'humanize': True, 'proxy_server': px_srv_arg}
                     if worker_cache_dir and 'disk_cache_dir' in inspect.signature(launch_browser_smart).parameters:
+                        await asyncio.to_thread(_seed_worker_cache_dir, worker_cache_dir)
                         _launch_kw['disk_cache_dir'] = worker_cache_dir
                     cdp_b = await launch_browser_smart(**_launch_kw)
                     owned_cdp_b = cdp_b
