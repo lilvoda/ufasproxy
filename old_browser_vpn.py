@@ -2656,7 +2656,7 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
     try:
         if not (_PLAT['is_android'] or _PLAT['is_termux_native']):
             R = lambda a, b: a + random.random() * (b - a)
-            if fast and not _USING_STEALTH_PATCH and not _USING_PATCHRIGHT:
+            if fast and not _USING_STEALTH_PATCH:
                 # ponytail: CloakBrowser humanize=True + _FAST_HUMAN_CONFIG generates curved Bezier motion in one move (~0.45s)
                 await page.mouse.move(sx + R(-1.5, 1.5), sy + R(-1.5, 1.5))
                 await page.mouse.down()
@@ -4480,7 +4480,13 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
                 cdp_port = _alloc_free_port()
                 cdp_dir = tempfile.mkdtemp(prefix='obv_cdp_')
                 cmd_pr = [chrome_bin, f'--remote-debugging-port={cdp_port}', f'--user-data-dir={cdp_dir}', *pr_args]
-                cdp_proc = subprocess.Popen(cmd_pr, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=launch_env)
+                _popen_kw = {'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'env': launch_env}
+                if _PLAT['is_win'] and headless and hasattr(subprocess, 'STARTUPINFO'):
+                    _si = subprocess.STARTUPINFO()
+                    _si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                    _si.wShowWindow = 4  # SW_SHOWNOACTIVATE: avoid stealing OS focus from active workers on Windows
+                    _popen_kw['startupinfo'] = _si
+                cdp_proc = subprocess.Popen(cmd_pr, **_popen_kw)
                 pr_pid = cdp_proc.pid
                 if pr_pid:
                     _driver_pid = pr_pid
@@ -5006,22 +5012,18 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                     if (not getattr(page, '_obv_warmed', False)) and hasattr(page, 'wait_for_load_state'):
                         with contextlib.suppress(Exception):
                             await page.wait_for_load_state('networkidle', timeout=5000)
-                    await email_input.fill(user)
-                    await pwd_input.fill(passw)
-                    # Verify full input text survived multi-window OS focus shifts on WinGUI Chrome CDP
-                    await page.evaluate("""([u, p]) => {
-                        const ei = document.querySelector('input[type="text"], input[type="email"]') || document.querySelectorAll('input')[0];
-                        const pi = document.querySelector('input[type="password"]') || document.querySelectorAll('input')[1];
-                        const setVal = (el, v) => {
-                            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-                            if (setter) setter.call(el, v); else el.value = v;
-                            el.dispatchEvent(new Event('input', {bubbles: true}));
-                            el.dispatchEvent(new Event('change', {bubbles: true}));
-                        };
-                        if (ei && ei.value !== u) setVal(ei, u);
-                        if (pi && pi.value !== p) setVal(pi, p);
-                    }""", [user, passw])
-                    await asyncio.sleep(0.05)
+                    for _ in range(3):
+                        await email_input.fill(user)
+                        await pwd_input.fill(passw)
+                        await asyncio.sleep(0.05)
+                        try:
+                            if hasattr(email_input, 'input_value') and hasattr(pwd_input, 'input_value'):
+                                if (await email_input.input_value()) == user and (await pwd_input.input_value()) == passw:
+                                    break
+                            else:
+                                break
+                        except Exception:
+                            break
                     btn = await page.query_selector('.content-but')
                     if btn:
                         _cls = (await btn.get_attribute('class')) or ''

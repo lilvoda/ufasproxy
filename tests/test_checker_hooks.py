@@ -3534,7 +3534,6 @@ def test_patchright_human_drag_clearance_and_early_snapback_exit(monkeypatch):
 def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
     import asyncio as _asyncio
     import types as _types
-    real_human_drag = obv._human_drag
 
     # 1. _solve_waf_impl waits for in-flight verify.captcha when ver_req_evt fires instead of snapback-aborting at 0.4s
     class _InFlightPage:
@@ -3668,25 +3667,41 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
         sem = obv._get_metered_boot_sem()
         assert sem._value == 2
 
-        # 2d. _human_drag under _USING_PATCHRIGHT ignores fast=True teleport and emits multi-step trajectory
-        moves = []
-        class _MouseSpy:
-            async def move(self, x, y): moves.append((x, y))
-            async def down(self): pass
-            async def up(self): pass
-        class _DragPage:
-            mouse = _MouseSpy()
-        saved_pr_d = obv._USING_PATCHRIGHT
-        saved_sp_d = obv._USING_STEALTH_PATCH
-        obv._USING_PATCHRIGHT = True
-        obv._USING_STEALTH_PATCH = False
-        try:
-            ok_drag = await real_human_drag(_DragPage(), None, 100.0, 200.0, 180.0, fast=True)
-            assert ok_drag is True
-            assert len(moves) >= 14
-        finally:
-            obv._USING_PATCHRIGHT = saved_pr_d
-            obv._USING_STEALTH_PATCH = saved_sp_d
+        # 2d. fill() retry recovers if initial focus loss drops password characters
+        fill_counts = {"n": 0}
+        class _FlakyPwdInput:
+            async def fill(self, v): fill_counts["n"] += 1
+            async def input_value(self): return "T" if fill_counts["n"] == 1 else "TestPass123"
+        class _EmailOkInput:
+            async def fill(self, v): pass
+            async def input_value(self): return "user1"
+        flaky_pwd = _FlakyPwdInput()
+        email_ok = _EmailOkInput()
+        class _RetryFillPage(_SlowPage):
+            async def query_selector_all(self, sel): return [email_ok, flaky_pwd]
+        wp3 = _RetryFillPage()
+        wp3.vis_before_click = False
+        class _Btn3:
+            async def get_attribute(self, k): return "content-but phonebut btn"
+            async def click(self, **kw):
+                async def _delayed_resp():
+                    await _asyncio.sleep(0.05)
+                    class _FakeReq:
+                        method = "POST"
+                        url = "https://accountmtapi.mobilelegends.com/"
+                        post_data = '{"op":"new_login_pwd"}'
+                    class _FakeResp:
+                        status = 200
+                        url = "https://accountmtapi.mobilelegends.com/"
+                        request = _FakeReq()
+                        async def text(self): return '{"code":1001,"message":"Error_PasswdError"}'
+                    for fn in list(wp3.listeners.get("request", [])): fn(_FakeReq())
+                    for fn in list(wp3.listeners.get("response", [])): await fn(_FakeResp())
+                _asyncio.create_task(_delayed_resp())
+        wp3.query_selector = lambda sel: _asyncio.sleep(0, result=(_Btn3() if ".content-but" in sel else (flaky_pwd if "password" in sel else email_ok)))
+        kind3, res3 = await obv.do_login_via_browser(wp3, None, "user1", "TestPass123", wid=0)
+        assert fill_counts["n"] == 2
+        assert kind3 == "INVALID" and res3.get("message") == "Error_PasswdError"
 
     _asyncio.run(_run_login_guards())
 
