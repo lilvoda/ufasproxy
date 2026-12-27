@@ -3630,6 +3630,43 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
         assert netidle_calls == []
         assert kind == "WAF" and res["message"] == "waf_challenge_unsolved"
 
+        # 2b. Slow submit with content-but-no class never triggers false Client_InvalidPasswordRule without DOM error
+        class _SlowSubmitBtn:
+            async def get_attribute(self, k): return "content-but phonebut btn"
+            async def click(self, **kw):
+                async def _delayed_resp():
+                    await _asyncio.sleep(0.05)
+                    class _FakeReq:
+                        method = "POST"
+                        url = "https://accountmtapi.mobilelegends.com/"
+                        post_data = '{"op":"new_login_pwd"}'
+                    class _FakeResp:
+                        status = 200
+                        url = "https://accountmtapi.mobilelegends.com/"
+                        request = _FakeReq()
+                        async def text(self): return '{"code":1001,"message":"Error_PasswdError"}'
+                    for fn in list(wp2.listeners.get("request", [])):
+                        fn(_FakeReq())
+                    for fn in list(wp2.listeners.get("response", [])):
+                        await fn(_FakeResp())
+                _asyncio.create_task(_delayed_resp())
+        class _SlowPage(_WarmPage):
+            async def query_selector(self, sel):
+                if ".content-but" in sel:
+                    return _SlowSubmitBtn()
+                return _FakeInput()
+            async def evaluate(self, js, *args):
+                assert "content-but-no" not in js
+                return False
+        wp2 = _SlowPage()
+        wp2.vis_before_click = False
+        kind2, res2 = await obv.do_login_via_browser(wp2, None, "user1", "TestPass123", wid=0)
+        assert kind2 == "INVALID" and res2.get("message") == "Error_PasswdError"
+
+        # 2c. _get_metered_boot_sem caps concurrent cold boots at 2 per loop
+        sem = obv._get_metered_boot_sem()
+        assert sem._value == 2
+
     _asyncio.run(_run_login_guards())
 
     # 3. _open_cdp_proxy_bridge + non-incognito contexts[0] path & 2-tab metered allowance
