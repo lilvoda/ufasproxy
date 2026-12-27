@@ -3703,6 +3703,15 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
         assert fill_counts["n"] == 2
         assert kind3 == "INVALID" and res3.get("message") == "Error_PasswdError"
 
+        # 2e. Windows WinGUI Patchright shares _get_wingui_input_lock() across browser handles & brings front
+        monkeypatch.setitem(obv._PLAT, "is_win", True)
+        monkeypatch.setitem(obv._PLAT, "is_android", False)
+        monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+        monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+        assert obv._get_browser_mouse_lock(object()) is obv._get_browser_mouse_lock(object())
+        assert obv._get_browser_mouse_lock(object()) is obv._get_wingui_input_lock()
+        assert obv._needs_browser_drag_lock(False, 1) == (True, True)
+
     _asyncio.run(_run_login_guards())
 
     # 3. _open_cdp_proxy_bridge + non-incognito contexts[0] path & 2-tab metered allowance
