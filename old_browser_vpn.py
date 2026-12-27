@@ -2629,18 +2629,21 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                 await page.mouse.up()
                 return True
             await page.mouse.move(sx + R(-2.0, 2.0), sy + R(-2.0, 2.0))
-            await asyncio.sleep(R(0.02, 0.04))
+            await asyncio.sleep(R(0.05, 0.08) if _USING_PATCHRIGHT else R(0.02, 0.04))
             await page.mouse.down()
-            await asyncio.sleep(R(0.02, 0.04))
-            steps = 12
+            await asyncio.sleep(R(0.05, 0.08) if _USING_PATCHRIGHT else R(0.02, 0.04))
+            steps = 14 if _USING_PATCHRIGHT else 12
+            _target = dist + (2 if _USING_PATCHRIGHT else 0)
             for si in range(1, steps + 1):
                 t = si / steps
                 e = 1.0 - (1.0 - t) ** 2.2
                 wy = math.sin(t * math.pi) * R(0.8, 2.2) + R(-0.5, 0.5)
-                await page.mouse.move(sx + dist * e + R(-0.6, 0.6), sy + wy)
-                await asyncio.sleep(R(0.010, 0.022))
-            await page.mouse.move(sx + dist, sy + R(-0.4, 0.4))
-            await asyncio.sleep(R(0.02, 0.04))
+                jx = R(-0.6, 0.6) if (not _USING_PATCHRIGHT or si < steps) else 0.0
+                await page.mouse.move(sx + _target * e + jx, sy + wy)
+                await asyncio.sleep(R(0.011, 0.022) if _USING_PATCHRIGHT else R(0.010, 0.022))
+            if not _USING_PATCHRIGHT:
+                await page.mouse.move(sx + dist, sy + R(-0.4, 0.4))
+            await asyncio.sleep(R(0.05, 0.08) if _USING_PATCHRIGHT else R(0.02, 0.04))
             await page.mouse.up()
             return True
         # ponytail: reuse single CDP session per page so 1000+ slider solves don't leak zombie CDP sessions
@@ -2896,7 +2899,21 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                 continue
             still = True
             t001_seen = False
-            _poll_end = time.monotonic() + (8.0 if _USING_PATCHRIGHT else 5.0)
+            if _USING_PATCHRIGHT and not verdict_q:
+                # If knob snapped back left immediately (never reached track end), skip dead verdict wait.
+                await asyncio.sleep(0.25)
+                if not verdict_q:
+                    try:
+                        _b_post = await page.evaluate(_SLIDER_BOX_JS)
+                        _st_post = await page.evaluate(_SLIDER_STATE_JS)
+                        if _b_post and _st_post and _st_post.get('vis') and not _st_post.get('failed') and (_b_post['x'] - _b_post['tx']) < 15:
+                            await asyncio.sleep(0.15)
+                            if not verdict_q:
+                                mult = _next_mult(mult)
+                                continue
+                    except Exception:
+                        pass
+            _poll_end = time.monotonic() + (13.0 if _USING_PATCHRIGHT else 5.0)
             while time.monotonic() < _poll_end:
                 try:
                     await asyncio.wait_for(verdict_evt.wait(), timeout=0.25)
@@ -7145,6 +7162,9 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 if not _USING_PATCHRIGHT:
                     ctx_opts['has_touch'] = bool(_PLAT['is_android'] or _PLAT['is_termux_native'])
                     ctx_opts['service_workers'] = 'block'
+                else:
+                    # Keep natural OS screen/window proportions instead of 1280x720 < outerWidth.
+                    ctx_opts['no_viewport'] = True
                 if _USING_PATCHRIGHT_LINUX:
                     _cmaj = _detect_chrome_major(_find_google_chrome() or 'google-chrome')
                     ctx_opts['user_agent'] = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{_cmaj}.0.0.0 Safari/537.36"

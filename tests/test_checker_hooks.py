@@ -3480,6 +3480,58 @@ def test_patchright_clean_chrome_cdp_launch_and_cleanup(tmp_path, monkeypatch):
     assert not ud_root.exists()
 
 
+def test_patchright_human_drag_clearance_and_early_snapback_exit(monkeypatch):
+    import asyncio as _asyncio
+    import old_browser_vpn as obv
+
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+    monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", True)
+    monkeypatch.setitem(obv._PLAT, "is_android", False)
+    monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+
+    moves = []
+
+    class _Mouse:
+        async def move(self, x, y):
+            moves.append((x, y))
+        async def down(self): pass
+        async def up(self): pass
+
+    class _DragPage:
+        mouse = _Mouse()
+
+    async def _fast_sleep(_): pass
+    monkeypatch.setattr(obv.asyncio, "sleep", _fast_sleep)
+
+    ok_drag = _asyncio.run(obv._human_drag(_DragPage(), None, 100.0, 200.0, 280.0))
+    assert ok_drag is True
+    assert moves[-1][0] == 100.0 + 282.0  # +2px clearance without backward snap
+
+    # Early snapback exit: knob returns to left (x - tx < 15) with no verdict -> skips 13s wait
+    class _SnapPage:
+        def __init__(self):
+            self.listeners = {}
+            self.drag_n = 0
+        def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+        def remove_listener(self, ev, fn): self.listeners.get(ev, []).remove(fn) if fn in self.listeners.get(ev, []) else None
+        async def evaluate(self, js, *args):
+            if "rawMt" in js:
+                return {"x": 480.0, "y": 346.0, "w": 40.0, "h": 40.0, "mt": 280.0, "tx": 480.0}
+            if "vis" in js and "failed" in js:
+                return {"vis": True, "failed": False}
+            return None
+
+    sp = _SnapPage()
+    async def _ok_snap(*a, **kw):
+        sp.drag_n += 1
+        return True
+    monkeypatch.setattr(obv, "_human_drag", _ok_snap)
+    res = _asyncio.run(obv._solve_waf_impl(sp, None))
+    assert res is False
+    assert sp.drag_n == 3
+
+
+
 
 
 
