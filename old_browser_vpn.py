@@ -7162,9 +7162,6 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 if not _USING_PATCHRIGHT:
                     ctx_opts['has_touch'] = bool(_PLAT['is_android'] or _PLAT['is_termux_native'])
                     ctx_opts['service_workers'] = 'block'
-                else:
-                    # Keep natural OS screen/window proportions instead of 1280x720 < outerWidth.
-                    ctx_opts['no_viewport'] = True
                 if _USING_PATCHRIGHT_LINUX:
                     _cmaj = _detect_chrome_major(_find_google_chrome() or 'google-chrome')
                     ctx_opts['user_agent'] = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{_cmaj}.0.0.0 Safari/537.36"
