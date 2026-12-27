@@ -1273,4 +1273,5 @@ def test_vpn_gateway_auths_api_and_ui_contract(tmp_path, monkeypatch):
     html_txt = (Path(__file__).resolve().parents[1] / "induk" / "static" / "index.html").read_text(encoding="utf-8")
     js_txt = (Path(__file__).resolve().parents[1] / "induk" / "static" / "app.js").read_text(encoding="utf-8")
     assert "hyb-region-mode" in html_txt and "hyb-protocol" in html_txt and "vip-proxy-card" in html_txt
-    assert "gw-auth-box" not in html_txt and "_parseGwAuthTxt" not in js_txt
+    assert "vpn-gw-card" in html_txt and "gw-auth-box" in html_txt and "gw-prov-box" in html_txt
+    assert "_parseGwAuthTxt" in js_txt and "renderVpnGateway" in js_txt
