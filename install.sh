@@ -208,17 +208,17 @@ pkg_install_group() {
       ;;
 
     pacman:chromium)
-      pkg_install nss nspr at-spi2-core libcups libdrm mesa libxkbcommon \
+      pkg_install chromium xorg-server-xvfb nss nspr at-spi2-core libcups libdrm mesa libxkbcommon \
         libxcomposite libxdamage libxfixes libxrandr libx11 libxext libxcb \
         libxshmfence pango cairo alsa-lib dbus expat glib2 ttf-liberation
       ;;
     dnf:chromium|yum:chromium)
-      pkg_install nss nspr atk at-spi2-atk cups-libs libdrm mesa-libgbm libxkbcommon \
+      pkg_install chromium xorg-x11-server-Xvfb nss nspr atk at-spi2-atk cups-libs libdrm mesa-libgbm libxkbcommon \
         libXcomposite libXdamage libXfixes libXrandr libX11 libXext libxcb \
         libxshmfence pango cairo alsa-lib dbus-libs expat glib2 liberation-sans-fonts
       ;;
     apk:chromium)
-      pkg_install chromium nss nspr at-spi2-core cups-libs libdrm mesa-gl mesa-gbm \
+      pkg_install chromium xvfb nss nspr at-spi2-core cups-libs libdrm mesa-gl mesa-gbm \
         libxkbcommon libxcomposite libxdamage libxfixes libxrandr libx11 libxext \
         libxcb libxshmfence pango cairo alsa-lib dbus-libs expat glib ttf-liberation
       ;;
@@ -774,23 +774,31 @@ EOF
   if [[ "$(uname -s)" = "Linux" ]]; then
     if [[ "$PKG_MGR" = "apt-get" ]]; then
       if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-        env DEBIAN_FRONTEND=noninteractive "$vpy" -m playwright install-deps chromium
+        env DEBIAN_FRONTEND=noninteractive "$vpy" -m patchright install-deps chromium 2>/dev/null || \
+          env DEBIAN_FRONTEND=noninteractive "$vpy" -m playwright install-deps chromium || true
         env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends xvfb || true
         if [[ "$(uname -m)" = "x86_64" ]] && ! command -v google-chrome >/dev/null 2>&1; then
           curl -fsSL -o /tmp/chrome_setup.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && \
             env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends /tmp/chrome_setup.deb || true
           rm -f /tmp/chrome_setup.deb
+        elif ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+          env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends chromium || \
+            env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends chromium-browser || true
         fi
       elif [[ -n "$SUDO" && "$SUDO" != "__NEED_ROOT__" ]]; then
-        $SUDO env "PATH=$PATH" DEBIAN_FRONTEND=noninteractive "$vpy" -m playwright install-deps chromium
+        $SUDO env "PATH=$PATH" DEBIAN_FRONTEND=noninteractive "$vpy" -m patchright install-deps chromium 2>/dev/null || \
+          $SUDO env "PATH=$PATH" DEBIAN_FRONTEND=noninteractive "$vpy" -m playwright install-deps chromium || true
         $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends xvfb || true
         if [[ "$(uname -m)" = "x86_64" ]] && ! command -v google-chrome >/dev/null 2>&1; then
           curl -fsSL -o /tmp/chrome_setup.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && \
             $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends /tmp/chrome_setup.deb || true
           rm -f /tmp/chrome_setup.deb
+        elif ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+          $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends chromium || \
+            $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends chromium-browser || true
         fi
       else
-        echo "Error: root/sudo required for playwright install-deps chromium" >&2
+        echo "Error: root/sudo required for patchright/playwright install-deps chromium" >&2
         exit 1
       fi
     elif [[ -n "$PKG_MGR" ]]; then
@@ -799,10 +807,13 @@ EOF
       echo "[!] Unrecognized package manager; skipping Chromium OS library install (install manually if launch fails)." >&2
     fi
   fi
+  if [[ "$(uname -m)" != "x86_64" ]] && ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+    "$vpy" -m patchright install chromium 2>/dev/null || "$vpy" -m playwright install chromium || true
+  fi
   if ! CLOAKBROWSER_CACHE_DIR="$SCRIPT_DIR/.cloak_old_cache" \
     "$vpy" -c "from cloakbrowser.download import ensure_binary; p=ensure_binary(license_key=None); print('[*] CloakBrowser binary:', p)"; then
-    echo "[!] CloakBrowser binary unavailable; installing Playwright Chromium fallback..."
-    "$vpy" -m playwright install chromium || true
+    echo "[!] CloakBrowser binary unavailable; installing Patchright/Playwright Chromium fallback..."
+    "$vpy" -m patchright install chromium 2>/dev/null || "$vpy" -m playwright install chromium || true
   fi
 
   echo "[4/4] Running old_browser_vpn.py --selftest..."

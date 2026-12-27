@@ -248,14 +248,18 @@ class MuseAgent:
     def _linux_chrome_deps_needed(self) -> bool:
         if os.name == "nt" or not sys.platform.startswith("linux"):
             return False
-        if platform.machine().lower() not in ("x86_64", "amd64"):
-            return False
         if not (hasattr(os, "geteuid") and os.geteuid() == 0):
             return False
         vpy = os.path.join(self.work_dir, ".venv", "bin", "python")
         if not os.path.isfile(vpy):
             return False
-        if not shutil.which("google-chrome") or not shutil.which("Xvfb"):
+        has_browser = bool(
+            shutil.which("google-chrome")
+            or shutil.which("google-chrome-stable")
+            or shutil.which("chromium")
+            or shutil.which("chromium-browser")
+        )
+        if not has_browser or not shutil.which("Xvfb"):
             return True
         rc = subprocess.run([vpy, "-c", "import patchright"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0)
         return rc.returncode != 0
@@ -265,20 +269,35 @@ class MuseAgent:
             if not self._linux_chrome_deps_needed():
                 return
             vpy = os.path.join(self.work_dir, ".venv", "bin", "python")
-            if not shutil.which("google-chrome") or not shutil.which("Xvfb"):
+            is_x64 = platform.machine().lower() in ("x86_64", "amd64")
+            has_browser = bool(
+                shutil.which("google-chrome")
+                or shutil.which("google-chrome-stable")
+                or shutil.which("chromium")
+                or shutil.which("chromium-browser")
+            )
+            if not has_browser or not shutil.which("Xvfb"):
                 deb_path = "/tmp/chrome_agent_setup.deb"
+                br_cmd = (
+                    f"if ! command -v google-chrome >/dev/null 2>&1; then "
+                    f"curl -fsSL -o {deb_path} https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && "
+                    f"apt-get -o DPkg::Lock::Timeout=120 install -y -qq {deb_path}; "
+                    f"rm -f {deb_path}; fi"
+                    if is_x64
+                    else "if ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then "
+                    "apt-get -o DPkg::Lock::Timeout=120 install -y -qq --no-install-recommends chromium || true; fi"
+                )
                 cmd_sh = (
                     "export DEBIAN_FRONTEND=noninteractive; "
                     "apt-get -o DPkg::Lock::Timeout=120 update -qq && "
                     "apt-get -o DPkg::Lock::Timeout=120 install -y -qq --no-install-recommends xvfb; "
-                    "if ! command -v google-chrome >/dev/null 2>&1; then "
-                    f"curl -fsSL -o {deb_path} https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && "
-                    f"apt-get -o DPkg::Lock::Timeout=120 install -y -qq {deb_path}; "
-                    f"rm -f {deb_path}; fi"
+                    + br_cmd
                 )
                 subprocess.run(["bash", "-c", cmd_sh], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300.0)
             if subprocess.run([vpy, "-c", "import patchright"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0).returncode != 0:
                 subprocess.run([vpy, "-m", "pip", "install", "-q", "patchright"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180.0)
+            if not is_x64 and not shutil.which("chromium") and not shutil.which("google-chrome"):
+                subprocess.run([vpy, "-m", "patchright", "install", "chromium"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300.0)
 
     def _start_linux_chrome_deps_bg(self) -> None:
         with contextlib.suppress(Exception):

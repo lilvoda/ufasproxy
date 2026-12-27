@@ -3890,6 +3890,150 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
     _asyncio.run(_run_bridge_and_worker())
 
 
+def test_cross_os_xvfb_arm64_proot_and_termux_paths(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+    import os as _os
+    import agent as ag
+    import old_browser_vpn as obv
+
+    # 1. Per-CDP Xvfb cleanup closes only that browser's display while leaving sibling Xvfb intact
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", obv._USING_PATCHRIGHT)
+    monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", obv._USING_STEALTH_PATCH)
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT_LINUX", obv._USING_PATCHRIGHT_LINUX)
+    saved_xv = (obv._XVFB_PROC, list(obv._XVFB_PROCS), set(obv._XVFB_OWNED_DISPS), dict(obv._CDP_XVFBS))
+    class _XvProc:
+        def __init__(self, disp):
+            self.disp = disp
+            self.killed = False
+        def poll(self): return 0 if self.killed else None
+        def terminate(self): self.killed = True
+        def wait(self, timeout=None): return 0
+        def kill(self): self.killed = True
+
+    try:
+        obv._XVFB_PROCS.clear()
+        obv._XVFB_OWNED_DISPS.clear()
+        obv._CDP_XVFBS.clear()
+        x90, x91 = _XvProc(":90"), _XvProc(":91")
+        obv._XVFB_PROCS.extend([x90, x91])
+        obv._XVFB_PROC = x91
+        obv._XVFB_OWNED_DISPS.update({":90", ":91"})
+        obv._CDP_XVFBS[1001] = (x90, ":90")
+        obv._CDP_XVFBS[1002] = (x91, ":91")
+        monkeypatch.setenv("DISPLAY", ":90")
+
+        obv._cleanup_cdp_proc(1001)
+        assert x90.killed is True
+        assert x91.killed is False and obv._XVFB_PROC is x91
+        assert ":90" not in obv._XVFB_OWNED_DISPS and ":91" in obv._XVFB_OWNED_DISPS
+        assert obv.os.environ.get("DISPLAY") is None
+
+        obv._cleanup_cdp_proc(1002)
+        assert x91.killed is True and not obv._XVFB_PROCS and obv._XVFB_PROC is None
+    finally:
+        obv._XVFB_PROC = saved_xv[0]
+        obv._XVFB_PROCS[:] = saved_xv[1]
+        obv._XVFB_OWNED_DISPS.clear()
+        obv._XVFB_OWNED_DISPS.update(saved_xv[2])
+        obv._CDP_XVFBS.clear()
+        obv._CDP_XVFBS.update(saved_xv[3])
+
+    # 2. Linux/ARM64 _find_google_chrome falls back to chromium when google-chrome is absent
+    fake_chrm = tmp_path / "chromium"
+    fake_chrm.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_chrm.chmod(0o755)
+    monkeypatch.setitem(obv._PLAT, "is_win", False)
+    monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+    monkeypatch.delenv("UFASPROXY_CHROME_PATH", raising=False)
+    monkeypatch.setenv("UFASPROXY_CHROMIUM_PATH", str(fake_chrm))
+    monkeypatch.setattr(obv.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(obv.os, "access", lambda p, m: str(p) == str(fake_chrm))
+    assert obv._find_google_chrome() == str(fake_chrm)
+
+    # 3. Headless Linux fallback adds --headless=new when Xvfb unavailable, and Proot adds --no-zygote
+    fake_pr = obv._pr_async_playwright
+    launched_cmds = []
+    class _FakeProc:
+        pid = 777001
+        returncode = None
+        def poll(self): return None
+        def terminate(self): pass
+        def wait(self, timeout=None): return 0
+        def kill(self): pass
+    class _Resp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    class _Opener:
+        def open(self, url, timeout=1.0): return _Resp()
+    class _FakeB:
+        async def close(self): pass
+    class _FakePW:
+        def __init__(self):
+            class _C:
+                async def connect_over_cdp(self, url): return _FakeB()
+            self.chromium = _C()
+        async def start(self): return self
+        async def stop(self): pass
+
+    monkeypatch.setattr(obv, "_find_google_chrome", lambda: str(fake_chrm))
+    monkeypatch.setattr(obv, "_PATCHRIGHT_AVAILABLE", True)
+    monkeypatch.setattr(obv, "_ensure_xvfb_display", lambda force_new=False: None)
+    monkeypatch.setitem(obv._PLAT, "is_proot", True)
+    monkeypatch.setitem(obv._PLAT, "is_android", True)
+    monkeypatch.delenv("UFASPROXY_USE_CLOAKBROWSER", raising=False)
+    monkeypatch.setattr(obv, "_alloc_free_port", lambda: 42345)
+    monkeypatch.setattr(obv.subprocess, "Popen", lambda cmd, **kw: (launched_cmds.append(cmd) or _FakeProc()))
+    monkeypatch.setattr(obv.urllib.request, "build_opener", lambda *a: _Opener())
+    monkeypatch.setattr(obv, "_pr_async_playwright", lambda: _FakePW())
+    ud_root = tmp_path / "proot_cdp"
+    monkeypatch.setattr(obv.tempfile, "mkdtemp", lambda prefix="obv_cdp_": (ud_root.mkdir(exist_ok=True) or str(ud_root)))
+    try:
+        b = _asyncio.run(obv._launch_browser_smart_locked(headless=True))
+        assert b is not None
+        assert "--headless=new" in launched_cmds[0]
+        assert "--no-zygote" in launched_cmds[0]
+        assert "--no-sandbox" in launched_cmds[0]
+    finally:
+        obv._kill_driver_tree()
+
+    # 4. Termux-Proot with Patchright uses desktop Bezier mouse + drag lock (not Touch CDP)
+    saved_pr = obv._USING_PATCHRIGHT
+    try:
+        monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+        monkeypatch.setitem(obv._PLAT, "is_android", True)
+        monkeypatch.setitem(obv._PLAT, "is_proot", True)
+        monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+        assert obv._needs_browser_drag_lock(False, 2) == (True, True)
+        moves = []
+        class _Mouse:
+            async def move(self, x, y): moves.append(("m", x, y))
+            async def down(self): moves.append(("d",))
+            async def up(self): moves.append(("u",))
+        class _P:
+            mouse = _Mouse()
+        ok_p = _asyncio.run(obv._human_drag(_P(), None, 300.0, 200.0, 260.0))
+        assert ok_p is True
+        down_i = moves.index(("d",))
+        assert down_i >= 10 and moves[-1] == ("u",)
+    finally:
+        obv._USING_PATCHRIGHT = saved_pr
+
+    # 5. agent._linux_chrome_deps_needed triggers on aarch64 Linux when Xvfb/browser missing
+    inst = ag.MuseAgent.__new__(ag.MuseAgent)
+    inst.work_dir = str(tmp_path)
+    vpy = tmp_path / ".venv" / "bin" / "python"
+    vpy.parent.mkdir(parents=True)
+    vpy.write_text("", encoding="utf-8")
+    monkeypatch.setattr(ag.os, "name", "posix")
+    monkeypatch.setattr(ag.sys, "platform", "linux")
+    monkeypatch.setattr(ag.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(ag.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(ag.shutil, "which", lambda _n: None)
+    assert inst._linux_chrome_deps_needed() is True
+
+
+
 
 
 

@@ -75,6 +75,7 @@ def _track_bg_task(coro) -> asyncio.Task:
     return t
 _BROWSER_META: "weakref.WeakKeyDictionary[object, tuple]" = weakref.WeakKeyDictionary()
 _CDP_PROCS: dict[int, tuple] = {}
+_CDP_XVFBS: dict[int, tuple] = {}
 _LAUNCH_LOCK: asyncio.Lock | None = None
 _ACTIVE_TABS = 1
 _FAST_HUMAN_CONFIG = {
@@ -204,6 +205,7 @@ _USING_PATCHRIGHT_LINUX = False
 _XVFB_PROC = None
 _XVFB_PROCS: list = []
 _XVFB_OWNED_DISPS: set[str] = set()
+_LAST_XVFB: tuple | None = None
 _CHROME_MAJOR_CACHE: dict[str, str] = {}
 
 def _find_system_chromium() -> str | None:
@@ -238,7 +240,7 @@ def _find_system_chromium() -> str | None:
     return None
 
 def _find_google_chrome() -> str | None:
-    """Locate an installed Google Chrome binary (preferred by Patchright)."""
+    """Locate Google Chrome (or Linux/Proot system Chromium fallback) for Patchright CDP."""
     cands = [
         os.environ.get('UFASPROXY_CHROME_PATH', ''),
         shutil.which('google-chrome') or '',
@@ -251,6 +253,21 @@ def _find_google_chrome() -> str | None:
                 cands.append(os.path.join(base_p, 'Google', 'Chrome', 'Application', 'chrome.exe'))
     else:
         cands.extend(['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'])
+        if not _PLAT['is_termux_native']:
+            import glob as _glob
+            cands.extend([
+                os.environ.get('UFASPROXY_CHROMIUM_PATH', ''),
+                shutil.which('chromium') or '',
+                shutil.which('chromium-browser') or '',
+                '/usr/bin/chromium',
+                '/usr/bin/chromium-browser',
+            ])
+            for _ms_dir in (
+                os.path.expanduser('~/.cache/ms-playwright'),
+                '/root/.cache/ms-playwright',
+            ):
+                for _pat in ('chromium-*/chrome-linux*/chrome', 'chromium_headless_shell-*/chrome-linux*/chrome-headless-shell'):
+                    cands.extend(sorted(_glob.glob(os.path.join(_ms_dir, _pat)), reverse=True))
     for cand in cands:
         if cand and os.path.isfile(cand) and (_PLAT['is_win'] or os.access(cand, os.X_OK)):
             return cand
@@ -273,7 +290,8 @@ def _detect_chrome_major(chrome_bin: str) -> str:
 
 def _ensure_xvfb_display(force_new: bool = False) -> str | None:
     """Start an invisible Xvfb display on Linux so Chrome runs headed without HeadlessChrome leaks."""
-    global _XVFB_PROC
+    global _XVFB_PROC, _LAST_XVFB
+    _LAST_XVFB = None
     if os.name == 'nt' or _PLAT.get('is_termux_native'):
         return os.environ.get('DISPLAY')
     cur_disp = (os.environ.get('DISPLAY') or '').strip()
@@ -286,7 +304,7 @@ def _ensure_xvfb_display(force_new: bool = False) -> str | None:
     xvfb_bin = shutil.which('Xvfb')
     if not xvfb_bin:
         return cur_disp or None
-    for disp_num in range(90, 131):
+    for disp_num in range(90, 180):
         sock_p = f'/tmp/.X11-unix/X{disp_num}'
         lock_p = f'/tmp/.X{disp_num}-lock'
         if os.path.exists(sock_p) or os.path.exists(lock_p):
@@ -305,6 +323,7 @@ def _ensure_xvfb_display(force_new: bool = False) -> str | None:
                     _XVFB_PROCS.append(proc)
                     disp_str = f':{disp_num}'
                     _XVFB_OWNED_DISPS.add(disp_str)
+                    _LAST_XVFB = (proc, disp_str)
                     if not cur_disp:
                         os.environ['DISPLAY'] = disp_str
                     return disp_str
@@ -431,23 +450,47 @@ def _kill_pid_tree(pid: int | None):
     except Exception:
         pass
 
+def _stop_xvfb_entry(entry: tuple | None):
+    """Terminate an owned Xvfb subprocess and release its display tracking."""
+    global _XVFB_PROC
+    if not entry:
+        return
+    xp, disp_str = entry
+    if xp is not None:
+        if xp.poll() is None:
+            with contextlib.suppress(Exception):
+                xp.terminate()
+                xp.wait(timeout=1.5)
+            if xp.poll() is None:
+                with contextlib.suppress(Exception):
+                    xp.kill()
+        while xp in _XVFB_PROCS:
+            _XVFB_PROCS.remove(xp)
+        if _XVFB_PROC is xp:
+            _XVFB_PROC = _XVFB_PROCS[-1] if _XVFB_PROCS else None
+    if disp_str:
+        _XVFB_OWNED_DISPS.discard(disp_str)
+        if (os.environ.get('DISPLAY') or '').strip() == disp_str:
+            os.environ.pop('DISPLAY', None)
+
 def _cleanup_cdp_proc(pid: int | None):
-    """Terminate a clean-Chrome CDP subprocess and delete its temporary profile directory."""
+    """Terminate a clean-Chrome CDP subprocess, its owned Xvfb display, and its temp profile directory."""
     if not pid:
         return
     entry = _CDP_PROCS.pop(pid, None)
-    if not entry:
-        return
-    proc, ud_dir = entry
-    if proc is not None and proc.poll() is None:
-        with contextlib.suppress(Exception):
-            proc.terminate()
-            proc.wait(timeout=1.5)
-        if proc.poll() is None:
+    xv_entry = _CDP_XVFBS.pop(pid, None)
+    if entry:
+        proc, ud_dir = entry
+        if proc is not None and proc.poll() is None:
             with contextlib.suppress(Exception):
-                proc.kill()
-    if ud_dir:
-        shutil.rmtree(ud_dir, ignore_errors=True)
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            if proc.poll() is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+        if ud_dir:
+            shutil.rmtree(ud_dir, ignore_errors=True)
+    _stop_xvfb_entry(xv_entry)
 
 async def _close_cdp_browser(b_obj) -> None:
     """Close a clean-Chrome CDP handle, its Chromium process tree, temp profile, and Playwright driver."""
@@ -616,7 +659,7 @@ try:
 except ImportError:
     pass
 
-if _PLAT['is_termux_native'] or (not _CLOAKBROWSER_AVAILABLE and not _PATCHRIGHT_AVAILABLE):
+if (not _PATCHRIGHT_AVAILABLE) and (_PLAT['is_termux_native'] or not _CLOAKBROWSER_AVAILABLE):
     try:
         from playwright.async_api import async_playwright as _pw_check  # noqa: F401
     except ImportError:
@@ -2654,9 +2697,10 @@ async def _touch(cdp, etype, x, y, keep=False):
 
 async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
     try:
-        if not (_PLAT['is_android'] or _PLAT['is_termux_native']):
+        use_touch = _PLAT['is_termux_native'] or (_PLAT['is_android'] and not _USING_PATCHRIGHT and not _USING_STEALTH_PATCH)
+        if not use_touch:
             R = lambda a, b: a + random.random() * (b - a)
-            if _USING_PATCHRIGHT:
+            if _USING_PATCHRIGHT or _USING_STEALTH_PATCH:
                 # Replicate CloakBrowser humanize curve: off-knob Bezier approach + 6-8 ballistic ease-out drag frames
                 ax0 = max(10.0, sx + R(-140.0, 160.0))
                 ay0 = max(10.0, sy + R(-260.0, -90.0))
@@ -4481,6 +4525,8 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
         ]
         if is_root or _PLAT['is_proot']:
             pr_args.insert(0, '--no-sandbox')
+        if _PLAT['is_proot']:
+            pr_args.append('--no-zygote')
         if not _PLAT['is_win']:
             pr_args.extend(['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=swiftshader'])
         if proxy_server:
@@ -4492,15 +4538,23 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
             pr_args.append(f'--host-resolver-rules={_build_proxy_host_resolver_rules()}')
         eff_headless = headless
         launch_env = None
+        _xvfb_owned = None
+        _disp_lbl = 'WinGUI'
         if _PLAT['is_win']:
             if headless:
                 pr_args.append('--window-position=-32000,-32000')
             eff_headless = False
         else:
             disp = _ensure_xvfb_display(force_new=True)
+            _xvfb_owned = _LAST_XVFB
             if disp:
                 eff_headless = False
+                _disp_lbl = 'Xvfb'
                 launch_env = {**os.environ, 'DISPLAY': disp}
+            elif eff_headless:
+                pr_args.append('--headless=new')
+                eff_headless = False
+                _disp_lbl = 'HeadlessNew'
         if not eff_headless:
             pw_pr = None
             pr_pid = None
@@ -4517,6 +4571,9 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
                     _driver_pid = pr_pid
                     _driver_pids.add(pr_pid)
                     _CDP_PROCS[pr_pid] = (cdp_proc, cdp_dir)
+                    if _xvfb_owned:
+                        _CDP_XVFBS[pr_pid] = _xvfb_owned
+                        _xvfb_owned = None
                 opener_no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 cdp_url = f"http://127.0.0.1:{cdp_port}"
                 cdp_ready = False
@@ -4549,8 +4606,7 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
                 _pw_instances.append(pw_pr)
                 _BROWSER_META[b] = (pr_pid, pw_pr)
                 if not _TUI_ACTIVE:
-                    disp_lbl = 'Xvfb' if not _PLAT['is_win'] else 'WinGUI'
-                    p_out(f"{c(GREEN)}[*] Patchright Chrome CDP ({disp_lbl}) [{_PLAT['tag']}] ready ✓{W}")
+                    p_out(f"{c(GREEN)}[*] Patchright Chrome CDP ({_disp_lbl}) [{_PLAT['tag']}] ready ✓{W}")
                 return b
             except BaseException as pr_err:
                 if isinstance(pr_err, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
@@ -4564,6 +4620,8 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
                     _driver_pids.discard(pr_pid)
                 elif cdp_dir:
                     shutil.rmtree(cdp_dir, ignore_errors=True)
+                _stop_xvfb_entry(_xvfb_owned)
+                _xvfb_owned = None
                 if _driver_pid == pr_pid:
                     _driver_pid = None
                 _pw_instance = None
@@ -4645,7 +4703,12 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
     elif _PLAT['is_termux_native']:
         dbg("Termux-Native (Bionic) detected → using system Chromium + Playwright")
 
-    from playwright.async_api import async_playwright
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        if _pr_async_playwright is None:
+            raise
+        async_playwright = _pr_async_playwright
     pw = await async_playwright().start()
     _pw_instance = pw
     _local_pw_pid = None
@@ -7008,7 +7071,7 @@ def _next_err_recheck_count(err_map: dict[str, tuple[str, str]], done_set: set[s
 
 def _needs_browser_drag_lock(shared_browser: bool, n_tabs: int) -> tuple[bool, bool]:
     """Return (use_mouse_lock, bring_front): CDP touch & headless CloakBrowser isolate input per page."""
-    if _PLAT.get('is_android') or _PLAT.get('is_termux_native'):
+    if _PLAT.get('is_termux_native') or (_PLAT.get('is_android') and not _USING_PATCHRIGHT):
         return False, False
     if HEADLESS and not _USING_STEALTH_PATCH:
         return False, False
