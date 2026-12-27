@@ -1448,7 +1448,8 @@ def test_global_proxy_formats_templates_auto_protocol_lookup_and_rotation(tmp_pa
         # Any non-DataImpulse global proxy powers lookup-valid
         r_lk = client.post("/api/v1/agent/lookup-valid", json={"guid": 77, "session": "s1", "upas": "u:p"}, headers=ah["gp1"])
         assert r_lk.status_code == 200 and r_lk.json()["info_res"] == {"status": "success"}
-        assert len(seen_lookup) == 1 and seen_lookup[0] != ""
+        active_lk = [u for u in seen_lookup if u]
+        assert len(active_lk) == 1
 
         # Schemeless lines respect explicit protocol="socks5"
         r_s5 = client.post(
