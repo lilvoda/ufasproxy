@@ -2656,6 +2656,36 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
     try:
         if not (_PLAT['is_android'] or _PLAT['is_termux_native']):
             R = lambda a, b: a + random.random() * (b - a)
+            if _USING_PATCHRIGHT:
+                # Replicate CloakBrowser humanize curve: off-knob Bezier approach + 6-8 ballistic ease-out drag frames
+                ax0 = max(10.0, sx + R(-140.0, 160.0))
+                ay0 = max(10.0, sy + R(-260.0, -90.0))
+                app_steps = random.randint(10, 13)
+                cx_off = R(-25.0, 25.0)
+                cy_off = R(-20.0, 20.0)
+                tx_end = sx + R(-1.5, 1.5)
+                ty_end = sy + R(-1.5, 1.5)
+                for i in range(app_steps + 1):
+                    t = i / app_steps
+                    mt = 1.0 - t
+                    px = mt * mt * ax0 + 2 * mt * t * ((ax0 + tx_end) / 2 + cx_off) + t * t * tx_end
+                    py = mt * mt * ay0 + 2 * mt * t * ((ay0 + ty_end) / 2 + cy_off) + t * t * ty_end
+                    await page.mouse.move(px, py)
+                    await asyncio.sleep(R(0.010, 0.022))
+                await asyncio.sleep(R(0.010, 0.022))
+                await page.mouse.down()
+                await asyncio.sleep(R(0.020, 0.036))
+                dsteps = random.randint(6, 8)
+                span_x = (sx + dist) - tx_end
+                for i in range(1, dsteps + 1):
+                    t = i / dsteps
+                    e = 1.0 - (1.0 - t) ** 2.6
+                    dy = math.sin(t * math.pi) * R(-2.2, 2.2)
+                    await page.mouse.move(tx_end + span_x * e, ty_end + dy)
+                    await asyncio.sleep(R(0.012, 0.024))
+                await asyncio.sleep(R(0.004, 0.012))
+                await page.mouse.up()
+                return True
             if fast and not _USING_STEALTH_PATCH:
                 # ponytail: CloakBrowser humanize=True + _FAST_HUMAN_CONFIG generates curved Bezier motion in one move (~0.45s)
                 await page.mouse.move(sx + R(-1.5, 1.5), sy + R(-1.5, 1.5))

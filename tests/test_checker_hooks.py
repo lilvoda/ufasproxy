@@ -3534,6 +3534,7 @@ def test_patchright_human_drag_clearance_and_early_snapback_exit(monkeypatch):
 def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
     import asyncio as _asyncio
     import types as _types
+    real_human_drag = obv._human_drag
 
     # 1. _solve_waf_impl waits for in-flight verify.captcha when ver_req_evt fires instead of snapback-aborting at 0.4s
     class _InFlightPage:
@@ -3752,6 +3753,32 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
             async def query_selector(self, sel): return _Btn3() if ".content-but" in sel else (dead_pw if "password" in sel else email_ok)
         kind5, res5 = await obv.do_login_via_browser(_DeadPage(), None, "user1", "TestPass123", wid=0)
         assert kind5 == "ERR" and res5.get("message") == "form_input_not_ready"
+
+        # 2f. _human_drag under Patchright performs off-knob Bezier approach + 6-8 ballistic ease-out frames
+        ev_trace = []
+        class _MouseSpy2:
+            async def move(self, x, y): ev_trace.append(("M", x, y))
+            async def down(self): ev_trace.append(("D",))
+            async def up(self): ev_trace.append(("U",))
+        class _DragPage2:
+            mouse = _MouseSpy2()
+        saved_pr_f = obv._USING_PATCHRIGHT
+        saved_sp_f = obv._USING_STEALTH_PATCH
+        obv._USING_PATCHRIGHT = True
+        obv._USING_STEALTH_PATCH = False
+        try:
+            ok_d = await real_human_drag(_DragPage2(), None, 480.0, 346.0, 280.0, fast=True)
+            assert ok_d is True
+            d_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "D")
+            u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
+            drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
+            assert d_idx >= 11
+            assert 6 <= len(drag_pts) <= 8
+            assert all(drag_pts[i] < drag_pts[i + 1] for i in range(len(drag_pts) - 1))
+            assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 2.0
+        finally:
+            obv._USING_PATCHRIGHT = saved_pr_f
+            obv._USING_STEALTH_PATCH = saved_sp_f
 
     _asyncio.run(_run_login_guards())
 
