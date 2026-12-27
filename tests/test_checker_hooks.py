@@ -4033,6 +4033,95 @@ def test_cross_os_xvfb_arm64_proot_and_termux_paths(tmp_path, monkeypatch):
     assert inst._linux_chrome_deps_needed() is True
 
 
+def test_patchright_early_slider_breakout_and_per_browser_fill_lock(monkeypatch):
+    import asyncio as _asyncio
+    import time as _time
+    import old_browser_vpn as obv
+
+    async def _run():
+        saved_pr = obv._USING_PATCHRIGHT
+        try:
+            obv._USING_PATCHRIGHT = True
+            lk = _asyncio.Lock()
+            used_lock = {"clicks": [], "clicked": False, "solved": False}
+
+            class _FakeIn:
+                async def evaluate(self, *a): return None
+                async def fill(self, v): pass
+                async def input_value(self): return self._v
+
+            in_e, in_p = _FakeIn(), _FakeIn()
+            in_e._v, in_p._v = "u@gmail.com", "Pass1234"
+
+            class _Kb:
+                async def insert_text(self, t): pass
+
+            class _FastWafPage:
+                url = obv.LOGIN_PAGE
+                _obv_warmed = False
+                def __init__(self):
+                    self.listeners = {}
+                    self.keyboard = _Kb()
+                    self.load_states = []
+                def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+                def remove_listener(self, ev, fn):
+                    if fn in self.listeners.get(ev, []):
+                        self.listeners[ev].remove(fn)
+                async def _emit(self, ev, obj):
+                    for fn in list(self.listeners.get(ev, [])):
+                        res = fn(obj)
+                        if _asyncio.iscoroutine(res):
+                            await res
+                async def wait_for_load_state(self, state="load", timeout=2500):
+                    self.load_states.append(state)
+                async def wait_for_selector(self, *a, **kw): return None
+                async def query_selector_all(self, sel): return [in_e, in_p]
+                async def query_selector(self, sel):
+                    if ".content-but" in sel: return _Btn(self)
+                    return in_e if "text" in sel else in_p
+                async def evaluate(self, js, *a):
+                    if "vis" in js and "failed" in js:
+                        return {"vis": used_lock["clicked"] and not used_lock["solved"], "failed": False}
+                    return False
+
+            class _Btn:
+                def __init__(self, pg): self._pg = pg
+                async def get_attribute(self, k): return "content-but"
+                async def click(self, **kw):
+                    used_lock["clicks"].append(lk.locked())
+                    used_lock["clicked"] = True
+                    if used_lock["solved"]:
+                        class _Req:
+                            method = "POST"
+                            url = "https://accountmtapi.mobilelegends.com/login"
+                            post_data = '{"op":"new_login_pwd"}'
+                        class _Rsp:
+                            status = 200
+                            url = _Req.url
+                            request = _Req()
+                            async def text(self): return '{"code":1001,"message":"Error_PasswdError"}'
+                        await self._pg._emit("request", _Req())
+                        await self._pg._emit("response", _Rsp())
+
+            fp = _FastWafPage()
+            async def _fake_solve(p, ctx, **kw):
+                used_lock["solved"] = True
+                return True
+            monkeypatch.setattr(obv, "solve_waf", _fake_solve)
+            t0 = _time.monotonic()
+            kind, res = await obv.do_login_via_browser(fp, None, "u@gmail.com", "Pass1234", wid=0, fill_lock=lk)
+            dt = _time.monotonic() - t0
+            assert used_lock["clicks"] == [True, True]
+            assert fp.load_states == ["load"]  # no slow networkidle wait
+            assert dt < 2.2, f"expected early slider breakout (<2.2s instead of 4.5s+ stalls), got {dt:.2f}s"
+            assert kind == "INVALID" and res.get("message") == "Error_PasswdError"
+        finally:
+            obv._USING_PATCHRIGHT = saved_pr
+
+    _asyncio.run(_run())
+
+
+
 
 
 
