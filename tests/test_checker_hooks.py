@@ -4121,6 +4121,73 @@ def test_patchright_early_slider_breakout_and_per_browser_fill_lock(monkeypatch)
     _asyncio.run(_run())
 
 
+def test_patchright_high_rtt_waf_html_wait_and_linux_cpu_flags(monkeypatch):
+    import asyncio as _asyncio
+    import old_browser_vpn as obv
+
+    async def _run():
+        saved_pr = obv._USING_PATCHRIGHT
+        try:
+            obv._USING_PATCHRIGHT = True
+            waits = []
+
+            class _SlowWafPage:
+                url = obv.LOGIN_PAGE
+                _obv_warmed = True
+                def __init__(self):
+                    self.listeners = {}
+                def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+                def remove_listener(self, ev, fn):
+                    if fn in self.listeners.get(ev, []):
+                        self.listeners[ev].remove(fn)
+                async def wait_for_selector(self, sel, **kw):
+                    if "sliding-slider" in sel and "timeout" in kw:
+                        waits.append(kw["timeout"])
+                async def evaluate(self, js, *a):
+                    if "thumb:" in js:
+                        return {"thumb": False, "nc": True}
+                    if "vis" in js and "failed" in js:
+                        return {"vis": False, "failed": False}
+                    return False
+
+            sp = _SlowWafPage()
+            class _FakeIn:
+                async def evaluate(self, *a): return None
+                async def input_value(self): return self._v
+            in_e, in_p = _FakeIn(), _FakeIn()
+            in_e._v, in_p._v = "u@gmail.com", "Pass123456"
+            class _Btn:
+                async def get_attribute(self, k): return "content-but"
+                async def click(self, **kw):
+                    class _Req:
+                        method = "POST"
+                        url = "https://accountmtapi.mobilelegends.com/"
+                        post_data = '{"op":"new_login_pwd"}'
+                    class _Rsp:
+                        status = 200
+                        url = _Req.url
+                        request = _Req()
+                        async def text(self): return "<html>aliyun_waf_aa</html>"
+                    for fn in list(sp.listeners.get("request", [])):
+                        fn(_Req())
+                    for fn in list(sp.listeners.get("response", [])):
+                        await fn(_Rsp())
+            class _Kb:
+                async def insert_text(self, t): pass
+            sp.keyboard = _Kb()
+            sp.query_selector_all = lambda _s: _asyncio.sleep(0, result=[in_e, in_p])
+            sp.query_selector = lambda s: _asyncio.sleep(0, result=_Btn() if ".content-but" in s else (in_e if ("text" in s or "email" in s) else in_p))
+
+            k, r = await obv.do_login_via_browser(sp, None, "u@gmail.com", "Pass123456", wid=0)
+            assert waits == [12500]
+            assert k == "WAF"
+        finally:
+            obv._USING_PATCHRIGHT = saved_pr
+
+    _asyncio.run(_run())
+
+
+
 
 
 

@@ -369,7 +369,8 @@ class MuseAgent:
         ops_per_ms = round(ops / elapsed_ms, 2)
         speed_factor = max(0.6, min(1.5, ops_per_ms / 180.0))
         ram_cap = max(1, int((ram_mb - 600) // 350))
-        cpu_cap = max(1, int(round(cpu_cores * speed_factor * 1.5)))
+        cpu_mult = 1.5 if os.name == "nt" else 1.0
+        cpu_cap = max(1, int(round(cpu_cores * speed_factor * cpu_mult)))
         rec_workers = max(1, min(20, ram_cap, cpu_cap))
         res = {
             "cpu_cores": cpu_cores,

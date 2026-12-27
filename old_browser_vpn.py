@@ -311,7 +311,7 @@ def _ensure_xvfb_display(force_new: bool = False) -> str | None:
             continue
         try:
             proc = subprocess.Popen(
-                [xvfb_bin, f':{disp_num}', '-screen', '0', '1920x1080x24', '-nolisten', 'tcp'],
+                [xvfb_bin, f':{disp_num}', '-screen', '0', '1280x720x24', '-nolisten', 'tcp'],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -2391,7 +2391,7 @@ def load_proxies(path: str) -> list[str]:
     return out
 
 PROXY_API_PROBE_TIMEOUT = 5
-MAX_PROXY_PING_MS = 3500
+MAX_PROXY_PING_MS = 5500
 
 def _probe_ok_http_code(code: int) -> bool:
     """Return True iff MT API HTTP status indicates reachable, unblocked endpoint."""
@@ -2871,8 +2871,8 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
 
     box = None
     _mount_waits = (0.05, 0.05, 0.07, 0.09, 0.12, 0.15)
-    _mount_cap = 40 if (_USING_PATCHRIGHT and _METER_PROXY is not None) else 28
-    for _mi in range(_mount_cap):  # wait for cold Aliyun slider to mount (extend over metered high-RTT proxies)
+    _mount_cap = 65 if _USING_PATCHRIGHT else 28
+    for _mi in range(_mount_cap):  # wait for cold Aliyun slider to mount (extend over high-RTT proxies like TrueProxies)
         try:
             box = await page.evaluate(_SLIDER_BOX_JS)
         except Exception:
@@ -4529,7 +4529,7 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
         if _PLAT['is_proot']:
             pr_args.append('--no-zygote')
         if not _PLAT['is_win']:
-            pr_args.extend(['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=swiftshader'])
+            pr_args.extend(['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=swiftshader', '--num-raster-threads=1', '--renderer-process-limit=1', '--disable-gpu-vsync'])
         if proxy_server:
             pr_args.append(f'--proxy-server={proxy_server}')
             pr_args.append('--proxy-bypass-list=<-loopback>')
@@ -5295,7 +5295,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                 if api_result["waf_blocked"]:
                     break
                 if api_result["had_waf"]:
-                    sl_wait_ms = 5500 if _USING_PATCHRIGHT else 2500
+                    sl_wait_ms = 9000 if _USING_PATCHRIGHT else 2500
                     if api_result["waf_html"]:
                         try:
                             _dom_st = await page.evaluate("""() => ({
@@ -5303,11 +5303,11 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                                 nc: !!(document.querySelector('[id*="sliding"], #waf_nc_block, script[src*="nocaptcha"], script[src*="awsc"]'))
                             })""")
                             if isinstance(_dom_st, dict):
-                                sl_wait_ms = (6500 if _USING_PATCHRIGHT else 3500) if (_dom_st.get('thumb') or _dom_st.get('nc')) else (3000 if _USING_PATCHRIGHT else 1200)
+                                sl_wait_ms = (12500 if _USING_PATCHRIGHT else 3500) if (_dom_st.get('thumb') or _dom_st.get('nc')) else (9000 if _USING_PATCHRIGHT else 1200)
                             else:
-                                sl_wait_ms = (6500 if _USING_PATCHRIGHT else 3500) if _dom_st else (3000 if _USING_PATCHRIGHT else 1200)
+                                sl_wait_ms = (12500 if _USING_PATCHRIGHT else 3500) if _dom_st else (9000 if _USING_PATCHRIGHT else 1200)
                         except Exception:
-                            sl_wait_ms = 3500 if _USING_PATCHRIGHT else 1500
+                            sl_wait_ms = 9000 if _USING_PATCHRIGHT else 1500
                     try:
                         await page.wait_for_selector(
                             '#aliyunCaptcha-sliding-slider, .btn_slide, [id*="sliding-slider"]',
