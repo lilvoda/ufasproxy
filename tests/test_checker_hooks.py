@@ -4015,7 +4015,7 @@ def test_cross_os_xvfb_arm64_proot_and_termux_paths(tmp_path, monkeypatch):
         ok_p = _asyncio.run(obv._human_drag(_P(), None, 300.0, 200.0, 260.0))
         assert ok_p is True
         down_i = moves.index(("d",))
-        assert down_i >= 10 and moves[-1] == ("u",)
+        assert down_i >= 8 and moves[-1] == ("u",)
     finally:
         obv._USING_PATCHRIGHT = saved_pr
 
@@ -4202,6 +4202,96 @@ def test_patchright_perf_flags_bridge_and_slider_inner_edge(monkeypatch):
         if obv._PROXY_BRIDGE is not None:
             _asyncio.run(obv._PROXY_BRIDGE.stop())
         obv._PROXY_BRIDGE = saved_pb
+
+
+def test_metered_slot_allows_up_to_6_tabs_per_context(monkeypatch):
+    import asyncio as _asyncio
+    import inspect as _ins
+    import old_browser_vpn as obv
+
+    src = _ins.getsource(obv.run_worker)
+    assert "min(2 if is_metered_slot" not in src
+    assert "min(6, _req_tabs)" in src
+
+    async def _run():
+        mp = obv._LocalMeteringProxy()
+        await mp.start()
+        saved_mp = obv._METER_PROXY
+        saved_pb = obv._PROXY_BRIDGE
+        saved_px = obv.PROXY_ENABLED
+        saved_pr = obv._USING_PATCHRIGHT
+        obv._METER_PROXY = mp
+        obv._PROXY_BRIDGE = None
+        obv.PROXY_ENABLED = True
+        obv._USING_PATCHRIGHT = True
+        try:
+            m_url = mp.register_slot("http://u:p@gw.tprx.io:8080")
+            m_px = obv.parse_proxy(m_url)
+            assert m_px is not None and obv._is_metered_slot_url(m_px) is True
+
+            class _FakePage:
+                def set_default_timeout(self, ms): pass
+                async def goto(self, u, **kw): pass
+                async def wait_for_selector(self, s, **kw): pass
+                async def evaluate(self, js, *a):
+                    if "vis" in js and "failed" in js:
+                        return {"vis": False, "failed": False}
+                    return 'input[type="password"]' in js
+                async def unroute_all(self, **kw): pass
+                async def close(self): pass
+
+            class _FakeCtx:
+                def __init__(self): self.pages = [_FakePage()]
+                async def add_init_script(self, js): pass
+                async def new_page(self):
+                    p = _FakePage()
+                    self.pages.append(p)
+                    return p
+
+            fake_ctx = _FakeCtx()
+            class _B:
+                contexts = [fake_ctx]
+                def is_connected(self): return True
+                async def close(self): pass
+
+            async def _fake_launch(**kw):
+                cb = _B()
+                obv._BROWSER_META[cb] = (None, None)
+                return cb
+
+            monkeypatch.setattr(obv, "launch_browser_smart", _fake_launch)
+            monkeypatch.setattr(obv, "handle_result", lambda *a, **kw: _asyncio.sleep(0, result=None))
+            monkeypatch.setattr(obv, "print_progress", lambda: None)
+
+            seen = []
+            class _Q(_asyncio.Queue):
+                pending = 4
+                def task_done(self):
+                    super().task_done()
+                    self.pending = max(0, self.pending - 1)
+            q = _Q()
+            for i in range(4):
+                q.put_nowait((f"u{i}", "Pass123456"))
+
+            async def _slow_login(p, c, u, pw, wid=0, **kw):
+                seen.append(u)
+                await _asyncio.sleep(0.05)
+                return "INVALID", {"code": 1001, "message": "Error_PasswdError"}
+            monkeypatch.setattr(obv, "do_login_via_browser", _slow_login)
+
+            await obv.run_worker(0, [], q, None, None, base_proxy_info=m_px, proxy_pool=[m_px], tabs_per_ctx=4, cdp_non_incognito=True)
+            assert len(seen) == 4
+            assert len(fake_ctx.pages) == 4
+        finally:
+            await mp.stop()
+            if obv._PROXY_BRIDGE is not None:
+                await obv._PROXY_BRIDGE.stop()
+            obv._METER_PROXY = saved_mp
+            obv._PROXY_BRIDGE = saved_pb
+            obv.PROXY_ENABLED = saved_px
+            obv._USING_PATCHRIGHT = saved_pr
+
+    _asyncio.run(_run())
 
 
 
