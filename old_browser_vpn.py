@@ -2702,33 +2702,34 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
         if not use_touch:
             R = lambda a, b: a + random.random() * (b - a)
             if _USING_PATCHRIGHT or _USING_STEALTH_PATCH:
-                # Replicate CloakBrowser humanize curve: off-knob Bezier approach + 6-8 ballistic ease-out drag frames
+                # Replicate CloakBrowser humanize curve: off-knob Bezier approach + smooth single-arc ballistic drag
                 ax0 = max(10.0, sx + R(-140.0, 160.0))
-                ay0 = max(10.0, sy + R(-260.0, -90.0))
-                app_steps = random.randint(10, 13)
-                cx_off = R(-25.0, 25.0)
-                cy_off = R(-20.0, 20.0)
-                tx_end = sx + R(-1.5, 1.5)
-                ty_end = sy + R(-1.5, 1.5)
+                ay0 = max(10.0, sy + R(-240.0, -80.0))
+                app_steps = random.randint(12, 16)
+                cx_off = R(-28.0, 28.0)
+                cy_off = R(-22.0, 22.0)
+                tx_end = sx + R(-1.2, 1.2)
+                ty_end = sy + R(-1.2, 1.2)
                 for i in range(app_steps + 1):
                     t = i / app_steps
                     mt = 1.0 - t
                     px = mt * mt * ax0 + 2 * mt * t * ((ax0 + tx_end) / 2 + cx_off) + t * t * tx_end
                     py = mt * mt * ay0 + 2 * mt * t * ((ay0 + ty_end) / 2 + cy_off) + t * t * ty_end
                     await page.mouse.move(px, py)
-                    await asyncio.sleep(R(0.010, 0.022))
-                await asyncio.sleep(R(0.010, 0.022))
+                    await asyncio.sleep(R(0.008, 0.016))
+                await asyncio.sleep(R(0.015, 0.030))
                 await page.mouse.down()
-                await asyncio.sleep(R(0.020, 0.036))
-                dsteps = random.randint(6, 8)
+                await asyncio.sleep(R(0.025, 0.045))
+                dsteps = random.randint(12, 16)
+                arc_amp = R(-5.0, 5.0)
                 span_x = (sx + dist) - tx_end
                 for i in range(1, dsteps + 1):
                     t = i / dsteps
-                    e = 1.0 - (1.0 - t) ** 2.6
-                    dy = math.sin(t * math.pi) * R(-2.2, 2.2)
+                    e = 1.0 - (1.0 - t) ** 2.4
+                    dy = math.sin(t * math.pi) * arc_amp + (R(-0.25, 0.25) if i < dsteps else 0.0)
                     await page.mouse.move(tx_end + span_x * e, ty_end + dy)
-                    await asyncio.sleep(R(0.012, 0.024))
-                await asyncio.sleep(R(0.004, 0.012))
+                    await asyncio.sleep(R(0.010, 0.020))
+                await asyncio.sleep(R(0.010, 0.022))
                 await page.mouse.up()
                 return True
             if fast and not _USING_STEALTH_PATCH:

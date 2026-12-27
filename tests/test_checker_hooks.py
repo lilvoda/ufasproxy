@@ -3773,7 +3773,7 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
             u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
             drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
             assert d_idx >= 11
-            assert 6 <= len(drag_pts) <= 8
+            assert 12 <= len(drag_pts) <= 16
             assert all(drag_pts[i] < drag_pts[i + 1] for i in range(len(drag_pts) - 1))
             assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 2.0
         finally:
