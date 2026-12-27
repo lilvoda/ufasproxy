@@ -58,7 +58,6 @@ _BG_TASKS: set[asyncio.Task] = set()
 _INIT_RESOLVER_HOSTS: set[str] = set()
 _BROWSER_MOUSE_LOCKS: "weakref.WeakKeyDictionary[object, asyncio.Lock]" = weakref.WeakKeyDictionary()
 _WIN_FILL_LOCKS: "weakref.WeakKeyDictionary[object, asyncio.Lock]" = weakref.WeakKeyDictionary()
-_METERED_BOOT_SEMS: "weakref.WeakKeyDictionary[object, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
 
 def _get_win_fill_lock() -> asyncio.Lock:
     """Serialize brief WinGUI form fills (not drags) so Chrome focus races never truncate passwords."""
@@ -68,15 +67,6 @@ def _get_win_fill_lock() -> asyncio.Lock:
         lk = asyncio.Lock()
         _WIN_FILL_LOCKS[loop] = lk
     return lk
-
-def _get_metered_boot_sem() -> asyncio.Semaphore:
-    """Limit concurrent cold context boots on metered 10 Mbps pools to avoid bandwidth stampedes."""
-    loop = asyncio.get_running_loop()
-    sem = _METERED_BOOT_SEMS.get(loop)
-    if sem is None:
-        sem = asyncio.Semaphore(2)
-        _METERED_BOOT_SEMS[loop] = sem
-    return sem
 
 def _track_bg_task(coro) -> asyncio.Task:
     t = asyncio.create_task(coro)
@@ -5035,9 +5025,9 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                         nonlocal email_input, pwd_input, _skip_initial_submit
                         if (not getattr(page, '_obv_warmed', False)) and hasattr(page, 'wait_for_load_state'):
                             with contextlib.suppress(Exception):
-                                await page.wait_for_load_state('load', timeout=12000)
+                                await page.wait_for_load_state('load', timeout=8000)
                             with contextlib.suppress(Exception):
-                                await page.wait_for_load_state('networkidle', timeout=5000)
+                                await page.wait_for_load_state('networkidle', timeout=2500)
                         _flk = _get_win_fill_lock() if _PLAT.get('is_win') else contextlib.nullcontext()
                         async with _flk:
                             for _ftry in range(3):
@@ -7675,10 +7665,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 return False
             seen_ep = vpn_coord.epoch if vpn_coord else 0
             try:
-                _boot_cm = _get_metered_boot_sem() if is_metered_slot else contextlib.nullcontext()
-                async with _boot_cm:
-                    _opened_ctx = await open_context_and_page(rotate_ip=(rotate_ip or t > 0))
-                if _opened_ctx:
+                if await open_context_and_page(rotate_ip=(rotate_ip or t > 0)):
                     if await ensure_slider_cleared():
                         return True
                     if vpn_coord and t >= (tries - 1):
@@ -8264,7 +8251,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
             ):
                 return
         if is_metered_slot and wid > 0 and not (wave_limit and _checked_plus_pending() >= wave_limit):
-            await asyncio.sleep(min(3.5, wid * 0.75))
+            await asyncio.sleep(min(2.0, wid * 0.5))
         _boot_tries = 2 if is_metered_slot else 4
         _boot_ok = await _open_ready_ctx(max_tries=_boot_tries)
         if not _boot_ok:

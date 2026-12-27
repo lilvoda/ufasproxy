@@ -3663,9 +3663,8 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
         kind2, res2 = await obv.do_login_via_browser(wp2, None, "user1", "TestPass123", wid=0)
         assert kind2 == "INVALID" and res2.get("message") == "Error_PasswdError"
 
-        # 2c. _get_metered_boot_sem caps concurrent cold boots at 2 per loop
-        sem = obv._get_metered_boot_sem()
-        assert sem._value == 2
+        # 2c. _get_win_fill_lock returns shared asyncio.Lock per event loop
+        assert obv._get_win_fill_lock() is obv._get_win_fill_lock()
 
         # 2d. fill() retry recovers if initial focus loss drops password characters
         fill_counts = {"n": 0}
