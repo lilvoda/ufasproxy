@@ -8008,7 +8008,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             raise RuntimeError("ufasproxy lease expired/closed - stopping worker")
                         _use_lk_t, _use_bf_t = _needs_browser_drag_lock(shared_browser, n_tabs)
                         _mlk = _get_browser_mouse_lock(cur_browser) if _use_lk_t else None
-                        _wflk = _mlk if _mlk is not None else contextlib.nullcontext()
+                        _wflk = _get_win_fill_lock() if _PLAT.get('is_win') else _mlk
                         kind, res_data = await do_login_via_browser(
                             p_tab, ctx, u, pw, wid, waf_lock=(waf_lock if _use_lk_t else None),
                             drag_lock=_mlk, bring_front=_use_bf_t, fill_lock=_wflk,
