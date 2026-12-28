@@ -578,6 +578,26 @@ def _save_http_cache_seed(src_dir: str, seed_dir: str | None = None, ttl_s: floa
         except Exception:
             return False
 
+
+def _prune_stale_cache_dirs(max_age_s: float = 21600.0) -> int:
+    """Delete orphaned obv_cache_* temp dirs older than max_age_s left by killed runs."""
+    tmp_root = tempfile.gettempdir()
+    cutoff = time.time() - max(60.0, float(max_age_s))
+    removed = 0
+    try:
+        with os.scandir(tmp_root) as it:
+            for ent in it:
+                if ent.name.startswith("obv_cache_") and ent.is_dir(follow_symlinks=False):
+                    try:
+                        if ent.stat(follow_symlinks=False).st_mtime < cutoff:
+                            shutil.rmtree(ent.path, ignore_errors=True)
+                            removed += 1
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    return removed
+
 def _alloc_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(('127.0.0.1', 0))
@@ -4584,15 +4604,30 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
             '--no-default-browser-check',
             '--mute-audio',
             '--disable-quic',
+            '--dns-prefetch-disable',
             '--disable-background-networking',
+            '--disable-background-timer-throttling',
             '--disable-renderer-backgrounding',
             '--disable-backgrounding-occluded-windows',
+            '--disable-component-update',
+            '--disable-domain-reliability',
+            '--disable-breakpad',
             '--disable-extensions',
             '--disable-sync',
             '--no-pings',
+            '--renderer-process-limit=1',
+            '--disk-cache-size=33554432',
+            '--media-cache-size=1048576',
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--enforce-webrtc-ip-permission-check',
-            '--js-flags=--max-old-space-size=384',
+            '--disable-features=' + ','.join((
+                'OptimizationHints', 'OptimizationTargetPrediction', 'OptimizationGuideModelDownloading',
+                'NetworkTimeServiceQuerying', 'DnsOverHttps', 'AsyncDns', 'MediaRouter',
+                'DialMediaRouteProvider', 'HttpsUpgrades', 'BackForwardCache',
+                'SpareRendererForSitePerProcess', 'SpeculativeServiceWorkerStartOnQueryInput',
+                'Translate', 'AcceptCHFrame', 'LensOverlay',
+            )),
+            '--js-flags=--max-old-space-size=256',
         ]
         if disk_cache_dir:
             pr_args.append(f'--disk-cache-dir={disk_cache_dir}')
@@ -4601,7 +4636,7 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
         if _PLAT['is_proot']:
             pr_args.append('--no-zygote')
         if not _PLAT['is_win']:
-            pr_args.extend(['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=swiftshader', '--num-raster-threads=1', '--renderer-process-limit=1', '--disable-gpu-vsync'])
+            pr_args.extend(['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=swiftshader', '--num-raster-threads=1', '--disable-gpu-vsync'])
         if proxy_server:
             pr_args.append(f'--proxy-server={proxy_server}')
             pr_args.append('--proxy-bypass-list=<-loopback>')
@@ -5123,7 +5158,8 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
         async def _inputs_match() -> bool:
             try:
                 if hasattr(email_input, 'input_value') and hasattr(pwd_input, 'input_value'):
-                    if (await email_input.input_value()) != user or (await pwd_input.input_value()) != passw:
+                    ev, pv = await asyncio.gather(email_input.input_value(), pwd_input.input_value())
+                    if ev != user or pv != passw:
                         return False
                 vals = await page.evaluate(_form_vals_js)
                 if isinstance(vals, (list, tuple)) and len(vals) >= 2 and (vals[0] is not None or vals[1] is not None):
@@ -5223,7 +5259,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                                 else:
                                     await email_input.fill(user)
                                     await pwd_input.fill(passw)
-                                await asyncio.sleep(0.06 if _ftry == 0 else 0.12)
+                                await asyncio.sleep(0.02 if _ftry == 0 else 0.06)
                                 if await _inputs_match():
                                     break
                             if not await _inputs_match():
@@ -5240,7 +5276,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                                                 return 'CLIENT_INVALID_FMT'
                                         except Exception:
                                             break
-                                        await asyncio.sleep(0.08)
+                                        await asyncio.sleep(0.04)
                                         _cls = (await btn.get_attribute('class')) or ''
                                         if 'content-but-no' not in _cls:
                                             break
@@ -5294,30 +5330,36 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                     if btn: await btn.click()
                     else: await page.keyboard.press('Enter')
 
-        async def _wait_req_or_early_slider(max_s: float = 1.5):
+        async def _wait_req_or_early_slider(max_s: float = 1.5) -> str:
             if req_sent.is_set() or resp_event.is_set():
-                return
+                return ''
             try:
                 await asyncio.wait_for(req_sent.wait(), timeout=min(0.18, max_s))
-                return
+                return ''
             except asyncio.TimeoutError:
                 pass
             if req_sent.is_set() or resp_event.is_set():
-                return
+                return ''
             try:
                 _st_q = await page.evaluate(_SLIDER_STATE_JS)
                 if _st_q and _st_q.get('vis'):
-                    return
+                    return 'SLIDER'
+                if await page.evaluate(_client_err_js, [user, passw]):
+                    return 'CLIENT_ERR'
             except Exception:
                 pass
             if max_s > 0.18 and not resp_event.is_set():
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(req_sent.wait(), timeout=max_s - 0.18)
+            return ''
 
-        # 3. Fast client-validation + early slider check (avoid 1.5s blind sleep if frontend slider popped before POST)
+        # 3. Fast client-validation + early slider check (avoid 1.5s blind sleep if slider/client-err popped before POST)
+        _early_wait_tag = ''
         if not _skip_initial_submit:
-            await _wait_req_or_early_slider(1.5)
-        _early_slider = bool(_skip_initial_submit)
+            _early_wait_tag = await _wait_req_or_early_slider(1.5)
+        if _early_wait_tag == 'CLIENT_ERR' and not req_sent.is_set() and not resp_event.is_set() and not api_result["json"] and not api_result["had_waf"]:
+            return 'INVALID', {'message': 'Client_InvalidPasswordRule'}
+        _early_slider = bool(_skip_initial_submit or _early_wait_tag == 'SLIDER')
         if not _early_slider and not req_sent.is_set() and not resp_event.is_set() and not api_result["json"] and not api_result["had_waf"] and not api_result["proxy_err"]:
             try:
                 if _USING_PATCHRIGHT and not vue_submitted and not await _inputs_match():
@@ -6322,6 +6364,21 @@ _BLOCKED_HOSTS = (
     'byteoversea.com',
     'tiktok.com',
     '158.177.38.248',
+    'dns.google',
+    'chrome.cloudflare-dns.com',
+    'mozilla.cloudflare-dns.com',
+    'googletagmanager.com',
+    'googlesyndication.com',
+    'doubleclick.net',
+    'google-analytics.com',
+    'connect.facebook.net',
+    'appsflyer.com',
+    'adjust.com',
+    'branch.io',
+    'sentry-cdn.com',
+    'analytics.tiktok.com',
+    'fonts.googleapis.com',
+    'fonts.gstatic.com',
 )
 
 def _is_blocked_host_only(host: str) -> bool:
@@ -7887,7 +7944,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
     inflight_tabs = 0
     recovering = False
     tab0_done = False
-    ACCOUNTS_PER_CTX = 400 if is_metered_slot else 120
+    ACCOUNTS_PER_CTX = 400 if is_metered_slot else 250
 
     async def _recover_ctx(local_gen: int, reason: str, target_tab: int = 0):
         nonlocal ctx_gen, ctx_accts, ctx_waf_hits, ctx_ok_streak, slider_cleared, recovering
@@ -8760,9 +8817,12 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
             break
         max_js = max((r[1] for r in ok_res), default=t1_js)
         tp = len(ok_res) / dt
-        if dt > max(0.55, t1 * 2.2) or max_js > max(260.0, t1_js * 2.0):
+        if dt > max(0.85 if n <= 4 else 0.55, t1 * (2.6 if n <= 4 else 2.2)) or max_js > max(260.0, t1_js * 2.0):
             break
-        if tp < best_tp * 1.15:
+        # At low concurrency (n<=4), Playwright context IPC serialization keeps tp flat even when CPU is idle.
+        if n > 4 and tp < best_tp * 1.08:
+            break
+        if n <= 4 and tp < best_tp * 0.90:
             break
         if last_steal >= 10.0:
             break
@@ -9805,6 +9865,7 @@ async def async_main():
             _VPNPOOL_CFG['api_url'] = vpn_api_url
         _init_resolver_rules = _build_proxy_host_resolver_rules() if PROXY_ENABLED else ''
         _load_static_cache()
+        _prune_stale_cache_dirs()
         await ensure_browser_slot(0)
 
         spawn_w = min(NUM_CONTEXTS, max(1, len(queue)))
@@ -9937,7 +9998,7 @@ async def async_main():
                 'rot_502': {},
                 'rot_waf_blk': {},
             })
-            if PROXY_ENABLED and _build_proxy_host_resolver_rules() != _init_resolver_rules:
+            if PROXY_ENABLED and _build_proxy_host_resolver_rules() != _init_resolver_rules and not _is_cdp_non_incognito_browser(browser_slots[0]['browser']):
                 await ensure_browser_slot(0, force_relaunch=True, stale_browser=browser_slots[0]['browser'])
             _di_cnt = sum(1 for _sm in slot_modes if _sm == 'dataimpulse')
             _vpn_cnt = len(slot_modes) - _di_cnt

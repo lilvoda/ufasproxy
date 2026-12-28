@@ -4319,6 +4319,55 @@ def test_http_cache_seed_save_and_clone_filters_secrets_and_respects_ttl(tmp_pat
     assert obv._seed_worker_cache_dir(str(w1_dir), seed_dir=str(seed_dir)) is False
 
 
+def test_efficiency_cache_prune_blocked_hosts_and_benchmark_scaling(tmp_path, monkeypatch):
+    import asyncio
+    import os
+    import time
+
+    # 1. _prune_stale_cache_dirs deletes only stale obv_cache_* dirs
+    old_c = tmp_path / "obv_cache_old_1"
+    fresh_c = tmp_path / "obv_cache_fresh_2"
+    other_d = tmp_path / "keep_other"
+    for d in (old_c, fresh_c, other_d):
+        d.mkdir()
+    stale_t = time.time() - 3600
+    os.utime(old_c, (stale_t, stale_t))
+    monkeypatch.setattr(obv.tempfile, "gettempdir", lambda: str(tmp_path))
+    assert obv._prune_stale_cache_dirs(max_age_s=600.0) == 1
+    assert not old_c.exists() and fresh_c.exists() and other_d.exists()
+
+    # 2. Expanded _BLOCKED_HOSTS drops DoH/trackers/fonts while keeping login/captcha hosts
+    for bh in ("dns.google", "googletagmanager.com", "fonts.gstatic.com", "connect.facebook.net"):
+        assert obv._is_blocked_host_only(bh) is True
+    for okh in ("mtacc.mobilelegends.com", "accountmtapi.mobilelegends.com", "sg-captcha.alicdn.com"):
+        assert obv._is_blocked_host_only(okh) is False
+
+    # 3. _benchmark_vps_capacity does not stall at best_n=1 on fast multi-core IPC flat curve at n=2
+    class _FastPage:
+        async def evaluate(self, _js):
+            return 50.0
+    class _FastCtx:
+        async def new_page(self):
+            return _FastPage()
+        async def close(self):
+            pass
+    class _FastBrowser:
+        def __init__(self):
+            self._ipc_lock = asyncio.Lock()
+        async def new_context(self):
+            # Brief IPC lock + parallel renderer work; n=2 yields flat/sub-1.15x tp vs n=1
+            async with self._ipc_lock:
+                await asyncio.sleep(0.015)
+            await asyncio.sleep(0.04)
+            return _FastCtx()
+
+    hw = {"cpus": 12.0, "avail_mb": 4800, "no_swap": False, "hw_max": 12}
+    monkeypatch.setattr(obv, "_read_linux_cpu_ticks", lambda: None)
+    monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw)
+    best_n, two_t, headroom_max, _ = asyncio.run(obv._benchmark_vps_capacity(_FastBrowser(), hw=hw))
+    assert best_n >= 4 and two_t is True and headroom_max >= best_n
+
+
 
 
 
