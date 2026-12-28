@@ -4390,6 +4390,22 @@ def test_efficiency_cache_prune_blocked_hosts_and_benchmark_scaling(tmp_path, mo
     best_n, two_t, headroom_max, _ = asyncio.run(obv._benchmark_vps_capacity(_FastBrowser(), hw=hw))
     assert best_n >= 4 and two_t is True and headroom_max >= best_n
 
+    # 4. Linux SwiftShader (is_win=False, V8>=95ms) caps auto contexts to 1 to prevent F001 frame jank
+    class _SwiftPage:
+        async def evaluate(self, _js):
+            return 125.0
+    class _SwiftCtx:
+        async def new_page(self):
+            return _SwiftPage()
+        async def close(self):
+            pass
+    class _SwiftBrowser:
+        async def new_context(self):
+            return _SwiftCtx()
+    monkeypatch.setitem(obv._PLAT, "is_win", False)
+    bn_sw, t2_sw, hmax_sw, _ = asyncio.run(obv._benchmark_vps_capacity(_SwiftBrowser(), hw=hw))
+    assert bn_sw == 1 and t2_sw is True and hmax_sw == 1
+
 
 
 

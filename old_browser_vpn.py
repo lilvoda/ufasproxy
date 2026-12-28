@@ -8847,6 +8847,10 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
 
     slow_host = t1_js >= 240.0 or last_steal >= 8.0 or no_swap
     headroom_max = min(safe_cap, best_n + (1 if (safe_cap > best_n and slow_host) else (2 if safe_cap > best_n else 0)))
+    # Linux SwiftShader (V8>=95ms) janks Aliyun slider frames when >=2 Chromium+Xvfb processes contend on CPU
+    if not _PLAT['is_win'] and t1_js >= 95.0:
+        best_n = min(best_n, 1)
+        headroom_max = min(headroom_max, 1)
     # Multi-tab (2-tab) overlaps ~90% network wait whenever CPU/RAM has headroom (safe via per-browser drag lock)
     two_t = bool(choose_two_tab and t1_js <= 200.0 and last_steal < 6.0 and avail_mb >= 1400)
     steal_str = f" steal:{last_steal:.0f}%" if last_steal >= 1.0 else ""
