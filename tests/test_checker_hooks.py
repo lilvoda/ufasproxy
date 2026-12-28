@@ -3819,11 +3819,15 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
             ref[0].close_zero_auth_port(ref[1], remove_slot_user=ref[2])
 
             # Non-incognito CDP default context uses b.contexts[0] and allows tabs_per_ctx=2 on metered slot
+            css_evals = []
+            init_scripts = []
             class _FakePage:
                 def set_default_timeout(self, ms): pass
                 async def goto(self, u, **kw): pass
                 async def wait_for_selector(self, s, **kw): pass
                 async def evaluate(self, js, *a):
+                    if "__cb_ob_css" in js:
+                        css_evals.append(js)
                     if "vis" in js and "failed" in js:
                         return {"vis": False, "failed": False}
                     return 'input[type="password"]' in js
@@ -3832,7 +3836,8 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
             class _FakeCtx:
                 def __init__(self):
                     self.pages = [_FakePage()]
-                async def add_init_script(self, js): pass
+                async def add_init_script(self, js):
+                    init_scripts.append(js)
                 async def new_page(self):
                     p = _FakePage()
                     self.pages.append(p)
@@ -3874,6 +3879,7 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
             m_px = obv.parse_proxy(m_url)
             await obv.run_worker(0, [], q, None, None, base_proxy_info=m_px, proxy_pool=[m_px], tabs_per_ctx=2, cdp_non_incognito=True)
             assert len(seen_wids) == 2 and all(ok_c for _, ok_c in seen_wids)
+            assert init_scripts == [] and len(css_evals) >= 2
             assert len(created_proxies) == 1 and created_proxies[0].startswith("http://127.0.0.1:")
             assert len(closed_browsers) == 1
         finally:

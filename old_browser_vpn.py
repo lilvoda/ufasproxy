@@ -520,7 +520,7 @@ def _is_cdp_non_incognito_browser(b_obj) -> bool:
 
 _HTTP_CACHE_SEED_DIR = os.path.join(tempfile.gettempdir(), 'obv_http_seed_v1')
 _HTTP_CACHE_SEED_LOCK = threading.Lock()
-_HTTP_CACHE_SEED_TTL_S = 86400.0
+_HTTP_CACHE_SEED_TTL_S = 1800.0
 _CACHE_COPY_IGNORE = shutil.ignore_patterns('*.tmp', '*lock*', 'Lock', 'Cookies*', 'Session*')
 
 def _seed_worker_cache_dir(target_dir: str, seed_dir: str | None = None) -> bool:
@@ -7388,6 +7388,15 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
         with contextlib.suppress(Exception):
             p._obv_warmed = False
         goto_resp = await p.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=_nav_ms)
+        # Inject overscroll CSS post-navigation so Windows Patchright skips add_init_script (which disables HTTP disk cache!).
+        with contextlib.suppress(Exception):
+            await p.evaluate(
+                "() => { if (document.getElementById('__cb_ob_css')) return; "
+                "const tgt = document.head || document.documentElement; if (!tgt) return; "
+                "const s = document.createElement('style'); s.id = '__cb_ob_css'; "
+                "s.textContent = 'html, body { overscroll-behavior-x: none !important; overscroll-behavior: none !important; }'; "
+                "tgt.appendChild(s); }"
+            )
         if not TRACK_BYTES and _METER_PROXY is None and goto_resp is not None:
             try:
                 _cl_g = goto_resp.headers.get('content-length')
@@ -7743,13 +7752,9 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     "try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch(_) {}"
                     if (_USING_STEALTH_PATCH and not _USING_PATCHRIGHT) else ""
                 )
-                await ctx.add_init_script(
-                    "(() => { " + win_spoof_js + stealth_js + " const addS = () => { if (document.getElementById('__cb_ob_css')) return; "
-                    "const tgt = document.head || document.documentElement; if (!tgt) return; "
-                    "const s = document.createElement('style'); s.id = '__cb_ob_css'; "
-                    "s.textContent = 'html, body { overscroll-behavior-x: none !important; overscroll-behavior: none !important; }'; "
-                    "tgt.appendChild(s); }; addS(); if (!document.head) document.addEventListener('DOMContentLoaded', addS, {once:true}); })()"
-                )
+                init_js = (win_spoof_js + stealth_js).strip()
+                if init_js:
+                    await ctx.add_init_script(f"(() => {{ {init_js} }})()")
                 stats['proxy_ctx'] += 1
                 ctx_vpn_epoch = vpn_coord.epoch if vpn_coord else 0
                 if owned_cdp_b is not None and ctx.pages:
