@@ -79,6 +79,7 @@ def test_cli_proxy_multi_loop_session_and_prompt(tmp_path: Path, monkeypatch):
         "1",
         "y",
         "y",
+        "y",  # confirm launch summary
     ])
     monkeypatch.setattr("builtins.input", lambda _p="": next(answers))
     cfg = cp._prompt_config()
@@ -170,3 +171,26 @@ def test_cli_proxy_large_file_chunked_streaming(tmp_path: Path, monkeypatch):
     asyncio.run(cp.run_cli_session(cfg))
     assert batches_seen == [6, 3]
     assert not (tmp_path / ".cli_file_chunk.txt").exists()
+
+
+def test_cli_proxy_safe_sigint_and_display(monkeypatch):
+    # Verify masked display hides passwords
+    masked = cp._mask_proxy_display("http://c8e1989c74c7__cr.sg:SecretPass123@gw.dataimpulse.com:823")
+    assert "SecretPass123" not in masked and "DataImpulse" in masked and "gw.dataimpulse.com:823" in masked
+
+    # Verify _SafeSigintGuard: 1st SIGINT cancels gracefully, 2nd debounces without raising, 3rd forces cleanup + KeyboardInterrupt
+    cleaned = []
+    monkeypatch.setattr(obv, "_emergency_cleanup", lambda: cleaned.append(1))
+    monkeypatch.setattr(obv, "_cancel_main_loop_gracefully", lambda: True)
+    monkeypatch.setattr(obv, "_SIG_COUNT", getattr(obv, "_SIG_COUNT", 0))
+    monkeypatch.setitem(obv.stats, "status", obv.stats.get("status", "RUNNING"))
+    with cp._SafeSigintGuard() as g:
+        g._handle_sigint(cp.signal.SIGINT, None)
+        assert g.stop_requested is True and obv.stats["status"] == "ABORTED"
+        g._handle_sigint(cp.signal.SIGINT, None)  # 2nd SIGINT debounced cleanly
+        assert cleaned == []
+        try:
+            g._handle_sigint(cp.signal.SIGINT, None)  # 3rd SIGINT forces exit
+            assert False, "expected KeyboardInterrupt on 3rd SIGINT"
+        except KeyboardInterrupt:
+            assert cleaned == [1]

@@ -39,6 +39,77 @@ _VALID_PROTOCOLS = ("auto", "http", "https", "socks5")
 _CHUNK_THRESHOLD_BYTES = 2_500_000
 
 
+def _mask_proxy_display(proxy_url: str) -> str:
+    """Return provider-tagged, password-masked preview string for CLI display."""
+    p = urlparse(proxy_url)
+    host = p.hostname or proxy_url
+    low = host.lower()
+    if "dataimpulse" in low or "__" in (p.username or ""):
+        tag = "DataImpulse"
+    elif "tprx." in low or "trueproxies" in low:
+        tag = "TrueProxies"
+    elif "proxyrack" in low:
+        tag = "ProxyRack"
+    else:
+        tag = "Custom"
+    usr = unquote(p.username) if p.username else ""
+    auth = f"{usr[:10]}***@" if usr else ""
+    port = f":{p.port}" if p.port else ""
+    return f"{tag} · {p.scheme or 'http'}://{auth}{host}{port}"
+
+
+def _step_header(step: str, title: str) -> None:
+    print(f"\n  {obv.c(obv.CYAN)}{obv.BD}[{step}] {title}{obv.W}")
+    print(f"  {obv.c(obv.GRAY)}{'-' * 52}{obv.W}")
+
+
+def _fmt_size(n_bytes: int) -> str:
+    if n_bytes >= 1024 * 1024:
+        return f"{n_bytes / (1024 * 1024):.1f} MB"
+    return f"{max(1, n_bytes // 1024)} KB"
+
+
+class _SafeSigintGuard:
+    """Graceful Ctrl+C handler: first SIGINT cancels cleanly; second debounces; third forces exit."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop | None = None, session_task: asyncio.Task | None = None):
+        self.loop = loop
+        self.session_task = session_task
+        self.stop_requested = False
+        self._sig_count = 0
+        self._prev_sigint = None
+
+    def _handle_sigint(self, _signum, _frame) -> None:
+        self._sig_count += 1
+        self.stop_requested = True
+        if self._sig_count == 1:
+            obv.stats["status"] = "ABORTED"
+            obv._SIG_COUNT = max(getattr(obv, "_SIG_COUNT", 0), 1)
+            if not obv._cancel_main_loop_gracefully() and self.loop and self.session_task and not self.session_task.done():
+                with contextlib.suppress(RuntimeError):
+                    self.loop.call_soon_threadsafe(self.session_task.cancel)
+            print(f"\n  {obv.c(obv.GOLD)}[!] Ctrl+C diterima — menyimpan progres & menutup browser dengan aman... (tekan Ctrl+C 2x lagi untuk paksa keluar){obv.W}", flush=True)
+            return
+        if self._sig_count == 2:
+            # Debounce accidental double tap while browsers/files finish flushing
+            return
+        with contextlib.suppress(Exception):
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        obv._emergency_cleanup()
+        raise KeyboardInterrupt
+
+    def __enter__(self) -> "_SafeSigintGuard":
+        with contextlib.suppress(Exception):
+            self._prev_sigint = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, self._handle_sigint)
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        if self._prev_sigint is not None:
+            with contextlib.suppress(Exception):
+                signal.signal(signal.SIGINT, self._prev_sigint)
+
+
 def parse_proxy_line(raw: str, default_scheme: str = "http") -> str:
     """Normalize arbitrary proxy formats into scheme://[user:pass@]host:port."""
     s = (raw or "").strip().strip('"').strip("'")
@@ -395,21 +466,29 @@ def _reset_obv_state_for_loop() -> None:
 def _prompt_proxies(saved_file: Path) -> tuple[list[str], str, str]:
     c_cyan, c_gold, c_red, c_gray, w = obv.c(obv.CYAN), obv.c(obv.GOLD), obv.c(obv.RED), obv.c(obv.GRAY), obv.W
     default_proto = "auto"
+    _step_header("1/3", "Sumber Proxy (Proxy-Only)")
     if saved_file.is_file():
         raw_saved = [ln.strip() for ln in saved_file.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
-        if raw_saved and obv.ask_yn(f"Pakai proxy tersimpan ({saved_file.name}, {len(raw_saved)} baris)?", default="y"):
-            proto = obv.ask("Protocol fallback untuk baris tanpa scheme (auto/http/https/socks5)", default_proto).strip().lower()
-            proto = proto if proto in _VALID_PROTOCOLS else "auto"
-            reg = obv.ask("Region auto-tag TrueProxies/ProxyRack (all/sea)", "all").strip().lower()
-            reg = "sea" if reg == "sea" else "all"
-            def_s = proto if proto in ("http", "https", "socks5") else "http"
-            parsed = [u for u in (parse_proxy_line(x, def_s) for x in raw_saved) if u]
-            if parsed:
-                return list(dict.fromkeys(parsed)), proto, reg
-            obv.p_out(f"  {c_red}[!] Proxy tersimpan tidak valid, silakan input ulang.{w}")
+        parsed_saved = list(dict.fromkeys(u for u in (parse_proxy_line(x) for x in raw_saved) if u))
+        if parsed_saved:
+            print(f"  {c_gray}Tersimpan di {saved_file.name} ({len(parsed_saved)} proxy):{w}")
+            for i, px in enumerate(parsed_saved[:3], 1):
+                print(f"    {c_cyan}{i}.{w} {_mask_proxy_display(px)}")
+            if len(parsed_saved) > 3:
+                print(f"    {c_gray}... (+{len(parsed_saved) - 3} lainnya){w}")
+            if obv.ask_yn(f"Pakai proxy tersimpan ({len(parsed_saved)} proxy)?", default="y"):
+                proto = obv.ask("Protocol fallback untuk baris tanpa scheme (auto/http/https/socks5)", default_proto).strip().lower()
+                proto = proto if proto in _VALID_PROTOCOLS else "auto"
+                reg = obv.ask("Region auto-tag TrueProxies/ProxyRack (all/sea)", "all").strip().lower()
+                reg = "sea" if reg == "sea" else "all"
+                def_s = proto if proto in ("http", "https", "socks5") else "http"
+                parsed = list(dict.fromkeys(u for u in (parse_proxy_line(x, def_s) for x in raw_saved) if u))
+                if parsed:
+                    return parsed, proto, reg
+                obv.p_out(f"  {c_red}[!] Proxy tersimpan tidak valid, silakan input ulang.{w}")
 
     while True:
-        print(f"  {c_gray}Input Proxy: [1] Paste langsung (multi-baris)  [2] Load dari file .txt{w}")
+        print(f"  {c_gray}[1] Paste langsung (multi-baris)   [2] Load dari file .txt{w}")
         mode = obv.ask("Pilih sumber proxy (1/2)", "1").strip()
         raw_lines: list[str] = []
         if mode == "2":
@@ -425,14 +504,17 @@ def _prompt_proxies(saved_file: Path) -> tuple[list[str], str, str]:
                 continue
             raw_lines = p_obj.read_text(encoding="utf-8", errors="ignore").splitlines()
         else:
-            print(f"  {c_cyan}Paste proxy 1 per baris (support url, host:port:u:p, u:p@host:port, {{rand}}). Kosongkan baris + Enter untuk selesai:{w}")
+            print(f"  {c_cyan}Paste proxy 1/baris (url, host:port:u:p, u:p@host:port, {{rand}}). Kosong+Enter selesai · Ctrl+C batal:{w}")
             eof_hit = False
             while True:
+                obv._IN_SYNC_PROMPT = True
                 try:
-                    ln = input("    proxy> ").strip()
+                    ln = input(f"    {c_cyan}[{len(raw_lines) + 1}]{w} proxy> ").strip()
                 except EOFError:
                     eof_hit = True
                     break
+                finally:
+                    obv._IN_SYNC_PROMPT = False
                 if not ln:
                     if raw_lines:
                         break
@@ -456,87 +538,131 @@ def _prompt_proxies(saved_file: Path) -> tuple[list[str], str, str]:
 
 
 def _prompt_config() -> dict:
-    if obv._IS_TTY:
-        os.system("cls" if os.name == "nt" else "clear")
-    obv._print_box(
-        "",
-        [
-            f"  {obv.c(obv.WHITE)}{obv.BD}* MLBB CLI PROXY CHECKER + AUTO-LOOP *{obv.W}",
-            f"  {obv.c(obv.GRAY)}Platform: {obv._PLAT['tag']} ({obv._PLAT['arch']}) · Proxy-Only · Native CLI · No Web{obv.W}",
-        ],
-        bc=obv.CYAN,
-    )
+    while True:
+        if obv._IS_TTY:
+            os.system("cls" if os.name == "nt" else "clear")
+        obv._print_box(
+            "",
+            [
+                f"  {obv.c(obv.WHITE)}{obv.BD}* MLBB CLI PROXY CHECKER + AUTO-LOOP *{obv.W}",
+                f"  {obv.c(obv.GRAY)}Platform: {obv._PLAT['tag']} ({obv._PLAT['arch']}) · Proxy-Only · Safe Ctrl+C · No Web{obv.W}",
+            ],
+            bc=obv.CYAN,
+        )
 
-    proxies, proto, region = _prompt_proxies(BASE_DIR / ".cli_proxies.txt")
+        proxies, proto, region = _prompt_proxies(BASE_DIR / ".cli_proxies.txt")
 
-    print(f"  {obv.c(obv.GRAY)}Mode Combo: [1] Auto-Loop Generator  [2] File Combo (.txt)  [3] File Combo -> lanjut Auto-Loop{obv.W}")
-    c_mode = obv.ask("Pilih mode combo (1-3)", "1").strip()
-    if c_mode not in ("1", "2", "3"):
-        c_mode = "1"
+        _step_header("2/3", "Sumber Combo & Output")
+        print(f"  {obv.c(obv.GRAY)}[1] Auto-Loop Generator   [2] File Combo (.txt)   [3] File Combo -> lanjut Auto-Loop{obv.W}")
+        c_mode = obv.ask("Pilih mode combo (1-3)", "1").strip()
+        if c_mode not in ("1", "2", "3"):
+            c_mode = "1"
 
-    combo_file = ""
-    if c_mode in ("2", "3"):
-        in_dir = BASE_DIR / "input"
-        def_c = ""
-        if in_dir.is_dir():
-            cands = [f for f in in_dir.iterdir() if f.is_file() and "prox" not in f.name.lower() and not f.name.startswith(".")]
-            if cands:
-                def_c = str(max(cands, key=lambda x: x.stat().st_mtime))
-        while True:
-            combo_file = obv.ask("Path file combo (.txt)", def_c or str(BASE_DIR / "combo.txt")).strip().strip('"').strip("'")
-            if combo_file and not os.path.isabs(combo_file):
-                for cand in (Path.cwd() / combo_file, in_dir / combo_file, BASE_DIR / combo_file):
-                    if cand.is_file():
-                        combo_file = str(cand)
-                        break
-            if combo_file and os.path.isfile(combo_file):
-                break
-            print(f"  {obv.c(obv.RED)}[!] File tidak ditemukan: {combo_file or '(kosong)'}{obv.W}")
+        combo_file = ""
+        if c_mode in ("2", "3"):
+            in_dir = BASE_DIR / "input"
+            cands: list[Path] = []
+            if in_dir.is_dir():
+                cands = sorted(
+                    [f for f in in_dir.iterdir() if f.is_file() and "prox" not in f.name.lower() and not f.name.startswith(".")],
+                    key=lambda x: x.stat().st_mtime,
+                    reverse=True,
+                )[:5]
+                if cands:
+                    print(f"  {obv.c(obv.GRAY)}File tersedia di input/ (ketik nomor atau path):{obv.W}")
+                    for i, cf in enumerate(cands, 1):
+                        print(f"    {obv.c(obv.CYAN)}{i}.{obv.W} {cf.name} {obv.c(obv.GRAY)}({_fmt_size(cf.stat().st_size)}){obv.W}")
+            def_c = str(cands[0]) if cands else str(BASE_DIR / "combo.txt")
+            while True:
+                raw_c = obv.ask("Pilih nomor/path file combo (.txt)", "1" if cands else def_c).strip().strip('"').strip("'")
+                if raw_c.isdigit() and cands and 1 <= int(raw_c) <= len(cands):
+                    combo_file = str(cands[int(raw_c) - 1])
+                else:
+                    combo_file = raw_c
+                if combo_file and not os.path.isabs(combo_file):
+                    for cand in (Path.cwd() / combo_file, in_dir / combo_file, BASE_DIR / combo_file):
+                        if cand.is_file():
+                            combo_file = str(cand)
+                            break
+                if combo_file and os.path.isfile(combo_file):
+                    break
+                print(f"  {obv.c(obv.RED)}[!] File tidak ditemukan: {combo_file or '(kosong)'}{obv.W}")
 
-    batch_size = 10000
-    countries: list[str] = []
-    gender = "all"
-    if c_mode in ("1", "3"):
-        bs_raw = obv.ask("Jumlah akun per batch Auto-Loop", "10000").strip()
-        if bs_raw.isdigit():
-            batch_size = max(100, min(200000, int(bs_raw)))
-        cc_raw = obv.ask("Filter negara nama (all atau ID,MY,PH,TH,VN,SG)", "all").strip()
-        if cc_raw.lower() not in ("", "all"):
-            countries = [x.strip().upper() for x in cc_raw.split(",") if x.strip()]
-        g_raw = obv.ask("Gender nama (all/male/female)", "all").strip().lower()
-        gender = g_raw if g_raw in ("all", "male", "female") else "all"
+        batch_size = 10000
+        countries: list[str] = []
+        gender = "all"
+        if c_mode in ("1", "3"):
+            bs_raw = obv.ask("Jumlah akun per batch Auto-Loop", "10000").strip()
+            if bs_raw.isdigit():
+                batch_size = max(100, min(200000, int(bs_raw)))
+            cc_raw = obv.ask("Filter negara nama (all atau ID,MY,PH,TH,VN,SG)", "all").strip()
+            if cc_raw.lower() not in ("", "all"):
+                countries = [x.strip().upper() for x in cc_raw.split(",") if x.strip()]
+            g_raw = obv.ask("Gender nama (all/male/female)", "all").strip().lower()
+            gender = g_raw if g_raw in ("all", "male", "female") else "all"
 
-    def_out = str(BASE_DIR / "output" / "auto_loop") if c_mode == "1" else ""
-    out_dir = obv.ask("Output folder (kosong = otomatis)", def_out).strip()
+        def_out = str(BASE_DIR / "output" / "auto_loop") if c_mode == "1" else ""
+        out_dir = obv.ask("Output folder (kosong = otomatis)", def_out).strip()
 
-    workers = obv.ask("Workers (1-30 / auto)", "auto").strip().lower() or "auto"
-    tabs = obv.ask("Tabs per context (1-6 / auto)", "2").strip().lower() or "2"
-    browsers = obv.ask("Browser processes (1-8 / auto)", "auto").strip().lower() or "auto"
-    headless = obv.ask_yn("Headless mode? (sembunyikan browser)", default="y")
+        _step_header("3/3", "Performa & Konfirmasi")
+        workers = obv.ask("Workers (1-30 / auto)", "auto").strip().lower() or "auto"
+        tabs = obv.ask("Tabs per context (1-6 / auto)", "2").strip().lower() or "2"
+        browsers = obv.ask("Browser processes (1-8 / auto)", "auto").strip().lower() or "auto"
+        headless = obv.ask_yn("Headless mode? (sembunyikan browser)", default="y")
 
-    pool_probe = LocalProxyPool(proxies, proto, region)
-    lookup = False
-    if pool_probe.lookup_capable_proxies() and obv.INFO_OK:
-        lookup = obv.ask_yn("Lookup detail akun VALID lewat proxy?", default="y")
-    elif not pool_probe.lookup_capable_proxies():
-        obv.p_out(f"  {obv.c(obv.GOLD)}[*] Info lookup dilewati otomatis (hanya DataImpulse di pool).{obv.W}")
+        pool_probe = LocalProxyPool(proxies, proto, region)
+        lookup = False
+        if pool_probe.lookup_capable_proxies() and obv.INFO_OK:
+            lookup = obv.ask_yn("Lookup detail akun VALID lewat proxy?", default="y")
+        elif not pool_probe.lookup_capable_proxies():
+            obv.p_out(f"  {obv.c(obv.GOLD)}[*] Info lookup dilewati otomatis (hanya DataImpulse di pool).{obv.W}")
 
-    return {
-        "proxies": proxies,
-        "protocol": proto,
-        "region_mode": region,
-        "combo_mode": c_mode,
-        "combo_file": combo_file,
-        "batch_size": batch_size,
-        "countries": countries,
-        "gender": gender,
-        "out_dir": out_dir,
-        "workers": workers,
-        "tabs": tabs,
-        "browsers": browsers,
-        "headless": headless,
-        "lookup": lookup,
-    }
+        p0 = urlparse(proxies[0])
+        p0_tag = _mask_proxy_display(proxies[0]).split(" · ", 1)[0]
+        p0_host = f"{p0.hostname}:{p0.port}" if p0.hostname and p0.port else _mask_proxy_display(proxies[0])
+        combo_desc = Path(combo_file).name if combo_file else f"Auto-Loop {batch_size:,}/batch"
+        if c_mode == "3":
+            combo_desc = f"{Path(combo_file).name} -> Auto-Loop ({batch_size:,})"
+        raw_out = out_dir or ("output/" + Path(combo_file).stem if combo_file else "output/auto_loop")
+        try:
+            out_desc = str(Path(raw_out).relative_to(BASE_DIR))
+        except ValueError:
+            out_desc = raw_out[-48:] if len(raw_out) > 48 else raw_out
+        obv._print_box(
+            "",
+            [
+                f"  {obv.c(obv.GREEN)}{obv.BD}RINGKASAN KONFIGURASI{obv.W}",
+                f"  Proxy   : {len(proxies)}x {p0_tag} ({p0_host}) [{proto}/{region}]",
+                f"  Combo   : {combo_desc}"[:62],
+                f"  Output  : {out_desc}"[:62],
+                f"  Engine  : w={workers} · t={tabs} · b={browsers} · {'hl' if headless else 'vis'} · lk={'on' if lookup else 'off'}",
+            ],
+            bc=obv.GREEN,
+        )
+        obv._IN_SYNC_PROMPT = True
+        try:
+            ans = input(f"  {obv.c(obv.CYAN)}{obv.S_YN}{obv.W} Mulai jalankan checker sekarang? {obv.c(obv.GRAY)}(y/n · Enter=y · n=ulang){obv.W}  {obv.c(obv.PURPLE)}{obv.S_YN}{obv.W} ").strip().lower()
+        finally:
+            obv._IN_SYNC_PROMPT = False
+        if ans in ("n", "no"):
+            continue
+
+        return {
+            "proxies": proxies,
+            "protocol": proto,
+            "region_mode": region,
+            "combo_mode": c_mode,
+            "combo_file": combo_file,
+            "batch_size": batch_size,
+            "countries": countries,
+            "gender": gender,
+            "out_dir": out_dir,
+            "workers": workers,
+            "tabs": tabs,
+            "browsers": browsers,
+            "headless": headless,
+            "lookup": lookup,
+        }
 
 
 def _install_local_hooks(pool: LocalProxyPool) -> None:
@@ -598,75 +724,97 @@ async def run_cli_session(cfg: dict) -> None:
     status_file = Path(tempfile.gettempdir()) / f"cli_proxy_status_{os.getpid()}.json"
     c_mode = cfg["combo_mode"]
 
+    loop = asyncio.get_running_loop()
+    session_task = asyncio.current_task()
+
     async def _run_batch(c_path: str, out_ovr: str = "") -> str:
         _reset_obv_state_for_loop()
         sys.argv = _build_obv_argv(c_path, cfg, status_file, out_override=out_ovr)
         await obv.async_main()
         return str(obv.stats.get("status") or "")
 
-    try:
-        if c_mode in ("2", "3"):
-            c_path_obj = Path(cfg["combo_file"]) if cfg.get("combo_file") else None
-            if not c_path_obj or not c_path_obj.is_file():
-                obv.p_out(f"{obv.c(obv.RED)}[!] File combo tidak ditemukan: {cfg.get('combo_file')}{obv.W}")
-                return
-            if c_path_obj.stat().st_size > _CHUNK_THRESHOLD_BYTES:
-                file_out = Path(cfg["out_dir"] or str(BASE_DIR / "output" / c_path_obj.stem))
-                chunk_file = BASE_DIR / ".cli_file_chunk.txt"
-                chunk_limit = min(max(int(cfg.get("batch_size") or 10000), 1000), 25000)
-                slice_idx = 0
-                st = "DONE"
-                while True:
-                    slice_idx += 1
-                    rem_chunk = _unchecked_count(chunk_file, file_out)
-                    if rem_chunk > 0:
-                        obv.p_out(f"\n{obv.c(obv.CYAN)}[*] File Slice #{slice_idx}: melanjutkan {rem_chunk:,} akun tersisa dari {c_path_obj.name}...{obv.W}")
-                    else:
-                        n_pick = _write_unchecked_chunk(c_path_obj, chunk_file, file_out, chunk_limit)
-                        if n_pick <= 0:
-                            with contextlib.suppress(OSError):
-                                chunk_file.unlink()
+    with _SafeSigintGuard(loop, session_task) as sig_guard:
+        try:
+            if c_mode in ("2", "3"):
+                c_path_obj = Path(cfg["combo_file"]) if cfg.get("combo_file") else None
+                if not c_path_obj or not c_path_obj.is_file():
+                    obv.p_out(f"{obv.c(obv.RED)}[!] File combo tidak ditemukan: {cfg.get('combo_file')}{obv.W}")
+                    return
+                if c_path_obj.stat().st_size > _CHUNK_THRESHOLD_BYTES:
+                    file_out = Path(cfg["out_dir"] or str(BASE_DIR / "output" / c_path_obj.stem))
+                    chunk_file = BASE_DIR / ".cli_file_chunk.txt"
+                    chunk_limit = min(max(int(cfg.get("batch_size") or 10000), 1000), 25000)
+                    slice_idx = 0
+                    st = "DONE"
+                    while not sig_guard.stop_requested:
+                        slice_idx += 1
+                        rem_chunk = await asyncio.to_thread(_unchecked_count, chunk_file, file_out)
+                        if sig_guard.stop_requested:
                             break
-                        obv.p_out(f"\n{obv.c(obv.GREEN)}[*] File Slice #{slice_idx}: memuat {n_pick:,} akun belum dicek dari {c_path_obj.name}...{obv.W}")
-                    st = await _run_batch(str(chunk_file), out_ovr=str(file_out))
-                    if st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):
-                        break
-                    await asyncio.sleep(1.0)
-            else:
-                st = await _run_batch(str(c_path_obj))
-            if c_mode == "2" or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):
-                return
+                        if rem_chunk > 0:
+                            obv.p_out(f"\n{obv.c(obv.CYAN)}[*] File Slice #{slice_idx}: melanjutkan {rem_chunk:,} akun tersisa dari {c_path_obj.name}...{obv.W}")
+                        else:
+                            n_pick = await asyncio.to_thread(_write_unchecked_chunk, c_path_obj, chunk_file, file_out, chunk_limit)
+                            if sig_guard.stop_requested:
+                                break
+                            if n_pick <= 0:
+                                with contextlib.suppress(OSError):
+                                    chunk_file.unlink()
+                                break
+                            obv.p_out(f"\n{obv.c(obv.GREEN)}[*] File Slice #{slice_idx}: memuat {n_pick:,} akun belum dicek dari {c_path_obj.name}...{obv.W}")
+                        st = await _run_batch(str(chunk_file), out_ovr=str(file_out))
+                        if sig_guard.stop_requested or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):
+                            break
+                        await asyncio.sleep(1.0)
+                else:
+                    st = await _run_batch(str(c_path_obj))
+                if sig_guard.stop_requested or c_mode == "2" or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):
+                    return
 
-        out_loop_dir = Path(cfg["out_dir"] or str(BASE_DIR / "output" / "auto_loop"))
-        loop_idx = 0
-        while True:
-            loop_idx += 1
-            rem = _unchecked_count(loop_batch_file, out_loop_dir)
-            if rem > 0:
-                obv.p_out(f"\n{obv.c(obv.CYAN)}[*] Auto-Loop #{loop_idx}: melanjutkan {rem:,} akun tersisa di {loop_batch_file.name}...{obv.W}")
-            else:
-                gen_n = generate_batch_file(
-                    loop_batch_file,
-                    int(cfg["batch_size"]),
-                    seen_db=seen_db,
-                    countries=cfg["countries"] or None,
-                    gender=cfg["gender"],
-                )
-                if gen_n <= 0:
-                    obv.p_out(f"{obv.c(obv.GOLD)}[!] Generator kehabisan kombinasi baru di {seen_db.name}.{obv.W}")
+            out_loop_dir = Path(cfg["out_dir"] or str(BASE_DIR / "output" / "auto_loop"))
+            loop_idx = 0
+            while not sig_guard.stop_requested:
+                loop_idx += 1
+                rem = await asyncio.to_thread(_unchecked_count, loop_batch_file, out_loop_dir)
+                if sig_guard.stop_requested:
                     break
-                obv.p_out(f"\n{obv.c(obv.GREEN)}[*] Auto-Loop #{loop_idx}: generated {gen_n:,} akun baru -> mulai cek...{obv.W}")
+                if rem > 0:
+                    obv.p_out(f"\n{obv.c(obv.CYAN)}[*] Auto-Loop #{loop_idx}: melanjutkan {rem:,} akun tersisa di {loop_batch_file.name}...{obv.W}")
+                else:
+                    gen_n = await asyncio.to_thread(
+                        generate_batch_file,
+                        loop_batch_file,
+                        int(cfg["batch_size"]),
+                        seen_db=seen_db,
+                        countries=cfg["countries"] or None,
+                        gender=cfg["gender"],
+                    )
+                    if sig_guard.stop_requested:
+                        break
+                    if gen_n <= 0:
+                        obv.p_out(f"{obv.c(obv.GOLD)}[!] Generator kehabisan kombinasi baru di {seen_db.name}.{obv.W}")
+                        break
+                    obv.p_out(f"\n{obv.c(obv.GREEN)}[*] Auto-Loop #{loop_idx}: generated {gen_n:,} akun baru -> mulai cek...{obv.W}")
 
-            st = await _run_batch(str(loop_batch_file), out_ovr=str(out_loop_dir))
-            if st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):
-                obv.p_out(f"{obv.c(obv.GOLD)}[!] Auto-Loop berhenti karena status={st}.{obv.W}")
-                break
-            await asyncio.sleep(2.0)
-    finally:
-        with contextlib.suppress(OSError):
-            status_file.unlink()
-        obv._emergency_cleanup()
-        obv._load_gw_env, obv._induk_lookup_cfg, obv._gw_api_call, obv._gw_api_call_sync = prev_hooks
+                st = await _run_batch(str(loop_batch_file), out_ovr=str(out_loop_dir))
+                if sig_guard.stop_requested or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):
+                    obv.p_out(f"{obv.c(obv.GOLD)}[!] Auto-Loop berhenti karena status={st}.{obv.W}")
+                    break
+                await asyncio.sleep(2.0)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            obv.p_out(f"\n{obv.c(obv.GOLD)}[!] Berhenti aman — progres tersimpan.{obv.W}")
+        finally:
+            prev_clean_sig = signal.getsignal(signal.SIGINT)
+            with contextlib.suppress(Exception):
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+            try:
+                with contextlib.suppress(OSError):
+                    status_file.unlink()
+                obv._emergency_cleanup()
+                obv._load_gw_env, obv._induk_lookup_cfg, obv._gw_api_call, obv._gw_api_call_sync = prev_hooks
+            finally:
+                with contextlib.suppress(Exception):
+                    signal.signal(signal.SIGINT, prev_clean_sig)
 
 
 def _run_selftest() -> None:
@@ -704,13 +852,23 @@ def main() -> None:
     if "--selftest" in sys.argv:
         _run_selftest()
         return
+    ran_session = False
     try:
         cfg = _prompt_config()
+        ran_session = True
         asyncio.run(run_cli_session(cfg))
     except (KeyboardInterrupt, asyncio.CancelledError, EOFError):
-        print(f"\n{obv.c(obv.GOLD)}Stopped by user.{obv.W}")
+        print(f"\n{obv.c(obv.GOLD)}[!] Dihentikan dengan aman oleh user.{obv.W}")
     finally:
-        obv._emergency_cleanup()
+        if ran_session:
+            prev_clean_sig = signal.getsignal(signal.SIGINT)
+            with contextlib.suppress(Exception):
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+            try:
+                obv._emergency_cleanup()
+            finally:
+                with contextlib.suppress(Exception):
+                    signal.signal(signal.SIGINT, prev_clean_sig)
 
 
 if __name__ == "__main__":
