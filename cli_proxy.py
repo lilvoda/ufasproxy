@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import getpass
+import ipaddress
+import json
 import os
 import random
 import re
 import secrets
 import signal
 import sqlite3
+import ssl
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 
@@ -37,6 +43,156 @@ _SEA_PRIMARY = ("sg", "id", "my")
 _LOCAL_API_URL = "http://local-cli.invalid"
 _VALID_PROTOCOLS = ("auto", "http", "https", "socks5")
 _CHUNK_THRESHOLD_BYTES = 2_500_000
+_GEN_CFG_FILE = ".cli_gen_cfg.json"
+_INDUK_PULL_CHUNK_MAX = 50_000
+_SAFE_COMBO_LINE_RE = re.compile(r"^[A-Za-z0-9._@+-]{2,64}:[^\x00-\x20\x7f]{4,64}\Z")
+
+
+def _mask_token_display(tok: str) -> str:
+    s = (tok or "").strip()
+    if len(s) <= 10:
+        return "***" if s else "(none)"
+    return f"{s[:9]}***"
+
+
+def _scrub_secret_text(text: str, secret: str = "") -> str:
+    out = str(text or "")
+    if secret and len(secret) >= 6:
+        out = out.replace(secret, "***")
+    out = re.sub(r"Bearer\s+\S+", "Bearer ***", out, flags=re.I)
+    out = re.sub(r"gcli_[A-Za-z0-9_-]{8,}", "gcli_***", out)
+    return out
+
+
+def _is_local_or_private_host(host: str) -> bool:
+    h = (host or "").strip("[]").lower()
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        cgnat = ipaddress.ip_network("100.64.0.0/10")
+        return bool(ip.is_loopback or ip.is_private or (ip.version == 4 and ip in cgnat))
+    except ValueError:
+        return False
+
+
+def normalize_induk_url(raw_url: str, *, allow_insecure_remote: bool = False) -> str:
+    s = (raw_url or "").strip().rstrip("/")
+    if not s or any(ord(c) < 32 for c in s):
+        raise ValueError("URL Induk tidak valid")
+    u = urlparse(s)
+    scheme = (u.scheme or "").lower()
+    if scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("URL Induk harus diawali https:// (atau http:// lokal)")
+    if u.username or u.password or u.query or u.fragment:
+        raise ValueError("URL Induk tidak boleh mengandung kredensial, query, atau fragment")
+    if scheme == "http" and not _is_local_or_private_host(u.hostname) and not allow_insecure_remote:
+        raise ValueError("Wajib pakai https:// untuk Induk remote agar token tidak bocor di jaringan")
+    netloc = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    if u.port:
+        netloc = f"{netloc}:{u.port}"
+    base_path = u.path.rstrip("/")
+    return f"{scheme}://{netloc}{base_path}"
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _induk_gen_request(
+    induk_url: str,
+    token: str,
+    method: str,
+    path: str,
+    payload: dict | None = None,
+    *,
+    allow_insecure_remote: bool = False,
+    timeout_s: float = 30.0,
+) -> dict:
+    base = normalize_induk_url(induk_url, allow_insecure_remote=allow_insecure_remote)
+    tok = (token or "").strip()
+    if not tok or any(ord(c) < 32 for c in tok):
+        raise ValueError("Token Induk Gen tidak valid")
+    url = f"{base}{path}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    hdrs = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {tok}",
+        "User-Agent": "cli-proxy/1.0",
+    }
+    if data is not None:
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method.upper())
+    handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+    if base.startswith("https://"):
+        handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            obj = json.loads(raw) if raw else {}
+            if not isinstance(obj, dict):
+                raise RuntimeError("Respons Induk bukan objek JSON")
+            return obj
+    except urllib.error.HTTPError as he:
+        detail = ""
+        with contextlib.suppress(Exception):
+            body = he.read().decode("utf-8", errors="replace")
+            detail = str((json.loads(body) or {}).get("detail") or body)[:160]
+        clean_d = _scrub_secret_text(detail, tok)
+        raise RuntimeError(f"Induk HTTP {he.code}: {clean_d or he.reason}") from None
+    except urllib.error.URLError as ue:
+        raise RuntimeError(f"Gagal terhubung ke Induk: {_scrub_secret_text(str(ue.reason), tok)}") from None
+
+
+def fetch_induk_gen_status(induk_url: str, token: str, *, allow_insecure_remote: bool = False) -> dict:
+    return _induk_gen_request(
+        induk_url,
+        token,
+        "GET",
+        "/api/v1/gen/cli/status",
+        allow_insecure_remote=allow_insecure_remote,
+        timeout_s=12.0,
+    )
+
+
+def _load_saved_gen_cfg(cfg_path: Path) -> dict | None:
+    env_url = (os.environ.get("CLI_INDUK_URL") or "").strip()
+    env_tok = (os.environ.get("CLI_INDUK_TOKEN") or "").strip()
+    if env_url and env_tok:
+        return {"url": env_url, "token": env_tok, "allow_insecure_remote": False, "from_env": True}
+    if not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("url") and data.get("token"):
+            return {
+                "url": str(data["url"]).strip(),
+                "token": str(data["token"]).strip(),
+                "allow_insecure_remote": bool(data.get("allow_insecure_remote", False)),
+                "from_env": False,
+            }
+    except Exception:
+        return None
+    return None
+
+
+def _save_gen_cfg(cfg_path: Path, url: str, token: str, allow_insecure_remote: bool) -> None:
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = cfg_path.with_suffix(".tmp")
+    payload = json.dumps(
+        {"url": url, "token": token, "allow_insecure_remote": bool(allow_insecure_remote)},
+        indent=2,
+    )
+    tmp_p.write_text(payload + "\n", encoding="utf-8")
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_p, 0o600)
+    os.replace(tmp_p, cfg_path)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(cfg_path, 0o600)
 
 
 def _mask_proxy_display(proxy_url: str) -> str:
@@ -384,6 +540,64 @@ def generate_batch_file(
     return len(combos)
 
 
+def generate_batch_file_induk(
+    out_file: Path,
+    count: int,
+    *,
+    induk_url: str,
+    token: str,
+    countries: list[str] | None = None,
+    gender: str = "all",
+    allow_insecure_remote: bool = False,
+) -> tuple[int, int]:
+    """Pull deduplicated MLBB combos from Induk's global combo_seen.db and save atomically."""
+    want = max(1, min(200_000, int(count)))
+    clean_rows: list[str] = []
+    seen_local: set[str] = set()
+    last_seen_total = 0
+
+    while len(clean_rows) < want:
+        chunk_req = min(_INDUK_PULL_CHUNK_MAX, want - len(clean_rows))
+        res = _induk_gen_request(
+            induk_url,
+            token,
+            "POST",
+            "/api/v1/gen/cli/pull",
+            {
+                "count": chunk_req,
+                "countries": countries or None,
+                "gender": gender or "all",
+            },
+            allow_insecure_remote=allow_insecure_remote,
+            timeout_s=45.0,
+        )
+        last_seen_total = int(res.get("seen_total") or last_seen_total)
+        raw_combos = res.get("combos")
+        if not isinstance(raw_combos, list) or not raw_combos:
+            break
+        added_here = 0
+        for item in raw_combos:
+            ln = str(item or "").strip()
+            if not _SAFE_COMBO_LINE_RE.fullmatch(ln):
+                continue
+            k = ln.split(":", 1)[0].lower()
+            if k in seen_local:
+                continue
+            seen_local.add(k)
+            clean_rows.append(ln)
+            added_here += 1
+            if len(clean_rows) >= want:
+                break
+        if added_here == 0 or len(raw_combos) < chunk_req:
+            break
+
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_file.with_suffix(".tmp")
+    tmp_p.write_text("\n".join(clean_rows) + ("\n" if clean_rows else ""), encoding="utf-8")
+    os.replace(tmp_p, out_file)
+    return len(clean_rows), last_seen_total
+
+
 def _unchecked_count(combo_file: Path, output_dir: Path) -> int:
     if not combo_file.is_file():
         return 0
@@ -591,7 +805,79 @@ def _prompt_config() -> dict:
         batch_size = 10000
         countries: list[str] = []
         gender = "all"
+        gen_source = "local"
+        induk_gen_url = ""
+        induk_gen_token = ""
+        induk_allow_http = False
         if c_mode in ("1", "3"):
+            saved_gen = _load_saved_gen_cfg(BASE_DIR / _GEN_CFG_FILE)
+            print(f"  {obv.c(obv.GRAY)}Database Gen: [1] Induk DB (global anti-duplikat)   [2] Lokal (.cli_seen.db){obv.W}")
+            g_choice = obv.ask("Pilih sumber database gen (1/2)", "1" if saved_gen else "2").strip()
+            if g_choice == "1":
+                gen_source = "induk"
+                while True:
+                    if saved_gen:
+                        print(
+                            f"  {obv.c(obv.GRAY)}Tersimpan ({'ENV' if saved_gen.get('from_env') else _GEN_CFG_FILE}): "
+                            f"{saved_gen['url']} · token={_mask_token_display(saved_gen['token'])}{obv.W}"
+                        )
+                        if obv.ask_yn("Pakai kredensial Induk Gen ini?", default="y"):
+                            cand_url = saved_gen["url"]
+                            cand_tok = saved_gen["token"]
+                            cand_http = bool(saved_gen.get("allow_insecure_remote", False))
+                        else:
+                            saved_gen = None
+                            continue
+                    else:
+                        cand_url = obv.ask("URL Induk (mis. https://panel.domain.com)", "").strip()
+                        cand_http = False
+                        try:
+                            cand_url = normalize_induk_url(cand_url, allow_insecure_remote=False)
+                        except ValueError as ve:
+                            if "https://" in str(ve) and cand_url.lower().startswith("http://"):
+                                obv.p_out(f"  {obv.c(obv.GOLD)}[!] {ve}{obv.W}")
+                                if obv.ask_yn("Yakin lanjutkan via HTTP tanpa TLS? (token bisa disadap)", default="n"):
+                                    try:
+                                        cand_url = normalize_induk_url(cand_url, allow_insecure_remote=True)
+                                        cand_http = True
+                                    except ValueError as ve2:
+                                        obv.p_out(f"  {obv.c(obv.RED)}[!] {ve2}{obv.W}")
+                                        continue
+                                else:
+                                    continue
+                            else:
+                                obv.p_out(f"  {obv.c(obv.RED)}[!] {ve}{obv.W}")
+                                continue
+                        obv._IN_SYNC_PROMPT = True
+                        try:
+                            if obv._IS_TTY:
+                                cand_tok = getpass.getpass("  Token Induk Gen (gcli_..., tersembunyi): ").strip()
+                            else:
+                                cand_tok = obv.ask("Token Induk Gen (gcli_...)", "").strip()
+                        finally:
+                            obv._IN_SYNC_PROMPT = False
+                    try:
+                        st_info = fetch_induk_gen_status(cand_url, cand_tok, allow_insecure_remote=cand_http)
+                        seen_tot = int(st_info.get("seen_total") or 0)
+                        max_c = int(st_info.get("max_count") or _INDUK_PULL_CHUNK_MAX)
+                        obv.p_out(
+                            f"  {obv.c(obv.GREEN)}[✓] Terhubung ke Induk Gen DB ({st_info.get('label', 'cli')}): "
+                            f"seen_total={seen_tot:,} · max_pull={max_c:,}{obv.W}"
+                        )
+                        if not (saved_gen and not obv.ask_yn("Simpan/perbarui config Induk Gen di file lokal?", default="y")):
+                            if not (saved_gen and saved_gen.get("from_env")):
+                                _save_gen_cfg(BASE_DIR / _GEN_CFG_FILE, cand_url, cand_tok, cand_http)
+                        induk_gen_url = cand_url
+                        induk_gen_token = cand_tok
+                        induk_allow_http = cand_http
+                        break
+                    except Exception as exc:
+                        obv.p_out(f"  {obv.c(obv.RED)}[!] Gagal verifikasi Induk Gen DB: {_scrub_secret_text(str(exc), cand_tok)}{obv.W}")
+                        saved_gen = None
+                        if not obv.ask_yn("Coba masukkan ulang URL/token Induk Gen? (n = fallback Lokal)", default="y"):
+                            gen_source = "local"
+                            break
+
             bs_raw = obv.ask("Jumlah akun per batch Auto-Loop", "10000").strip()
             if bs_raw.isdigit():
                 batch_size = max(100, min(200000, int(bs_raw)))
@@ -623,6 +909,9 @@ def _prompt_config() -> dict:
         combo_desc = Path(combo_file).name if combo_file else f"Auto-Loop {batch_size:,}/batch"
         if c_mode == "3":
             combo_desc = f"{Path(combo_file).name} -> Auto-Loop ({batch_size:,})"
+        if c_mode in ("1", "3"):
+            gen_lbl = f"Induk DB ({urlparse(induk_gen_url).netloc}, {_mask_token_display(induk_gen_token)})" if gen_source == "induk" else "Lokal (.cli_seen.db)"
+            combo_desc = f"{combo_desc} [{gen_lbl}]"
         raw_out = out_dir or ("output/" + Path(combo_file).stem if combo_file else "output/auto_loop")
         try:
             out_desc = str(Path(raw_out).relative_to(BASE_DIR))
@@ -653,6 +942,10 @@ def _prompt_config() -> dict:
             "region_mode": region,
             "combo_mode": c_mode,
             "combo_file": combo_file,
+            "gen_source": gen_source,
+            "induk_gen_url": induk_gen_url,
+            "induk_gen_token": induk_gen_token,
+            "induk_allow_http": induk_allow_http,
             "batch_size": batch_size,
             "countries": countries,
             "gender": gender,
@@ -781,20 +1074,42 @@ async def run_cli_session(cfg: dict) -> None:
                 if rem > 0:
                     obv.p_out(f"\n{obv.c(obv.CYAN)}[*] Auto-Loop #{loop_idx}: melanjutkan {rem:,} akun tersisa di {loop_batch_file.name}...{obv.W}")
                 else:
-                    gen_n = await asyncio.to_thread(
-                        generate_batch_file,
-                        loop_batch_file,
-                        int(cfg["batch_size"]),
-                        seen_db=seen_db,
-                        countries=cfg["countries"] or None,
-                        gender=cfg["gender"],
-                    )
-                    if sig_guard.stop_requested:
-                        break
-                    if gen_n <= 0:
-                        obv.p_out(f"{obv.c(obv.GOLD)}[!] Generator kehabisan kombinasi baru di {seen_db.name}.{obv.W}")
-                        break
-                    obv.p_out(f"\n{obv.c(obv.GREEN)}[*] Auto-Loop #{loop_idx}: generated {gen_n:,} akun baru -> mulai cek...{obv.W}")
+                    if cfg.get("gen_source") == "induk":
+                        try:
+                            gen_n, seen_tot = await asyncio.to_thread(
+                                generate_batch_file_induk,
+                                loop_batch_file,
+                                int(cfg["batch_size"]),
+                                induk_url=str(cfg.get("induk_gen_url") or ""),
+                                token=str(cfg.get("induk_gen_token") or ""),
+                                countries=cfg["countries"] or None,
+                                gender=cfg["gender"],
+                                allow_insecure_remote=bool(cfg.get("induk_allow_http", False)),
+                            )
+                        except Exception as exc:
+                            obv.p_out(f"{obv.c(obv.RED)}[!] Gagal tarik batch dari Induk Gen DB: {_scrub_secret_text(str(exc), str(cfg.get('induk_gen_token') or ''))}{obv.W}")
+                            break
+                        if sig_guard.stop_requested:
+                            break
+                        if gen_n <= 0:
+                            obv.p_out(f"{obv.c(obv.GOLD)}[!] Induk Gen DB kehabisan kombinasi baru (seen_total={seen_tot:,}).{obv.W}")
+                            break
+                        obv.p_out(f"\n{obv.c(obv.GREEN)}[*] Auto-Loop #{loop_idx}: pulled {gen_n:,} akun baru dari Induk (seen_total={seen_tot:,}) -> mulai cek...{obv.W}")
+                    else:
+                        gen_n = await asyncio.to_thread(
+                            generate_batch_file,
+                            loop_batch_file,
+                            int(cfg["batch_size"]),
+                            seen_db=seen_db,
+                            countries=cfg["countries"] or None,
+                            gender=cfg["gender"],
+                        )
+                        if sig_guard.stop_requested:
+                            break
+                        if gen_n <= 0:
+                            obv.p_out(f"{obv.c(obv.GOLD)}[!] Generator kehabisan kombinasi baru di {seen_db.name}.{obv.W}")
+                            break
+                        obv.p_out(f"\n{obv.c(obv.GREEN)}[*] Auto-Loop #{loop_idx}: generated {gen_n:,} akun baru -> mulai cek...{obv.W}")
 
                 st = await _run_batch(str(loop_batch_file), out_ovr=str(out_loop_dir))
                 if sig_guard.stop_requested or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):

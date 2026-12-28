@@ -65,7 +65,7 @@ from induk.combo_split import (
     split_combos,
 )
 from induk.db import IndukDB, _norm_key
-from induk.gen_service import GenQueueLimitError, GenQueueManager, count_seen_db
+from induk.gen_service import GenQueueLimitError, GenQueueManager, count_seen_db, generate_combos
 from induk.provisioner import (
     UnsupportedOSError,
     provision_gateway_via_ssh,
@@ -266,6 +266,18 @@ class GenRequestBody(BaseModel):
     count: int = Field(default=1000, ge=1, le=200000)
     countries: list[str] | None = None
     gender: str = "all"
+
+
+class GenCliTokenCreateBody(BaseModel):
+    label: str = Field(min_length=1, max_length=40)
+    max_count: int = Field(default=50000, ge=100, le=50000)
+    expires_days: float = Field(default=0.0, ge=0.0, le=3650.0)
+
+
+class GenCliPullBody(BaseModel):
+    count: int = Field(default=10000, ge=1, le=50000)
+    countries: list[str] | None = Field(default=None, max_length=32)
+    gender: str = Field(default="all", max_length=12)
 
 
 class AutoIdleConfigBody(BaseModel):
@@ -936,6 +948,8 @@ def create_app(
     limiter = _RateLimiter()
     user_limiter = _RateLimiter()
     agent_limiter = _RateLimiter()
+    gen_cli_limiter = _RateLimiter()
+    gen_pull_limiter = _RateLimiter(max_fails=20, window_s=60.0, detail="Too many gen DB pull requests")
     login_alert_limiter = _RateLimiter(max_fails=10, window_s=60.0, detail="Too many login alerts")
     http_limiter = _RateLimiter(max_fails=300, window_s=60.0, max_ips=4096, detail="Too many requests")
     ws_tickets: dict[str, tuple[float, str, str, str]] = {}
@@ -2369,6 +2383,37 @@ def create_app(
         agent_limiter.reset(ip)
         await _assert_agent_active(vps_id)
         return vps_id
+
+    async def require_gen_cli_auth(
+        request: Request,
+        x_gen_token: str | None = Header(default=None, alias="X-Gen-Token"),
+        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+        x_ui_token: str | None = Header(default=None, alias="X-UI-Token"),
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> dict:
+        ip = _client_ip(request)
+        gen_cli_limiter.check(ip)
+        bearer = _bearer_token(authorization)
+        raw_gen = (x_gen_token or (bearer if bearer.startswith("gcli_") else "")).strip()
+        if raw_gen:
+            tok_rec = await db.verify_gen_cli_token(raw_gen)
+            if tok_rec is None:
+                gen_cli_limiter.record_fail(ip)
+                raise HTTPException(status_code=401, detail="Invalid or revoked gen CLI token")
+            gen_cli_limiter.reset(ip)
+            return tok_rec
+        # Also allow explicit Owner API key or Owner UI token (never VIP UI tokens or cookies)
+        if resolved_key and x_api_key and hmac.compare_digest(x_api_key, resolved_key):
+            gen_cli_limiter.reset(ip)
+            return {"token_id": "owner_api_key", "label": "owner-api-key", "owner_user": resolved_user, "max_count": 50000, "expires_at": 0.0}
+        ui_tok = x_ui_token or (bearer if bearer and not bearer.startswith("gcli_") else "")
+        if ui_tok:
+            u = await _resolve_user_from_token(ui_tok)
+            if u is not None and str(u.get("role") or "") == "owner":
+                gen_cli_limiter.reset(ip)
+                return {"token_id": f"owner_ui:{u['username']}", "label": f"owner:{u['username']}", "owner_user": str(u["username"]), "max_count": 50000, "expires_at": 0.0}
+        gen_cli_limiter.record_fail(ip)
+        raise HTTPException(status_code=401, detail="Gen CLI token required")
 
     app.state.require_ui_auth = require_ui_auth
     app.state.require_owner_auth = require_owner_auth
@@ -6149,6 +6194,89 @@ def create_app(
         if not _is_owner(user) and str(job.get("owner_user") or "") != _tenant_of(user):
             raise HTTPException(status_code=403, detail="Forbidden")
         return {"job": job}
+
+    _GEN_COUNTRY_RE = re.compile(r"^[A-Za-z]{2,8}\Z")
+    _GEN_LABEL_RE = re.compile(r"^[A-Za-z0-9._ -]{1,40}\Z")
+
+    @app.get("/api/v1/gen/tokens", dependencies=[Depends(require_owner_auth)])
+    async def list_gen_cli_tokens():
+        rows = await db.list_gen_cli_tokens()
+        return {"ok": True, "tokens": rows}
+
+    @app.post("/api/v1/gen/tokens", status_code=201)
+    async def create_gen_cli_token(body: GenCliTokenCreateBody, user: dict = Depends(require_owner_auth)):
+        lbl = body.label.strip()
+        if not _GEN_LABEL_RE.fullmatch(lbl):
+            raise HTTPException(status_code=400, detail="Label must contain 1-40 alphanumeric/._- characters")
+        rec = await db.create_gen_cli_token(
+            lbl,
+            owner_user=str(user.get("username") or resolved_user),
+            max_count=body.max_count,
+            expires_days=body.expires_days,
+        )
+        return {"ok": True, "token": rec}
+
+    @app.delete("/api/v1/gen/tokens/{token_id}", dependencies=[Depends(require_owner_auth)])
+    async def revoke_gen_cli_token(token_id: str):
+        tid = _validate_safe_id(token_id, "token_id")
+        revoked = await db.revoke_gen_cli_token(tid)
+        if not revoked:
+            raise HTTPException(status_code=404, detail="Gen token not found or already revoked")
+        return {"ok": True, "token_id": tid}
+
+    @app.get("/api/v1/gen/cli/status")
+    async def gen_cli_status(tok: dict = Depends(require_gen_cli_auth)):
+        seen_total = await asyncio.to_thread(count_seen_db, gen_mgr.seen_db_path)
+        return {
+            "ok": True,
+            "seen_total": seen_total,
+            "label": tok["label"],
+            "max_count": int(tok["max_count"]),
+            "expires_at": float(tok.get("expires_at") or 0.0),
+        }
+
+    @app.post("/api/v1/gen/cli/pull")
+    async def gen_cli_pull(body: GenCliPullBody, request: Request, tok: dict = Depends(require_gen_cli_auth)):
+        ip = _client_ip(request)
+        rate_k = f"{tok['token_id']}:{ip}"
+        gen_pull_limiter.check(rate_k)
+        max_allowed = min(50000, max(100, int(tok.get("max_count") or 50000)))
+        if body.count > max_allowed:
+            raise HTTPException(status_code=400, detail=f"Requested count {body.count} exceeds token limit {max_allowed}")
+        clean_gender = (body.gender or "all").strip().lower()
+        if clean_gender not in ("all", "male", "female"):
+            raise HTTPException(status_code=400, detail="gender must be 'all', 'male', or 'female'")
+        clean_countries: list[str] | None = None
+        if body.countries:
+            clean_countries = []
+            for cc in body.countries:
+                cs = str(cc or "").strip().upper()
+                if not _GEN_COUNTRY_RE.fullmatch(cs):
+                    raise HTTPException(status_code=400, detail=f"Invalid country code: {cs!r}")
+                if cs not in clean_countries:
+                    clean_countries.append(cs)
+        gen_pull_limiter.record_fail(rate_k)
+        try:
+            rows = await asyncio.to_thread(
+                generate_combos,
+                int(body.count),
+                db_path=gen_mgr.names_db_path,
+                seen_db=gen_mgr.seen_db_path,
+                countries=clean_countries,
+                gender=clean_gender,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve)) from ve
+        tid = str(tok.get("token_id") or "")
+        if tid.startswith("gt_"):
+            await db.record_gen_cli_usage(tid, len(rows))
+        seen_total = await asyncio.to_thread(count_seen_db, gen_mgr.seen_db_path)
+        return {
+            "ok": True,
+            "count": len(rows),
+            "seen_total": seen_total,
+            "combos": rows,
+        }
 
     _auto_idle_last_trigger_ts: list[float] = [0.0]
 

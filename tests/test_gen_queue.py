@@ -179,3 +179,110 @@ def test_gen_bulk_labels_owner_100_queue_and_ui_elements(tmp_path):
     import pytest
     with pytest.raises(GenQueueLimitError):
         mgr.enqueue("lilvoda", vps_label="v101", count=10, is_owner=True)
+
+
+def test_gen_cli_token_access_scope_dedup_and_security(tmp_path):
+    data_dir = tmp_path / "sec_data"
+    app = create_app(
+        db_path=str(data_dir / "induk.db"),
+        data_dir=str(data_dir),
+        api_key="OwnerApiKey99!",
+        password="OwnerPass123!",
+        turnstile_site_key="1x00000000000000000000AA",
+        turnstile_secret_key="1x0000000000000000000000000000000AA",
+    )
+
+    with TestClient(app) as client:
+        ohdr = {"X-API-Key": "OwnerApiKey99!"}
+        assert client.post(
+            "/api/v1/users",
+            json={"username": "vip_sec", "password": "VipSecPass123!", "tier": "vip20"},
+            headers=ohdr,
+        ).status_code == 201
+        app.state.turnstile_verify_fn = lambda _t, _ip: __import__("asyncio").sleep(0, result=True)
+        vip_tok = client.post(
+            "/api/v1/auth/login",
+            json={"username": "vip_sec", "password": "VipSecPass123!", "turnstile_token": "ok"},
+        ).json()["token"]
+        vhdr = {"X-UI-Token": vip_tok}
+
+        # 1. VIP cannot mint/list/revoke gen CLI tokens or access /api/v1/gen/cli/*
+        assert client.post("/api/v1/gen/tokens", json={"label": "vip-try"}, headers=vhdr).status_code == 403
+        assert client.get("/api/v1/gen/tokens", headers=vhdr).status_code == 403
+        assert client.get("/api/v1/gen/cli/status", headers=vhdr).status_code == 401
+        assert client.post("/api/v1/gen/cli/pull", json={"count": 10}, headers=vhdr).status_code == 401
+
+        # 2. Owner creates scoped gcli token (raw token returned ONCE; list only shows prefix/metadata)
+        r_tok = client.post(
+            "/api/v1/gen/tokens",
+            json={"label": "pc-rumah", "max_count": 500, "expires_days": 7},
+            headers=ohdr,
+        )
+        assert r_tok.status_code == 201, r_tok.text
+        tok_obj = r_tok.json()["token"]
+        raw_gcli = tok_obj["token"]
+        tid = tok_obj["token_id"]
+        assert raw_gcli.startswith("gcli_")
+
+        r_list = client.get("/api/v1/gen/tokens", headers=ohdr)
+        assert r_list.status_code == 200
+        row_meta = r_list.json()["tokens"][0]
+        assert "token" not in row_meta and "token_hash" not in row_meta
+        assert raw_gcli not in r_list.text and row_meta["token_prefix"].startswith("gcli_")
+
+        ghdr = {"Authorization": f"Bearer {raw_gcli}"}
+
+        # 3. Scope isolation: gcli token MUST be rejected everywhere outside /api/v1/gen/cli/*
+        for method, route in (
+            ("GET", "/api/v1/users"),
+            ("GET", "/api/v1/vps"),
+            ("GET", "/api/v1/files/server"),
+            ("GET", "/api/v1/system/backup"),
+            ("POST", "/api/v1/gen"),
+            ("GET", "/api/v1/agent/pending-commands"),
+        ):
+            rr = client.request(method, route, headers=ghdr)
+            assert rr.status_code in (401, 403), (route, rr.status_code)
+
+        # 4. Scoped gcli token accesses Induk combo_seen.db even with Turnstile active
+        st = client.get("/api/v1/gen/cli/status", headers=ghdr)
+        assert st.status_code == 200 and st.json()["seen_total"] == 0 and st.json()["max_count"] == 500
+
+        # Validation guards: exceeding token max_count / bad country / bad gender rejected
+        assert client.post("/api/v1/gen/cli/pull", json={"count": 501}, headers=ghdr).status_code == 400
+        assert client.post("/api/v1/gen/cli/pull", json={"count": 10, "countries": ["../bad"]}, headers=ghdr).status_code == 400
+        assert client.post("/api/v1/gen/cli/pull", json={"count": 10, "gender": "robot"}, headers=ghdr).status_code == 400
+
+        p1 = client.post("/api/v1/gen/cli/pull", json={"count": 120, "countries": ["ID"]}, headers=ghdr)
+        assert p1.status_code == 200, p1.text
+        d1 = p1.json()
+        assert d1["count"] == 120 and d1["seen_total"] == 120 and len(d1["combos"]) == 120
+
+        p2 = client.post("/api/v1/gen/cli/pull", json={"count": 120, "countries": ["ID"]}, headers=ghdr)
+        assert p2.status_code == 200
+        d2 = p2.json()
+        assert d2["count"] == 120 and d2["seen_total"] == 240
+        u1 = {x.split(":", 1)[0].lower() for x in d1["combos"]}
+        u2 = {x.split(":", 1)[0].lower() for x in d2["combos"]}
+        assert u1.isdisjoint(u2)
+
+        # Web /api/v1/gen job shares the exact same combo_seen.db -> zero overlap with CLI pulls
+        r_web = client.post("/api/v1/gen", json={"vps_label": "vweb", "count": 80}, headers=ohdr)
+        assert r_web.status_code == 202
+        j_web = _wait_gen_job(client, ohdr, r_web.json()["job"]["job_id"])
+        web_lines = client.get(f"/api/v1/files/server/{j_web['filename']}/download", headers=ohdr).text.splitlines()
+        u_web = {x.split(":", 1)[0].lower() for x in web_lines}
+        assert len(u_web) == 80 and u_web.isdisjoint(u1 | u2)
+
+        # Usage accounting recorded
+        meta_after = client.get("/api/v1/gen/tokens", headers=ohdr).json()["tokens"][0]
+        assert meta_after["total_pulled"] == 240 and meta_after["last_used_at"] > 0
+
+        # 5. Revoking token immediately blocks further CLI access
+        assert client.delete(f"/api/v1/gen/tokens/{tid}", headers=ohdr).status_code == 200
+        assert client.get("/api/v1/gen/cli/status", headers=ghdr).status_code == 401
+        assert client.post("/api/v1/gen/cli/pull", json={"count": 10}, headers=ghdr).status_code == 401
+
+        # 6. Brute-force invalid gcli tokens trigger 429 rate limit
+        statuses = [client.get("/api/v1/gen/cli/status", headers={"X-Gen-Token": "gcli_wrong_token_0000000"}).status_code for _ in range(11)]
+        assert 429 in statuses

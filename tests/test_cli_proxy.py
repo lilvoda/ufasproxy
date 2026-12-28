@@ -70,6 +70,7 @@ def test_cli_proxy_multi_loop_session_and_prompt(tmp_path: Path, monkeypatch):
         "http",
         "all",
         "1",  # Auto-Loop mode
+        "2",  # Local .cli_seen.db
         "100",
         "ID,MY",
         "male",
@@ -194,3 +195,51 @@ def test_cli_proxy_safe_sigint_and_display(monkeypatch):
             assert False, "expected KeyboardInterrupt on 3rd SIGINT"
         except KeyboardInterrupt:
             assert cleaned == [1]
+
+
+def test_cli_proxy_induk_gen_db_client_security(tmp_path: Path, monkeypatch):
+    # 1. Plaintext HTTP rejected for remote hosts, allowed only for loopback/private or explicit override
+    try:
+        cp.normalize_induk_url("http://panel.example.com:8080")
+        assert False, "remote HTTP must be rejected by default"
+    except ValueError:
+        pass
+    assert cp.normalize_induk_url("http://127.0.0.1:8000/") == "http://127.0.0.1:8000"
+    assert cp.normalize_induk_url("https://panel.example.com/") == "https://panel.example.com"
+    try:
+        cp.normalize_induk_url("https://user:pass@panel.example.com")
+        assert False, "URL with embedded credentials must be rejected"
+    except ValueError:
+        pass
+
+    # 2. Token masking & error scrubbing never expose raw gcli token
+    secret_tok = "gcli_SuperSecretTokenValue123456789"
+    assert secret_tok not in cp._mask_token_display(secret_tok)
+    scrubbed = cp._scrub_secret_text(f"Bearer {secret_tok} failed ({secret_tok})", secret_tok)
+    assert secret_tok not in scrubbed and "***" in scrubbed
+
+    # 3. generate_batch_file_induk sanitizes combos, deduplicates, and writes atomically
+    out_f = tmp_path / "induk_batch.txt"
+    calls = []
+
+    def _fake_req(url, token, method, path, payload=None, **_kw):
+        calls.append((method, path, payload))
+        return {
+            "ok": True,
+            "seen_total": 1234,
+            "combos": [
+                "ValidUser01:Pass01",
+                "validuser01:DuplicateCase",
+                "bad line without colon",
+                "inject\nline:Pass99",
+                "SecondUser2:Pass02",
+            ],
+        }
+
+    monkeypatch.setattr(cp, "_induk_gen_request", _fake_req)
+    n, seen_tot = cp.generate_batch_file_induk(
+        out_f, 2, induk_url="https://panel.example.com", token=secret_tok, countries=["ID"], gender="all"
+    )
+    assert n == 2 and seen_tot == 1234
+    assert out_f.read_text(encoding="utf-8").splitlines() == ["ValidUser01:Pass01", "SecondUser2:Pass02"]
+    assert calls[0][1] == "/api/v1/gen/cli/pull"

@@ -31,3 +31,4 @@ vpn_proxies.txt*
 gen/
 vault.db*
 input/*.txt
+.cli_*

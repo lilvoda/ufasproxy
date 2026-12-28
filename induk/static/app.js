@@ -3197,7 +3197,59 @@ async function loadAutoIdle(forceInputs = false) {
         }).join("");
       }
     }
+    await loadGenCliTokens();
   } catch (_) {}
+}
+
+async function loadGenCliTokens() {
+  const box = $("gen-cli-list");
+  if (!box || !state.authed || state.role !== "owner") return;
+  try {
+    const r = await api("/api/v1/gen/tokens");
+    const list = r.tokens || [];
+    if (!list.length) {
+      box.textContent = "Belum ada token CLI Proxy Gen.";
+      return;
+    }
+    box.innerHTML = list.slice(0, 8).map((t) => {
+      const rev = num(t.revoked_at, 0) > 0;
+      const st = rev ? "REVOKED" : (num(t.expires_at, 0) > 0 && num(t.expires_at, 0) * 1000 < Date.now() ? "EXPIRED" : "ACTIVE");
+      const btn = rev ? "" : ` <button type="button" class="danger gen-cli-rev-btn" data-tid="${esc(t.token_id)}" style="padding:2px 6px;font-size:11px;">Revoke</button>`;
+      return `<div style="margin-top:4px;"><strong>${esc(t.label)}</strong> · <code>${esc(t.token_prefix)}</code> · ${esc(st)} · pulled ${esc(_fmtNum(num(t.total_pulled, 0)))}${btn}</div>`;
+    }).join("");
+    box.querySelectorAll(".gen-cli-rev-btn").forEach((b) => {
+      b.onclick = async () => {
+        try {
+          await api(`/api/v1/gen/tokens/${encodeURIComponent(b.dataset.tid)}`, { method: "DELETE" });
+          await loadGenCliTokens();
+        } catch (e) {
+          if ($("auto-idle-msg")) $("auto-idle-msg").textContent = `ERROR: ${e.message}`;
+        }
+      };
+    });
+  } catch (_) {}
+}
+
+if ($("gen-cli-create-btn")) {
+  $("gen-cli-create-btn").onclick = async () => {
+    const label = ($("gen-cli-label") && $("gen-cli-label").value.trim()) || "cli-proxy";
+    const expires_days = Math.max(0, Math.min(3650, num($("gen-cli-days") && $("gen-cli-days").value, 30)));
+    try {
+      const r = await api("/api/v1/gen/tokens", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ label, max_count: 50000, expires_days }),
+      });
+      const sb = $("gen-cli-secret-box");
+      if (sb && r.token && r.token.token) {
+        sb.style.display = "block";
+        sb.textContent = `Token (hanya tampil sekali — simpan aman!): ${r.token.token}`;
+      }
+      await loadGenCliTokens();
+    } catch (e) {
+      if ($("auto-idle-msg")) $("auto-idle-msg").textContent = `ERROR: ${e.message}`;
+    }
+  };
 }
 
 if ($("auto-idle-save-btn")) {

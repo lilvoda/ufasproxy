@@ -366,6 +366,16 @@
           <button type="button" class="primary" id="auto-idle-save-btn">Simpan Konfigurasi</button>
         </div>
         <div id="auto-idle-timers" class="al-timers"></div>
+        <div class="al-cli-box" style="margin:12px 0;padding:10px 12px;border:1px solid var(--border);border-radius:8px;">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <strong style="font-size:12px;">Token DB Gen (cli-proxy)</strong>
+            <input type="text" id="gen-cli-label" placeholder="Label (mis. pc-utama)" maxlength="40" style="width:160px;" />
+            <input type="number" id="gen-cli-days" min="0" max="3650" value="30" title="Masa aktif (hari, 0 = permanen)" style="width:72px;" />
+            <button type="button" id="gen-cli-create-btn">Buat Token CLI</button>
+          </div>
+          <div id="gen-cli-secret-box" class="muted" style="margin-top:8px;font-size:12px;display:none;word-break:break-all;"></div>
+          <div id="gen-cli-list" class="muted" style="margin-top:8px;font-size:12px;"></div>
+        </div>
         <div class="table-wrap" role="region" aria-label="Auto-Loop History" tabindex="0">
           <table>
             <thead>

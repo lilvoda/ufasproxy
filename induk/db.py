@@ -230,6 +230,19 @@ CREATE TABLE IF NOT EXISTS users (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS gen_cli_tokens (
+    token_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    token_hash TEXT NOT NULL,
+    token_prefix TEXT NOT NULL DEFAULT '',
+    owner_user TEXT NOT NULL DEFAULT 'lilvoda',
+    max_count INTEGER NOT NULL DEFAULT 50000,
+    expires_at REAL NOT NULL DEFAULT 0,
+    revoked_at REAL NOT NULL DEFAULT 0,
+    last_used_at REAL NOT NULL DEFAULT 0,
+    total_pulled INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_hits_type_vps
     ON hits(hit_type, vps_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_hits_type_key
@@ -2205,3 +2218,146 @@ class IndukDB:
 
         async with self._lock:
             return await asyncio.to_thread(_op)
+
+    async def create_gen_cli_token(
+        self,
+        label: str,
+        *,
+        owner_user: str = "lilvoda",
+        max_count: int = 50000,
+        expires_days: float = 0.0,
+    ) -> dict:
+        clean_lbl = (label or "").strip()[:40]
+        if not clean_lbl:
+            raise ValueError("Token label required")
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
+        eff_max = max(100, min(50000, int(max_count)))
+        now = time.time()
+        exp_at = (now + float(expires_days) * 86400.0) if float(expires_days or 0.0) > 0.0 else 0.0
+        raw_tok = f"gcli_{secrets.token_urlsafe(32)}"
+        tok_id = f"gt_{secrets.token_hex(6)}"
+        tok_hash = _hash_token(raw_tok)
+        tok_pref = f"{raw_tok[:12]}..."
+
+        def _op() -> dict:
+            conn = self._ensure_conn()
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO gen_cli_tokens(
+                        token_id, label, token_hash, token_prefix, owner_user,
+                        max_count, expires_at, revoked_at, last_used_at, total_pulled, created_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?)
+                    """,
+                    (tok_id, clean_lbl, tok_hash, tok_pref, eff_owner, eff_max, exp_at, now),
+                )
+            return {
+                "token_id": tok_id,
+                "label": clean_lbl,
+                "token": raw_tok,
+                "token_prefix": tok_pref,
+                "owner_user": eff_owner,
+                "max_count": eff_max,
+                "expires_at": exp_at,
+                "created_at": now,
+            }
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def list_gen_cli_tokens(self, owner_user: str | None = None) -> list[dict]:
+        def _op() -> list[dict]:
+            conn = self._ensure_conn()
+            if owner_user:
+                rows = conn.execute(
+                    """
+                    SELECT token_id, label, token_prefix, owner_user, max_count,
+                           expires_at, revoked_at, last_used_at, total_pulled, created_at
+                    FROM gen_cli_tokens WHERE owner_user = ? ORDER BY created_at DESC
+                    """,
+                    (owner_user,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT token_id, label, token_prefix, owner_user, max_count,
+                           expires_at, revoked_at, last_used_at, total_pulled, created_at
+                    FROM gen_cli_tokens ORDER BY created_at DESC
+                    """
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def revoke_gen_cli_token(self, token_id: str) -> bool:
+        now = time.time()
+
+        def _op() -> bool:
+            conn = self._ensure_conn()
+            with conn:
+                cur = conn.execute(
+                    "UPDATE gen_cli_tokens SET revoked_at = ? WHERE token_id = ? AND revoked_at = 0",
+                    (now, token_id),
+                )
+            return cur.rowcount > 0
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def verify_gen_cli_token(self, raw_token: str) -> dict | None:
+        tok = (raw_token or "").strip()
+        if not tok.startswith("gcli_") or len(tok) < 20 or any(ord(c) < 32 for c in tok):
+            return None
+        cand = _hash_token(tok)
+        now = time.time()
+
+        def _op() -> dict | None:
+            conn = self._ensure_conn()
+            rows = conn.execute(
+                "SELECT token_id, label, token_hash, token_prefix, owner_user, max_count, expires_at, revoked_at "
+                "FROM gen_cli_tokens WHERE revoked_at = 0"
+            ).fetchall()
+            matched = None
+            for row in rows:
+                if hmac.compare_digest(str(row["token_hash"]), cand):
+                    matched = row
+            if matched is None:
+                return None
+            exp = float(matched["expires_at"] or 0.0)
+            if exp > 0.0 and exp <= now:
+                return None
+            urow = conn.execute(
+                "SELECT role, status, expires_at FROM users WHERE username = ?",
+                (str(matched["owner_user"]),),
+            ).fetchone()
+            if urow is not None:
+                uexp = float(urow["expires_at"] or 0.0)
+                if str(urow["status"]) != "active" or (uexp > 0.0 and uexp <= now):
+                    return None
+            return {
+                "token_id": str(matched["token_id"]),
+                "label": str(matched["label"]),
+                "token_prefix": str(matched["token_prefix"]),
+                "owner_user": str(matched["owner_user"]),
+                "max_count": int(matched["max_count"]),
+                "expires_at": exp,
+            }
+
+        async with self._lock:
+            return await asyncio.to_thread(_op)
+
+    async def record_gen_cli_usage(self, token_id: str, pulled_count: int) -> None:
+        now = time.time()
+        pulled = max(0, int(pulled_count))
+
+        def _op() -> None:
+            conn = self._ensure_conn()
+            with conn:
+                conn.execute(
+                    "UPDATE gen_cli_tokens SET last_used_at = ?, total_pulled = total_pulled + ? WHERE token_id = ?",
+                    (now, pulled, token_id),
+                )
+
+        async with self._lock:
+            await asyncio.to_thread(_op)
