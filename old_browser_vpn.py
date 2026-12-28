@@ -7285,7 +7285,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
     async def _cleanup_page(p, close_page: bool = False):
         if p is None:
             return
-        for attr in ('_net_cdp', '_touch_cdp', '_mouse_cdp'):
+        for attr in ('_net_cdp', '_touch_cdp', '_mouse_cdp', '_doc_cdp'):
             cdp_s = getattr(p, attr, None)
             if cdp_s is not None:
                 try:
@@ -7379,6 +7379,24 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 cdp_net.on("Network.responseReceived", _on_resp_rx)
                 cdp_net.on("Network.loadingFinished", _on_load_done)
                 cdp_net.on("Network.loadingFailed", _on_load_fail)
+            except Exception:
+                pass
+        if _USING_PATCHRIGHT_LINUX and hasattr(ctx, 'new_cdp_session'):
+            try:
+                _doc_src = (
+                    "(() => { "
+                    "try { Object.defineProperty(navigator, 'platform', { get: () => 'Win32' }); } catch(_) {} "
+                    "try { const _patchWgl = (Cls) => { if (!Cls || !Cls.prototype) return; const _orig = Cls.prototype.getParameter; "
+                    "Cls.prototype.getParameter = function(p) { if (p === 37445) return 'Google Inc. (NVIDIA)'; "
+                    "if (p === 37446) return 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)'; return _orig.call(this, p); }; }; "
+                    "_patchWgl(window.WebGLRenderingContext); _patchWgl(window.WebGL2RenderingContext); } catch(_) {} "
+                    "})()"
+                )
+                cdp_doc = getattr(p, '_net_cdp', None) or await ctx.new_cdp_session(p)
+                if cdp_doc is not getattr(p, '_net_cdp', None):
+                    p._doc_cdp = cdp_doc
+                await cdp_doc.send("Page.enable")
+                await cdp_doc.send("Page.addScriptToEvaluateOnNewDocument", {"source": _doc_src})
             except Exception:
                 pass
         if (not _USING_PATCHRIGHT) and not getattr(ctx, '_route_installed', False):
@@ -7740,21 +7758,13 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             ctx._route_installed = True
                         except Exception:
                             pass
-                win_spoof_js = (
-                    "try { Object.defineProperty(navigator, 'platform', { get: () => 'Win32' }); } catch(_) {} "
-                    "try { const _patchWgl = (Cls) => { if (!Cls || !Cls.prototype) return; const _orig = Cls.prototype.getParameter; "
-                    "Cls.prototype.getParameter = function(p) { if (p === 37445) return 'Google Inc. (NVIDIA)'; "
-                    "if (p === 37446) return 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)'; return _orig.call(this, p); }; }; "
-                    "_patchWgl(window.WebGLRenderingContext); _patchWgl(window.WebGL2RenderingContext); } catch(_) {} "
-                    if _USING_PATCHRIGHT_LINUX else ""
-                )
-                stealth_js = (
-                    "try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch(_) {}"
-                    if (_USING_STEALTH_PATCH and not _USING_PATCHRIGHT) else ""
-                )
-                init_js = (win_spoof_js + stealth_js).strip()
-                if init_js:
-                    await ctx.add_init_script(f"(() => {{ {init_js} }})()")
+                if not _USING_PATCHRIGHT:
+                    stealth_js = (
+                        "try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch(_) {}"
+                        if _USING_STEALTH_PATCH else ""
+                    )
+                    if stealth_js:
+                        await ctx.add_init_script(f"(() => {{ {stealth_js} }})()")
                 stats['proxy_ctx'] += 1
                 ctx_vpn_epoch = vpn_coord.epoch if vpn_coord else 0
                 if owned_cdp_b is not None and ctx.pages:

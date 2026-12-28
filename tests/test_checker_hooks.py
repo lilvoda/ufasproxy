@@ -3882,6 +3882,23 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
             assert init_scripts == [] and len(css_evals) >= 2
             assert len(created_proxies) == 1 and created_proxies[0].startswith("http://127.0.0.1:")
             assert len(closed_browsers) == 1
+
+            # Verify Linux Patchright also avoids ctx.add_init_script and injects Win32 spoof via CDP Page.addScriptToEvaluateOnNewDocument
+            cdp_cmds = []
+            class _DocCdp:
+                async def send(self, method, params=None):
+                    cdp_cmds.append((method, params or {}))
+                async def detach(self):
+                    pass
+            _FakeCtx.new_cdp_session = lambda self, _p: _asyncio.sleep(0, result=_DocCdp())
+            monkeypatch.setattr(obv, "_USING_PATCHRIGHT_LINUX", True)
+            q2 = _Q()
+            q2.pending = 1
+            q2.put_nowait(("acc3", "Pass123!"))
+            await obv.run_worker(0, [], q2, None, None, base_proxy_info=m_px, proxy_pool=[m_px], tabs_per_ctx=1, cdp_non_incognito=True)
+            assert init_scripts == []
+            assert any(m == "Page.addScriptToEvaluateOnNewDocument" and "Win32" in p.get("source", "") for m, p in cdp_cmds)
+            assert len(closed_browsers) == 2
         finally:
             await mp.stop()
             if obv._PROXY_BRIDGE is not None:
