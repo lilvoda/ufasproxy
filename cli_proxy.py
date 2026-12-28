@@ -36,6 +36,7 @@ _STICKY_SUFFIX_RE = re.compile(r"((?:^|[-_])(?:session|sessid|sid)[-_])[a-z0-9]+
 _SEA_PRIMARY = ("sg", "id", "my")
 _LOCAL_API_URL = "http://local-cli.invalid"
 _VALID_PROTOCOLS = ("auto", "http", "https", "socks5")
+_CHUNK_THRESHOLD_BYTES = 2_500_000
 
 
 def parse_proxy_line(raw: str, default_scheme: str = "http") -> str:
@@ -325,6 +326,45 @@ def _unchecked_count(combo_file: Path, output_dir: Path) -> int:
         obv.OUTPUT_DIR = prev_out
 
 
+def _write_unchecked_chunk(combo_file: Path, chunk_file: Path, output_dir: Path, limit: int) -> int:
+    """Stream up to `limit` unchecked lines from a large combo_file into chunk_file without loading all lines into RAM."""
+    if not combo_file.is_file():
+        return 0
+    prev_out = obv.OUTPUT_DIR
+    obv.OUTPUT_DIR = str(output_dir)
+    try:
+        done = obv.load_done()
+    finally:
+        obv.OUTPUT_DIR = prev_out
+
+    picked: list[str] = []
+    seen_slice: set[str] = set()
+    with combo_file.open("r", encoding="utf-8-sig", errors="ignore") as fh:
+        for raw in fh:
+            ln = raw.strip()
+            if not ln or ln.startswith("#") or ":" not in ln:
+                continue
+            u, pw = ln.split(":", 1)
+            u, pw = u.strip(), pw.strip()
+            if not u or not pw:
+                continue
+            k = obv._norm_combo_key(u, pw)
+            if k in done or k in seen_slice:
+                continue
+            seen_slice.add(k)
+            picked.append(f"{u}:{pw}")
+            if len(picked) >= limit:
+                break
+
+    if not picked:
+        return 0
+    chunk_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = chunk_file.with_suffix(".tmp")
+    tmp_p.write_text("\n".join(picked) + "\n", encoding="utf-8")
+    os.replace(tmp_p, chunk_file)
+    return len(picked)
+
+
 def _reset_obv_state_for_loop() -> None:
     """Reset per-batch globals in old_browser_vpn cleanly before the next Auto-Loop batch."""
     obv.stats.update({
@@ -566,10 +606,34 @@ async def run_cli_session(cfg: dict) -> None:
 
     try:
         if c_mode in ("2", "3"):
-            if not cfg["combo_file"] or not os.path.isfile(cfg["combo_file"]):
-                obv.p_out(f"{obv.c(obv.RED)}[!] File combo tidak ditemukan: {cfg['combo_file']}{obv.W}")
+            c_path_obj = Path(cfg["combo_file"]) if cfg.get("combo_file") else None
+            if not c_path_obj or not c_path_obj.is_file():
+                obv.p_out(f"{obv.c(obv.RED)}[!] File combo tidak ditemukan: {cfg.get('combo_file')}{obv.W}")
                 return
-            st = await _run_batch(cfg["combo_file"])
+            if c_path_obj.stat().st_size > _CHUNK_THRESHOLD_BYTES:
+                file_out = Path(cfg["out_dir"] or str(BASE_DIR / "output" / c_path_obj.stem))
+                chunk_file = BASE_DIR / ".cli_file_chunk.txt"
+                chunk_limit = min(max(int(cfg.get("batch_size") or 10000), 1000), 25000)
+                slice_idx = 0
+                st = "DONE"
+                while True:
+                    slice_idx += 1
+                    rem_chunk = _unchecked_count(chunk_file, file_out)
+                    if rem_chunk > 0:
+                        obv.p_out(f"\n{obv.c(obv.CYAN)}[*] File Slice #{slice_idx}: melanjutkan {rem_chunk:,} akun tersisa dari {c_path_obj.name}...{obv.W}")
+                    else:
+                        n_pick = _write_unchecked_chunk(c_path_obj, chunk_file, file_out, chunk_limit)
+                        if n_pick <= 0:
+                            with contextlib.suppress(OSError):
+                                chunk_file.unlink()
+                            break
+                        obv.p_out(f"\n{obv.c(obv.GREEN)}[*] File Slice #{slice_idx}: memuat {n_pick:,} akun belum dicek dari {c_path_obj.name}...{obv.W}")
+                    st = await _run_batch(str(chunk_file), out_ovr=str(file_out))
+                    if st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):
+                        break
+                    await asyncio.sleep(1.0)
+            else:
+                st = await _run_batch(str(c_path_obj))
             if c_mode == "2" or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):
                 return
 

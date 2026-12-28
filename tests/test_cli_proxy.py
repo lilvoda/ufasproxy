@@ -116,3 +116,57 @@ def test_cli_proxy_multi_loop_session_and_prompt(tmp_path: Path, monkeypatch):
     assert len(calls) == 2
     assert bridge_reset_on_loop2 == [True]
     assert (tmp_path / ".cli_seen.db").is_file()
+
+
+def test_cli_proxy_large_file_chunked_streaming(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(cp, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(cp, "_CHUNK_THRESHOLD_BYTES", 50)
+
+    big_file = tmp_path / "induk_unchecked.txt"
+    lines = [f"user{i}:Pass{i}!" for i in range(15)]
+    big_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out_dir = tmp_path / "output" / "induk_unchecked"
+
+    cfg = {
+        "proxies": ["http://u:p@1.2.3.4:8080"],
+        "protocol": "http",
+        "region_mode": "all",
+        "combo_mode": "2",
+        "combo_file": str(big_file),
+        "batch_size": 1000,
+        "countries": [],
+        "gender": "all",
+        "out_dir": "",
+        "workers": "2",
+        "tabs": "2",
+        "browsers": "1",
+        "headless": True,
+        "lookup": False,
+    }
+    # Force chunk size=6 via _write_unchecked_chunk test and verify Mode 2 streams all lines cleanly
+    n1 = cp._write_unchecked_chunk(big_file, tmp_path / ".cli_file_chunk.txt", out_dir, 6)
+    assert n1 == 6
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "invalid.txt").write_text("\n".join(lines[:6]) + "\n", encoding="utf-8")
+    n2 = cp._write_unchecked_chunk(big_file, tmp_path / ".cli_file_chunk.txt", out_dir, 6)
+    assert n2 == 6 and (tmp_path / ".cli_file_chunk.txt").read_text(encoding="utf-8").splitlines()[0] == lines[6]
+
+    batches_seen = []
+
+    async def _fake_run():
+        # Consume entire remaining chunk file and mark checked
+        c_p = Path(cp.sys.argv[1])
+        chunk_lines = c_p.read_text(encoding="utf-8").splitlines()
+        batches_seen.append(len(chunk_lines))
+        with (out_dir / "invalid.txt").open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(chunk_lines) + "\n")
+        obv.stats["status"] = "DONE"
+
+    monkeypatch.setattr(obv, "async_main", _fake_run)
+    monkeypatch.setattr(obv, "_emergency_cleanup", lambda: None)
+    orig_sleep = cp.asyncio.sleep
+    monkeypatch.setattr(cp.asyncio, "sleep", lambda _s: orig_sleep(0))
+
+    asyncio.run(cp.run_cli_session(cfg))
+    assert batches_seen == [6, 3]
+    assert not (tmp_path / ".cli_file_chunk.txt").exists()
