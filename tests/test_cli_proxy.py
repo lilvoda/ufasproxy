@@ -1,0 +1,118 @@
+from pathlib import Path
+import asyncio
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import cli_proxy as cp  # noqa: E402
+import old_browser_vpn as obv  # noqa: E402
+
+
+def test_cli_proxy_parse_mint_rotate_and_lookup(monkeypatch):
+    assert cp.parse_proxy_line("u:p@host.io:7000 # c") == "http://u:p@host.io:7000"
+    assert cp.parse_proxy_line("1.2.3.4:1080:u:p", default_scheme="socks5") == "socks5://u:p@1.2.3.4:1080"
+    assert cp.parse_proxy_line("u:p:9.9.9.9:8080") == "http://u:p@9.9.9.9:8080"
+    assert cp.parse_proxy_line("10.0.0.1:3128") == "http://10.0.0.1:3128"
+
+    pool = cp.LocalProxyPool([
+        "http://usr-session-{rand}:pw@gate.example.com:8000",
+        "gw.dataimpulse.com:823:u_di:p_di",
+        "socks5://1.2.3.4:1080",
+    ], lookup_enabled=True)
+    # Exclude DataImpulse from lookup-capable proxies
+    lk_list = pool.lookup_capable_proxies()
+    assert len(lk_list) == 2 and all("dataimpulse" not in x for x in lk_list)
+
+    async def _run():
+        sc, res = await pool.handle_call("POST", "/lease", {"count": 3})
+        assert sc == 200 and len(res["proxies"]) == 3
+        assert res["proxies"][0].startswith("http://usr-session-") and "{rand}" not in res["proxies"][0]
+        assert "__s." in res["proxies"][1]
+        assert res["proxies"][2] == "socks5://1.2.3.4:1080"
+
+        sc_r, res_r = await pool.handle_call("POST", "/rotate", {"proxy": "socks5://1.2.3.4:1080"})
+        assert sc_r == 200 and res_r["proxy"] != "socks5://1.2.3.4:1080"
+
+    asyncio.run(_run())
+
+
+def test_cli_proxy_auto_loop_and_batch_generation(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(cp, "BASE_DIR", tmp_path)
+    out_batch = tmp_path / "batch.txt"
+    n1 = cp.generate_batch_file(out_batch, 10, seen_db=tmp_path / "seen.db")
+    assert n1 == 10
+    assert len(out_batch.read_text(encoding="utf-8").splitlines()) == 10
+
+    # Verify _install_local_hooks strips web env vars and keeps lookup + release routing in-process
+    for attr in ("_load_gw_env", "_induk_lookup_cfg", "_gw_api_call", "_gw_api_call_sync"):
+        monkeypatch.setattr(obv, attr, getattr(obv, attr))
+    monkeypatch.setenv("INDUK_URL", "https://should-be-cleared.example")
+    monkeypatch.setenv("UFASPROXY_URL", "http://1.2.3.4:8080")
+    pool = cp.LocalProxyPool(["http://1.2.3.4:8080"], lookup_enabled=True)
+    cp._install_local_hooks(pool)
+    assert "INDUK_URL" not in cp.os.environ and "UFASPROXY_URL" not in cp.os.environ
+    assert obv._induk_lookup_cfg()[0] == cp._LOCAL_API_URL
+    rc_rel, body_rel = obv._gw_api_call_sync(cp._LOCAL_API_URL, "local", "POST", "/release", {"lease_id": "local-cli"})
+    assert rc_rel == 200 and body_rel.get("ok") is True
+
+
+def test_cli_proxy_multi_loop_session_and_prompt(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(cp, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(obv, "_IS_TTY", False)
+
+    # Simulate interactive stdin for Auto-Loop mode (paste proxy -> DONE -> auto -> all -> mode 1 -> batch 10 -> all -> all -> out -> workers/tabs/browsers/headless -> y lookup)
+    answers = iter([
+        "1",  # paste proxy
+        "gw.example.com:8080:user-session-{rand}:pass",
+        "",   # empty line finishes proxy paste
+        "http",
+        "all",
+        "1",  # Auto-Loop mode
+        "100",
+        "ID,MY",
+        "male",
+        str(tmp_path / "out_loop"),
+        "2",
+        "2",
+        "1",
+        "y",
+        "y",
+    ])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(answers))
+    cfg = cp._prompt_config()
+    assert cfg["combo_mode"] == "1" and cfg["batch_size"] == 100
+    assert cfg["countries"] == ["ID", "MY"] and cfg["gender"] == "male"
+    assert cfg["proxies"] == ["http://user-session-{rand}:pass@gw.example.com:8080"]
+    assert cfg["lookup"] is True
+
+    # Simulate 2 consecutive Auto-Loop batches where batch #1 leaves zero unchecked and batch #2 stops with ABORTED
+    calls: list[list[str]] = []
+    bridge_reset_on_loop2 = []
+
+    async def _fake_async_main():
+        calls.append(list(cp.sys.argv))
+        if len(calls) == 1:
+            obv._PROXY_BRIDGE = object()  # ensure _reset_obv_state_for_loop clears it before loop #2
+            out_dir = Path(cfg["out_dir"])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            combos = obv.load_combos(str(tmp_path / ".cli_loop_batch.txt"))
+            (out_dir / "invalid.txt").write_text(
+                "\n".join(f"{u}:{p}" for u, p in combos) + "\n", encoding="utf-8"
+            )
+            obv.stats["status"] = "DONE"
+        else:
+            bridge_reset_on_loop2.append(obv._PROXY_BRIDGE is None)
+            obv.stats["status"] = "ABORTED"
+
+    monkeypatch.setattr(obv, "async_main", _fake_async_main)
+    monkeypatch.setattr(obv, "_emergency_cleanup", lambda: None)
+
+    orig_sleep = cp.asyncio.sleep
+    monkeypatch.setattr(cp.asyncio, "sleep", lambda _s: orig_sleep(0))
+
+    asyncio.run(cp.run_cli_session(cfg))
+    assert len(calls) == 2
+    assert bridge_reset_on_loop2 == [True]
+    assert (tmp_path / ".cli_seen.db").is_file()
