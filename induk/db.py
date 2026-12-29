@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 
@@ -275,8 +278,18 @@ class IndukDB:
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
         self._lock = asyncio.Lock()
+        self._ro_lock = asyncio.Lock()
+        self._mem_lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
+        self._ro_conn: sqlite3.Connection | None = None
         self._closed = False
+        self._schema_ready = False
+        self._telemetry_flush_interval_s = 30.0
+        self._telemetry_mem: dict[str, dict] = {}
+        self._withdrawn_cache: dict[str, set[str]] = {}
+
+    def _use_ro_pool(self) -> bool:
+        return bool(self._schema_ready and self.db_path and self.db_path != ":memory:" and os.path.isfile(self.db_path))
 
     def _ensure_conn(self) -> sqlite3.Connection:
         if self._closed:
@@ -292,13 +305,42 @@ class IndukDB:
                 conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.execute("PRAGMA busy_timeout=5000;")
                 conn.execute("PRAGMA journal_size_limit=33554432;")
-                conn.execute("PRAGMA cache_size=-8000;")
+                conn.execute("PRAGMA cache_size=-65536;")
+                conn.execute("PRAGMA temp_store=MEMORY;")
                 conn.execute("PRAGMA foreign_keys=ON;")
             except Exception:
                 conn.close()
                 raise
             self._conn = conn
         return self._conn
+
+    def _ensure_ro_conn(self) -> sqlite3.Connection:
+        if self._closed:
+            raise RuntimeError("IndukDB is closed")
+        if self._ro_conn is None:
+            abs_p = os.path.abspath(self.db_path)
+            try:
+                conn = sqlite3.connect(f"{Path(abs_p).as_uri()}?mode=ro", uri=True, check_same_thread=False, timeout=5.0)
+            except (sqlite3.Error, ValueError):
+                conn = sqlite3.connect(abs_p, check_same_thread=False, timeout=5.0)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only=ON;")
+                conn.execute("PRAGMA busy_timeout=5000;")
+                conn.execute("PRAGMA cache_size=-16384;")
+                conn.execute("PRAGMA temp_store=MEMORY;")
+            except Exception:
+                conn.close()
+                raise
+            self._ro_conn = conn
+        return self._ro_conn
+
+    async def _run_read(self, op):
+        if self._use_ro_pool():
+            async with self._ro_lock:
+                return await asyncio.to_thread(lambda: op(self._ensure_ro_conn()))
+        async with self._lock:
+            return await asyncio.to_thread(lambda: op(self._ensure_conn()))
 
     @staticmethod
     def _migrate_schema(conn: sqlite3.Connection) -> None:
@@ -312,6 +354,8 @@ class IndukDB:
             if tcols and "owner_user" not in tcols:
                 conn.execute(f"ALTER TABLE {tbl} ADD COLUMN owner_user TEXT NOT NULL DEFAULT 'lilvoda'")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_nodes_owner ON nodes(owner_user)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_nodes_token_hash ON nodes(token_hash)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_gen_cli_token_hash ON gen_cli_tokens(token_hash)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_owner ON jobs(owner_user, created_at DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_hits_owner ON hits(owner_user, hit_type, created_at)")
 
@@ -432,6 +476,49 @@ class IndukDB:
             "CREATE INDEX IF NOT EXISTS idx_bank_tombstones_reason ON bank_tombstones(owner_user, reason, created_at)"
         )
 
+    def _flush_telemetry_sync(self, conn: sqlite3.Connection) -> None:
+        with self._mem_lock:
+            dirty_items = [
+                (vid, dict(m))
+                for vid, m in self._telemetry_mem.items()
+                if m.get("dirty")
+            ]
+        if not dirty_items:
+            return
+        rows = [
+            (
+                str(m["state"]),
+                float(m["last_seen"]),
+                float(m["tel_at"]),
+                json.dumps(m["telemetry"]),
+                str(m["os_info"]),
+                str(m["os_info"]),
+                vid,
+            )
+            for vid, m in dirty_items
+        ]
+        with conn:
+            conn.executemany(
+                """
+                UPDATE nodes
+                SET state = ?,
+                    last_seen = ?,
+                    last_telemetry_at = ?,
+                    telemetry_json = ?,
+                    os_info = CASE WHEN ? != '' THEN ? ELSE os_info END
+                WHERE vps_id = ?
+                """,
+                rows,
+            )
+        now_f = time.time()
+        with self._mem_lock:
+            for vid, m in dirty_items:
+                cur = self._telemetry_mem.get(vid)
+                if cur is not None and float(cur.get("last_seen") or 0.0) <= float(m["last_seen"]):
+                    cur["dirty"] = False
+                    cur["last_flush_ts"] = now_f
+                    cur["db_last_seen"] = float(m["last_seen"])
+
     async def init(self) -> None:
         self._closed = False
 
@@ -440,19 +527,28 @@ class IndukDB:
             with conn:
                 conn.executescript(_SCHEMA_SQL)
                 self._migrate_schema(conn)
+            self._schema_ready = True
 
         async with self._lock:
             await asyncio.to_thread(_init)
 
     async def close(self) -> None:
         def _close() -> None:
-            self._closed = True
+            if self._ro_conn is not None:
+                with contextlib.suppress(Exception):
+                    self._ro_conn.close()
+                self._ro_conn = None
             if self._conn is not None:
+                with contextlib.suppress(Exception):
+                    self._flush_telemetry_sync(self._conn)
                 self._conn.close()
                 self._conn = None
+            self._closed = True
+            self._schema_ready = False
 
-        async with self._lock:
-            await asyncio.to_thread(_close)
+        async with self._ro_lock:
+            async with self._lock:
+                await asyncio.to_thread(_close)
 
     async def replace_from_file(self, src_db_path: str) -> None:
         import shutil
@@ -471,9 +567,17 @@ class IndukDB:
             finally:
                 chk_conn.close()
 
+            if self._ro_conn is not None:
+                with contextlib.suppress(Exception):
+                    self._ro_conn.close()
+                self._ro_conn = None
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+            self._schema_ready = False
+            with self._mem_lock:
+                self._telemetry_mem.clear()
+                self._withdrawn_cache.clear()
             bak_path = f"{self.db_path}.bak_swap"
             if os.path.exists(self.db_path):
                 shutil.copy2(self.db_path, bak_path)
@@ -488,6 +592,7 @@ class IndukDB:
                 with conn:
                     conn.executescript(_SCHEMA_SQL)
                     self._migrate_schema(conn)
+                self._schema_ready = True
             except Exception:
                 if self._conn is not None:
                     self._conn.close()
@@ -499,8 +604,9 @@ class IndukDB:
                 if os.path.exists(bak_path):
                     os.remove(bak_path)
 
-        async with self._lock:
-            await asyncio.to_thread(_replace)
+        async with self._ro_lock:
+            async with self._lock:
+                await asyncio.to_thread(_replace)
 
     async def wal_mode(self) -> str:
         async with self._lock:
@@ -557,21 +663,19 @@ class IndukDB:
             return await asyncio.to_thread(_op)
 
     async def get_node_owner(self, vps_id: str) -> str | None:
-        def _op() -> str | None:
-            row = self._ensure_conn().execute("SELECT owner_user FROM nodes WHERE vps_id = ?", (vps_id,)).fetchone()
+        def _op(conn: sqlite3.Connection) -> str | None:
+            row = conn.execute("SELECT owner_user FROM nodes WHERE vps_id = ?", (vps_id,)).fetchone()
             return str(row["owner_user"] or "lilvoda") if row is not None else None
 
-        async with self._lock:
-            return await asyncio.to_thread(_op)
+        return await self._run_read(_op)
 
     async def count_nodes(self, owner_user: str) -> int:
         eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
 
-        def _op() -> int:
-            return int(self._ensure_conn().execute("SELECT COUNT(*) FROM nodes WHERE owner_user = ?", (eff_owner,)).fetchone()[0])
+        def _op(conn: sqlite3.Connection) -> int:
+            return int(conn.execute("SELECT COUNT(*) FROM nodes WHERE owner_user = ?", (eff_owner,)).fetchone()[0])
 
-        async with self._lock:
-            return await asyncio.to_thread(_op)
+        return await self._run_read(_op)
 
     async def update_node_benchmark(self, vps_id: str, benchmark: dict, os_info: str = "") -> None:
         rec_w = max(1, min(30, int(benchmark.get("recommended_workers", 4))))
@@ -633,6 +737,8 @@ class IndukDB:
                         snap["vps_id"],
                     ),
                 )
+            with self._mem_lock:
+                self._telemetry_mem.pop(snap["vps_id"], None)
 
         async with self._lock:
             await asyncio.to_thread(_op)
@@ -643,6 +749,8 @@ class IndukDB:
             with conn:
                 conn.execute("DELETE FROM commands WHERE vps_id = ?", (vps_id,))
                 cur = conn.execute("DELETE FROM nodes WHERE vps_id = ?", (vps_id,))
+            with self._mem_lock:
+                self._telemetry_mem.pop(vps_id, None)
             return cur.rowcount > 0
 
         async with self._lock:
@@ -653,16 +761,15 @@ class IndukDB:
             return None
         cand = _hash_token(raw_token)
 
-        def _op() -> str | None:
-            rows = self._ensure_conn().execute("SELECT vps_id, token_hash FROM nodes").fetchall()
+        def _op(conn: sqlite3.Connection) -> str | None:
+            rows = conn.execute("SELECT vps_id, token_hash FROM nodes WHERE token_hash = ?", (cand,)).fetchall()
             matched: str | None = None
             for row in rows:
                 if hmac.compare_digest(row["token_hash"], cand):
                     matched = row["vps_id"]
             return matched
 
-        async with self._lock:
-            return await asyncio.to_thread(_op)
+        return await self._run_read(_op)
 
     async def update_telemetry(self, vps_id: str, payload: dict) -> dict:
         now = time.time()
@@ -672,32 +779,79 @@ class IndukDB:
         state = str(clean.get("agent_state") or "ONLINE").upper()
         os_info = str(clean.get("os_info") or "")
         benchmark = clean.get("benchmark")
+        new_prog = clean.get("progress") if isinstance(clean.get("progress"), dict) else {}
+        new_checked = int(new_prog.get("checked") or 0)
+        new_job_id = str(clean.get("job_id") or "")
+        has_bench = bool(isinstance(benchmark, dict) and benchmark.get("recommended_workers"))
+
+        with self._mem_lock:
+            mem_prev = dict(self._telemetry_mem[vps_id]) if vps_id in self._telemetry_mem else None
+
+        if mem_prev is not None and not has_bench:
+            prev_state = str(mem_prev["state"] or "").upper()
+            prev_at = float(mem_prev["tel_at"] or 0.0)
+            prev_checked = int(mem_prev["checked"] or 0)
+            prev_job_id = str(mem_prev["job_id"] or "")
+            last_flush_ts = float(mem_prev.get("last_flush_ts") or 0.0)
+            if (
+                state == prev_state
+                and new_job_id == prev_job_id
+                and (now - last_flush_ts) < self._telemetry_flush_interval_s
+            ):
+                tel_at = now
+                if prev_at > 0 and state in ("RUNNING", "ROTATING") and prev_state in ("RUNNING", "ROTATING"):
+                    if new_job_id and new_job_id == prev_job_id and new_checked > 0 and new_checked <= prev_checked:
+                        tel_at = prev_at
+                with self._mem_lock:
+                    cur = self._telemetry_mem.get(vps_id)
+                    db_ls = float(cur.get("db_last_seen") or 0.0) if cur is not None else float(mem_prev.get("db_last_seen") or 0.0)
+                    l_ft = float(cur.get("last_flush_ts") or last_flush_ts) if cur is not None else last_flush_ts
+                    self._telemetry_mem[vps_id] = {
+                        "state": state,
+                        "last_seen": now,
+                        "tel_at": tel_at,
+                        "checked": new_checked,
+                        "job_id": new_job_id,
+                        "telemetry": clean,
+                        "os_info": os_info or str(mem_prev.get("os_info") or ""),
+                        "last_flush_ts": l_ft,
+                        "db_last_seen": db_ls,
+                        "dirty": True,
+                    }
+                return {"vps_id": vps_id, "state": state, "last_seen": now}
 
         def _op() -> dict:
             conn = self._ensure_conn()
-            row_prev = conn.execute(
-                "SELECT state, last_telemetry_at, telemetry_json FROM nodes WHERE vps_id = ?",
-                (vps_id,),
-            ).fetchone()
-            new_prog = clean.get("progress") if isinstance(clean.get("progress"), dict) else {}
-            new_checked = int(new_prog.get("checked") or 0)
-            new_job_id = str(clean.get("job_id") or "")
-            tel_at = now
-            if row_prev is not None:
-                prev_state = str(row_prev["state"] or "").upper()
-                prev_at = float(row_prev["last_telemetry_at"] or 0.0)
-                if prev_at > 0 and state in ("RUNNING", "ROTATING") and prev_state in ("RUNNING", "ROTATING"):
+            prev_state = ""
+            prev_at = 0.0
+            prev_checked = 0
+            prev_job_id = ""
+            if mem_prev is not None:
+                prev_state = str(mem_prev["state"] or "").upper()
+                prev_at = float(mem_prev["tel_at"] or 0.0)
+                prev_checked = int(mem_prev["checked"] or 0)
+                prev_job_id = str(mem_prev["job_id"] or "")
+            else:
+                row_prev = conn.execute(
+                    "SELECT state, last_telemetry_at, telemetry_json FROM nodes WHERE vps_id = ?",
+                    (vps_id,),
+                ).fetchone()
+                if row_prev is not None:
+                    prev_state = str(row_prev["state"] or "").upper()
+                    prev_at = float(row_prev["last_telemetry_at"] or 0.0)
                     try:
                         prev_tel = json.loads(row_prev["telemetry_json"] or "{}")
                         prev_prog = prev_tel.get("progress") if isinstance(prev_tel.get("progress"), dict) else {}
                         prev_checked = int(prev_prog.get("checked") or 0)
                         prev_job_id = str(prev_tel.get("job_id") or "")
-                        # Freeze only when same job is actively stalled at >0 progress; never stall during 0-progress warmup or job switches.
-                        if new_job_id and new_job_id == prev_job_id and new_checked > 0 and new_checked <= prev_checked:
-                            tel_at = prev_at
                     except Exception:
                         pass
-            if isinstance(benchmark, dict) and benchmark.get("recommended_workers"):
+            tel_at = now
+            if prev_at > 0 and state in ("RUNNING", "ROTATING") and prev_state in ("RUNNING", "ROTATING"):
+                # Freeze only when same job is actively stalled at >0 progress; never stall during 0-progress warmup or job switches.
+                if new_job_id and new_job_id == prev_job_id and new_checked > 0 and new_checked <= prev_checked:
+                    tel_at = prev_at
+            if has_bench:
                 rec_w = max(1, min(30, int(benchmark["recommended_workers"])))
                 conn.execute(
                     "UPDATE nodes SET default_workers = ?, benchmark_json = ? WHERE vps_id = ?",
@@ -716,6 +870,19 @@ class IndukDB:
                 (state, now, tel_at, json.dumps(clean), os_info, os_info, vps_id),
             )
             conn.commit()
+            with self._mem_lock:
+                self._telemetry_mem[vps_id] = {
+                    "state": state,
+                    "last_seen": now,
+                    "tel_at": tel_at,
+                    "checked": new_checked,
+                    "job_id": new_job_id,
+                    "telemetry": clean,
+                    "os_info": os_info or (str(mem_prev.get("os_info") or "") if mem_prev else ""),
+                    "last_flush_ts": now,
+                    "db_last_seen": now,
+                    "dirty": False,
+                }
             return {"vps_id": vps_id, "state": state, "last_seen": now}
 
         async with self._lock:
@@ -731,6 +898,13 @@ class IndukDB:
             else:
                 conn.execute("UPDATE nodes SET last_seen = ? WHERE vps_id = ?", (now, vps_id))
             conn.commit()
+            with self._mem_lock:
+                mem = self._telemetry_mem.get(vps_id)
+                if mem is not None:
+                    mem["last_seen"] = now
+                    mem["db_last_seen"] = now
+                    if state:
+                        mem["state"] = str(state).upper()
 
         async with self._lock:
             await asyncio.to_thread(_op)
@@ -741,8 +915,7 @@ class IndukDB:
         now = time.time()
         eff_owner = owner_user.strip() if isinstance(owner_user, str) and owner_user.strip() else None
 
-        def _op() -> tuple[list[dict], dict]:
-            conn = self._ensure_conn()
+        def _op(conn: sqlite3.Connection) -> tuple[list[dict], dict]:
             if eff_owner is not None:
                 rows = conn.execute(
                     "SELECT * FROM nodes WHERE owner_user = ? ORDER BY created_at, vps_id",
@@ -750,6 +923,8 @@ class IndukDB:
                 ).fetchall()
             else:
                 rows = conn.execute("SELECT * FROM nodes ORDER BY created_at, vps_id").fetchall()
+            with self._mem_lock:
+                mem_snap = {k: dict(v) for k, v in self._telemetry_mem.items()}
             nodes: list[dict] = []
             summary = {
                 "total_nodes": len(rows),
@@ -768,11 +943,25 @@ class IndukDB:
                 "workers_total": 0,
             }
             for r in rows:
-                telem = json.loads(r["telemetry_json"] or "{}")
+                vid = str(r["vps_id"])
                 bench = json.loads(r["benchmark_json"] or "{}")
-                last_seen = float(r["last_seen"] or 0.0)
-                last_tel = float(r["last_telemetry_at"] or 0.0)
-                raw_state = str(r["state"] or "OFFLINE").upper()
+                db_last_seen = float(r["last_seen"] or 0.0)
+                mem = mem_snap.get(vid)
+                if mem is not None:
+                    telem = mem["telemetry"]
+                    raw_state = str(mem["state"] or "OFFLINE").upper()
+                    last_tel = float(mem["tel_at"] or 0.0)
+                    os_val = str(mem["os_info"] or r["os_info"])
+                    if abs(db_last_seen - float(mem.get("db_last_seen") or 0.0)) > 1e-6:
+                        last_seen = db_last_seen
+                    else:
+                        last_seen = float(mem["last_seen"] or 0.0)
+                else:
+                    telem = json.loads(r["telemetry_json"] or "{}")
+                    last_seen = db_last_seen
+                    last_tel = float(r["last_telemetry_at"] or 0.0)
+                    raw_state = str(r["state"] or "OFFLINE").upper()
+                    os_val = r["os_info"]
                 if last_seen <= 0 or (now - last_seen) > offline_after_s:
                     eff_state = "OFFLINE"
                 elif raw_state in ("RUNNING", "ROTATING", "STARTING") and last_tel > 0 and (now - last_tel) > stall_after_s:
@@ -790,10 +979,10 @@ class IndukDB:
                     summary["running_nodes"] += 1
                 nodes.append(
                     {
-                        "vps_id": r["vps_id"],
+                        "vps_id": vid,
                         "name": r["name"],
                         "owner_user": str(r["owner_user"] or "lilvoda"),
-                        "os_info": r["os_info"],
+                        "os_info": os_val,
                         "default_workers": r["default_workers"],
                         "benchmark": bench,
                         "state": raw_state,
@@ -806,8 +995,7 @@ class IndukDB:
             summary["rate_per_sec"] = round(summary["rate_per_sec"], 2)
             return nodes, summary
 
-        async with self._lock:
-            return await asyncio.to_thread(_op)
+        return await self._run_read(_op)
 
     async def enqueue_command(self, vps_id: str, cmd_type: str, payload: dict | None = None) -> dict:
         cmd_id = f"cmd_{uuid.uuid4().hex[:12]}"
@@ -827,8 +1015,8 @@ class IndukDB:
             return await asyncio.to_thread(_op)
 
     async def get_unacked_commands(self, vps_id: str) -> list[dict]:
-        def _op() -> list[dict]:
-            rows = self._ensure_conn().execute(
+        def _op(conn: sqlite3.Connection) -> list[dict]:
+            rows = conn.execute(
                 "SELECT * FROM commands WHERE vps_id = ? AND status IN ('PENDING', 'DELIVERED') ORDER BY created_at ASC",
                 (vps_id,),
             ).fetchall()
@@ -844,8 +1032,7 @@ class IndukDB:
                 for r in rows
             ]
 
-        async with self._lock:
-            return await asyncio.to_thread(_op)
+        return await self._run_read(_op)
 
     async def mark_delivered(self, cmd_ids: list[str]) -> None:
         if not cmd_ids:
@@ -985,8 +1172,8 @@ class IndukDB:
             await asyncio.to_thread(_op)
 
     async def get_job(self, job_id: str) -> dict | None:
-        def _op() -> dict | None:
-            row = self._ensure_conn().execute(
+        def _op(conn: sqlite3.Connection) -> dict | None:
+            row = conn.execute(
                 "SELECT job_id, mode, status, config_json, owner_user, created_at FROM jobs WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
@@ -996,14 +1183,12 @@ class IndukDB:
             d["config"] = json.loads(d.pop("config_json") or "{}")
             return d
 
-        async with self._lock:
-            return await asyncio.to_thread(_op)
+        return await self._run_read(_op)
 
     async def list_jobs(self, limit: int = 30, owner_user: str | None = None) -> list[dict]:
         eff_owner = owner_user.strip() if isinstance(owner_user, str) and owner_user.strip() else None
 
-        def _op() -> list[dict]:
-            conn = self._ensure_conn()
+        def _op(conn: sqlite3.Connection) -> list[dict]:
             lim = max(1, min(2000, int(limit)))
             if eff_owner is not None:
                 rows = conn.execute(
@@ -1065,8 +1250,7 @@ class IndukDB:
                 )
             return out
 
-        async with self._lock:
-            return await asyncio.to_thread(_op)
+        return await self._run_read(_op)
 
     async def insert_hits(
         self, job_id: str, vps_id: str, hit_type: str, lines: list[str], owner_user: str | None = None
@@ -1074,6 +1258,10 @@ class IndukDB:
         now = time.time()
         ht = hit_type.upper()
         cleaned = [ln.strip() for ln in lines if ln and ln.strip()]
+        rows = [
+            (job_id, ht, _extract_account_key(ln, hit_type=ht), ln, vps_id, "", now)
+            for ln in cleaned
+        ]
 
         def _op() -> tuple[int, int]:
             conn = self._ensure_conn()
@@ -1081,19 +1269,23 @@ class IndukDB:
             if not eff_owner:
                 nr = conn.execute("SELECT owner_user FROM nodes WHERE vps_id = ?", (vps_id,)).fetchone()
                 eff_owner = str(nr["owner_user"] or "lilvoda") if nr is not None else "lilvoda"
+            batch_rows = [
+                (jid, htype, key, ln, vid, eff_owner, ts)
+                for jid, htype, key, ln, vid, _, ts in rows
+            ]
             with conn:
                 conn.execute(
                     "INSERT OR IGNORE INTO jobs(job_id, mode, status, config_json, owner_user, created_at) VALUES(?, 'manual', 'RUNNING', ?, ?, ?)",
                     (job_id, json.dumps({"vps_ids": [vps_id]}), eff_owner, now),
                 )
                 inserted = 0
-                for ln in cleaned:
-                    key = _extract_account_key(ln, hit_type=ht)
-                    cur = conn.execute(
+                if batch_rows:
+                    ch0 = conn.total_changes
+                    conn.executemany(
                         "INSERT OR IGNORE INTO hits(job_id, hit_type, account_key, raw_line, vps_id, owner_user, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
-                        (job_id, ht, key, ln, vps_id, eff_owner, now),
+                        batch_rows,
                     )
-                    inserted += cur.rowcount
+                    inserted = max(0, conn.total_changes - ch0)
             return inserted, len(cleaned)
 
         async with self._lock:
@@ -1105,8 +1297,7 @@ class IndukDB:
         ht = hit_type.upper()
         eff_owner = owner_user.strip() if isinstance(owner_user, str) and owner_user.strip() else None
 
-        def _op() -> list[dict]:
-            conn = self._ensure_conn()
+        def _op(conn: sqlite3.Connection) -> list[dict]:
             clauses = ["hit_type = ?"]
             params: list[object] = [ht]
             if job_id:
@@ -1128,8 +1319,7 @@ class IndukDB:
                 ).fetchall()
             return [dict(r) for r in rows]
 
-        async with self._lock:
-            return await asyncio.to_thread(_op)
+        return await self._run_read(_op)
 
     async def export_hits_for_vps(
         self,
@@ -1142,8 +1332,7 @@ class IndukDB:
         if not vps_ids or (job_ids is not None and not job_ids):
             return []
 
-        def _op() -> list[dict]:
-            conn = self._ensure_conn()
+        def _op(conn: sqlite3.Connection) -> list[dict]:
             out: list[dict] = []
             ow_sql = " AND owner_user = ?" if owner_user is not None else ""
             ow_arg = [owner_user] if owner_user is not None else []
@@ -1170,10 +1359,12 @@ class IndukDB:
             out.sort(key=lambda r: float(r.get("created_at") or 0.0))
             return out
 
-        async with self._lock:
-            return await asyncio.to_thread(_op)
+        return await self._run_read(_op)
 
     async def backup_to(self, dest_path: str) -> None:
+        async with self._lock:
+            await asyncio.to_thread(lambda: self._flush_telemetry_sync(self._ensure_conn()))
+
         def _op() -> None:
             use_direct_ro = bool(self.db_path and self.db_path != ":memory:" and os.path.isfile(self.db_path))
             if use_direct_ro:
@@ -1203,6 +1394,7 @@ class IndukDB:
     async def checkpoint_wal(self) -> None:
         def _op() -> None:
             conn = self._ensure_conn()
+            self._flush_telemetry_sync(conn)
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
 
         async with self._lock:
@@ -1370,16 +1562,45 @@ class IndukDB:
 
     async def list_withdrawn_keys(self, owner_user: str = "lilvoda") -> set[str]:
         eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
+        with self._mem_lock:
+            cached = self._withdrawn_cache.get(eff_owner)
+            if cached is not None:
+                return set(cached)
 
-        def _op() -> set[str]:
-            conn = self._ensure_conn()
-            return {
+        def _op(conn: sqlite3.Connection) -> set[str]:
+            keys = {
                 _norm_key(str(r["norm_key"]))
                 for r in conn.execute("SELECT norm_key FROM bank_withdrawn WHERE owner_user = ?", (eff_owner,)).fetchall()
             }
+            with self._mem_lock:
+                self._withdrawn_cache[eff_owner] = set(keys)
+            return keys
 
-        async with self._lock:
-            return await asyncio.to_thread(_op)
+        return await self._run_read(_op)
+
+    async def filter_withdrawn_keys(self, norm_keys: list[str], owner_user: str = "lilvoda") -> set[str]:
+        """Check only bounded norm_keys against cached tenant withdrawn set or chunked SQLite IN (...)."""
+        clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
+        if not clean_keys:
+            return set()
+        eff_owner = (owner_user or "lilvoda").strip() or "lilvoda"
+        with self._mem_lock:
+            cached = self._withdrawn_cache.get(eff_owner)
+            if cached is not None:
+                return {k for k in clean_keys if k in cached}
+
+        def _op(conn: sqlite3.Connection) -> set[str]:
+            found: set[str] = set()
+            for chunk in _chunks(clean_keys, 400):
+                ph = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    f"SELECT norm_key FROM bank_withdrawn WHERE owner_user = ? AND norm_key IN ({ph})",
+                    [eff_owner, *chunk],
+                ).fetchall():
+                    found.add(_norm_key(str(row["norm_key"])))
+            return found
+
+        return await self._run_read(_op)
 
     async def unmark_withdrawn(self, norm_keys: list[str], owner_user: str = "lilvoda") -> int:
         clean_keys = list(dict.fromkeys(_norm_key(k) for k in norm_keys if k))
@@ -1400,6 +1621,10 @@ class IndukDB:
                         ).rowcount
                         or 0
                     )
+            with self._mem_lock:
+                cached = self._withdrawn_cache.get(eff_owner)
+                if cached is not None:
+                    cached.difference_update(clean_keys)
             return removed
 
         async with self._lock:
@@ -1435,13 +1660,18 @@ class IndukDB:
             withdrawn: set[str] = set()
             tombstoned: set[str] = set()
             if skip_withdrawn:
-                for chunk in _chunks(cand_keys, 400):
-                    ph = ",".join("?" for _ in chunk)
-                    for row in conn.execute(
-                        f"SELECT norm_key FROM bank_withdrawn WHERE owner_user = ? AND norm_key IN ({ph})",
-                        [eff_owner, *chunk],
-                    ).fetchall():
-                        withdrawn.add(_norm_key(str(row["norm_key"])))
+                with self._mem_lock:
+                    cached_wd = self._withdrawn_cache.get(eff_owner)
+                    if cached_wd is not None:
+                        withdrawn = {k for k in cand_keys if k in cached_wd}
+                if cached_wd is None:
+                    for chunk in _chunks(cand_keys, 400):
+                        ph = ",".join("?" for _ in chunk)
+                        for row in conn.execute(
+                            f"SELECT norm_key FROM bank_withdrawn WHERE owner_user = ? AND norm_key IN ({ph})",
+                            [eff_owner, *chunk],
+                        ).fetchall():
+                            withdrawn.add(_norm_key(str(row["norm_key"])))
             if skip_tombstones:
                 for chunk in _chunks(cand_keys, 400):
                     ph = ",".join("?" for _ in chunk)
@@ -1474,23 +1704,48 @@ class IndukDB:
 
             inserted = 0
             updated = 0
-            with conn:
-                for nk, inc in dedup_inc.items():
-                    ex = existing_map.get(nk)
-                    m = merge_bank_records(ex, inc, prefer_newer=prefer_newer)
-                    if ex is None:
-                        inserted += 1
-                        created_at = now
-                    else:
-                        if all(m.get(k) == ex.get(k) for k in (
-                            "upas", "status", "collector_bucket", "collector_raw", "rank_now", "rank_now_group",
-                            "rank_max", "rank_max_group", "skin_count", "nick", "role_id",
-                            "fa_active", "unbind_clean", "not_banned", "full_card", "hit_line", "source_folder",
-                        )):
-                            continue
-                        updated += 1
-                        created_at = float(ex.get("created_at") or now)
-                    conn.execute(
+            upsert_rows = []
+            for nk, inc in dedup_inc.items():
+                ex = existing_map.get(nk)
+                m = merge_bank_records(ex, inc, prefer_newer=prefer_newer)
+                if ex is None:
+                    inserted += 1
+                    created_at = now
+                else:
+                    if all(m.get(k) == ex.get(k) for k in (
+                        "upas", "status", "collector_bucket", "collector_raw", "rank_now", "rank_now_group",
+                        "rank_max", "rank_max_group", "skin_count", "nick", "role_id",
+                        "fa_active", "unbind_clean", "not_banned", "full_card", "hit_line", "source_folder",
+                    )):
+                        continue
+                    updated += 1
+                    created_at = float(ex.get("created_at") or now)
+                upsert_rows.append((
+                    eff_owner,
+                    nk,
+                    str(m.get("upas") or ""),
+                    str(m.get("status") or "valid"),
+                    str(m.get("collector_bucket") or "99_basic_valid.txt"),
+                    str(m.get("collector_raw") or ""),
+                    str(m.get("rank_now") or ""),
+                    str(m.get("rank_now_group") or "Unknown"),
+                    str(m.get("rank_max") or ""),
+                    str(m.get("rank_max_group") or "Unknown"),
+                    int(m.get("skin_count") or 0),
+                    str(m.get("nick") or ""),
+                    str(m.get("role_id") or ""),
+                    int(m.get("fa_active") or 0),
+                    int(m.get("unbind_clean") or 0),
+                    int(m.get("not_banned") if m.get("not_banned") is not None else 1),
+                    str(m.get("full_card") or ""),
+                    str(m.get("hit_line") or ""),
+                    str(m.get("source_folder") or ""),
+                    created_at,
+                    now,
+                ))
+            if upsert_rows:
+                with conn:
+                    conn.executemany(
                         """
                         INSERT OR REPLACE INTO bank_items (
                             owner_user, norm_key, upas, status, collector_bucket, collector_raw,
@@ -1499,29 +1754,7 @@ class IndukDB:
                             not_banned, full_card, hit_line, source_folder, created_at, updated_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (
-                            eff_owner,
-                            nk,
-                            str(m.get("upas") or ""),
-                            str(m.get("status") or "valid"),
-                            str(m.get("collector_bucket") or "99_basic_valid.txt"),
-                            str(m.get("collector_raw") or ""),
-                            str(m.get("rank_now") or ""),
-                            str(m.get("rank_now_group") or "Unknown"),
-                            str(m.get("rank_max") or ""),
-                            str(m.get("rank_max_group") or "Unknown"),
-                            int(m.get("skin_count") or 0),
-                            str(m.get("nick") or ""),
-                            str(m.get("role_id") or ""),
-                            int(m.get("fa_active") or 0),
-                            int(m.get("unbind_clean") or 0),
-                            int(m.get("not_banned") if m.get("not_banned") is not None else 1),
-                            str(m.get("full_card") or ""),
-                            str(m.get("hit_line") or ""),
-                            str(m.get("source_folder") or ""),
-                            created_at,
-                            now,
-                        ),
+                        upsert_rows,
                     )
             return {"inserted": inserted, "updated": updated, "skipped_withdrawn": skipped}
 
@@ -1712,6 +1945,8 @@ class IndukDB:
                         ).rowcount
                         or 0
                     )
+            with self._mem_lock:
+                self._withdrawn_cache.pop(eff_owner, None)
             return deleted
 
         async with self._lock:
@@ -1737,6 +1972,8 @@ class IndukDB:
                         ).rowcount
                         or 0
                     )
+            with self._mem_lock:
+                self._withdrawn_cache.pop(eff_owner, None)
             return deleted
 
         async with self._lock:
@@ -1762,6 +1999,10 @@ class IndukDB:
                         ).rowcount
                         or 0
                     )
+            with self._mem_lock:
+                cached = self._withdrawn_cache.get(eff_owner)
+                if cached is not None:
+                    cached.difference_update(clean_keys)
             return deleted
 
         async with self._lock:
@@ -1779,6 +2020,9 @@ class IndukDB:
                 else:
                     bi = int(conn.execute("DELETE FROM bank_items WHERE owner_user = ?", (eff_owner,)).rowcount or 0)
                 bw = int(conn.execute("DELETE FROM bank_withdrawn WHERE owner_user = ?", (eff_owner,)).rowcount or 0) if clear_withdrawn else 0
+            if clear_withdrawn:
+                with self._mem_lock:
+                    self._withdrawn_cache.pop(eff_owner, None)
             return {"bank_items": bi, "bank_withdrawn": bw}
 
         async with self._lock:
@@ -2192,6 +2436,8 @@ class IndukDB:
                 for tbl in ("hits", "jobs", "bank_items", "bank_withdrawn", "bank_tombstones"):
                     cur = conn.execute(f"DELETE FROM {tbl} WHERE owner_user = ?", (uname,))
                     counts[tbl] = int(cur.rowcount or 0)
+            with self._mem_lock:
+                self._withdrawn_cache.pop(uname, None)
             return counts
 
         async with self._lock:
@@ -2266,8 +2512,7 @@ class IndukDB:
             return await asyncio.to_thread(_op)
 
     async def list_gen_cli_tokens(self, owner_user: str | None = None) -> list[dict]:
-        def _op() -> list[dict]:
-            conn = self._ensure_conn()
+        def _op(conn: sqlite3.Connection) -> list[dict]:
             if owner_user:
                 rows = conn.execute(
                     """
@@ -2287,8 +2532,7 @@ class IndukDB:
                 ).fetchall()
             return [dict(r) for r in rows]
 
-        async with self._lock:
-            return await asyncio.to_thread(_op)
+        return await self._run_read(_op)
 
     async def revoke_gen_cli_token(self, token_id: str) -> bool:
         now = time.time()
@@ -2312,11 +2556,11 @@ class IndukDB:
         cand = _hash_token(tok)
         now = time.time()
 
-        def _op() -> dict | None:
-            conn = self._ensure_conn()
+        def _op(conn: sqlite3.Connection) -> dict | None:
             rows = conn.execute(
                 "SELECT token_id, label, token_hash, token_prefix, owner_user, max_count, expires_at, revoked_at "
-                "FROM gen_cli_tokens WHERE revoked_at = 0"
+                "FROM gen_cli_tokens WHERE token_hash = ? AND revoked_at = 0",
+                (cand,),
             ).fetchall()
             matched = None
             for row in rows:
@@ -2344,8 +2588,7 @@ class IndukDB:
                 "expires_at": exp,
             }
 
-        async with self._lock:
-            return await asyncio.to_thread(_op)
+        return await self._run_read(_op)
 
     async def record_gen_cli_usage(self, token_id: str, pulled_count: int) -> None:
         now = time.time()

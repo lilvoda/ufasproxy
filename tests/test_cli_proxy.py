@@ -262,3 +262,138 @@ def test_cli_proxy_induk_gen_db_client_security(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(cp.urllib.request, "build_opener", lambda *a: _FakeOpener())
     res_gz = cp.fetch_induk_gen_status("https://panel.example.com", secret_tok)
     assert seen_hdrs.get("Accept-encoding") == "gzip" and res_gz["seen_total"] == 99
+
+
+def test_cli_proxy_slot_modes_avoid_sea_cursor_and_info_pool(tmp_path: Path, monkeypatch):
+    # 1. Per-proxy slot_modes (non-DI stays 'vpn', DI stays 'dataimpulse', mixed is 'hybrid')
+    mix_pool = cp.LocalProxyPool([
+        "http://u1:p1@gw.dataimpulse.com:823",
+        "http://u2:p2@tprx.example.com:8080",
+        "http://u3__cr.jp:p3@gw.dataimpulse.com:823",
+    ], region_mode="sea")
+
+    async def _chk_lease():
+        sc, d = await mix_pool.handle_call("POST", "/lease", {"count": 3})
+        assert sc == 200 and d["mode"] == "hybrid" and d["metered"] is True
+        assert d["slot_modes"] == ["dataimpulse", "vpn", "dataimpulse"]
+        # SEA injects __cr.<cc> for DI without explicit __cr., preserves explicit __cr.jp
+        assert "__cr." in d["proxies"][0] and "__s." in d["proxies"][0]
+        assert "__cr.jp__s." in d["proxies"][2]
+        # avoid matches minted URL against raw base via (host, port, base_user)
+        rot_pool = cp.LocalProxyPool([
+            "http://u1:p1@gw.dataimpulse.com:823",
+            "http://u2:p2@gw.dataimpulse.com:823",
+        ], region_mode="sea")
+        m_a = rot_pool.mint()
+        for _ in range(3):
+            m_b = rot_pool.mint(avoid=m_a)
+            assert cp._proxy_identity(m_b) != cp._proxy_identity(m_a)
+
+    asyncio.run(_chk_lease())
+
+    # 2. O(1) cursor slicing + incremental done cache + fingerprint invalidation
+    cp._DONE_CACHE.clear()
+    big = tmp_path / "big_combos.txt"
+    big.write_text("\n".join(f"acct{i}:Pass{i}!" for i in range(12)) + "\n", encoding="utf-8")
+    out_d = tmp_path / "out_cursor"
+    chunk_f = tmp_path / ".cli_file_chunk.txt"
+    cursor_f = tmp_path / ".cli_file_cursor.json"
+
+    assert cp._write_unchecked_chunk(big, chunk_f, out_d, 4) == 4
+    assert cursor_f.is_file()
+    out_d.mkdir(parents=True, exist_ok=True)
+    (out_d / "invalid.txt").write_text("\n".join(f"acct{i}:Pass{i}!" for i in range(4)) + "\n", encoding="utf-8")
+    assert cp._write_unchecked_chunk(big, chunk_f, out_d, 4) == 4
+    assert chunk_f.read_text(encoding="utf-8").splitlines()[0] == "acct4:Pass4!"
+    # Append 4 more done lines -> incremental tail read updates done set cleanly
+    with (out_d / "invalid.txt").open("a", encoding="utf-8") as fh:
+        fh.write("\n".join(f"acct{i}:Pass{i}!" for i in range(4, 8)) + "\n")
+    assert len(cp._get_done_cached(out_d)) == 8
+    # Editing header invalidates cursor fingerprint and resets from byte 0 (skipping 0..7 already done)
+    big.write_text("acct99:Pass99!\n" + "\n".join(f"acct{i}:Pass{i}!" for i in range(12)) + "\n", encoding="utf-8")
+    assert cp._write_unchecked_chunk(big, chunk_f, out_d, 4) == 4
+    assert chunk_f.read_text(encoding="utf-8").splitlines()[0] == "acct99:Pass99!"
+
+    # 3. info.py pipelined 10143/11153 + thread-local GameConnection pool reuse & kick fallback
+    import info as _info
+
+    class _FakeSock:
+        def __init__(self):
+            self.closed = False
+        def gettimeout(self):
+            return 3.0
+        def settimeout(self, _t):
+            pass
+        def recv(self, _n):
+            raise BlockingIOError()
+
+    class _PooledFakeConn(_info.GameConnection):
+        resolver_instances = 0
+        kick_next = False
+
+        def __init__(self, device_id, device_manager=None):
+            super().__init__(device_id, device_manager=device_manager)
+            if not str(device_id).startswith("mt-"):
+                _PooledFakeConn.resolver_instances += 1
+            self._fake_q = []
+            self.sent_cmds = []
+            self._dead = False
+
+        def connect(self):
+            self.socket = _FakeSock()
+
+        def cleanup(self):
+            if self.socket is not None:
+                self.socket.closed = True
+            self.socket = None
+            self._dead = True
+
+        def login_to_login_server(self):
+            return True
+
+        def get_game_server(self):
+            return True
+
+        def connect_to_game_server(self, max_retries=1, deadline=None):
+            return True
+
+        def send_data(self, cmd, data):
+            self.sent_cmds.append(cmd)
+            if cmd == 10207:
+                if _PooledFakeConn.kick_next:
+                    _PooledFakeConn.kick_next = False
+                    self._fake_q.append((20002, None))
+                else:
+                    self._fake_q.append((10208, {
+                        1: [{0: f"{data.get(0)}", 1: {"email": "u@m.com"}}],
+                        2: [{0: 15044, 1: 12345, 2: "PooledHero", 3: 55}],
+                        13: 0,
+                    }))
+            elif cmd == 10143:
+                self._fake_q.append((10144, {0: 12345, 2: "PooledHero", 3: 55, 6: 80, 9: 30, 10: 15, 20: 100}))
+            elif cmd == 11153:
+                self._fake_q.append((11154, {0: [{0: 12345, 1: 15044, 2: "PooledHero", 3: 55, 81: 100, 82: 60}]}))
+
+        def recv_data(self):
+            return self._fake_q.pop(0) if self._fake_q else (-1, None)
+
+    class _DM:
+        devices = ["and_dev_1"]
+        def get_next_device(self, exclude_device=None):
+            return "and_dev_1"
+        def mark_device_failure(self, _d):
+            pass
+
+    monkeypatch.setattr(_info, "GameConnection", _PooledFakeConn)
+    _info._get_resolver_pool().clear()
+    dm = _DM()
+    r1 = _info.get_full_upas_info(777, "sess", dm, upas="u1:p1", deadline_s=2.0)
+    assert r1 is not None and r1["full_data"]["nick"] == "PooledHero" and _PooledFakeConn.resolver_instances == 1
+    # Second lookup reuses pooled connection (resolver_instances stays 1)
+    r2 = _info.get_full_upas_info(778, "sess", dm, upas="u2:p2", deadline_s=2.0)
+    assert r2 is not None and _PooledFakeConn.resolver_instances == 1
+    # Pooled kick (20002) falls back cleanly to a fresh GameConnection
+    _PooledFakeConn.kick_next = True
+    r3 = _info.get_full_upas_info(779, "sess", dm, upas="u3:p3", deadline_s=2.0)
+    assert r3 is not None and _PooledFakeConn.resolver_instances == 2
+    _info._get_resolver_pool().clear()

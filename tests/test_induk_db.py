@@ -85,3 +85,44 @@ async def test_update_telemetry_zero_checked_and_offline_kpi(tmp_path):
     assert summary["online_nodes"] == 1
     assert summary["workers_live"] == 4
     assert summary["valid"] == 2
+
+
+@pytest.mark.asyncio
+async def test_db_cache_size_filter_withdrawn_and_debounced_telemetry_flush(tmp_path):
+    db = IndukDB(str(tmp_path / "opt.db"))
+    await db.init()
+    async with db._lock:
+        cs = int(db._ensure_conn().execute("PRAGMA cache_size;").fetchone()[0])
+    assert cs == -65536
+
+    await db.register_node("vps-opt", "VPS Opt", 4, "tok-opt")
+    await db.create_job("job-opt", "split", {})
+    ins, rec = await db.insert_hits("job-opt", "vps-opt", "VALID", [f"u{i}:p{i}|tok" for i in range(15)])
+    assert (ins, rec) == (15, 15)
+
+    # First telemetry flushes; second within 30s stays in RAM until close()
+    await db.update_telemetry("vps-opt", {"agent_state": "RUNNING", "job_id": "job-opt", "progress": {"checked": 1, "total": 15}})
+    await db.update_telemetry("vps-opt", {"agent_state": "RUNNING", "job_id": "job-opt", "progress": {"checked": 12, "total": 15}})
+    nodes_mem, _ = await db.list_nodes()
+    assert nodes_mem[0]["telemetry"]["progress"]["checked"] == 12
+    # Before close, DB still has checked=1 (debounced); after close, DB has checked=12
+    async with db._lock:
+        raw_t = db._ensure_conn().execute("SELECT telemetry_json FROM nodes WHERE vps_id = 'vps-opt'").fetchone()[0]
+        assert '"checked": 1,' in raw_t or '"checked":1,' in raw_t
+    await db.close()
+
+    import sqlite3
+    with sqlite3.connect(str(tmp_path / "opt.db")) as chk:
+        flushed_t = chk.execute("SELECT telemetry_json FROM nodes WHERE vps_id = 'vps-opt'").fetchone()[0]
+        assert '"checked": 12' in flushed_t or '"checked":12' in flushed_t
+
+    # Bounded filter_withdrawn_keys & cache invalidation
+    db2 = IndukDB(str(tmp_path / "opt.db"))
+    await db2.init()
+    await db2.upsert_bank_items([{"upas": "wd_user:pw1", "status": "valid"}, {"upas": "keep_user:pw2", "status": "valid"}])
+    await db2.withdraw_bank_items(["wd_user:pw1"], batch_tag="b1")
+    assert await db2.filter_withdrawn_keys(["wd_user:pw1", "keep_user:pw2"]) == {"wd_user:pw1"}
+    assert await db2.list_withdrawn_keys() == {"wd_user:pw1"}
+    await db2.unmark_withdrawn(["wd_user:pw1"])
+    assert await db2.filter_withdrawn_keys(["wd_user:pw1"]) == set()
+    await db2.close()

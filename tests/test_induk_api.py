@@ -1275,3 +1275,26 @@ def test_vpn_gateway_auths_api_and_ui_contract(tmp_path, monkeypatch):
     assert "hyb-region-mode" in html_txt and "hyb-protocol" in html_txt and "vip-proxy-card" in html_txt
     assert "vpn-gw-card" in html_txt and "gw-auth-box" in html_txt and "gw-prov-box" in html_txt
     assert "_parseGwAuthTxt" in js_txt and "renderVpnGateway" in js_txt
+
+
+def test_gen_cli_pull_allows_over_20_ok_requests_without_false_rate_limit(tmp_path):
+    app = create_app(
+        db_path=str(tmp_path / "genpull.db"),
+        data_dir=str(tmp_path / "data"),
+        api_key="GenPullKey99!",
+        password="OwnerPass123!",
+    )
+    with TestClient(app) as client:
+        ohdr = {"X-API-Key": "GenPullKey99!"}
+        tok_resp = client.post("/api/v1/gen/tokens", json={"label": "pull-burst", "max_count": 500, "expires_days": 1}, headers=ohdr)
+        assert tok_resp.status_code == 201
+        ghdr = {"Authorization": f"Bearer {tok_resp.json()['token']['token']}"}
+
+        # 25 consecutive valid pulls must ALL return 200 OK (no longer artificially capped at 20/60s)
+        for _ in range(25):
+            r = client.post("/api/v1/gen/cli/pull", json={"count": 10}, headers=ghdr)
+            assert r.status_code == 200 and r.json()["count"] == 10
+
+        # Invalid pull requests still trip the 20-fail error rate limiter (429)
+        bad_statuses = [client.post("/api/v1/gen/cli/pull", json={"count": 9999}, headers=ghdr).status_code for _ in range(21)]
+        assert bad_statuses[:20] == [400] * 20 and bad_statuses[20] == 429

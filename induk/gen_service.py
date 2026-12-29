@@ -163,7 +163,27 @@ def _open_seen_db(seen_db: str) -> sqlite3.Connection:
     with contextlib.suppress(sqlite3.Error):
         con.execute("PRAGMA temp_store=MEMORY")
     con.execute("CREATE TABLE IF NOT EXISTS seen (u TEXT PRIMARY KEY)")
+    con.execute("CREATE TABLE IF NOT EXISTS seen_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL DEFAULT 0)")
     return con
+
+
+def _reconcile_or_bump_seen_meta(con: sqlite3.Connection, delta: int) -> int:
+    """Update O(1) seen_meta('count') by delta, reconciling via COUNT(*) only if missing/0 on non-empty seen."""
+    row = con.execute("SELECT v FROM seen_meta WHERE k = 'count'").fetchone()
+    if row is None or int(row[0] or 0) <= 0:
+        has_any = con.execute("SELECT 1 FROM seen LIMIT 1").fetchone() is not None
+        if has_any:
+            cnt = int(con.execute("SELECT COUNT(*) FROM seen").fetchone()[0])
+            con.execute("INSERT OR REPLACE INTO seen_meta (k, v) VALUES ('count', ?)", (cnt,))
+            return cnt
+        val = max(0, int(delta))
+        con.execute("INSERT OR REPLACE INTO seen_meta (k, v) VALUES ('count', ?)", (val,))
+        return val
+    cur_v = int(row[0])
+    if delta > 0:
+        cur_v += int(delta)
+        con.execute("UPDATE seen_meta SET v = ? WHERE k = 'count'", (cur_v,))
+    return cur_v
 
 
 def validate_gen_username(username: str) -> str:
@@ -210,22 +230,36 @@ def count_seen_db(seen_db: str) -> int:
                 return cached[0]
         con: sqlite3.Connection | None = None
         try:
+            ro_uri = f"{Path(abs_p).as_uri()}?mode=ro"
             try:
-                con = sqlite3.connect(f"{Path(abs_p).as_uri()}?mode=ro", uri=True, timeout=30.0)
-                with contextlib.suppress(sqlite3.Error):
-                    con.execute("PRAGMA mmap_size=268435456")
-                row = con.execute("SELECT COUNT(*) FROM seen").fetchone()
-            except (sqlite3.Error, ValueError) as exc:
-                if "no such table" in str(exc).lower():
-                    raise
-                if con is not None:
-                    with contextlib.suppress(sqlite3.Error):
-                        con.close()
+                con = sqlite3.connect(ro_uri, uri=True, timeout=30.0)
+            except (sqlite3.Error, ValueError):
                 con = sqlite3.connect(abs_p, timeout=30.0)
-                with contextlib.suppress(sqlite3.Error):
-                    con.execute("PRAGMA mmap_size=268435456")
-                row = con.execute("SELECT COUNT(*) FROM seen").fetchone()
-            cnt = int(row[0]) if row else 0
+            with contextlib.suppress(sqlite3.Error):
+                con.execute("PRAGMA mmap_size=268435456")
+
+            cnt: int | None = None
+            with contextlib.suppress(sqlite3.OperationalError):
+                row_m = con.execute("SELECT v FROM seen_meta WHERE k = 'count'").fetchone()
+                if row_m is not None and int(row_m[0] or 0) > 0:
+                    cnt = int(row_m[0])
+
+            if cnt is None:
+                has_any = con.execute("SELECT 1 FROM seen LIMIT 1").fetchone() is not None
+                if not has_any:
+                    cnt = 0
+                else:
+                    row = con.execute("SELECT COUNT(*) FROM seen").fetchone()
+                    cnt = int(row[0]) if row else 0
+                    con.close()
+                    con = None
+                    wcon = _open_seen_db(seen_db)
+                    try:
+                        with wcon:
+                            wcon.execute("INSERT OR REPLACE INTO seen_meta (k, v) VALUES ('count', ?)", (cnt,))
+                    finally:
+                        wcon.close()
+
             with _SEEN_COUNT_LOCK:
                 _SEEN_COUNT_CACHE[abs_p] = (cnt, time.monotonic())
             return cnt
@@ -239,16 +273,18 @@ def count_seen_db(seen_db: str) -> int:
 def save_seen_keys(keys: list[str], seen_db: str) -> None:
     if not seen_db or not keys:
         return
+    sorted_keys = sorted(set(keys))
     abs_p = os.path.abspath(seen_db)
     with _SEEN_LOCK:
-        existed_before = os.path.exists(abs_p)
         con = _open_seen_db(seen_db)
         try:
             with con:
                 ch0 = con.total_changes
-                con.executemany("INSERT OR IGNORE INTO seen (u) VALUES (?)", ((k,) for k in keys))
+                con.executemany("INSERT OR IGNORE INTO seen (u) VALUES (?)", ((k,) for k in sorted_keys))
                 delta = con.total_changes - ch0
-            _bump_seen_count_cache(abs_p, delta, existed_before=existed_before)
+                total_cnt = _reconcile_or_bump_seen_meta(con, delta)
+            with _SEEN_COUNT_LOCK:
+                _SEEN_COUNT_CACHE[abs_p] = (total_cnt, time.monotonic())
         finally:
             con.close()
 
@@ -363,68 +399,70 @@ def generate_combos(
     _, pools, weights, short_pools, cum_weights = _load_names_db_cached(
         db_path, countries=countries, gender=gender, split_gender=True
     )
-    new_keys: list[str] = []
     out: list[str] = []
     max_attempts = max(count * 20, 4000)
     attempts = 0
     abs_p = os.path.abspath(seen_db)
-    with _SEEN_LOCK:
-        existed_before = os.path.exists(abs_p)
-        con = _open_seen_db(seen_db)
+    committed_seen: set[str] = set()
+
+    while len(out) < count and attempts < max_attempts:
+        need = count - len(out)
+        batch_target = min(max(need + 200, 500), 4000)
         pending_batch: list[tuple[str, str, str]] = []
         batch_seen: set[str] = set()
-        committed_seen: set[str] = set()
+        while len(pending_batch) < batch_target and attempts < max_attempts:
+            attempts += 1
+            user = make_username(
+                pools, weights, wide=(attempts > count * 2), short_pools=short_pools, cum_weights=cum_weights
+            )
+            if not VALID_RE.fullmatch(user):
+                continue
+            k = user.lower()
+            if k in committed_seen or k in batch_seen:
+                continue
+            pw = gen_pass(user)
+            if not PASS_VALID_RE.fullmatch(pw):
+                continue
+            pending_batch.append((k, user, pw))
+            batch_seen.add(k)
 
-        def _flush_probe_batch() -> None:
-            if not pending_batch:
-                return
-            keys = [k for _, k, _ in pending_batch]
-            existing: set[str] = set()
-            for i in range(0, len(keys), 900):
-                chunk = keys[i : i + 900]
-                ph = ",".join("?" for _ in chunk)
-                existing.update(r[0] for r in con.execute(f"SELECT u FROM seen WHERE u IN ({ph})", chunk))
-            for u, k, pw in pending_batch:
-                if len(out) >= count:
-                    break
-                if k in existing or k in committed_seen:
-                    continue
-                committed_seen.add(k)
-                new_keys.append(k)
-                out.append(f"{u}:{pw}")
-            pending_batch.clear()
-            batch_seen.clear()
+        if not pending_batch:
+            continue
 
-        try:
-            while len(out) < count and attempts < max_attempts:
-                attempts += 1
-                user = make_username(
-                    pools, weights, wide=(attempts > count * 2), short_pools=short_pools, cum_weights=cum_weights
-                )
-                if not VALID_RE.fullmatch(user):
-                    continue
-                k = user.lower()
-                if k in committed_seen or k in batch_seen:
-                    continue
-                pw = gen_pass(user)
-                if not PASS_VALID_RE.fullmatch(pw):
-                    continue
-                pending_batch.append((user, k, pw))
-                batch_seen.add(k)
-                if len(pending_batch) >= 2000 or (len(pending_batch) >= 250 and (len(out) + len(pending_batch)) >= count + 200):
-                    _flush_probe_batch()
-            if len(out) < count:
-                _flush_probe_batch()
-            if new_keys:
-                with con:
-                    ch0 = con.total_changes
-                    con.executemany("INSERT OR IGNORE INTO seen (u) VALUES (?)", ((k,) for k in new_keys))
-                    delta = con.total_changes - ch0
-                _bump_seen_count_cache(abs_p, delta, existed_before=existed_before)
-            elif not existed_before:
-                _bump_seen_count_cache(abs_p, 0, existed_before=False)
-        finally:
-            con.close()
+        sorted_probe_keys = sorted(k for k, _, _ in pending_batch)
+        with _SEEN_LOCK:
+            existed_before = os.path.exists(abs_p)
+            con = _open_seen_db(seen_db)
+            try:
+                existing: set[str] = set()
+                for i in range(0, len(sorted_probe_keys), 900):
+                    chunk = sorted_probe_keys[i : i + 900]
+                    ph = ",".join("?" for _ in chunk)
+                    existing.update(r[0] for r in con.execute(f"SELECT u FROM seen WHERE u IN ({ph})", chunk))
+                batch_new_keys: list[str] = []
+                for k, user, pw in pending_batch:
+                    if len(out) >= count:
+                        break
+                    if k in existing or k in committed_seen:
+                        continue
+                    committed_seen.add(k)
+                    batch_new_keys.append(k)
+                    out.append(f"{user}:{pw}")
+                if batch_new_keys:
+                    batch_new_keys.sort()
+                    with con:
+                        ch0 = con.total_changes
+                        con.executemany("INSERT OR IGNORE INTO seen (u) VALUES (?)", ((k,) for k in batch_new_keys))
+                        delta = con.total_changes - ch0
+                        total_cnt = _reconcile_or_bump_seen_meta(con, delta)
+                    with _SEEN_COUNT_LOCK:
+                        _SEEN_COUNT_CACHE[abs_p] = (total_cnt, time.monotonic())
+                elif not existed_before:
+                    with con:
+                        _reconcile_or_bump_seen_meta(con, 0)
+                    _bump_seen_count_cache(abs_p, 0, existed_before=False)
+            finally:
+                con.close()
     return out
 
 

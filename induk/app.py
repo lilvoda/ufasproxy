@@ -950,7 +950,8 @@ def create_app(
     user_limiter = _RateLimiter()
     agent_limiter = _RateLimiter()
     gen_cli_limiter = _RateLimiter()
-    gen_pull_limiter = _RateLimiter(max_fails=20, window_s=60.0, detail="Too many gen DB pull requests")
+    gen_pull_limiter = _RateLimiter(max_fails=20, window_s=60.0, detail="Too many failed gen DB pull requests")
+    gen_pull_req_limiter = _RateLimiter(max_fails=120, window_s=60.0, detail="Too many gen DB pull requests")
     login_alert_limiter = _RateLimiter(max_fails=10, window_s=60.0, detail="Too many login alerts")
     http_limiter = _RateLimiter(max_fails=300, window_s=60.0, max_ips=4096, detail="Too many requests")
     ws_tickets: dict[str, tuple[float, str, str, str]] = {}
@@ -1303,17 +1304,53 @@ def create_app(
             return default
 
     hybrid_cfg: dict = _load_hybrid_cfg()
+    _hybrid_save_state: dict[str, object] = {"dirty": False, "last_ts": 0.0, "timer": None}
+    _broker_save_state: dict[str, object] = {"dirty": False, "last_ts": 0.0, "timer": None}
 
-    def _save_hybrid_cfg_locked() -> None:
+    def _write_json_atomic(dst_path: str, data_obj: dict) -> None:
         with contextlib.suppress(OSError):
             os.makedirs(base_data, exist_ok=True)
-            tmp_p = f"{_hybrid_cfg_path}.tmp.{secrets.token_hex(4)}"
+            tmp_p = f"{dst_path}.tmp.{secrets.token_hex(4)}"
             with open(tmp_p, "w", encoding="utf-8") as fh:
-                json.dump(hybrid_cfg, fh, separators=(",", ":"))
+                json.dump(data_obj, fh, separators=(",", ":"))
             if os.name != "nt":
                 with contextlib.suppress(OSError):
                     os.chmod(tmp_p, 0o600)
-            os.replace(tmp_p, _hybrid_cfg_path)
+            os.replace(tmp_p, dst_path)
+
+    def _schedule_debounced_json_flush() -> None:
+        if app_closing[0]:
+            return
+        with contextlib.suppress(RuntimeError):
+            loop = asyncio.get_running_loop()
+            if _hybrid_save_state.get("timer") is None and _broker_save_state.get("timer") is None:
+                def _trigger_flush() -> None:
+                    _hybrid_save_state["timer"] = None
+                    _broker_save_state["timer"] = None
+                    if not app_closing[0]:
+                        asyncio.create_task(_flush_debounced_json_files())
+
+                h = loop.call_later(5.0, _trigger_flush)
+                _hybrid_save_state["timer"] = h
+                _broker_save_state["timer"] = h
+
+    async def _flush_debounced_json_files() -> None:
+        async with broker_lock:
+            if _hybrid_save_state.get("dirty"):
+                _save_hybrid_cfg_locked(force=True)
+            if _broker_save_state.get("dirty"):
+                _save_broker_leases_locked(force=True)
+
+    def _save_hybrid_cfg_locked(*, force: bool = False) -> None:
+        now_m = time.monotonic()
+        last_ts = float(_hybrid_save_state.get("last_ts") or 0.0)
+        if not force and last_ts > 0.0 and (now_m - last_ts) < 5.0:
+            _hybrid_save_state["dirty"] = True
+            _schedule_debounced_json_flush()
+            return
+        _hybrid_save_state["dirty"] = False
+        _hybrid_save_state["last_ts"] = now_m
+        _write_json_atomic(_hybrid_cfg_path, hybrid_cfg)
 
     def _lease_vpn_count(rec: dict) -> int:
         if rec.get("mode") == "dataimpulse":
@@ -1548,16 +1585,16 @@ def create_app(
                 loaded[lid] = item
         return loaded
 
-    def _save_broker_leases_locked() -> None:
-        with contextlib.suppress(OSError):
-            os.makedirs(base_data, exist_ok=True)
-            tmp_p = f"{_broker_leases_path}.tmp.{secrets.token_hex(4)}"
-            with open(tmp_p, "w", encoding="utf-8") as fh:
-                json.dump(active_broker_leases, fh, separators=(",", ":"))
-            if os.name != "nt":
-                with contextlib.suppress(OSError):
-                    os.chmod(tmp_p, 0o600)
-            os.replace(tmp_p, _broker_leases_path)
+    def _save_broker_leases_locked(*, force: bool = False) -> None:
+        now_m = time.monotonic()
+        last_ts = float(_broker_save_state.get("last_ts") or 0.0)
+        if not force and last_ts > 0.0 and (now_m - last_ts) < 5.0:
+            _broker_save_state["dirty"] = True
+            _schedule_debounced_json_flush()
+            return
+        _broker_save_state["dirty"] = False
+        _broker_save_state["last_ts"] = now_m
+        _write_json_atomic(_broker_leases_path, active_broker_leases)
 
     active_broker_leases: dict[str, dict] = _load_broker_leases()
     _recent_closed_leases: dict[str, tuple[int, int, float, str, bool]] = {}
@@ -2120,6 +2157,16 @@ def create_app(
             gw_exec_ref[0] = None
             gw_exec.shutdown(wait=False, cancel_futures=True)
             await hub.close_all()
+            for st_box in (_hybrid_save_state, _broker_save_state):
+                tmr = st_box.get("timer")
+                if tmr is not None:
+                    with contextlib.suppress(Exception):
+                        tmr.cancel()
+                    st_box["timer"] = None
+            if _hybrid_save_state.get("dirty"):
+                _save_hybrid_cfg_locked(force=True)
+            if _broker_save_state.get("dirty"):
+                _save_broker_leases_locked(force=True)
             with contextlib.suppress(Exception):
                 await db.checkpoint_wal()
             await db.close()
@@ -4140,12 +4187,13 @@ def create_app(
         if htype in ("VALID", "OTP") and bool(body.lines):
             parser = parse_hit_valid_line if htype == "VALID" else parse_hit_2fa_line
             async with _get_bank_lock(agent_owner):
-                withdrawn = await db.list_withdrawn_keys(owner_user=agent_owner)
                 jcfg = (job or {}).get("config") or {}
                 fname_j = str(jcfg.get("output_name_override") or jcfg.get("filename") or "")
                 folder_hint = _canon_folder_name(fname_j or jid, {})
                 is_rc_job = jid.startswith(("rc_", "recheck_")) or folder_hint.startswith(("rc_", "recheck_"))
                 parsed_pairs = [(ln, parser(ln, source_folder=folder_hint)) for ln in body.lines]
+                cand_wd_keys = [r["norm_key"] for _, r in parsed_pairs if r]
+                withdrawn = await db.filter_withdrawn_keys(cand_wd_keys, owner_user=agent_owner)
                 raw_lines = [ln for ln, r in parsed_pairs if not r or r["norm_key"] not in withdrawn]
                 recs = [r for _, r in parsed_pairs if r and r["norm_key"] not in withdrawn]
                 inserted, _ = await db.insert_hits(jid, vps_id, body.hit_type, raw_lines, owner_user=agent_owner)
@@ -4965,7 +5013,7 @@ def create_app(
                     hybrid_cfg["alert_100_sent"] = False
                 if lim_b <= 0 or tot_b < int(lim_b * 0.8):
                     hybrid_cfg["alert_80_sent"] = False
-            _save_hybrid_cfg_locked()
+            _save_hybrid_cfg_locked(force=True)
             return {"ok": True, **_hybrid_public_view_locked()}
 
     async def _build_vip_proxy_view(target_u: str, target_rec: dict, cfg: dict) -> dict:
@@ -6182,10 +6230,20 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(ve)) from ve
         return {"ok": True, "job": job}
 
+    async def _get_seen_total_fast() -> int:
+        from induk import gen_service as _gs
+        abs_p = os.path.abspath(gen_mgr.seen_db_path)
+        now_m = time.monotonic()
+        with _gs._SEEN_COUNT_LOCK:
+            cached = _gs._SEEN_COUNT_CACHE.get(abs_p)
+            if cached is not None and (now_m - cached[1]) < _gs._SEEN_COUNT_TTL_S and os.path.exists(abs_p):
+                return cached[0]
+        return await asyncio.to_thread(count_seen_db, gen_mgr.seen_db_path)
+
     @app.get("/api/v1/gen/jobs")
     async def list_gen_jobs(user: dict = Depends(require_ui_auth)):
         jobs = gen_mgr.list_jobs(owner_user=_list_scope_owner(user))
-        seen_total = await asyncio.to_thread(count_seen_db, gen_mgr.seen_db_path)
+        seen_total = await _get_seen_total_fast()
         return {"jobs": jobs, "seen_total": seen_total}
 
     @app.get("/api/v1/gen/jobs/{job_id}")
@@ -6228,7 +6286,7 @@ def create_app(
 
     @app.get("/api/v1/gen/cli/status")
     async def gen_cli_status(tok: dict = Depends(require_gen_cli_auth)):
-        seen_total = await asyncio.to_thread(count_seen_db, gen_mgr.seen_db_path)
+        seen_total = await _get_seen_total_fast()
         return {
             "ok": True,
             "seen_total": seen_total,
@@ -6242,11 +6300,14 @@ def create_app(
         ip = _client_ip(request)
         rate_k = f"{tok['token_id']}:{ip}"
         gen_pull_limiter.check(rate_k)
+        gen_pull_req_limiter.check(rate_k)
         max_allowed = min(50000, max(100, int(tok.get("max_count") or 50000)))
         if body.count > max_allowed:
+            gen_pull_limiter.record_fail(rate_k)
             raise HTTPException(status_code=400, detail=f"Requested count {body.count} exceeds token limit {max_allowed}")
         clean_gender = (body.gender or "all").strip().lower()
         if clean_gender not in ("all", "male", "female"):
+            gen_pull_limiter.record_fail(rate_k)
             raise HTTPException(status_code=400, detail="gender must be 'all', 'male', or 'female'")
         clean_countries: list[str] | None = None
         if body.countries:
@@ -6254,10 +6315,11 @@ def create_app(
             for cc in body.countries:
                 cs = str(cc or "").strip().upper()
                 if not _GEN_COUNTRY_RE.fullmatch(cs):
+                    gen_pull_limiter.record_fail(rate_k)
                     raise HTTPException(status_code=400, detail=f"Invalid country code: {cs!r}")
                 if cs not in clean_countries:
                     clean_countries.append(cs)
-        gen_pull_limiter.record_fail(rate_k)
+        gen_pull_req_limiter.record_fail(rate_k)
         try:
             rows = await asyncio.to_thread(
                 generate_combos,
@@ -6268,11 +6330,12 @@ def create_app(
                 gender=clean_gender,
             )
         except ValueError as ve:
+            gen_pull_limiter.record_fail(rate_k)
             raise HTTPException(status_code=400, detail=str(ve)) from ve
         tid = str(tok.get("token_id") or "")
         if tid.startswith("gt_"):
             await db.record_gen_cli_usage(tid, len(rows))
-        seen_total = await asyncio.to_thread(count_seen_db, gen_mgr.seen_db_path)
+        seen_total = await _get_seen_total_fast()
         return {
             "ok": True,
             "count": len(rows),
@@ -6643,7 +6706,7 @@ def create_app(
     @app.get("/api/v1/auto-idle", dependencies=[Depends(require_owner_auth)])
     async def get_auto_idle_status():
         now = time.time()
-        seen_total = await asyncio.to_thread(count_seen_db, gen_mgr.seen_db_path)
+        seen_total = await _get_seen_total_fast()
         return {
             "ok": True,
             "config": dict(auto_idle_cfg),
@@ -8233,7 +8296,7 @@ def create_app(
                         "last_tx": 0,
                         "last_rx": 0,
                     }
-                    _save_broker_leases_locked()
+                    _save_broker_leases_locked(force=True)
                 pool_v = _resolve_gw_pool()
                 for old_lid, prev_g in old_vpn_rel:
                     tu, tt = _lookup_gw_creds(prev_g) if prev_g else ("", "")
@@ -8502,7 +8565,7 @@ def create_app(
                             max(int(_gw_cap_cache.get("active_slots") or 0), sum(_lease_vpn_count(v) for v in active_broker_leases.values() if v.get("mode") != "dataimpulse")),
                             now_c,
                         )
-                    _save_broker_leases_locked()
+                    _save_broker_leases_locked(force=True)
                 for old_lid, prev_g in old_cross_gw:
                     tu, tt = _lookup_gw_creds(prev_g)
                     with contextlib.suppress(Exception):
@@ -8559,7 +8622,7 @@ def create_app(
                         "last_tx": 0,
                         "last_rx": 0,
                     }
-                    _save_broker_leases_locked()
+                    _save_broker_leases_locked(force=True)
                 for old_lid, prev_g in old_vpn_to_rel:
                     tu, tt = _lookup_gw_creds(prev_g) if prev_g else ("", "")
                     with contextlib.suppress(Exception):
@@ -9015,7 +9078,7 @@ def create_app(
                 alerts_rel = _record_lease_traffic_locked(lid, vps_id, body, rec=rec2)
                 popped = _pop_broker_lease_locked(lid)
                 if popped is not None:
-                    _save_broker_leases_locked()
+                    _save_broker_leases_locked(force=True)
             await _fire_tg_alerts(alerts_rel)
             return JSONResponse(status_code=200, content={"ok": True, "released": int((popped or {}).get("count") or 0), "mode": "dataimpulse"})
         alerts_hrel: list[str] = []
@@ -9034,7 +9097,7 @@ def create_app(
             async with broker_lock:
                 if _pop_broker_lease_locked(lid) is not None:
                     _gw_cap_cache["updated_at"] = 0.0
-                    _save_broker_leases_locked()
+                    _save_broker_leases_locked(force=True)
         if mode_cur == "hybrid" and 200 <= status < 300 and isinstance(gw_resp, dict):
             return JSONResponse(status_code=status, content={**gw_resp, "mode": "hybrid"})
         return JSONResponse(status_code=status, content=gw_resp)

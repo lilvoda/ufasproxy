@@ -1831,15 +1831,17 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         await obv.run_worker(0, [], q, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
 
         assert rot_calls == []
-        assert len(pages_created[0].gotos) == 2
+        # First waf_post_405 stays warm via waf_refresh (reloads p0 in place instead of spawning a new context; the 3 waf_challenge_unsolved later create 3 more pages = 4 total)
+        assert len(pages_created) == 4 and len(pages_created[0].gotos) == 2
 
-        # 3. With >=2 usable slots, 1 single waf_post_405 keeps slot; repeat waf_post_405 and single waf_challenge_unsolved rotate with reason='waf'
+        # 3. With >=2 usable slots, first waf_post_405 stays warm; waf_challenge_unsolved rotates immediately with reason='waf'
         obv._VPNPOOL_CFG["dead_proxies"].clear()
         obv._PROXY_FAILS.clear()
         obv._PROXY_WAF_STREAK.clear()
         rot_calls.clear()
         outcomes2 = iter([
             ("WAF", {"message": "waf_post_405"}),
+            ("WAF", {"message": "waf_challenge_unsolved"}),
             ("INVALID", {"code": 1001}),
         ])
 
@@ -1850,7 +1852,7 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         q2 = _Q()
         q2.put_nowait(("acct3", "pw3"))
         await obv.run_worker(0, [], q2, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
-        assert rot_calls == []
+        assert len(rot_calls) == 1 and rot_calls[0][2] == "waf"
 
         # Repeat waf_post_405 escalates and rotates with reason='waf'
         obv._PROXY_FAILS.clear()
@@ -3253,7 +3255,7 @@ def test_metered_waf_ip_blocked_rotates_once_and_405_backoff(monkeypatch):
         await obv.run_worker(0, [], q_405, _Browser(), None, base_proxy_info=px_di, proxy_pool=[px_di], tabs_per_ctx=1)
 
         assert bg_rots == []
-        # 5 waf_ip_blocked rotations (the 1st waf_post_405 on u_405b uses waf_refresh without rotating)
+        # 5 waf_ip_blocked immediate rotations (1st waf_post_405 stays warm via waf_refresh)
         assert len(sync_rots) == 5
         assert [s for s in sleeps if s in (1.5, 3.0, 6.0, 8.0)] == [1.5, 3.0, 6.0, 8.0]
 
@@ -3754,7 +3756,7 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
         kind5, res5 = await obv.do_login_via_browser(_DeadPage(), None, "user1", "TestPass123", wid=0)
         assert kind5 == "ERR" and res5.get("message") == "form_input_not_ready"
 
-        # 2f. _human_drag under Patchright performs off-knob Bezier approach + 6-8 ballistic ease-out frames
+        # 2f. _human_drag under Patchright performs off-knob Bezier approach + minimum-jerk S-curve with 1-3px overshoot & settle
         ev_trace = []
         class _MouseSpy2:
             async def move(self, x, y): ev_trace.append(("M", x, y))
@@ -3766,17 +3768,33 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
         saved_sp_f = obv._USING_STEALTH_PATCH
         obv._USING_PATCHRIGHT = True
         obv._USING_STEALTH_PATCH = False
+        saved_win_f = obv._PLAT.get("is_win")
         try:
+            obv._PLAT["is_win"] = True
+            ev_trace.clear()
             ok_d = await real_human_drag(_DragPage2(), None, 480.0, 346.0, 280.0, fast=True)
             assert ok_d is True
             d_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "D")
             u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
             drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
             assert d_idx >= 7
-            assert 9 <= len(drag_pts) <= 11
-            assert all(drag_pts[i] < drag_pts[i + 1] for i in range(len(drag_pts) - 1))
-            assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 2.0
+            assert 12 <= len(drag_pts) <= 18
+            assert max(drag_pts) > 480.0 + 280.0
+            assert max(drag_pts) <= 480.0 + 280.0 + 3.5
+            assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 0.01
+
+            obv._PLAT["is_win"] = False
+            ev_trace.clear()
+            ok_l = await real_human_drag(_DragPage2(), None, 480.0, 346.0, 280.0, fast=True)
+            assert ok_l is True
+            d_idx_l = next(i for i, e in enumerate(ev_trace) if e[0] == "D")
+            u_idx_l = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
+            drag_pts_l = [e[1] for e in ev_trace[d_idx_l + 1:u_idx_l]]
+            assert 9 <= len(drag_pts_l) <= 11
+            assert max(drag_pts_l) <= 480.0 + 280.0 + 0.01
+            assert abs(drag_pts_l[-1] - (480.0 + 280.0)) <= 0.01
         finally:
+            obv._PLAT["is_win"] = saved_win_f
             obv._USING_PATCHRIGHT = saved_pr_f
             obv._USING_STEALTH_PATCH = saved_sp_f
 
@@ -4390,7 +4408,7 @@ def test_efficiency_cache_prune_blocked_hosts_and_benchmark_scaling(tmp_path, mo
     best_n, two_t, headroom_max, _ = asyncio.run(obv._benchmark_vps_capacity(_FastBrowser(), hw=hw))
     assert best_n >= 4 and two_t is True and headroom_max >= best_n
 
-    # 4. Linux SwiftShader (is_win=False, V8>=95ms) caps auto contexts to 1 to prevent F001 frame jank
+    # 4. Linux SwiftShader (is_win=False, V8>=95ms) stays capped at 1 context to prevent slider jank & click timeouts
     class _SwiftPage:
         async def evaluate(self, _js):
             return 125.0
@@ -4405,6 +4423,18 @@ def test_efficiency_cache_prune_blocked_hosts_and_benchmark_scaling(tmp_path, mo
     monkeypatch.setitem(obv._PLAT, "is_win", False)
     bn_sw, t2_sw, hmax_sw, _ = asyncio.run(obv._benchmark_vps_capacity(_SwiftBrowser(), hw=hw))
     assert bn_sw == 1 and t2_sw is True and hmax_sw == 1
+    hw_small = {"cpus": 2.0, "avail_mb": 2000, "no_swap": False, "hw_max": 4}
+    monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_small)
+    bn_sm, t2_sm, hmax_sm, _ = asyncio.run(obv._benchmark_vps_capacity(_SwiftBrowser(), hw=hw_small))
+    assert bn_sm == 1 and t2_sm is True and hmax_sm == 1
+    # 4b. cdp_per_worker prefers 1 tab/Chrome when >=2 isolated contexts are viable and accounts ~280MB/process
+    monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw)
+    bn_cdp, t2_cdp, hmax_cdp, _ = asyncio.run(obv._benchmark_vps_capacity(_FastBrowser(), hw=hw, cdp_per_worker=True))
+    assert bn_cdp >= 2 and t2_cdp is False and hmax_cdp >= bn_cdp
+    hw_tight = {"cpus": 4.0, "avail_mb": 950, "no_swap": False, "hw_max": 4}
+    monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_tight)
+    bn_tight, t2_tight, _, _ = asyncio.run(obv._benchmark_vps_capacity(_FastBrowser(), hw=hw_tight, cdp_per_worker=True))
+    assert bn_tight == 1 and t2_tight is False
 
     # 5. Telemetry host api.moba5v5.com is blocked at socket level too, and _close_cdp_browser flushes Browser.close
     assert obv._is_blocked_host_only("api.moba5v5.com") is True
@@ -4418,6 +4448,197 @@ def test_efficiency_cache_prune_blocked_hosts_and_benchmark_scaling(tmp_path, mo
     obv._BROWSER_META[(_fb := _FakeCdpBrowser())] = (None, None)
     asyncio.run(obv._close_cdp_browser(_fb))
     assert cdp_sent == ["Browser.close", "handle_close"]
+
+
+def test_tier_s_and_a_wingui_redirect_guard_early_slider_fonts_and_cancel_cleanup(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+    import time as _time
+    import old_browser_vpn as obv
+
+    # 1. Windows WinGUI launch uses positive coords + DPI=1 + DEVNULL + CREATE_NEW_PROCESS_GROUP, and cleans pw_pr on CancelledError
+    fake_chrome = tmp_path / "chrome.exe"
+    fake_chrome.write_text("", encoding="utf-8")
+    monkeypatch.setattr(obv, "_find_google_chrome", lambda: str(fake_chrome))
+    monkeypatch.setattr(obv, "_PATCHRIGHT_AVAILABLE", True)
+    monkeypatch.setitem(obv._PLAT, "is_win", True)
+    monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+    monkeypatch.setitem(obv._PLAT, "is_proot", False)
+    monkeypatch.delenv("UFASPROXY_USE_CLOAKBROWSER", raising=False)
+    monkeypatch.setattr(obv, "_alloc_free_port", lambda: 43210)
+    ud_win = tmp_path / "win_cdp"
+    monkeypatch.setattr(obv.tempfile, "mkdtemp", lambda prefix="obv_cdp_": (ud_win.mkdir(exist_ok=True) or str(ud_win)))
+
+    popen_records = []
+    class _WinProc:
+        pid = 55123
+        returncode = None
+        def __init__(self): self.killed = False
+        def poll(self): return 0 if self.killed else None
+        def terminate(self): self.killed = True
+        def wait(self, timeout=None): return 0
+        def kill(self): self.killed = True
+    win_proc = _WinProc()
+    def _rec_popen(cmd, **kw):
+        popen_records.append((cmd, kw))
+        return win_proc
+    monkeypatch.setattr(obv.subprocess, "Popen", _rec_popen)
+    monkeypatch.setattr(obv, "_kill_pid_tree", lambda _pid: None)
+    class _OkResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    class _OkOpener:
+        def open(self, url, timeout=1.0): return _OkResp()
+    monkeypatch.setattr(obv.urllib.request, "build_opener", lambda *a: _OkOpener())
+
+    pw_events = []
+    class _CancelPW:
+        def __init__(self):
+            class _Chr:
+                async def connect_over_cdp(self, url):
+                    raise _asyncio.CancelledError("abort mid-launch")
+            self.chromium = _Chr()
+        async def start(self):
+            pw_events.append("start")
+            return self
+        async def stop(self):
+            pw_events.append("stop")
+    cancel_pw = _CancelPW()
+    monkeypatch.setattr(obv, "_pr_async_playwright", lambda: cancel_pw)
+
+    try:
+        try:
+            _asyncio.run(obv._launch_browser_smart_locked(headless=True))
+            raise AssertionError("Expected CancelledError")
+        except _asyncio.CancelledError:
+            pass
+        assert pw_events == ["start", "stop"]
+        assert cancel_pw not in obv._pw_instances
+        assert win_proc.killed is True
+        cmd0, kw0 = popen_records[0]
+        assert "--window-position=32,32" in cmd0
+        assert "--window-size=960,720" in cmd0
+        assert "--force-device-scale-factor=1" in cmd0
+        assert "--window-position=-32000,-32000" not in cmd0
+        assert kw0.get("stdin") == obv.subprocess.DEVNULL
+    finally:
+        obv._kill_driver_tree()
+
+    # 2. _needs_browser_drag_lock drops bring_front for isolated cdp_per_worker 1-tab, and WinGUI 2-tab uses shared _get_win_fill_lock
+    monkeypatch.setattr(obv, "HEADLESS", False)
+    assert obv._needs_browser_drag_lock(True, 1, cdp_per_worker=True) == (True, False)
+    assert obv._needs_browser_drag_lock(False, 2, cdp_per_worker=True) == (True, True)
+
+    # 3. _apply_cdp_asset_blocks blocks fonts/sourcemaps via CDP Network.setBlockedURLs and respects env toggle
+    cdp_cmds = []
+    class _BlkSess:
+        async def send(self, m, params=None):
+            cdp_cmds.append((m, params))
+    class _BlkCtx:
+        async def new_cdp_session(self, p):
+            return _BlkSess()
+    class _BlkPage:
+        pass
+    monkeypatch.delenv("UFASPROXY_CDP_BLOCK_FONTS", raising=False)
+    assert _asyncio.run(obv._apply_cdp_asset_blocks(_BlkPage(), _BlkCtx())) is False
+    monkeypatch.setenv("UFASPROXY_CDP_BLOCK_FONTS", "1")
+    assert _asyncio.run(obv._apply_cdp_asset_blocks(_BlkPage(), _BlkCtx())) is True
+    assert cdp_cmds[0][0] == "Network.enable" and cdp_cmds[1][0] == "Network.setBlockedURLs"
+    assert "*.woff2" in cdp_cmds[1][1]["urls"] and "*.map" in cdp_cmds[1][1]["urls"]
+    monkeypatch.setenv("UFASPROXY_CDP_BLOCK_FONTS", "0")
+    assert _asyncio.run(obv._apply_cdp_asset_blocks(_BlkPage(), _BlkCtx())) is False
+
+    # 4. Patchright _pr_fill_and_submit skips networkidle when ancestor Vue is mounted, stubs jump/$router.push, and polls early slider fast
+    async def _run_s4():
+        saved_pr = obv._USING_PATCHRIGHT
+        obv._USING_PATCHRIGHT = True
+        try:
+            eval_calls = []
+            load_calls = []
+            class _In:
+                def __init__(self, v): self._v = v
+                async def evaluate(self, *a): return None
+                async def input_value(self): return self._v
+            in_e, in_p = _In("u@m.com"), _In("Pass1234!")
+            class _Kb:
+                async def insert_text(self, t): pass
+            class _PageS4:
+                url = obv.LOGIN_PAGE
+                _obv_warmed = False
+                keyboard = _Kb()
+                def __init__(self):
+                    self.listeners = {}
+                    self.click_t = 0.0
+                    self.solved = False
+                def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+                def remove_listener(self, ev, fn):
+                    if fn in self.listeners.get(ev, []):
+                        self.listeners[ev].remove(fn)
+                async def emit(self, ev, obj):
+                    for fn in list(self.listeners.get(ev, [])):
+                        r = fn(obj)
+                        if _asyncio.iscoroutine(r):
+                            await r
+                async def wait_for_load_state(self, st="load", timeout=2500):
+                    load_calls.append(st)
+                async def wait_for_selector(self, *a, **kw): return None
+                async def query_selector_all(self, s): return [in_e, in_p]
+                async def query_selector(self, s):
+                    if ".content-but" in s:
+                        return _BtnS4(self)
+                    return in_e if ("text" in s or "email" in s) else in_p
+                async def evaluate(self, js, *a):
+                    eval_calls.append(js)
+                    if "el.__vue__.submit) return true" in js:
+                        return True  # _VUE_MOUNTED_JS ready
+                    if "el.__vue__.jump" in js:
+                        return True
+                    if "vis" in js and "failed" in js:
+                        # Captcha pops ~0.22s after click (must break out of 1.5s wait fast!)
+                        popped = (not self.solved) and self.click_t > 0 and (_time.monotonic() - self.click_t) >= 0.22
+                        return {"vis": popped, "failed": False}
+                    return False
+            class _BtnS4:
+                def __init__(self, pg): self._pg = pg
+                async def get_attribute(self, k): return "content-but"
+                async def click(self, **kw):
+                    if self._pg.click_t == 0.0:
+                        self._pg.click_t = _time.monotonic()
+                    if self._pg.solved:
+                        class _Req:
+                            method = "POST"; url = "https://accountmtapi.mobilelegends.com/"; post_data = '{"op":"new_login_pwd"}'
+                        class _Rsp:
+                            status = 200; url = _Req.url; request = _Req()
+                            async def text(self): return '{"code":1086}'
+                        await self._pg.emit("request", _Req())
+                        await self._pg.emit("response", _Rsp())
+            pg = _PageS4()
+            async def _solve_fast(p, ctx, **kw):
+                pg.solved = True
+                return True
+            monkeypatch.setattr(obv, "solve_waf", _solve_fast)
+            t0 = _time.monotonic()
+            k, r = await obv.do_login_via_browser(pg, None, "u@m.com", "Pass1234!", wid=0)
+            dt = _time.monotonic() - t0
+            assert k == "OTP"
+            assert load_calls == []  # skipped load + 700ms networkidle because Vue ancestor was mounted
+            assert any("el.__vue__.jump" in js and "$router.push" in js for js in eval_calls)
+            assert dt < 1.15, f"early slider poll should wake near 0.25s instead of 1.32s blind sleep, took {dt:.2f}s"
+        finally:
+            obv._USING_PATCHRIGHT = saved_pr
+    _asyncio.run(_run_s4())
+
+    # 5. _is_http_cache_seed_fresh respects empty/missing and TTL
+    sdir = tmp_path / "seed_chk"
+    assert obv._is_http_cache_seed_fresh(str(sdir)) is False
+    sdir.mkdir()
+    assert obv._is_http_cache_seed_fresh(str(sdir)) is False
+    (sdir / "data_0").write_bytes(b"ok")
+    assert obv._is_http_cache_seed_fresh(str(sdir), ttl_s=60.0) is True
+    old_t = _time.time() - 120.0
+    obv.os.utime(sdir, (old_t, old_t))
+    assert obv._is_http_cache_seed_fresh(str(sdir), ttl_s=60.0) is False
+
 
 
 

@@ -1306,3 +1306,156 @@ def test_metered_cdn_direct_bypass_and_upstream_fallback(monkeypatch):
         obv.stats["bytes_tx"] = saved_tx
         obv.stats["bytes_rx"] = saved_rx
         obv.stats["bytes_used"] = saved_used
+
+
+def test_cdp_hotswap_reuses_living_chrome_and_clears_state(monkeypatch):
+    saved_mp = obv._METER_PROXY
+    saved_pb = obv._PROXY_BRIDGE
+    saved_px = obv.PROXY_ENABLED
+    saved_pr = obv._USING_PATCHRIGHT
+    saved_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
+
+    async def _run():
+        mp = obv._LocalMeteringProxy()
+        await mp.start()
+        obv._METER_PROXY = mp
+        obv._PROXY_BRIDGE = None
+        obv.PROXY_ENABLED = True
+        obv._USING_PATCHRIGHT = True
+        try:
+            m_url = mp.register_slot("http://di_u__s_1:p@gw.dataimpulse.com:823")
+            m_px = obv.parse_proxy(m_url)
+            obv._VPNPOOL_CFG.update({
+                "api_url": "http://induk.local:8000/api/v1/agent/vpn",
+                "api_token": "tok",
+                "api_lease_id": "lease-hs",
+                "api_lease_dead": False,
+                "rotating": set(),
+                "dead_proxies": set(),
+                "dead_until": {},
+                "cooldown": {},
+                "tasks": set(),
+            })
+
+            events = []
+            launch_cnt = [0]
+            close_cnt = [0]
+            connected_flag = [True]
+
+            class _HSPage:
+                def __init__(self, idx):
+                    self.idx = idx
+                    self.url = obv.LOGIN_PAGE
+                    self._obv_warmed = True
+                    self.closed = False
+                def is_closed(self): return self.closed
+                def set_default_timeout(self, ms): pass
+                async def goto(self, url, **kw):
+                    events.append(("goto", self.idx, self._obv_warmed))
+                async def wait_for_selector(self, *a, **kw): pass
+                async def evaluate(self, js, *a):
+                    if "localStorage.clear" in js:
+                        events.append(("clear_storage", self.idx))
+                        return None
+                    if "vis" in js and "failed" in js:
+                        return {"vis": False, "failed": False}
+                    return 'input[type="password"]' in js
+                async def unroute_all(self, **kw): pass
+                async def close(self):
+                    self.closed = True
+                    events.append(("close_page", self.idx))
+
+            class _HSCtx:
+                def __init__(self):
+                    self.pages = [_HSPage(0)]
+                    self._next_id = 1
+                async def clear_cookies(self):
+                    events.append(("clear_cookies",))
+                async def add_init_script(self, js): pass
+                async def new_page(self):
+                    p = _HSPage(self._next_id)
+                    self._next_id += 1
+                    self.pages.append(p)
+                    return p
+
+            class _HSBrowser:
+                def __init__(self):
+                    self.contexts = [_HSCtx()]
+                def is_connected(self): return connected_flag[0]
+                async def close(self): pass
+
+            async def _fake_launch(**kw):
+                launch_cnt[0] += 1
+                cb = _HSBrowser()
+                obv._BROWSER_META[cb] = (None, None)
+                return cb
+
+            async def _fake_close_cdp(b_obj):
+                close_cnt[0] += 1
+                obv._BROWSER_META.pop(b_obj, None)
+
+            rot_n = [0]
+            async def _fake_rot(px):
+                rot_n[0] += 1
+                mp.update_slot(px["username"], f"http://di_u__s_{rot_n[0] + 1}:p@gw.dataimpulse.com:823")
+                events.append(("rotate_slot", rot_n[0]))
+                return True
+
+            waf_once = [False]
+            async def _fake_login(p, ctx, u, pw, wid=0, **kw):
+                if p.idx == 0 and u == "u_hs1" and not waf_once[0]:
+                    waf_once[0] = True
+                    await asyncio.sleep(0.03)  # let tab 1 create page 1 before hot-swap triggers
+                    return ("WAF", {"message": "waf_ip_blocked"})
+                return ("INVALID", {"code": 1001, "message": "Error_PasswdError"})
+
+            monkeypatch.setattr(obv, "launch_browser_smart", _fake_launch)
+            monkeypatch.setattr(obv, "_close_cdp_browser", _fake_close_cdp)
+            monkeypatch.setattr(obv, "_rotate_metered_slot_now", _fake_rot)
+            monkeypatch.setattr(obv, "do_login_via_browser", _fake_login)
+            monkeypatch.setattr(obv, "handle_result", lambda *a, **kw: asyncio.sleep(0, result=None))
+            monkeypatch.setattr(obv, "print_progress", lambda: None)
+
+            class _Q(asyncio.Queue):
+                pending = 0
+                def put_nowait(self, item):
+                    super().put_nowait(item)
+                    self.pending += 1
+                def task_done(self):
+                    super().task_done()
+                    self.pending = max(0, self.pending - 1)
+
+            q = _Q()
+            q.put_nowait(("u_hs1", "Pass1234!"))
+            q.put_nowait(("u_hs2", "Pass1234!"))
+            obv._PERF.configure_workers(min_w=1, start_w=1, max_w=1, auto_scale=False)
+            await obv.run_worker(
+                0, [], q, None, None,
+                base_proxy_info=m_px, proxy_pool=[m_px],
+                tabs_per_ctx=2, cdp_non_incognito=True,
+            )
+
+            # Chrome launched ONCE for worker lifetime (closed only in worker finally), NOT respawned on waf_post_405 rotation
+            assert launch_cnt[0] == 1
+            assert close_cnt[0] == 1
+            assert rot_n[0] == 1
+            assert ("close_page", 1) in events
+            assert ("clear_cookies",) in events
+            assert ("clear_storage", 0) in events
+            # Second goto on p0 had _obv_warmed reset to False
+            p0_gotos = [e for e in events if e[0] == "goto" and e[1] == 0]
+            assert len(p0_gotos) == 2 and p0_gotos[1][2] is False
+            assert mp.get_upstream_raw(m_px["username"]) == "http://di_u__s_2:p@gw.dataimpulse.com:823"
+        finally:
+            await mp.stop()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        obv._METER_PROXY = saved_mp
+        obv._PROXY_BRIDGE = saved_pb
+        obv.PROXY_ENABLED = saved_px
+        obv._USING_PATCHRIGHT = saved_pr
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(saved_cfg)
+

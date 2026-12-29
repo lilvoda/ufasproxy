@@ -357,3 +357,17 @@ def test_gen_service_caches_chunked_probes_and_gzip(tmp_path):
         assert (r_big.headers.get("content-encoding") or "").lower() == "gzip"
         body_big = r_big.json()
         assert body_big["count"] == 500 and body_big["seen_total"] == 500 and len(body_big["combos"]) == 500
+
+    # 4. seen_meta O(1) reconciliation on legacy DB missing seen_meta + sorted key persistence
+    import sqlite3
+    legacy_db = tmp_path / "legacy_seen.db"
+    with sqlite3.connect(str(legacy_db)) as lcon:
+        lcon.execute("CREATE TABLE seen (u TEXT PRIMARY KEY)")
+        lcon.executemany("INSERT INTO seen (u) VALUES (?)", [(f"legacy_{i}",) for i in range(7)])
+        lcon.commit()
+    with gen_service._SEEN_COUNT_LOCK:
+        gen_service._SEEN_COUNT_CACHE.clear()
+    assert gen_service.count_seen_db(str(legacy_db)) == 7
+    with sqlite3.connect(str(legacy_db)) as lcon:
+        meta_row = lcon.execute("SELECT v FROM seen_meta WHERE k = 'count'").fetchone()
+        assert meta_row is not None and int(meta_row[0]) == 7

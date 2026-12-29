@@ -477,12 +477,111 @@ class DeviceManager:
 
 
 _THREAD_PROXY = threading.local()
+_THREAD_RESOLVER = threading.local()
+_RESOLVER_POOL_TTL_S = 90.0
+_RESOLVER_POOL_MAX_USES = 40
+
+
+def _get_resolver_pool() -> dict:
+    pool = getattr(_THREAD_RESOLVER, "pool", None)
+    if pool is None:
+        pool = {}
+        _THREAD_RESOLVER.pool = pool
+    return pool
+
+
+def _pop_pooled_resolver(proxy_url: str, dm_id: int, conn_cls: Any) -> Optional[tuple[Any, str, float, int]]:
+    if conn_cls is not GameConnection:
+        return None
+    pool = _get_resolver_pool()
+    now = time.monotonic()
+    for k in list(pool.keys()):
+        if k[0] != proxy_url or k[1] != dm_id or k[2] is not conn_cls:
+            ent = pool.pop(k, None)
+            if ent is not None:
+                try:
+                    ent["conn"].cleanup()
+                except Exception:
+                    pass
+    key = (proxy_url, dm_id, conn_cls)
+    ent = pool.pop(key, None)
+    if ent is None:
+        return None
+    rc = ent["conn"]
+    created_at = float(ent["created_at"])
+    uses = int(ent["uses"])
+    sock = getattr(rc, "socket", None)
+    if sock is None or (now - created_at) >= _RESOLVER_POOL_TTL_S or uses >= _RESOLVER_POOL_MAX_USES:
+        try:
+            rc.cleanup()
+        except Exception:
+            pass
+        return None
+    # Non-blocking liveness & unsolicited push drain before reuse.
+    try:
+        prev_to = sock.gettimeout()
+        sock.settimeout(0.0)
+        try:
+            while True:
+                try:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        rc.cleanup()
+                        return None
+                    rc.queue_data += chunk
+                except BlockingIOError:
+                    break
+        finally:
+            if rc.socket is not None:
+                rc.socket.settimeout(prev_to)
+    except Exception:
+        try:
+            rc.cleanup()
+        except Exception:
+            pass
+        return None
+    rc._last_ban = {}
+    return rc, str(ent["device"]), created_at, uses
+
+
+def _put_pooled_resolver(
+    proxy_url: str, dm_id: int, conn_cls: Any, rc: Any, device_id: str, created_at: float, uses: int
+) -> None:
+    if conn_cls is not GameConnection or getattr(rc, "socket", None) is None:
+        try:
+            rc.cleanup()
+        except Exception:
+            pass
+        return
+    pool = _get_resolver_pool()
+    key = (proxy_url, dm_id, conn_cls)
+    old = pool.pop(key, None)
+    if old is not None and old.get("conn") is not rc:
+        try:
+            old["conn"].cleanup()
+        except Exception:
+            pass
+    rc._deadline = None
+    rc._last_ban = {}
+    pool[key] = {"conn": rc, "device": device_id, "created_at": created_at, "uses": uses}
 
 
 def set_lookup_proxy(proxy_url: str) -> str:
     """Set thread-local HTTP CONNECT proxy URL for BaseConnection and return previous URL."""
     prev = str(getattr(_THREAD_PROXY, "proxy_url", "") or "")
-    _THREAD_PROXY.proxy_url = (proxy_url or "").strip()
+    new_url = (proxy_url or "").strip()
+    _THREAD_PROXY.proxy_url = new_url
+    if new_url != prev:
+        pool = getattr(_THREAD_RESOLVER, "pool", None)
+        if isinstance(pool, dict):
+            for k in list(pool.keys()):
+                if k[0] != new_url:
+                    ent = pool.pop(k, None)
+                    if ent is not None:
+                        try:
+                            ent["conn"].cleanup()
+                        except Exception:
+                            pass
     return prev
 
 
@@ -1038,6 +1137,55 @@ class GameConnection(BaseConnection):
             return self._recv_role_packet(10144, deadline=deadline, expected_role_id=role_id)
         except Exception:
             return None
+
+    def get_role_packets_pipelined(
+        self, role_id: int, zone_id: int, deadline: Optional[float] = None
+    ) -> Tuple[Optional[SdpStruct], Optional[SdpStruct]]:
+        """Send 10143 (role_info) and 11153 (role_detail) back-to-back and collect both responses."""
+        ri: Optional[SdpStruct] = None
+        rd: Optional[SdpStruct] = None
+        prev_dl = getattr(self, "_deadline", None)
+        eff_dl = deadline if prev_dl is None else (prev_dl if deadline is None else min(prev_dl, deadline))
+        if eff_dl is not None:
+            self._deadline = eff_dl
+        max_timeouts = 1 if eff_dl is not None else 2
+        try:
+            self.send_data(10143, SdpStruct({0: role_id, 1: zone_id}))
+            self.send_data(11153, SdpStruct({1: role_id}))
+            timeout_count = 0
+            while (ri is None or rd is None) and timeout_count < max_timeouts:
+                if eff_dl is not None and time.monotonic() >= eff_dl:
+                    break
+                cmd, res = self.recv_data()
+                if res:
+                    b, bi = inspect_ban(res)
+                    if b:
+                        self._last_ban = dict(bi)
+                if cmd is None or cmd in (20001, 20002):
+                    break
+                if cmd == -1:
+                    timeout_count += 1
+                    continue
+                if cmd == 10144 and ri is None:
+                    if role_id > 0 and isinstance(res, dict):
+                        got_rid = res.get(0)
+                        if got_rid is not None and _int_or_0(got_rid) != role_id:
+                            continue
+                    ri = res
+                elif cmd == 11154 and rd is None:
+                    if role_id > 0 and isinstance(res, dict):
+                        plist = res.get(0)
+                        if isinstance(plist, list) and plist and not any(
+                            isinstance(p, dict) and _int_or_0(p.get(0)) == role_id
+                            for p in plist
+                        ):
+                            continue
+                    rd = res
+        except Exception:
+            pass
+        finally:
+            self._deadline = prev_dl
+        return ri, rd
 
     def filter_by_server(self, result, target_server):
         if not result or not result.get(0):
@@ -1624,6 +1772,17 @@ def get_full_upas_info(
     def _fetch_role_packets(conn: GameConnection, cap_dl: float) -> bool:
         """Fetch target role info/detail; never taint target ban status with helper device kicks."""
         nonlocal rd, ri
+        if (
+            ri is None
+            and rd is None
+            and time.monotonic() < cap_dl
+            and getattr(type(conn), "get_role_info", None) is GameConnection.get_role_info
+            and getattr(type(conn), "get_role_detail", None) is GameConnection.get_role_detail
+            and callable(getattr(conn, "get_role_packets_pipelined", None))
+        ):
+            ri, rd = conn.get_role_packets_pipelined(rid, zid, deadline=cap_dl)
+            if getattr(conn, "_last_ban", None):
+                return True
         if ri is None and time.monotonic() < cap_dl:
             ri = conn.get_role_info(rid, zid, deadline=cap_dl)
             if getattr(conn, "_last_ban", None):
@@ -1644,25 +1803,42 @@ def get_full_upas_info(
     if _SESSION_RESOLVER_DEVICE not in tried_resolvers:
         tried_resolvers.insert(min(2, len(tried_resolvers)), _SESSION_RESOLVER_DEVICE)
 
-    for attempt_idx, rdev in enumerate(tried_resolvers):
+    cur_proxy_url = (getattr(_THREAD_PROXY, "proxy_url", "") or os.environ.get("INFO_PROXY_URL", "")).strip()
+    dm_id = id(device_manager)
+    pooled = _pop_pooled_resolver(cur_proxy_url, dm_id, GameConnection)
+    attempts_plan: List[tuple[Any, str, bool, float, int]] = []
+    if pooled is not None:
+        attempts_plan.append((pooled[0], pooled[1], True, pooled[2], pooled[3]))
+    for rdev in tried_resolvers:
+        attempts_plan.append((None, rdev, False, 0.0, 0))
+
+    for attempt_idx, (pooled_rc, rdev, is_pooled, created_ts_p, uses_p) in enumerate(attempts_plan):
         if time.monotonic() >= resolver_dl:
+            if pooled_rc is not None:
+                pooled_rc.cleanup()
             break
-        rc = GameConnection(device_id=rdev, device_manager=device_manager)
+        rc = pooled_rc if pooled_rc is not None else GameConnection(device_id=rdev, device_manager=device_manager)
         rc._deadline = resolver_dl
+        rc_kicked = False
+        role_kicked = False
+        conn_created_at = created_ts_p if is_pooled else time.monotonic()
         try:
-            rc.connect()
-            if not rc.login_to_login_server():
-                device_manager.mark_device_failure(rdev)
-                continue
-            if rc.get_game_server() and rc.connect_to_game_server(max_retries=1, deadline=resolver_dl):
-                if getattr(rc, "_last_ban", None):
+            connected_ready = is_pooled
+            if not is_pooled:
+                rc.connect()
+                if not rc.login_to_login_server():
                     device_manager.mark_device_failure(rdev)
                     continue
+                if rc.get_game_server() and rc.connect_to_game_server(max_retries=1, deadline=resolver_dl):
+                    if getattr(rc, "_last_ban", None):
+                        device_manager.mark_device_failure(rdev)
+                        continue
+                    connected_ready = True
+            if connected_ready:
                 tok_variants = (
                     (f"token={session}&name=&id={guid}&nid=", 2.8),
                     (f"token={session}", 2.2),
-                ) if attempt_idx >= 1 else ((f"token={session}&name=&id={guid}&nid=", 3.2),)
-                rc_kicked = False
+                ) if (attempt_idx >= 1 or is_pooled) else ((f"token={session}&name=&id={guid}&nid=", 3.2),)
                 for atype in ("and", "ios"):
                     for tok_q, wait_s in tok_variants:
                         if time.monotonic() >= resolver_dl or cand is not None or rc_kicked:
@@ -1673,13 +1849,16 @@ def get_full_upas_info(
                         while time.monotonic() < dl:
                             cmd, msg = rc.recv_data()
                             if cmd in (20001, 20002) and msg and inspect_ban(msg)[0]:
-                                device_manager.mark_device_failure(rdev)
+                                if not is_pooled:
+                                    device_manager.mark_device_failure(rdev)
                                 rc_kicked = True
                                 break
                             if cmd is None:
                                 rc_kicked = True
                                 break
                             if cmd in (20001, 20002):
+                                if is_pooled:
+                                    rc_kicked = True
                                 break
                             if cmd in (-1, 20313):
                                 if cmd == -1 and time.monotonic() >= dl:
@@ -1717,11 +1896,26 @@ def get_full_upas_info(
                         if rid:
                             if _fetch_role_packets(rc, deadline):
                                 device_manager.mark_device_failure(rdev)
+                                role_kicked = True
+                            elif ri is None and rd is None:
+                                role_kicked = True
                     break
         except Exception:
-            pass
+            rc_kicked = True
         finally:
-            rc.cleanup()
+            can_reuse = (
+                cand is not None
+                and not rc_kicked
+                and not role_kicked
+                and not getattr(rc, "_last_ban", None)
+                and isinstance(rc, BaseConnection)
+                and getattr(rc, "socket", None) is not None
+                and time.monotonic() < deadline
+            )
+            if can_reuse:
+                _put_pooled_resolver(cur_proxy_url, dm_id, GameConnection, rc, rdev, conn_created_at, uses_p + 1)
+            else:
+                rc.cleanup()
         if cand is not None:
             break
 
