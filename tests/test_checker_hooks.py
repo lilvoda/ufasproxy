@@ -3779,7 +3779,7 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
                 u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
                 drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
                 assert d_idx >= 7
-                assert 9 <= len(drag_pts) <= 11
+                assert 18 <= len(drag_pts) <= 26
                 assert max(drag_pts) <= 480.0 + 280.0 + 0.01
                 assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 0.01
         finally:
@@ -4759,11 +4759,11 @@ def test_wsl_gpu_flags_fast_win_start_scale_up_and_warm_batch_refill(tmp_path, m
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_win)
     monkeypatch.setattr(obv.asyncio, "gather", _slow_n4)
     bn_win, t2_win, hmax_win, _ = _asyncio.run(obv._benchmark_vps_capacity(_EarlyStopBrowser(), hw=hw_win, cdp_per_worker=True))
-    assert bn_win == 2 and t2_win is True and hmax_win == 3
+    assert bn_win == 2 and t2_win is True and hmax_win == 2
     hw_win_tight = {"cpus": 12.0, "avail_mb": 3400, "no_swap": False, "hw_max": 12}
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_win_tight)
     bn_wt, t2_wt, hmax_wt, _ = _asyncio.run(obv._benchmark_vps_capacity(_EarlyStopBrowser(), hw=hw_win_tight, cdp_per_worker=True))
-    assert bn_wt == 2 and t2_wt is True and hmax_wt == 3
+    assert bn_wt == 2 and t2_wt is True and hmax_wt == 2
     # WSLg GPU + cdp_per_worker runs 2 ctx x 1 tab (0% lock) even if probe breaks early
     class _WslSlowPage:
         async def evaluate(self, _js):

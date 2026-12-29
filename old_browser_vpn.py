@@ -2931,10 +2931,10 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
         if not use_touch:
             R = lambda a, b: a + random.random() * (b - a)
             if _USING_PATCHRIGHT or _USING_STEALTH_PATCH:
-                # Replicate CloakBrowser humanize curve: off-knob Bezier approach + smooth single-arc ballistic drag
+                # Off-knob Bezier approach + smooth minimum-jerk S-curve drag (no initial 62px snap, no overshoot past track wall)
                 ax0 = max(10.0, sx + R(-140.0, 160.0))
                 ay0 = max(10.0, sy + R(-240.0, -80.0))
-                app_steps = random.randint(8, 10)
+                app_steps = random.randint(9, 12)
                 cx_off = R(-28.0, 28.0)
                 cy_off = R(-22.0, 22.0)
                 tx_end = sx + R(-1.2, 1.2)
@@ -2946,19 +2946,19 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                     py = mt * mt * ay0 + 2 * mt * t * ((ay0 + ty_end) / 2 + cy_off) + t * t * ty_end
                     await page.mouse.move(px, py)
                     await asyncio.sleep(R(0.006, 0.012))
-                await asyncio.sleep(R(0.012, 0.024))
+                await asyncio.sleep(R(0.018, 0.032))
                 await page.mouse.down()
-                await asyncio.sleep(R(0.020, 0.036))
-                dsteps = random.randint(9, 11)
-                arc_amp = R(-5.0, 5.0)
+                await asyncio.sleep(R(0.025, 0.045))
+                dsteps = random.randint(18, 22) if fast else random.randint(22, 26)
+                arc_amp = R(-4.5, 4.5)
                 span_x = (sx + dist) - tx_end
                 for i in range(1, dsteps + 1):
                     t = i / dsteps
-                    e = 1.0 - (1.0 - t) ** 2.4
+                    e = t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
                     dy = math.sin(t * math.pi) * arc_amp + (R(-0.25, 0.25) if i < dsteps else 0.0)
                     await page.mouse.move(tx_end + span_x * e, ty_end + dy)
-                    await asyncio.sleep(R(0.008, 0.015))
-                await asyncio.sleep(R(0.008, 0.018))
+                    await asyncio.sleep(R(0.009, 0.017) if fast else R(0.012, 0.021))
+                await asyncio.sleep(R(0.025, 0.048))
                 await page.mouse.up()
                 return True
             if fast and not _USING_STEALTH_PATCH:
@@ -3163,7 +3163,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
     try:
         def _next_mult(cur_m: float, vc: str = '') -> float:
             if _USING_PATCHRIGHT:
-                return 1.04 if cur_m <= 1.0 else 1.0
+                return 1.0 if (vc == 'F001' or cur_m > 1.0) else 1.04
             if vc == 'F015':
                 return 1.04
             return 1.04 if cur_m < 1.0 else 0.96
@@ -4830,6 +4830,11 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
                 _popen_kw = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'env': launch_env}
                 if os.name == 'nt':
                     _popen_kw['creationflags'] = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x00000200)
+                    # Launch WinGUI Chrome without stealing OS foreground focus from active dragging workers (SW_SHOWNOACTIVATE=4).
+                    _si = subprocess.STARTUPINFO()
+                    _si.dwFlags |= getattr(subprocess, 'STARTF_USESHOWWINDOW', 0x00000001)
+                    _si.wShowWindow = 4
+                    _popen_kw['startupinfo'] = _si
                 cdp_proc = subprocess.Popen(cmd_pr, **_popen_kw)
                 pr_pid = cdp_proc.pid
                 if pr_pid:
@@ -9247,9 +9252,9 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
     slow_host = t1_js >= 240.0 or last_steal >= 8.0 or no_swap
     headroom_max = min(safe_cap, best_n + (1 if (safe_cap > best_n and slow_host) else (2 if safe_cap > best_n else 0)))
     if _PLAT['is_win'] and cdp_per_worker and t1_js <= 90.0 and last_steal < 4.0 and safe_cap >= 2:
-        # Windows WinGUI shares one desktop focus queue: 2 ctx x 2 tab (max 3w) avoids respawn focus-theft spirals while staying ~1-1.5GB RAM.
+        # Windows WinGUI shares one desktop focus queue: 2 ctx x 2 tab avoids respawn focus-theft & proxy burst F001.
         best_n = 2
-        headroom_max = min(safe_cap, 3)
+        headroom_max = 2
     # Linux SwiftShader (V8>=95ms) janks Aliyun slider frames & click stability when >=2 Chromium+Xvfb processes contend on CPU
     _wsl_gpu = _has_wsl_d3d12_gpu()
     if not _PLAT['is_win'] and t1_js >= 95.0 and not _wsl_gpu:
