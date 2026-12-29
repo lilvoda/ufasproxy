@@ -36,6 +36,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
+from starlette.middleware.gzip import GZipMiddleware
 
 from induk.backup import export_induk_bundle, export_induk_bundle_to_file, restore_induk_bundle
 from induk.card_parser import (
@@ -2132,6 +2133,7 @@ def create_app(
         redoc_url="/redoc" if _enable_docs else None,
         openapi_url="/openapi.json" if _enable_docs else None,
     )
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=1)
 
     @app.middleware("http")
     async def _security_headers(request: Request, call_next):

@@ -286,3 +286,74 @@ def test_gen_cli_token_access_scope_dedup_and_security(tmp_path):
         # 6. Brute-force invalid gcli tokens trigger 429 rate limit
         statuses = [client.get("/api/v1/gen/cli/status", headers={"X-Gen-Token": "gcli_wrong_token_0000000"}).status_code for _ in range(11)]
         assert 429 in statuses
+
+
+def test_gen_service_caches_chunked_probes_and_gzip(tmp_path):
+    import json
+    import os
+    import time
+    from pathlib import Path
+    from induk import gen_service
+
+    seen_p = tmp_path / "seen_cache.db"
+    db_src = Path(__file__).resolve().parents[1] / "induk" / "names_db.json"
+    db_copy = tmp_path / "names_db.json"
+    db_copy.write_bytes(db_src.read_bytes())
+
+    # 1. count_seen_db cache + exact delta updates on generate_combos & save_seen_keys
+    assert gen_service.count_seen_db(str(seen_p)) == 0
+    rows_2500 = gen_service.generate_combos(2500, db_path=str(db_copy), seen_db=str(seen_p))
+    assert len(rows_2500) == 2500
+    assert gen_service.count_seen_db(str(seen_p)) == 2500
+
+    first_key = rows_2500[0].split(":", 1)[0].lower()
+    gen_service.save_seen_keys([first_key, "extra_key_one", "extra_key_two", "extra_key_one"], str(seen_p))
+    assert gen_service.count_seen_db(str(seen_p)) == 2502
+
+    # Missing file resets cache
+    seen_p.unlink()
+    assert gen_service.count_seen_db(str(seen_p)) == 0
+
+    # Cache hit returns cached value; expired TTL triggers fresh read from SQLite
+    gen_service.save_seen_keys(["alpha1", "beta2"], str(seen_p))
+    assert gen_service.count_seen_db(str(seen_p)) == 2
+    abs_seen = os.path.abspath(str(seen_p))
+    with gen_service._SEEN_COUNT_LOCK:
+        cnt_val, _ = gen_service._SEEN_COUNT_CACHE[abs_seen]
+        gen_service._SEEN_COUNT_CACHE[abs_seen] = (cnt_val + 999, time.monotonic())
+    assert gen_service.count_seen_db(str(seen_p)) == 1001
+    with gen_service._SEEN_COUNT_LOCK:
+        gen_service._SEEN_COUNT_CACHE[abs_seen] = (cnt_val + 999, time.monotonic() - 301.0)
+    assert gen_service.count_seen_db(str(seen_p)) == 2
+
+    # 2. load_names_db caches identical file metadata and invalidates on mtime/size change
+    c1, p1, w1 = gen_service.load_names_db(str(db_copy), countries=["ID"], split_gender=True)
+    c2, p2, w2 = gen_service.load_names_db(str(db_copy), countries=["ID"], split_gender=True)
+    assert c1 == c2 and p1 == p2 and w1 == w2
+    custom_db = tmp_path / "custom_names.json"
+    custom_db.write_text(json.dumps({"weights": {"XX": 1}, "countries": {"XX": ["AlphaOne", "BetaTwo"]}}), encoding="utf-8")
+    _, p_old, _ = gen_service.load_names_db(str(custom_db))
+    assert p_old == [["Alphaone", "Betatwo"]]
+    custom_db.write_text(json.dumps({"weights": {"XX": 1}, "countries": {"XX": ["GammaThree", "DeltaFour", "EchoFive"]}}), encoding="utf-8")
+    os.utime(custom_db, (time.time() + 5, time.time() + 5))
+    _, p_new, _ = gen_service.load_names_db(str(custom_db))
+    assert p_new == [["Gammathree", "Deltafour", "Echofive"]]
+
+    # 3. GZipMiddleware compresses >=1024B pull responses and leaves small responses uncompressed
+    data_dir = tmp_path / "gz_data"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), api_key="GzKey99!", password="OwnerPass123!")
+    with TestClient(app) as client:
+        ohdr = {"X-API-Key": "GzKey99!"}
+        r_tok = client.post("/api/v1/gen/tokens", json={"label": "gz-test", "max_count": 5000, "expires_days": 1}, headers=ohdr)
+        gcli = r_tok.json()["token"]["token"]
+        ghdr = {"Authorization": f"Bearer {gcli}", "Accept-Encoding": "gzip"}
+
+        r_small = client.get("/api/v1/gen/cli/status", headers=ghdr)
+        assert r_small.status_code == 200
+        assert "gzip" not in (r_small.headers.get("content-encoding") or "").lower()
+
+        r_big = client.post("/api/v1/gen/cli/pull", json={"count": 500}, headers=ghdr)
+        assert r_big.status_code == 200
+        assert (r_big.headers.get("content-encoding") or "").lower() == "gzip"
+        body_big = r_big.json()
+        assert body_big["count"] == 500 and body_big["seen_total"] == 500 and len(body_big["combos"]) == 500

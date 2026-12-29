@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from datetime import datetime
+import itertools
 import json
 import os
+from pathlib import Path
 import random
 import re
 import secrets
@@ -17,6 +19,15 @@ import unicodedata
 from typing import Awaitable, Callable
 
 _SEEN_LOCK = threading.RLock()
+_SEEN_COUNT_TTL_S = 300.0
+_SEEN_COUNT_LOCK = threading.Lock()
+_SEEN_COUNT_CACHE: dict[str, tuple[int, float]] = {}
+_NAMES_CACHE_LOCK = threading.Lock()
+_NAMES_DB_CACHE: dict[
+    tuple[str, int, int, tuple[str, ...] | None, str, bool],
+    tuple[list[str], list[list[str]], list[int], list[list[str]], list[int]],
+] = {}
+_SUFFIX_CACHE: dict[tuple[int, int, int], tuple[tuple[str, ...], tuple[str, ...]]] = {}
 
 NUMS_2D = tuple(f"{i:02d}" for i in range(100))
 NUMS_1D = tuple(str(i) for i in range(10))
@@ -70,20 +81,29 @@ def validate_vps_label(label: str) -> str:
     return val
 
 
-def load_names_db(
+def _load_names_db_cached(
     db_path: str,
     countries: list[str] | None = None,
     gender: str = "all",
     split_gender: bool = False,
-) -> tuple[list[str], list[list[str]], list[int]]:
-    with open(db_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    weights_map = data.get("weights", {})
-    all_countries = data.get("countries", {})
+) -> tuple[list[str], list[list[str]], list[int], list[list[str]], list[int]]:
     want = {c.strip().upper() for c in countries if c.strip()} if countries else None
     g = (gender or "all").strip().lower()
     if g not in ("all", "male", "female"):
         raise ValueError(f"Invalid gender: {gender!r}")
+
+    abs_p = os.path.abspath(db_path)
+    st = os.stat(abs_p)
+    ckey = (abs_p, st.st_mtime_ns, st.st_size, tuple(sorted(want)) if want else None, g, bool(split_gender))
+    with _NAMES_CACHE_LOCK:
+        cached = _NAMES_DB_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+
+    with open(abs_p, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    weights_map = data.get("weights", {})
+    all_countries = data.get("countries", {})
 
     codes, pools, weights = [], [], []
     for code, entry in all_countries.items():
@@ -107,7 +127,27 @@ def load_names_db(
                 weights.append(w)
     if not pools:
         raise ValueError("Names DB filter matched zero entries")
-    return list(dict.fromkeys(codes)), pools, weights
+    dedup_codes = list(dict.fromkeys(codes))
+    short_pools = [[x for x in p if 3 <= len(x) <= 7] or p for p in pools]
+    cum_weights = list(itertools.accumulate(weights))
+    entry_val = (dedup_codes, pools, weights, short_pools, cum_weights)
+    with _NAMES_CACHE_LOCK:
+        if len(_NAMES_DB_CACHE) >= 64:
+            _NAMES_DB_CACHE.clear()
+        _NAMES_DB_CACHE[ckey] = entry_val
+    return entry_val
+
+
+def load_names_db(
+    db_path: str,
+    countries: list[str] | None = None,
+    gender: str = "all",
+    split_gender: bool = False,
+) -> tuple[list[str], list[list[str]], list[int]]:
+    codes, pools, weights, _, _ = _load_names_db_cached(
+        db_path, countries=countries, gender=gender, split_gender=split_gender
+    )
+    return list(codes), list(pools), list(weights)
 
 
 def _open_seen_db(seen_db: str) -> sqlite3.Connection:
@@ -116,6 +156,12 @@ def _open_seen_db(seen_db: str) -> sqlite3.Connection:
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
     con.execute("PRAGMA busy_timeout=30000")
+    with contextlib.suppress(sqlite3.Error):
+        con.execute("PRAGMA cache_size=-65536")
+    with contextlib.suppress(sqlite3.Error):
+        con.execute("PRAGMA mmap_size=1073741824")
+    with contextlib.suppress(sqlite3.Error):
+        con.execute("PRAGMA temp_store=MEMORY")
     con.execute("CREATE TABLE IF NOT EXISTS seen (u TEXT PRIMARY KEY)")
     return con
 
@@ -127,27 +173,82 @@ def validate_gen_username(username: str) -> str:
     return val
 
 
+def _bump_seen_count_cache(abs_p: str, delta: int, *, existed_before: bool) -> None:
+    now = time.monotonic()
+    with _SEEN_COUNT_LOCK:
+        if not existed_before:
+            _SEEN_COUNT_CACHE[abs_p] = (max(0, delta), now)
+            return
+        if delta > 0:
+            entry = _SEEN_COUNT_CACHE.get(abs_p)
+            if entry is not None:
+                _SEEN_COUNT_CACHE[abs_p] = (entry[0] + delta, entry[1])
+
+
 def count_seen_db(seen_db: str) -> int:
-    if not seen_db or not os.path.exists(seen_db):
+    if not seen_db:
         return 0
-    con = sqlite3.connect(seen_db, timeout=30.0)
-    try:
-        row = con.execute("SELECT COUNT(*) FROM seen").fetchone()
-        return int(row[0]) if row else 0
-    except sqlite3.OperationalError:
+    abs_p = os.path.abspath(seen_db)
+    if not os.path.exists(abs_p):
+        with _SEEN_COUNT_LOCK:
+            _SEEN_COUNT_CACHE.pop(abs_p, None)
         return 0
-    finally:
-        con.close()
+    now = time.monotonic()
+    with _SEEN_COUNT_LOCK:
+        cached = _SEEN_COUNT_CACHE.get(abs_p)
+        if cached is not None and (now - cached[1]) < _SEEN_COUNT_TTL_S:
+            return cached[0]
+    with _SEEN_LOCK:
+        if not os.path.exists(abs_p):
+            with _SEEN_COUNT_LOCK:
+                _SEEN_COUNT_CACHE.pop(abs_p, None)
+            return 0
+        now = time.monotonic()
+        with _SEEN_COUNT_LOCK:
+            cached = _SEEN_COUNT_CACHE.get(abs_p)
+            if cached is not None and (now - cached[1]) < _SEEN_COUNT_TTL_S:
+                return cached[0]
+        con: sqlite3.Connection | None = None
+        try:
+            try:
+                con = sqlite3.connect(f"{Path(abs_p).as_uri()}?mode=ro", uri=True, timeout=30.0)
+                with contextlib.suppress(sqlite3.Error):
+                    con.execute("PRAGMA mmap_size=268435456")
+                row = con.execute("SELECT COUNT(*) FROM seen").fetchone()
+            except (sqlite3.Error, ValueError) as exc:
+                if "no such table" in str(exc).lower():
+                    raise
+                if con is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        con.close()
+                con = sqlite3.connect(abs_p, timeout=30.0)
+                with contextlib.suppress(sqlite3.Error):
+                    con.execute("PRAGMA mmap_size=268435456")
+                row = con.execute("SELECT COUNT(*) FROM seen").fetchone()
+            cnt = int(row[0]) if row else 0
+            with _SEEN_COUNT_LOCK:
+                _SEEN_COUNT_CACHE[abs_p] = (cnt, time.monotonic())
+            return cnt
+        except sqlite3.OperationalError:
+            return 0
+        finally:
+            if con is not None:
+                con.close()
 
 
 def save_seen_keys(keys: list[str], seen_db: str) -> None:
     if not seen_db or not keys:
         return
+    abs_p = os.path.abspath(seen_db)
     with _SEEN_LOCK:
+        existed_before = os.path.exists(abs_p)
         con = _open_seen_db(seen_db)
         try:
             with con:
+                ch0 = con.total_changes
                 con.executemany("INSERT OR IGNORE INTO seen (u) VALUES (?)", ((k,) for k in keys))
+                delta = con.total_changes - ch0
+            _bump_seen_count_cache(abs_p, delta, existed_before=existed_before)
         finally:
             con.close()
 
@@ -175,7 +276,14 @@ def gen_pass(user: str) -> str:
 def _pick_suffix(base: str, options: tuple[str, ...] = SUFFIXES) -> str:
     lo = max(1, 6 - len(base))
     hi = 20 - len(base)
-    valid = [s for s in options if lo <= len(s) <= hi]
+    ckey = (id(options), lo, hi)
+    cached = _SUFFIX_CACHE.get(ckey)
+    if cached is None or cached[0] is not options:
+        valid = tuple(s for s in options if lo <= len(s) <= hi)
+        if len(_SUFFIX_CACHE) < 1024:
+            _SUFFIX_CACHE[ckey] = (options, valid)
+    else:
+        valid = cached[1]
     return random.choice(valid) if valid else ""
 
 
@@ -193,8 +301,13 @@ def make_username(
     weights: list[int],
     wide: bool = False,
     short_pools: list[list[str]] | None = None,
+    *,
+    cum_weights: list[int] | None = None,
 ) -> str:
-    idx = random.choices(range(len(pools)), weights=weights, k=1)[0]
+    if cum_weights is not None:
+        idx = random.choices(range(len(pools)), cum_weights=cum_weights, k=1)[0]
+    else:
+        idx = random.choices(range(len(pools)), weights=weights, k=1)[0]
     pool = pools[idx]
     spool = short_pools[idx] if short_pools else pool
     r = random.random()
@@ -247,13 +360,16 @@ def generate_combos(
     countries: list[str] | None = None,
     gender: str = "all",
 ) -> list[str]:
-    _, pools, weights = load_names_db(db_path, countries=countries, gender=gender, split_gender=True)
-    short_pools = [[x for x in p if 3 <= len(x) <= 7] or p for p in pools]
+    _, pools, weights, short_pools, cum_weights = _load_names_db_cached(
+        db_path, countries=countries, gender=gender, split_gender=True
+    )
     new_keys: list[str] = []
     out: list[str] = []
     max_attempts = max(count * 20, 4000)
     attempts = 0
+    abs_p = os.path.abspath(seen_db)
     with _SEEN_LOCK:
+        existed_before = os.path.exists(abs_p)
         con = _open_seen_db(seen_db)
         pending_batch: list[tuple[str, str, str]] = []
         batch_seen: set[str] = set()
@@ -263,8 +379,11 @@ def generate_combos(
             if not pending_batch:
                 return
             keys = [k for _, k, _ in pending_batch]
-            ph = ",".join("?" for _ in keys)
-            existing = {r[0] for r in con.execute(f"SELECT u FROM seen WHERE u IN ({ph})", keys)}
+            existing: set[str] = set()
+            for i in range(0, len(keys), 900):
+                chunk = keys[i : i + 900]
+                ph = ",".join("?" for _ in chunk)
+                existing.update(r[0] for r in con.execute(f"SELECT u FROM seen WHERE u IN ({ph})", chunk))
             for u, k, pw in pending_batch:
                 if len(out) >= count:
                     break
@@ -279,7 +398,9 @@ def generate_combos(
         try:
             while len(out) < count and attempts < max_attempts:
                 attempts += 1
-                user = make_username(pools, weights, wide=(attempts > count * 2), short_pools=short_pools)
+                user = make_username(
+                    pools, weights, wide=(attempts > count * 2), short_pools=short_pools, cum_weights=cum_weights
+                )
                 if not VALID_RE.fullmatch(user):
                     continue
                 k = user.lower()
@@ -290,13 +411,18 @@ def generate_combos(
                     continue
                 pending_batch.append((user, k, pw))
                 batch_seen.add(k)
-                if len(pending_batch) >= 500 or (len(out) + len(pending_batch)) >= count:
+                if len(pending_batch) >= 2000 or (len(pending_batch) >= 250 and (len(out) + len(pending_batch)) >= count + 200):
                     _flush_probe_batch()
             if len(out) < count:
                 _flush_probe_batch()
             if new_keys:
                 with con:
+                    ch0 = con.total_changes
                     con.executemany("INSERT OR IGNORE INTO seen (u) VALUES (?)", ((k,) for k in new_keys))
+                    delta = con.total_changes - ch0
+                _bump_seen_count_cache(abs_p, delta, existed_before=existed_before)
+            elif not existed_before:
+                _bump_seen_count_cache(abs_p, 0, existed_before=False)
         finally:
             con.close()
     return out

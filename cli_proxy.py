@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import getpass
+import gzip
 import ipaddress
 import json
 import os
@@ -118,6 +119,7 @@ def _induk_gen_request(
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     hdrs = {
         "Accept": "application/json",
+        "Accept-Encoding": "gzip",
         "Authorization": f"Bearer {tok}",
         "User-Agent": "cli-proxy/1.0",
     }
@@ -130,7 +132,10 @@ def _induk_gen_request(
     opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw_bytes = resp.read()
+            if "gzip" in (resp.headers.get("Content-Encoding") or "").lower():
+                raw_bytes = gzip.decompress(raw_bytes)
+            raw = raw_bytes.decode("utf-8", errors="replace")
             obj = json.loads(raw) if raw else {}
             if not isinstance(obj, dict):
                 raise RuntimeError("Respons Induk bukan objek JSON")

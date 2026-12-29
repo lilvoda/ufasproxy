@@ -4406,6 +4406,19 @@ def test_efficiency_cache_prune_blocked_hosts_and_benchmark_scaling(tmp_path, mo
     bn_sw, t2_sw, hmax_sw, _ = asyncio.run(obv._benchmark_vps_capacity(_SwiftBrowser(), hw=hw))
     assert bn_sw == 1 and t2_sw is True and hmax_sw == 1
 
+    # 5. Telemetry host api.moba5v5.com is blocked at socket level too, and _close_cdp_browser flushes Browser.close
+    assert obv._is_blocked_host_only("api.moba5v5.com") is True
+    assert obv._is_metered_allowed_host("api.moba5v5.com") is False
+    cdp_sent = []
+    class _FakeCdpSess:
+        async def send(self, method): cdp_sent.append(method)
+    class _FakeCdpBrowser:
+        async def new_browser_cdp_session(self): return _FakeCdpSess()
+        async def close(self): cdp_sent.append("handle_close")
+    obv._BROWSER_META[(_fb := _FakeCdpBrowser())] = (None, None)
+    asyncio.run(obv._close_cdp_browser(_fb))
+    assert cdp_sent == ["Browser.close", "handle_close"]
+
 
 
 

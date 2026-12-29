@@ -349,7 +349,6 @@ def test_metered_allowlist_and_per_host_telemetry():
         "accountmtapi.mobilelegends.com",
         "mtpassapi.mobilelegends.com",
         "mpass.mobilelegends.com",
-        "api.moba5v5.com",
         "cdn.web.moontontech.com",
         "g.alicdn.com",
         "o.alicdn.com",
@@ -370,6 +369,7 @@ def test_metered_allowlist_and_per_host_telemetry():
         "wgo.mmstat.com",
         "retcode.alicdn.com",
         "errors.aliyun.com",
+        "api.moba5v5.com",
         "sg-api.mobilelegends.com",
         "appleid.cdn-apple.com",
         "vk.com",
@@ -1191,7 +1191,6 @@ def test_metered_cdn_direct_bypass_and_upstream_fallback(monkeypatch):
         "accountmtapi.mobilelegends.com",
         "mtpassapi.mobilelegends.com",
         "mpass.mobilelegends.com",
-        "api.moba5v5.com",
     ):
         assert non_direct not in obv._METERED_CDN_DIRECT_HOSTS
 

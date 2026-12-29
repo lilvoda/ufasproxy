@@ -243,3 +243,22 @@ def test_cli_proxy_induk_gen_db_client_security(tmp_path: Path, monkeypatch):
     assert n == 2 and seen_tot == 1234
     assert out_f.read_text(encoding="utf-8").splitlines() == ["ValidUser01:Pass01", "SecondUser2:Pass02"]
     assert calls[0][1] == "/api/v1/gen/cli/pull"
+
+    # 4. _induk_gen_request advertises gzip and decodes gzipped server payload
+    monkeypatch.undo()
+    import gzip as _gzip
+    import json as _json
+    seen_hdrs = {}
+    class _GzResp:
+        headers = {"Content-Encoding": "gzip"}
+        def read(self):
+            return _gzip.compress(_json.dumps({"ok": True, "seen_total": 99}).encode("utf-8"))
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+    class _FakeOpener:
+        def open(self, req, timeout=12):
+            seen_hdrs.update(dict(req.header_items()))
+            return _GzResp()
+    monkeypatch.setattr(cp.urllib.request, "build_opener", lambda *a: _FakeOpener())
+    res_gz = cp.fetch_induk_gen_status("https://panel.example.com", secret_tok)
+    assert seen_hdrs.get("Accept-encoding") == "gzip" and res_gz["seen_total"] == 99

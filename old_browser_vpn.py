@@ -474,23 +474,27 @@ def _stop_xvfb_entry(entry: tuple | None):
         if (os.environ.get('DISPLAY') or '').strip() == disp_str:
             os.environ.pop('DISPLAY', None)
 
+def _terminate_cdp_proc_entry(entry: tuple | None):
+    if not entry:
+        return
+    proc, ud_dir = entry
+    if proc is not None and proc.poll() is None:
+        with contextlib.suppress(Exception):
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        if proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+    if ud_dir:
+        shutil.rmtree(ud_dir, ignore_errors=True)
+
 def _cleanup_cdp_proc(pid: int | None):
     """Terminate a clean-Chrome CDP subprocess, its owned Xvfb display, and its temp profile directory."""
     if not pid:
         return
     entry = _CDP_PROCS.pop(pid, None)
     xv_entry = _CDP_XVFBS.pop(pid, None)
-    if entry:
-        proc, ud_dir = entry
-        if proc is not None and proc.poll() is None:
-            with contextlib.suppress(Exception):
-                proc.terminate()
-                proc.wait(timeout=1.5)
-            if proc.poll() is None:
-                with contextlib.suppress(Exception):
-                    proc.kill()
-        if ud_dir:
-            shutil.rmtree(ud_dir, ignore_errors=True)
+    _terminate_cdp_proc_entry(entry)
     _stop_xvfb_entry(xv_entry)
 
 async def _close_cdp_browser(b_obj) -> None:
@@ -499,17 +503,27 @@ async def _close_cdp_browser(b_obj) -> None:
     if b_obj is None:
         return
     meta_pid, meta_pw = _BROWSER_META.pop(b_obj, (None, None))
+    # Send Browser.close so Chrome flushes Cache_Data/index cleanly before PID cleanup
+    try:
+        if hasattr(b_obj, 'new_browser_cdp_session'):
+            cdp_bs = await asyncio.wait_for(b_obj.new_browser_cdp_session(), timeout=1.5)
+            await asyncio.wait_for(cdp_bs.send("Browser.close"), timeout=1.5)
+    except Exception:
+        pass
     with contextlib.suppress(BaseException):
-        await asyncio.wait_for(b_obj.close(), timeout=4.0)
+        await asyncio.wait_for(b_obj.close(), timeout=3.0)
     if meta_pid:
-        _cleanup_cdp_proc(meta_pid)
-        _kill_pid_tree(meta_pid)
+        entry = _CDP_PROCS.pop(meta_pid, None)
+        xv_entry = _CDP_XVFBS.pop(meta_pid, None)
+        await asyncio.to_thread(_terminate_cdp_proc_entry, entry)
+        await asyncio.to_thread(_kill_pid_tree, meta_pid)
+        _stop_xvfb_entry(xv_entry)
         _driver_pids.discard(meta_pid)
         if _driver_pid == meta_pid:
             _driver_pid = None
     if meta_pw is not None:
         with contextlib.suppress(BaseException):
-            await asyncio.wait_for(meta_pw.stop(), timeout=3.0)
+            await asyncio.wait_for(meta_pw.stop(), timeout=2.5)
         if meta_pw in _pw_instances:
             _pw_instances.remove(meta_pw)
         if _pw_instance is meta_pw:
@@ -517,6 +531,15 @@ async def _close_cdp_browser(b_obj) -> None:
 
 def _is_cdp_non_incognito_browser(b_obj) -> bool:
     return bool(_USING_PATCHRIGHT and not _PLAT['is_termux_native'] and b_obj is not None and b_obj in _BROWSER_META)
+
+def _will_use_cdp_chrome() -> bool:
+    return bool(
+        not _PLAT['is_termux_native']
+        and _PATCHRIGHT_AVAILABLE
+        and _pr_async_playwright is not None
+        and os.environ.get('UFASPROXY_USE_CLOAKBROWSER') != '1'
+        and _find_google_chrome()
+    )
 
 _HTTP_CACHE_SEED_DIR = os.path.join(tempfile.gettempdir(), 'obv_http_seed_v1')
 _HTTP_CACHE_SEED_LOCK = threading.Lock()
@@ -3134,7 +3157,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                     break
                 if vcode == 'T001' and not t001_seen:
                     t001_seen = True
-                    _poll_end = min(_poll_end, time.monotonic() + 0.12)
+                    _poll_end = min(_poll_end, time.monotonic() + 0.06)
                 try:
                     st_now = await page.evaluate(_SLIDER_STATE_JS)
                     still = bool(st_now and st_now.get('vis'))
@@ -4529,6 +4552,9 @@ _CB_BIN_READY = False
 
 async def launch_browser_smart(headless=True, humanize=True, proxy_server: str = '', disk_cache_dir: str = ''):
     global _LAUNCH_LOCK
+    # Independent CDP Chrome processes use isolated ports & profile dirs; don't queue behind sibling boots.
+    if proxy_server and _will_use_cdp_chrome():
+        return await _launch_browser_smart_locked(headless=headless, humanize=humanize, proxy_server=proxy_server, disk_cache_dir=disk_cache_dir)
     if _LAUNCH_LOCK is None:
         _LAUNCH_LOCK = asyncio.Lock()
     async with _LAUNCH_LOCK:
@@ -4691,14 +4717,14 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
                         raise RuntimeError(f"Chrome exited early ({cdp_proc.returncode})")
                     try:
                         def _probe_cdp():
-                            with opener_no_proxy.open(f"{cdp_url}/json/version", timeout=0.8) as r:
+                            with opener_no_proxy.open(f"{cdp_url}/json/version", timeout=0.4) as r:
                                 return r.status == 200
                         if await asyncio.to_thread(_probe_cdp):
                             cdp_ready = True
                             break
                     except Exception:
                         pass
-                    await asyncio.sleep(0.15)
+                    await asyncio.sleep(0.03)
                 if not cdp_ready:
                     raise RuntimeError("Chrome CDP endpoint timeout")
                 pw_pr = await _pr_async_playwright().start()
@@ -5159,8 +5185,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
             try:
                 if hasattr(email_input, 'input_value') and hasattr(pwd_input, 'input_value'):
                     ev, pv = await asyncio.gather(email_input.input_value(), pwd_input.input_value())
-                    if ev != user or pv != passw:
-                        return False
+                    return ev == user and pv == passw
                 vals = await page.evaluate(_form_vals_js)
                 if isinstance(vals, (list, tuple)) and len(vals) >= 2 and (vals[0] is not None or vals[1] is not None):
                     return vals[0] == user and vals[1] == passw
@@ -5238,13 +5263,14 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                         _flk = fill_lock if fill_lock is not None else (_get_win_fill_lock() if _PLAT.get('is_win') else contextlib.nullcontext())
                         async with _flk:
                             for _ftry in range(3):
-                                inputs_cur = await page.query_selector_all('input')
-                                if len(inputs_cur) >= 2:
-                                    email_input = await page.query_selector('input[type="text"], input[type="email"]') or inputs_cur[0]
-                                    pwd_input = await page.query_selector('input[type="password"]') or inputs_cur[1]
-                                if _ftry > 0 and hasattr(page, 'bring_to_front'):
-                                    with contextlib.suppress(Exception):
-                                        await page.bring_to_front()
+                                if _ftry > 0:
+                                    inputs_cur = await page.query_selector_all('input')
+                                    if len(inputs_cur) >= 2:
+                                        email_input = await page.query_selector('input[type="text"], input[type="email"]') or inputs_cur[0]
+                                        pwd_input = await page.query_selector('input[type="password"]') or inputs_cur[1]
+                                    if bring_front and hasattr(page, 'bring_to_front'):
+                                        with contextlib.suppress(Exception):
+                                            await page.bring_to_front()
                                 if hasattr(email_input, 'evaluate') and hasattr(page, 'keyboard') and hasattr(page.keyboard, 'insert_text'):
                                     if _ftry > 0 and hasattr(email_input, 'click'):
                                         with contextlib.suppress(Exception):
@@ -5262,7 +5288,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                                 await asyncio.sleep(0.02 if _ftry == 0 else 0.06)
                                 if await _inputs_match():
                                     break
-                            if not await _inputs_match():
+                            else:
                                 return 'INPUT_NOT_READY'
                             btn = await page.query_selector('.content-but')
                             if btn:
@@ -5456,7 +5482,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                     return _proxy_err_res()
                 if api_result["json"] or api_result["had_waf"]:
                     break
-                await _wait_req_or_resp(req_sent, resp_event, timeout_s=(3.0 if api_result["waf_html"] else 1.0))
+                await _wait_req_or_resp(req_sent, resp_event, timeout_s=(1.8 if api_result["waf_html"] else 0.8))
                 if api_result["proxy_407"] and not api_result["json"]:
                     return 'ERR', {'message': '407_TRAFFIC_EXHAUSTED', 'proxy_407': True}
                 if api_result["proxy_err"] and not api_result["had_waf"] and not api_result["json"]:
@@ -6315,6 +6341,7 @@ def _schedule_static_cache_save(debounce_s: float = _CACHE_DEBOUNCE_S) -> None:
         pass
 
 _BLOCKED_HOSTS = (
+    'api.moba5v5.com',
     'sg-api.mobilelegends.com',
     'google-analytics.com',
     'ssl.google-analytics.com',
@@ -6399,7 +6426,6 @@ _METERED_ALLOWED_HOSTS = frozenset({
     'accountmtapi.mobilelegends.com',
     'mtpassapi.mobilelegends.com',
     'mpass.mobilelegends.com',
-    'api.moba5v5.com',
     'cdn.web.moontontech.com',
     'g.alicdn.com',
     'o.alicdn.com',
@@ -8161,7 +8187,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             raise RuntimeError("ufasproxy lease expired/closed - stopping worker")
                         _use_lk_t, _use_bf_t = _needs_browser_drag_lock(shared_browser, n_tabs)
                         _mlk = _get_browser_mouse_lock(cur_browser) if _use_lk_t else None
-                        _wflk = _get_win_fill_lock() if _PLAT.get('is_win') else _mlk
+                        _wflk = (_mlk if _use_lk_t else contextlib.nullcontext()) if _use_cdp_def else (_get_win_fill_lock() if _PLAT.get('is_win') else _mlk)
                         kind, res_data = await do_login_via_browser(
                             p_tab, ctx, u, pw, wid, waf_lock=(waf_lock if _use_lk_t else None),
                             drag_lock=_mlk, bring_front=_use_bf_t, fill_lock=_wflk,
@@ -9883,9 +9909,12 @@ async def async_main():
         if vpn_api_url:
             _VPNPOOL_CFG['api_url'] = vpn_api_url
         _init_resolver_rules = _build_proxy_host_resolver_rules() if PROXY_ENABLED else ''
-        _load_static_cache()
+        _skip_boot_probe = (not auto_workers) and _will_use_cdp_chrome()
+        if not _will_use_cdp_chrome():
+            _load_static_cache()
         _prune_stale_cache_dirs()
-        await ensure_browser_slot(0)
+        if not _skip_boot_probe:
+            await ensure_browser_slot(0)
 
         spawn_w = min(NUM_CONTEXTS, max(1, len(queue)))
         start_w = spawn_w
@@ -10017,7 +10046,7 @@ async def async_main():
                 'rot_502': {},
                 'rot_waf_blk': {},
             })
-            if PROXY_ENABLED and _build_proxy_host_resolver_rules() != _init_resolver_rules and not _is_cdp_non_incognito_browser(browser_slots[0]['browser']):
+            if PROXY_ENABLED and browser_slots[0]['browser'] is not None and _build_proxy_host_resolver_rules() != _init_resolver_rules and not _is_cdp_non_incognito_browser(browser_slots[0]['browser']):
                 await ensure_browser_slot(0, force_relaunch=True, stale_browser=browser_slots[0]['browser'])
             _di_cnt = sum(1 for _sm in slot_modes if _sm == 'dataimpulse')
             _vpn_cnt = len(slot_modes) - _di_cnt
@@ -10082,7 +10111,7 @@ async def async_main():
             num_browsers = 1
         while len(browser_slots) < num_browsers:
             browser_slots.append({'browser': None, 'lock': asyncio.Lock(), 'state': _new_bstate()})
-        cdp_per_worker = _is_cdp_non_incognito_browser(browser_slots[0]['browser'])
+        cdp_per_worker = _skip_boot_probe or _is_cdp_non_incognito_browser(browser_slots[0]['browser'])
         async def _launch_extra_browsers():
             nonlocal num_browsers
             if cdp_per_worker:
