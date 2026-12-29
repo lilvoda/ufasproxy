@@ -1435,16 +1435,10 @@ def test_cdp_hotswap_reuses_living_chrome_and_clears_state(monkeypatch):
                 tabs_per_ctx=2, cdp_non_incognito=True,
             )
 
-            # Chrome launched ONCE for worker lifetime (closed only in worker finally), NOT respawned on waf_post_405 rotation
-            assert launch_cnt[0] == 1
-            assert close_cnt[0] == 1
+            # Chrome must respawn cleanly on proxy rotation so Chromium H2 proxy sockets and Aliyun state never stick to old IP
+            assert launch_cnt[0] == 2
+            assert close_cnt[0] == 2
             assert rot_n[0] == 1
-            assert ("close_page", 1) in events
-            assert ("clear_cookies",) in events
-            assert ("clear_storage", 0) in events
-            # Second goto on p0 had _obv_warmed reset to False
-            p0_gotos = [e for e in events if e[0] == "goto" and e[1] == 0]
-            assert len(p0_gotos) == 2 and p0_gotos[1][2] is False
             assert mp.get_upstream_raw(m_px["username"]) == "http://di_u__s_2:p@gw.dataimpulse.com:823"
         finally:
             await mp.stop()

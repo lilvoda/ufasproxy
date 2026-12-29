@@ -745,12 +745,13 @@ def _get_done_cached(output_dir: Path) -> set[str]:
         return set(done_set)
 
 
-def _unchecked_count(combo_file: Path, output_dir: Path) -> int:
+def _parse_unchecked_combos(combo_file: Path, output_dir: Path) -> list[tuple[str, str]]:
+    """Parse unique `user:pass` pairs from combo_file excluding already-checked accounts."""
     if not combo_file.is_file():
-        return 0
+        return []
     done = _get_done_cached(output_dir)
     seen: set[str] = set()
-    unchecked = 0
+    items: list[tuple[str, str]] = []
     with combo_file.open("r", encoding="utf-8-sig", errors="ignore") as fh:
         for raw in fh:
             ln = raw.strip()
@@ -765,8 +766,12 @@ def _unchecked_count(combo_file: Path, output_dir: Path) -> int:
                 continue
             seen.add(k)
             if k not in done:
-                unchecked += 1
-    return unchecked
+                items.append((u, pw))
+    return items
+
+
+def _unchecked_count(combo_file: Path, output_dir: Path) -> int:
+    return len(_parse_unchecked_combos(combo_file, output_dir))
 
 
 def _combo_file_fingerprint(combo_file: Path, output_dir: Path) -> dict[str, object]:
@@ -1110,7 +1115,7 @@ def _prompt_config() -> dict:
 
         _step_header("3/3", "Performa & Konfirmasi")
         workers = obv.ask("Workers (1-30 / auto)", "auto").strip().lower() or "auto"
-        tabs = obv.ask("Tabs per context (1-6 / auto)", "2").strip().lower() or "2"
+        tabs = obv.ask("Tabs per context (1-6 / auto)", "auto").strip().lower() or "auto"
         browsers = obv.ask("Browser processes (1-8 / auto)", "auto").strip().lower() or "auto"
         headless = obv.ask_yn("Headless mode? (sembunyikan browser)", default="y")
 
@@ -1238,103 +1243,25 @@ async def run_cli_session(cfg: dict) -> None:
     loop = asyncio.get_running_loop()
     session_task = asyncio.current_task()
 
-    async def _run_batch(c_path: str, out_ovr: str = "") -> str:
+    async def _run_batch(c_path: str, out_ovr: str = "", refill_cb=None) -> str:
         _reset_obv_state_for_loop()
+        obv._BATCH_REFILL_CB = refill_cb
         sys.argv = _build_obv_argv(c_path, cfg, status_file, out_override=out_ovr)
-        await obv.async_main()
-        return str(obv.stats.get("status") or "")
+        try:
+            await obv.async_main()
+            return str(obv.stats.get("status") or "")
+        finally:
+            obv._BATCH_REFILL_CB = None
 
     with _SafeSigintGuard(loop, session_task) as sig_guard:
         try:
-            if c_mode in ("2", "3"):
-                c_path_obj = Path(cfg["combo_file"]) if cfg.get("combo_file") else None
-                if not c_path_obj or not c_path_obj.is_file():
-                    obv.p_out(f"{obv.c(obv.RED)}[!] File combo tidak ditemukan: {cfg.get('combo_file')}{obv.W}")
-                    return
-                if c_path_obj.stat().st_size > _CHUNK_THRESHOLD_BYTES:
-                    file_out = Path(cfg["out_dir"] or str(BASE_DIR / "output" / c_path_obj.stem))
-                    chunk_file = BASE_DIR / ".cli_file_chunk.txt"
-                    chunk_next_file = BASE_DIR / ".cli_file_chunk_next.txt"
-                    cursor_file = chunk_file.parent / ".cli_file_cursor.json"
-                    chunk_limit = min(max(int(cfg.get("batch_size") or 10000), 1000), 25000)
-                    slice_idx = 0
-                    st = "DONE"
-                    prefetched_slice: tuple[int, int] | None = None
-                    fp_meta = await asyncio.to_thread(_combo_file_fingerprint, c_path_obj, file_out)
-
-                    def _prefetch_slice_sync(cur_off: int) -> tuple[int, int]:
-                        next_off_box: list[int] = [cur_off]
-                        n = _write_unchecked_chunk(
-                            c_path_obj,
-                            chunk_next_file,
-                            file_out,
-                            chunk_limit,
-                            cursor_file=cursor_file,
-                            start_offset=cur_off,
-                            persist_cursor=False,
-                            out_next_offset=next_off_box,
-                        )
-                        return n, next_off_box[0]
-
-                    while not sig_guard.stop_requested:
-                        slice_idx += 1
-                        if prefetched_slice is not None:
-                            n_pick, next_off = prefetched_slice
-                            prefetched_slice = None
-                            if n_pick <= 0:
-                                with contextlib.suppress(OSError):
-                                    chunk_file.unlink()
-                                with contextlib.suppress(OSError):
-                                    chunk_next_file.unlink()
-                                break
-                            os.replace(chunk_next_file, chunk_file)
-                            await asyncio.to_thread(_save_cursor_offset, cursor_file, fp_meta, next_off)
-                            obv.p_out(f"\n{obv.c(obv.GREEN)}[*] File Slice #{slice_idx}: memuat {n_pick:,} akun belum dicek dari {c_path_obj.name}...{obv.W}")
-                        else:
-                            rem_chunk = await asyncio.to_thread(_unchecked_count, chunk_file, file_out)
-                            if sig_guard.stop_requested:
-                                break
-                            if rem_chunk > 0:
-                                obv.p_out(f"\n{obv.c(obv.CYAN)}[*] File Slice #{slice_idx}: melanjutkan {rem_chunk:,} akun tersisa dari {c_path_obj.name}...{obv.W}")
-                            else:
-                                n_pick = await asyncio.to_thread(
-                                    _write_unchecked_chunk, c_path_obj, chunk_file, file_out, chunk_limit, cursor_file=cursor_file
-                                )
-                                if sig_guard.stop_requested:
-                                    break
-                                if n_pick <= 0:
-                                    with contextlib.suppress(OSError):
-                                        chunk_file.unlink()
-                                    break
-                                obv.p_out(f"\n{obv.c(obv.GREEN)}[*] File Slice #{slice_idx}: memuat {n_pick:,} akun belum dicek dari {c_path_obj.name}...{obv.W}")
-
-                        cur_off = await asyncio.to_thread(_read_cursor_offset, cursor_file, fp_meta)
-                        prefetch_task = asyncio.create_task(asyncio.to_thread(_prefetch_slice_sync, cur_off))
-                        try:
-                            st = await _run_batch(str(chunk_file), out_ovr=str(file_out))
-                        finally:
-                            if sig_guard.stop_requested or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):
-                                if not prefetch_task.done():
-                                    prefetch_task.cancel()
-                                with contextlib.suppress(asyncio.CancelledError, Exception):
-                                    await prefetch_task
-                                with contextlib.suppress(OSError):
-                                    chunk_next_file.unlink()
-                            else:
-                                with contextlib.suppress(asyncio.CancelledError, Exception):
-                                    prefetched_slice = await prefetch_task
-                        if sig_guard.stop_requested or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):
-                            break
-                        await asyncio.sleep(1.0)
-                else:
-                    st = await _run_batch(str(c_path_obj))
-                if sig_guard.stop_requested or c_mode == "2" or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):
-                    return
-
             out_loop_dir = Path(cfg["out_dir"] or str(BASE_DIR / "output" / "auto_loop"))
             loop_next_file = BASE_DIR / ".cli_loop_batch_next.txt"
             loop_idx = 0
             loop_prefetched: tuple[int, int] | None = None
+            loop_prefetch_task: asyncio.Task | None = None
+            loop_exhausted = False
+            refill_lock = asyncio.Lock()
 
             def _generate_loop_batch_sync(target_file: Path) -> tuple[int, int]:
                 if cfg.get("gen_source") == "induk":
@@ -1356,7 +1283,225 @@ async def run_cli_session(cfg: dict) -> None:
                 )
                 return gen_cnt, 0
 
-            while not sig_guard.stop_requested:
+            async def _drain_loop_prefetch(stop_now: bool) -> None:
+                nonlocal loop_prefetched, loop_prefetch_task
+                if loop_prefetch_task is None:
+                    return
+                t_pf = loop_prefetch_task
+                loop_prefetch_task = None
+                if stop_now:
+                    if not t_pf.done():
+                        t_pf.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await t_pf
+                    with contextlib.suppress(OSError):
+                        loop_next_file.unlink()
+                    return
+                try:
+                    loop_prefetched = await t_pf
+                except Exception:
+                    loop_prefetched = None
+                    with contextlib.suppress(OSError):
+                        loop_next_file.unlink()
+
+            async def _next_loop_batch_items() -> list[tuple[str, str]] | None:
+                nonlocal loop_idx, loop_prefetched, loop_prefetch_task, loop_exhausted
+                while not sig_guard.stop_requested and not loop_exhausted:
+                    if loop_prefetched is not None and loop_next_file.is_file():
+                        gen_n, seen_tot = loop_prefetched
+                        loop_prefetched = None
+                    elif loop_prefetch_task is not None:
+                        t_pf = loop_prefetch_task
+                        loop_prefetch_task = None
+                        try:
+                            gen_n, seen_tot = await t_pf
+                        except Exception as exc:
+                            obv.p_out(f"{obv.c(obv.RED)}[!] Gagal tarik batch dari Induk Gen DB: {_scrub_secret_text(str(exc), str(cfg.get('induk_gen_token') or ''))}{obv.W}")
+                            return None
+                    else:
+                        try:
+                            gen_n, seen_tot = await asyncio.to_thread(_generate_loop_batch_sync, loop_next_file)
+                        except Exception as exc:
+                            obv.p_out(f"{obv.c(obv.RED)}[!] Gagal tarik batch dari Induk Gen DB: {_scrub_secret_text(str(exc), str(cfg.get('induk_gen_token') or ''))}{obv.W}")
+                            return None
+
+                    if sig_guard.stop_requested:
+                        with contextlib.suppress(OSError):
+                            loop_next_file.unlink()
+                        return None
+                    if gen_n <= 0 or not loop_next_file.is_file():
+                        with contextlib.suppress(OSError):
+                            loop_next_file.unlink()
+                        loop_exhausted = True
+                        if cfg.get("gen_source") == "induk":
+                            obv.p_out(f"{obv.c(obv.GOLD)}[!] Induk Gen DB kehabisan kombinasi baru (seen_total={seen_tot:,}).{obv.W}")
+                        else:
+                            obv.p_out(f"{obv.c(obv.GOLD)}[!] Generator kehabisan kombinasi baru di {seen_db.name}.{obv.W}")
+                        return None
+
+                    os.replace(loop_next_file, loop_batch_file)
+                    loop_idx += 1
+                    items = await asyncio.to_thread(_parse_unchecked_combos, loop_batch_file, out_loop_dir)
+                    if not sig_guard.stop_requested:
+                        loop_prefetch_task = asyncio.create_task(asyncio.to_thread(_generate_loop_batch_sync, loop_next_file))
+                    if items:
+                        if cfg.get("gen_source") == "induk":
+                            obv.p_out(f"\n{obv.c(obv.GREEN)}[*] Auto-Loop #{loop_idx}: warm-pulled {len(items):,} akun baru dari Induk (seen_total={seen_tot:,})...{obv.W}")
+                        else:
+                            obv.p_out(f"\n{obv.c(obv.GREEN)}[*] Auto-Loop #{loop_idx}: warm-generated {len(items):,} akun baru...{obv.W}")
+                        return items
+                return None
+
+            async def _refill_loop() -> list[tuple[str, str]] | None:
+                async with refill_lock:
+                    return await _next_loop_batch_items()
+
+            if c_mode in ("2", "3"):
+                c_path_obj = Path(cfg["combo_file"]) if cfg.get("combo_file") else None
+                if not c_path_obj or not c_path_obj.is_file():
+                    obv.p_out(f"{obv.c(obv.RED)}[!] File combo tidak ditemukan: {cfg.get('combo_file')}{obv.W}")
+                    return
+                if c_path_obj.stat().st_size > _CHUNK_THRESHOLD_BYTES:
+                    file_out = Path(cfg["out_dir"] or str(BASE_DIR / "output" / c_path_obj.stem))
+                    chunk_file = BASE_DIR / ".cli_file_chunk.txt"
+                    chunk_next_file = BASE_DIR / ".cli_file_chunk_next.txt"
+                    cursor_file = chunk_file.parent / ".cli_file_cursor.json"
+                    chunk_limit = min(max(int(cfg.get("batch_size") or 10000), 1000), 25000)
+                    slice_idx = 0
+                    st = "DONE"
+                    prefetched_slice: tuple[int, int] | None = None
+                    slice_prefetch_task: asyncio.Task | None = None
+                    slice_eof = False
+                    fp_meta = await asyncio.to_thread(_combo_file_fingerprint, c_path_obj, file_out)
+
+                    def _prefetch_slice_sync(cur_off: int) -> tuple[int, int]:
+                        next_off_box: list[int] = [cur_off]
+                        n = _write_unchecked_chunk(
+                            c_path_obj,
+                            chunk_next_file,
+                            file_out,
+                            chunk_limit,
+                            cursor_file=cursor_file,
+                            start_offset=cur_off,
+                            persist_cursor=False,
+                            out_next_offset=next_off_box,
+                        )
+                        return n, next_off_box[0]
+
+                    async def _refill_slice() -> list[tuple[str, str]] | None:
+                        nonlocal slice_idx, prefetched_slice, slice_prefetch_task, slice_eof
+                        async with refill_lock:
+                            while not sig_guard.stop_requested:
+                                if slice_eof:
+                                    return await _next_loop_batch_items() if c_mode == "3" else None
+                                if prefetched_slice is not None:
+                                    n_pick, next_off = prefetched_slice
+                                    prefetched_slice = None
+                                elif slice_prefetch_task is not None:
+                                    t_pf = slice_prefetch_task
+                                    slice_prefetch_task = None
+                                    try:
+                                        n_pick, next_off = await t_pf
+                                    except Exception:
+                                        n_pick, next_off = 0, 0
+                                else:
+                                    c_off = await asyncio.to_thread(_read_cursor_offset, cursor_file, fp_meta)
+                                    n_pick, next_off = await asyncio.to_thread(_prefetch_slice_sync, c_off)
+
+                                if sig_guard.stop_requested:
+                                    with contextlib.suppress(OSError):
+                                        chunk_next_file.unlink()
+                                    return None
+                                if n_pick <= 0 or not chunk_next_file.is_file():
+                                    slice_eof = True
+                                    with contextlib.suppress(OSError):
+                                        chunk_file.unlink()
+                                    with contextlib.suppress(OSError):
+                                        chunk_next_file.unlink()
+                                    return await _next_loop_batch_items() if c_mode == "3" else None
+
+                                slice_idx += 1
+                                os.replace(chunk_next_file, chunk_file)
+                                await asyncio.to_thread(_save_cursor_offset, cursor_file, fp_meta, next_off)
+                                items = await asyncio.to_thread(_parse_unchecked_combos, chunk_file, file_out)
+                                if not sig_guard.stop_requested:
+                                    slice_prefetch_task = asyncio.create_task(asyncio.to_thread(_prefetch_slice_sync, next_off))
+                                if items:
+                                    obv.p_out(f"\n{obv.c(obv.GREEN)}[*] File Slice #{slice_idx}: warm-load {len(items):,} akun dari {c_path_obj.name}...{obv.W}")
+                                    return items
+                            return None
+
+                    while not sig_guard.stop_requested and not slice_eof:
+                        slice_idx += 1
+                        if prefetched_slice is not None:
+                            n_pick, next_off = prefetched_slice
+                            prefetched_slice = None
+                            if n_pick <= 0 or not chunk_next_file.is_file():
+                                slice_eof = True
+                                with contextlib.suppress(OSError):
+                                    chunk_file.unlink()
+                                with contextlib.suppress(OSError):
+                                    chunk_next_file.unlink()
+                                break
+                            os.replace(chunk_next_file, chunk_file)
+                            await asyncio.to_thread(_save_cursor_offset, cursor_file, fp_meta, next_off)
+                            obv.p_out(f"\n{obv.c(obv.GREEN)}[*] File Slice #{slice_idx}: memuat {n_pick:,} akun belum dicek dari {c_path_obj.name}...{obv.W}")
+                        else:
+                            rem_chunk = await asyncio.to_thread(_unchecked_count, chunk_file, file_out)
+                            if sig_guard.stop_requested:
+                                break
+                            if rem_chunk > 0:
+                                obv.p_out(f"\n{obv.c(obv.CYAN)}[*] File Slice #{slice_idx}: melanjutkan {rem_chunk:,} akun tersisa dari {c_path_obj.name}...{obv.W}")
+                            else:
+                                n_pick = await asyncio.to_thread(
+                                    _write_unchecked_chunk, c_path_obj, chunk_file, file_out, chunk_limit, cursor_file=cursor_file
+                                )
+                                if sig_guard.stop_requested:
+                                    break
+                                if n_pick <= 0:
+                                    slice_eof = True
+                                    with contextlib.suppress(OSError):
+                                        chunk_file.unlink()
+                                    break
+                                obv.p_out(f"\n{obv.c(obv.GREEN)}[*] File Slice #{slice_idx}: memuat {n_pick:,} akun belum dicek dari {c_path_obj.name}...{obv.W}")
+
+                        cur_off = await asyncio.to_thread(_read_cursor_offset, cursor_file, fp_meta)
+                        slice_prefetch_task = asyncio.create_task(asyncio.to_thread(_prefetch_slice_sync, cur_off))
+                        try:
+                            st = await _run_batch(str(chunk_file), out_ovr=str(file_out), refill_cb=_refill_slice)
+                        finally:
+                            stop_now = sig_guard.stop_requested or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED")
+                            if slice_prefetch_task is not None:
+                                t_sf = slice_prefetch_task
+                                slice_prefetch_task = None
+                                if stop_now:
+                                    if not t_sf.done():
+                                        t_sf.cancel()
+                                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                                        await t_sf
+                                    with contextlib.suppress(OSError):
+                                        chunk_next_file.unlink()
+                                else:
+                                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                                        prefetched_slice = await t_sf
+                            await _drain_loop_prefetch(stop_now)
+                        if sig_guard.stop_requested or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED") or slice_eof:
+                            break
+                        await asyncio.sleep(1.0)
+                else:
+                    if c_mode == "3":
+                        loop_prefetch_task = asyncio.create_task(asyncio.to_thread(_generate_loop_batch_sync, loop_next_file))
+                        try:
+                            st = await _run_batch(str(c_path_obj), refill_cb=_refill_loop)
+                        finally:
+                            stop_now = sig_guard.stop_requested or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED")
+                            await _drain_loop_prefetch(stop_now)
+                    else:
+                        st = await _run_batch(str(c_path_obj), refill_cb=None)
+                if sig_guard.stop_requested or c_mode == "2" or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED") or loop_exhausted:
+                    return
+
+            while not sig_guard.stop_requested and not loop_exhausted:
                 loop_idx += 1
                 rem = await asyncio.to_thread(_unchecked_count, loop_batch_file, out_loop_dir)
                 if sig_guard.stop_requested:
@@ -1392,36 +1537,23 @@ async def run_cli_session(cfg: dict) -> None:
                             break
                         obv.p_out(f"\n{obv.c(obv.GREEN)}[*] Auto-Loop #{loop_idx}: generated {gen_n:,} akun baru -> mulai cek...{obv.W}")
 
-                loop_prefetch_task: asyncio.Task | None = None
-                if loop_prefetched is None:
+                if loop_prefetched is None and loop_prefetch_task is None:
                     loop_prefetch_task = asyncio.create_task(asyncio.to_thread(_generate_loop_batch_sync, loop_next_file))
                 st = ""
                 try:
-                    st = await _run_batch(str(loop_batch_file), out_ovr=str(out_loop_dir))
+                    st = await _run_batch(str(loop_batch_file), out_ovr=str(out_loop_dir), refill_cb=_refill_loop)
                 finally:
                     stop_now = sig_guard.stop_requested or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED")
-                    if loop_prefetch_task is not None:
-                        if stop_now:
-                            if not loop_prefetch_task.done():
-                                loop_prefetch_task.cancel()
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await loop_prefetch_task
-                            with contextlib.suppress(OSError):
-                                loop_next_file.unlink()
-                        else:
-                            try:
-                                loop_prefetched = await loop_prefetch_task
-                            except Exception:
-                                loop_prefetched = None
-                                with contextlib.suppress(OSError):
-                                    loop_next_file.unlink()
-                if sig_guard.stop_requested or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):
-                    obv.p_out(f"{obv.c(obv.GOLD)}[!] Auto-Loop berhenti karena status={st}.{obv.W}")
+                    await _drain_loop_prefetch(stop_now)
+                if sig_guard.stop_requested or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED") or loop_exhausted:
+                    if st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED"):
+                        obv.p_out(f"{obv.c(obv.GOLD)}[!] Auto-Loop berhenti karena status={st}.{obv.W}")
                     break
                 await asyncio.sleep(2.0)
         except (KeyboardInterrupt, asyncio.CancelledError):
             obv.p_out(f"\n{obv.c(obv.GOLD)}[!] Berhenti aman — progres tersimpan.{obv.W}")
         finally:
+            obv._BATCH_REFILL_CB = None
             prev_clean_sig = signal.getsignal(signal.SIGINT)
             with contextlib.suppress(Exception):
                 signal.signal(signal.SIGINT, signal.SIG_IGN)

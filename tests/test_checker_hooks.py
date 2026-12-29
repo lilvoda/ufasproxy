@@ -3756,7 +3756,7 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
         kind5, res5 = await obv.do_login_via_browser(_DeadPage(), None, "user1", "TestPass123", wid=0)
         assert kind5 == "ERR" and res5.get("message") == "form_input_not_ready"
 
-        # 2f. _human_drag under Patchright performs off-knob Bezier approach + minimum-jerk S-curve with 1-3px overshoot & settle
+        # 2f. _human_drag under Patchright performs off-knob Bezier approach + smooth single-arc ballistic drag (Win & Linux)
         ev_trace = []
         class _MouseSpy2:
             async def move(self, x, y): ev_trace.append(("M", x, y))
@@ -3770,29 +3770,18 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
         obv._USING_STEALTH_PATCH = False
         saved_win_f = obv._PLAT.get("is_win")
         try:
-            obv._PLAT["is_win"] = True
-            ev_trace.clear()
-            ok_d = await real_human_drag(_DragPage2(), None, 480.0, 346.0, 280.0, fast=True)
-            assert ok_d is True
-            d_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "D")
-            u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
-            drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
-            assert d_idx >= 7
-            assert 12 <= len(drag_pts) <= 18
-            assert max(drag_pts) > 480.0 + 280.0
-            assert max(drag_pts) <= 480.0 + 280.0 + 3.5
-            assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 0.01
-
-            obv._PLAT["is_win"] = False
-            ev_trace.clear()
-            ok_l = await real_human_drag(_DragPage2(), None, 480.0, 346.0, 280.0, fast=True)
-            assert ok_l is True
-            d_idx_l = next(i for i, e in enumerate(ev_trace) if e[0] == "D")
-            u_idx_l = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
-            drag_pts_l = [e[1] for e in ev_trace[d_idx_l + 1:u_idx_l]]
-            assert 9 <= len(drag_pts_l) <= 11
-            assert max(drag_pts_l) <= 480.0 + 280.0 + 0.01
-            assert abs(drag_pts_l[-1] - (480.0 + 280.0)) <= 0.01
+            for w_flag in (True, False):
+                obv._PLAT["is_win"] = w_flag
+                ev_trace.clear()
+                ok_d = await real_human_drag(_DragPage2(), None, 480.0, 346.0, 280.0, fast=True)
+                assert ok_d is True
+                d_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "D")
+                u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
+                drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
+                assert d_idx >= 7
+                assert 9 <= len(drag_pts) <= 11
+                assert max(drag_pts) <= 480.0 + 280.0 + 0.01
+                assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 0.01
         finally:
             obv._PLAT["is_win"] = saved_win_f
             obv._USING_PATCHRIGHT = saved_pr_f
@@ -4421,12 +4410,24 @@ def test_efficiency_cache_prune_blocked_hosts_and_benchmark_scaling(tmp_path, mo
         async def new_context(self):
             return _SwiftCtx()
     monkeypatch.setitem(obv._PLAT, "is_win", False)
+    monkeypatch.setenv("UFASPROXY_WSL_GPU", "0")
     bn_sw, t2_sw, hmax_sw, _ = asyncio.run(obv._benchmark_vps_capacity(_SwiftBrowser(), hw=hw))
     assert bn_sw == 1 and t2_sw is True and hmax_sw == 1
     hw_small = {"cpus": 2.0, "avail_mb": 2000, "no_swap": False, "hw_max": 4}
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_small)
     bn_sm, t2_sm, hmax_sm, _ = asyncio.run(obv._benchmark_vps_capacity(_SwiftBrowser(), hw=hw_small))
     assert bn_sm == 1 and t2_sm is True and hmax_sm == 1
+    # 4c. WSLg D3D12 GPU lifts SwiftShader 1-ctx cap and honors UFASPROXY_WSL_MAX_CTX
+    monkeypatch.setenv("UFASPROXY_WSL_GPU", "1")
+    monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw)
+    monkeypatch.setattr(obv, "_has_wsl_d3d12_gpu", lambda: True)
+    bn_wsl, _, hmax_wsl, _ = asyncio.run(obv._benchmark_vps_capacity(_SwiftBrowser(), hw=hw))
+    assert bn_wsl >= 2 and hmax_wsl >= bn_wsl
+    monkeypatch.setenv("UFASPROXY_WSL_MAX_CTX", "3")
+    bn_wcap, _, hmax_wcap, _ = asyncio.run(obv._benchmark_vps_capacity(_SwiftBrowser(), hw=hw))
+    assert bn_wcap <= 3 and hmax_wcap <= 3
+    monkeypatch.delenv("UFASPROXY_WSL_MAX_CTX", raising=False)
+    monkeypatch.setattr(obv, "_has_wsl_d3d12_gpu", lambda: False)
     # 4b. cdp_per_worker prefers 1 tab/Chrome when >=2 isolated contexts are viable and accounts ~280MB/process
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw)
     bn_cdp, t2_cdp, hmax_cdp, _ = asyncio.run(obv._benchmark_vps_capacity(_FastBrowser(), hw=hw, cdp_per_worker=True))
@@ -4516,18 +4517,20 @@ def test_tier_s_and_a_wingui_redirect_guard_early_slider_fonts_and_cancel_cleanu
         assert cancel_pw not in obv._pw_instances
         assert win_proc.killed is True
         cmd0, kw0 = popen_records[0]
-        assert "--window-position=32,32" in cmd0
-        assert "--window-size=960,720" in cmd0
-        assert "--force-device-scale-factor=1" in cmd0
-        assert "--window-position=-32000,-32000" not in cmd0
+        assert "--window-position=16,16" in cmd0
+        assert "--window-size=720,700" in cmd0
+        assert "--force-device-scale-factor=1" not in cmd0
         assert kw0.get("stdin") == obv.subprocess.DEVNULL
     finally:
         obv._kill_driver_tree()
 
-    # 2. _needs_browser_drag_lock drops bring_front for isolated cdp_per_worker 1-tab, and WinGUI 2-tab uses shared _get_win_fill_lock
+    # 2. _needs_browser_drag_lock drops bring_front for isolated Linux Xvfb 1-tab, while WinGUI always serializes bring_front
     monkeypatch.setattr(obv, "HEADLESS", False)
+    monkeypatch.setitem(obv._PLAT, "is_win", False)
     assert obv._needs_browser_drag_lock(True, 1, cdp_per_worker=True) == (True, False)
     assert obv._needs_browser_drag_lock(False, 2, cdp_per_worker=True) == (True, True)
+    monkeypatch.setitem(obv._PLAT, "is_win", True)
+    assert obv._needs_browser_drag_lock(True, 1, cdp_per_worker=True) == (True, True)
 
     # 3. _apply_cdp_asset_blocks blocks fonts/sourcemaps via CDP Network.setBlockedURLs and respects env toggle
     cdp_cmds = []
@@ -4638,6 +4641,232 @@ def test_tier_s_and_a_wingui_redirect_guard_early_slider_fonts_and_cancel_cleanu
     old_t = _time.time() - 120.0
     obv.os.utime(sdir, (old_t, old_t))
     assert obv._is_http_cache_seed_fresh(str(sdir), ttl_s=60.0) is False
+
+
+def test_wsl_gpu_flags_fast_win_start_scale_up_and_warm_batch_refill(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+    import old_browser_vpn as obv
+
+    # 1. _has_wsl_d3d12_gpu detection & _launch_browser_smart_locked GPU args
+    monkeypatch.setitem(obv._PLAT, "is_win", True)
+    monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+    monkeypatch.setitem(obv._PLAT, "is_proot", False)
+    monkeypatch.delenv("UFASPROXY_WSL_GPU", raising=False)
+    _orig_exists = obv.os.path.exists
+    monkeypatch.setattr(obv.os.path, "exists", lambda p: True if p in ("/dev/dxg", "/usr/lib/dri/d3d12_dri.so") else _orig_exists(p))
+    assert obv._has_wsl_d3d12_gpu() is False  # Windows never enables WSL D3D12
+    monkeypatch.setitem(obv._PLAT, "is_win", False)
+    assert obv._has_wsl_d3d12_gpu() is False  # Default opt-out on Linux/WSL unless UFASPROXY_WSL_GPU=1
+    monkeypatch.setenv("UFASPROXY_WSL_GPU", "1")
+    assert obv._has_wsl_d3d12_gpu() is True
+    monkeypatch.delenv("UFASPROXY_WSL_GPU", raising=False)
+
+    fake_chrome = tmp_path / "google-chrome"
+    fake_chrome.write_text("", encoding="utf-8")
+    monkeypatch.setattr(obv, "_find_google_chrome", lambda: str(fake_chrome))
+    monkeypatch.setattr(obv, "_PATCHRIGHT_AVAILABLE", True)
+    monkeypatch.delenv("UFASPROXY_USE_CLOAKBROWSER", raising=False)
+    monkeypatch.setattr(obv, "_alloc_free_port", lambda: 43211)
+    monkeypatch.setattr(obv, "_ensure_xvfb_display", lambda force_new=False: ":99")
+    monkeypatch.setattr(obv, "_LAST_XVFB", None)
+    monkeypatch.setattr(obv, "_kill_pid_tree", lambda _pid: None)
+    ud_wsl = tmp_path / "wsl_cdp"
+    monkeypatch.setattr(obv.tempfile, "mkdtemp", lambda prefix="obv_cdp_": (ud_wsl.mkdir(exist_ok=True) or str(ud_wsl)))
+
+    popen_cmds = []
+    class _FakeProc:
+        pid = 66100
+        returncode = None
+        def __init__(self): self.killed = False
+        def poll(self): return 0 if self.killed else None
+        def terminate(self): self.killed = True
+        def wait(self, timeout=None): return 0
+        def kill(self): self.killed = True
+    def _rec_popen(cmd, **kw):
+        popen_cmds.append(cmd)
+        return _FakeProc()
+    monkeypatch.setattr(obv.subprocess, "Popen", _rec_popen)
+    class _OkResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    class _OkOpener:
+        def open(self, url, timeout=1.0): return _OkResp()
+    monkeypatch.setattr(obv.urllib.request, "build_opener", lambda *a: _OkOpener())
+    class _CancelPW:
+        def __init__(self):
+            class _Chr:
+                async def connect_over_cdp(self, url):
+                    raise _asyncio.CancelledError("abort")
+            self.chromium = _Chr()
+        async def start(self): return self
+        async def stop(self): pass
+    monkeypatch.setattr(obv, "_pr_async_playwright", lambda: _CancelPW())
+
+    try:
+        for wsl_gpu_env in ("1", None):
+            if wsl_gpu_env is None:
+                monkeypatch.delenv("UFASPROXY_WSL_GPU", raising=False)
+            else:
+                monkeypatch.setenv("UFASPROXY_WSL_GPU", wsl_gpu_env)
+            try:
+                _asyncio.run(obv._launch_browser_smart_locked(headless=True))
+            except _asyncio.CancelledError:
+                pass
+    finally:
+        obv._kill_driver_tree()
+
+    cmd_d3d12, cmd_sw = popen_cmds[0], popen_cmds[1]
+    assert "--use-angle=gl" in cmd_d3d12 and "--use-gl=angle" in cmd_d3d12 and "--ignore-gpu-blocklist" in cmd_d3d12
+    assert "--use-angle=swiftshader" not in cmd_d3d12 and "--disable-gpu" not in cmd_d3d12
+    assert "--use-angle=swiftshader" in cmd_sw and "--num-raster-threads=1" in cmd_sw and "--use-angle=gl" not in cmd_sw
+
+    # 2. Faster SmartController SCALE_UP (6 checks, pause+6s, 12s scale interval) & Windows fast cdp_per_worker start
+    sc = obv.SmartController()
+    sc.reset(now_t=10.0)
+    sc.configure_workers(min_w=2, start_w=4, max_w=8, auto_scale=True, now_t=10.0)
+    sc.scale_up_cooldown_t = 10.0
+    sc.pause_until_t = 16.0  # pause+6s == 22.0
+    for ts in (12.0, 14.0, 16.0, 18.0, 20.0):
+        sc.mark_check(now_t=ts)
+    act_5, _ = sc.decide_action(avail_mb=2000.0, can_rotate_vpn=False, ctx_age=10, is_recycling=False, now_t=22.0)
+    assert act_5 == "NONE"  # only 5 checks
+    sc.mark_check(now_t=21.5)  # now 6 checks
+    act_early_pause, _ = sc.decide_action(avail_mb=2000.0, can_rotate_vpn=False, ctx_age=10, is_recycling=False, now_t=21.9)
+    assert act_early_pause == "NONE"  # < pause_until_t + 6.0
+    act_ok, info_ok = sc.decide_action(avail_mb=2000.0, can_rotate_vpn=False, ctx_age=10, is_recycling=False, now_t=22.0)
+    assert act_ok == "SCALE_UP" and info_ok["new_w"] == 5
+
+    class _EarlyStopPage:
+        async def evaluate(self, _js):
+            return 45.0
+    class _EarlyStopCtx:
+        async def new_page(self): return _EarlyStopPage()
+        async def close(self): pass
+    class _EarlyStopBrowser:
+        async def new_context(self):
+            return _EarlyStopCtx()
+    # Force probe loop to break after n=2 while safe_cap > 6 -> Windows cdp_per_worker boosts start safely by free RAM
+    orig_gather = obv.asyncio.gather
+    async def _slow_n4(*coros, **kw):
+        res = await orig_gather(*coros, **kw)
+        if len(res) >= 4:
+            await _asyncio.sleep(0.95)
+        return res
+    monkeypatch.setitem(obv._PLAT, "is_win", True)
+    monkeypatch.setattr(obv, "_read_linux_cpu_ticks", lambda: None)
+    hw_win = {"cpus": 12.0, "avail_mb": 4800, "no_swap": False, "hw_max": 12}
+    monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_win)
+    monkeypatch.setattr(obv.asyncio, "gather", _slow_n4)
+    bn_win, t2_win, hmax_win, _ = _asyncio.run(obv._benchmark_vps_capacity(_EarlyStopBrowser(), hw=hw_win, cdp_per_worker=True))
+    assert bn_win == 2 and t2_win is True and hmax_win == 3
+    hw_win_tight = {"cpus": 12.0, "avail_mb": 3400, "no_swap": False, "hw_max": 12}
+    monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_win_tight)
+    bn_wt, t2_wt, hmax_wt, _ = _asyncio.run(obv._benchmark_vps_capacity(_EarlyStopBrowser(), hw=hw_win_tight, cdp_per_worker=True))
+    assert bn_wt == 2 and t2_wt is True and hmax_wt == 3
+    # WSLg GPU + cdp_per_worker runs 2 ctx x 1 tab (0% lock) even if probe breaks early
+    class _WslSlowPage:
+        async def evaluate(self, _js):
+            return 149.0
+    class _WslSlowCtx:
+        async def new_page(self): return _WslSlowPage()
+        async def close(self): pass
+    class _WslSlowBrowser:
+        async def new_context(self): return _WslSlowCtx()
+    monkeypatch.setitem(obv._PLAT, "is_win", False)
+    monkeypatch.setattr(obv, "_has_wsl_d3d12_gpu", lambda: True)
+    hw_wsl = {"cpus": 12.0, "avail_mb": 7000, "no_swap": False, "hw_max": 12}
+    monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_wsl)
+    bn_wg, t2_wg, hmax_wg, _ = _asyncio.run(obv._benchmark_vps_capacity(_WslSlowBrowser(), hw=hw_wsl, cdp_per_worker=True))
+    monkeypatch.setattr(obv.asyncio, "gather", orig_gather)
+    assert bn_wg == 2 and t2_wg is False and hmax_wg == 2
+
+    # 3. Warm Batch Refill Hook keeps live browser/context open across delayed batches
+    assert obv._BATCH_REFILL_CB is None
+    async def _run_refill():
+        saved_px = obv.PROXY_ENABLED
+        saved_pr = obv._USING_PATCHRIGHT
+        saved_cb = obv._BATCH_REFILL_CB
+        obv.PROXY_ENABLED = False
+        obv._USING_PATCHRIGHT = True
+        try:
+            batches = [[("b2_u1", "Pass12345"), ("b2_u2", "Pass12345")], []]
+            async def _cb():
+                await _asyncio.sleep(0.08)
+                return batches.pop(0) if batches else None
+            obv._BATCH_REFILL_CB = _cb
+
+            launches = []
+            closes = []
+            class _FakePage:
+                def set_default_timeout(self, ms): pass
+                async def goto(self, u, **kw): pass
+                async def wait_for_selector(self, s, **kw): pass
+                async def evaluate(self, js, *a):
+                    if "vis" in js and "failed" in js:
+                        return {"vis": False, "failed": False}
+                    return 'input[type="password"]' in js
+                async def unroute_all(self, **kw): pass
+                async def close(self): pass
+            class _FakeCtx:
+                def __init__(self): self.pages = [_FakePage()]
+                async def add_init_script(self, js): pass
+                async def new_page(self):
+                    p = _FakePage(); self.pages.append(p); return p
+            fake_ctx = _FakeCtx()
+            class _FakeBrowser:
+                contexts = [fake_ctx]
+                def is_connected(self): return True
+                async def new_browser_cdp_session(self):
+                    class _S:
+                        async def send(self, m): pass
+                    return _S()
+                async def close(self): closes.append(1)
+            async def _fake_launch(**kw):
+                launches.append(1)
+                cb = _FakeBrowser()
+                obv._BROWSER_META[cb] = (None, None)
+                return cb
+            monkeypatch.setattr(obv, "launch_browser_smart", _fake_launch)
+            monkeypatch.setattr(obv, "handle_result", lambda *a, **kw: _asyncio.sleep(0, result=None))
+            monkeypatch.setattr(obv, "print_progress", lambda: None)
+            seen = []
+            async def _fake_login(p, c, u, pw, wid=0, **kw):
+                seen.append(u)
+                return "INVALID", {"code": 1001, "message": "Error_PasswdError"}
+            monkeypatch.setattr(obv, "do_login_via_browser", _fake_login)
+
+            q = obv._TrackQueue(refill_eof=False, low_wm=1)
+            q.put_nowait(("b1_u1", "Pass12345"))
+            q.put_nowait(("b1_u2", "Pass12345"))
+            st_d = {"total": 2}
+            lk = _asyncio.Lock()
+            async def _feeder():
+                while not q.refill_eof:
+                    if q.qsize() <= q.low_wm:
+                        if await obv._pull_batch_refill(obv._BATCH_REFILL_CB, q, st_d, lk) < 0:
+                            break
+                        continue
+                    q.low_evt.clear()
+                    await _asyncio.wait_for(q.low_evt.wait(), timeout=0.5)
+            ft = _asyncio.create_task(_feeder())
+            await obv.run_worker(0, [], q, None, None, tabs_per_ctx=1, cdp_non_incognito=True)
+            await ft
+            assert seen == ["b1_u1", "b1_u2", "b2_u1", "b2_u2"]
+            assert st_d["total"] == 4
+            assert q.pending == 0 and q.refill_eof is True
+            assert len(launches) == 1 and len(closes) == 1
+
+            # Abort flag stops refill cleanly
+            q2 = obv._TrackQueue(refill_eof=False)
+            res_dead = await obv._pull_batch_refill(lambda: [("x", "y")], q2, {"total": 0}, _asyncio.Lock(), vpnpool_cfg={"api_lease_dead": True})
+            assert res_dead == -1 and q2.refill_eof is True and q2.pending == 0
+        finally:
+            obv.PROXY_ENABLED = saved_px
+            obv._USING_PATCHRIGHT = saved_pr
+            obv._BATCH_REFILL_CB = saved_cb
+
+    _asyncio.run(_run_refill())
 
 
 

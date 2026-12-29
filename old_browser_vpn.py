@@ -200,6 +200,15 @@ def _detect_platform() -> dict:
     }
 
 _PLAT = _detect_platform()
+
+def _has_wsl_d3d12_gpu() -> bool:
+    """Detect WSLg D3D12 hardware GPU bridge when explicitly enabled (UFASPROXY_WSL_GPU=1)."""
+    if _PLAT.get('is_win') or _PLAT.get('is_termux_native'):
+        return False
+    # Opt-in only: ANGLE D3D12 under Linux UA mismatches WebGL vendor and drops Aliyun slider pass (70% vs 88% SwiftShader).
+    if os.environ.get('UFASPROXY_WSL_GPU') != '1':
+        return False
+    return os.path.exists('/dev/dxg') and os.path.exists('/usr/lib/dri/d3d12_dri.so')
 _USING_STEALTH_PATCH = False
 _USING_PATCHRIGHT = False
 _USING_PATCHRIGHT_LINUX = False
@@ -1370,10 +1379,10 @@ class SmartController:
             self.auto_scale
             and self.target_workers < self.max_workers
             and not is_drop
-            and self.total_checks >= 12
-            and t >= (self.pause_until_t + 12.0)
+            and self.total_checks >= 6
+            and t >= (self.pause_until_t + 6.0)
             and t >= self.scale_up_cooldown_t
-            and (t - self.last_scale_t) >= 25.0
+            and (t - self.last_scale_t) >= 12.0
             and waf_r < 0.12 and tmo_r < 0.08 and lock_r < 0.12
             and (avail_mb <= 0 or avail_mb >= ram_floor_mb + 290.0)
         ):
@@ -2922,7 +2931,7 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
         if not use_touch:
             R = lambda a, b: a + random.random() * (b - a)
             if _USING_PATCHRIGHT or _USING_STEALTH_PATCH:
-                # Off-knob Bezier approach + platform-tuned drag: S-curve+overshoot on WinGUI (94%+), ballistic arc on Linux SwiftShader (80-92%).
+                # Replicate CloakBrowser humanize curve: off-knob Bezier approach + smooth single-arc ballistic drag
                 ax0 = max(10.0, sx + R(-140.0, 160.0))
                 ay0 = max(10.0, sy + R(-240.0, -80.0))
                 app_steps = random.randint(8, 10)
@@ -2930,52 +2939,26 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                 cy_off = R(-22.0, 22.0)
                 tx_end = sx + R(-1.2, 1.2)
                 ty_end = sy + R(-1.2, 1.2)
-                is_win_plat = bool(_PLAT.get('is_win'))
                 for i in range(app_steps + 1):
                     t = i / app_steps
                     mt = 1.0 - t
                     px = mt * mt * ax0 + 2 * mt * t * ((ax0 + tx_end) / 2 + cx_off) + t * t * tx_end
                     py = mt * mt * ay0 + 2 * mt * t * ((ay0 + ty_end) / 2 + cy_off) + t * t * ty_end
                     await page.mouse.move(px, py)
-                    await asyncio.sleep(R(0.005, 0.010) if is_win_plat else R(0.006, 0.012))
-                await asyncio.sleep(R(0.010, 0.020) if is_win_plat else R(0.012, 0.024))
+                    await asyncio.sleep(R(0.006, 0.012))
+                await asyncio.sleep(R(0.012, 0.024))
                 await page.mouse.down()
-                await asyncio.sleep(R(0.018, 0.030) if is_win_plat else R(0.020, 0.036))
-                target_x = sx + dist
-                if is_win_plat:
-                    overshoot = R(1.0, 3.0) if dist >= 40 else 0.0
-                    peak_x = target_x + overshoot
-                    dsteps = random.randint(11, 14)
-                    arc_amp = R(-4.5, 4.5)
-                    span_x = peak_x - tx_end
-                    drag_budget = R(0.16, 0.23)
-                    step_base = drag_budget / dsteps
-                    for i in range(1, dsteps + 1):
-                        t = i / dsteps
-                        e = t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
-                        dy = math.sin(t * math.pi) * arc_amp + (R(-0.25, 0.25) if i < dsteps else 0.0)
-                        await page.mouse.move(tx_end + span_x * e, ty_end + dy)
-                        wt = step_base * (1.25 if (i <= 2 or i >= dsteps - 1) else 0.85) * R(0.8, 1.2)
-                        await asyncio.sleep(wt)
-                    if overshoot > 0.0:
-                        await asyncio.sleep(R(0.012, 0.022))
-                        await page.mouse.move(target_x + overshoot * R(0.35, 0.55), ty_end + R(-0.3, 0.3))
-                        await asyncio.sleep(R(0.014, 0.024))
-                        await page.mouse.move(target_x, ty_end + R(-0.2, 0.2))
-                    else:
-                        await page.mouse.move(target_x, ty_end + R(-0.2, 0.2))
-                    await asyncio.sleep(R(0.010, 0.018))
-                else:
-                    dsteps = random.randint(9, 11)
-                    arc_amp = R(-5.0, 5.0)
-                    span_x = target_x - tx_end
-                    for i in range(1, dsteps + 1):
-                        t = i / dsteps
-                        e = 1.0 - (1.0 - t) ** 2.4
-                        dy = math.sin(t * math.pi) * arc_amp + (R(-0.25, 0.25) if i < dsteps else 0.0)
-                        await page.mouse.move(tx_end + span_x * e, ty_end + dy)
-                        await asyncio.sleep(R(0.008, 0.015))
-                    await asyncio.sleep(R(0.008, 0.018))
+                await asyncio.sleep(R(0.020, 0.036))
+                dsteps = random.randint(9, 11)
+                arc_amp = R(-5.0, 5.0)
+                span_x = (sx + dist) - tx_end
+                for i in range(1, dsteps + 1):
+                    t = i / dsteps
+                    e = 1.0 - (1.0 - t) ** 2.4
+                    dy = math.sin(t * math.pi) * arc_amp + (R(-0.25, 0.25) if i < dsteps else 0.0)
+                    await page.mouse.move(tx_end + span_x * e, ty_end + dy)
+                    await asyncio.sleep(R(0.008, 0.015))
+                await asyncio.sleep(R(0.008, 0.018))
                 await page.mouse.up()
                 return True
             if fast and not _USING_STEALTH_PATCH:
@@ -3186,8 +3169,8 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
             return 1.04 if cur_m < 1.0 else 0.96
 
         if _USING_PATCHRIGHT and not getattr(page, '_obv_warmed', False):
-            # Brief sensor init beat only on cold DOM mount (drag approach adds ~75ms before mousedown).
-            await asyncio.sleep(0.08 if _PLAT.get('is_win') else 0.18)
+            # Aliyun Captcha needs a brief beat after cold DOM mount for pointer/sensor init before mousedown.
+            await asyncio.sleep(0.18)
         mult = 1.0
         for _try_idx in range(3):
             if _try_idx > 0:
@@ -3220,7 +3203,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                                 break
                         if refreshed_box:
                             if _USING_PATCHRIGHT:
-                                await asyncio.sleep(0.08 if _PLAT.get('is_win') else 0.18)
+                                await asyncio.sleep(0.18)
                             box = refreshed_box
                         elif cur_box:
                             box = cur_box
@@ -4739,7 +4722,7 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
         '--no-pings',
         '--js-flags=--max-old-space-size=384',
     ]
-    if (HEADLESS and os.name != 'nt') or _PLAT['is_termux_native'] or _PLAT['is_proot']:
+    if (HEADLESS and os.name != 'nt' and not _has_wsl_d3d12_gpu()) or _PLAT['is_termux_native'] or _PLAT['is_proot']:
         _bg_kill_args.extend(['--disable-gpu', '--disable-software-rasterizer'])
     if _PLAT['is_termux_native'] or _PLAT['is_proot']:
         _bg_kill_args.append('--no-zygote')
@@ -4759,6 +4742,8 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
     ]
     if _PLAT['is_termux_native'] or _PLAT['is_proot']:
         c_args.extend(['--no-zygote', '--disable-gpu', '--disable-software-rasterizer'])
+    elif not _PLAT['is_win'] and _has_wsl_d3d12_gpu():
+        c_args.extend(['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=gl', '--disable-gpu-vsync'])
 
     _USING_PATCHRIGHT = False
     _USING_PATCHRIGHT_LINUX = False
@@ -4802,7 +4787,10 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
         if _PLAT['is_proot']:
             pr_args.append('--no-zygote')
         if not _PLAT['is_win']:
-            pr_args.extend(['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=swiftshader', '--num-raster-threads=1', '--disable-gpu-vsync'])
+            if _has_wsl_d3d12_gpu():
+                pr_args.extend(['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=gl', '--disable-gpu-vsync'])
+            else:
+                pr_args.extend(['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=swiftshader', '--num-raster-threads=1', '--disable-gpu-vsync'])
         if proxy_server:
             pr_args.append(f'--proxy-server={proxy_server}')
             pr_args.append('--proxy-bypass-list=<-loopback>')
@@ -4815,9 +4803,8 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
         _xvfb_owned = None
         _disp_lbl = 'WinGUI'
         if _PLAT['is_win']:
-            pr_args.append('--force-device-scale-factor=1')
             if headless:
-                pr_args.extend(['--window-position=32,32', '--window-size=960,720'])
+                pr_args.extend(['--window-position=16,16', '--window-size=720,700'])
             eff_headless = False
         else:
             disp = _ensure_xvfb_display(force_new=True)
@@ -5780,6 +5767,53 @@ _CACHE_DIRTY = 0
 _UNCACHEABLE_URLS: set[str] = set()
 _UNCACHEABLE_MAX = 512
 _STATUS_FLUSH_CB = None
+_BATCH_REFILL_CB = None
+
+class _TrackQueue(asyncio.Queue):
+    def __init__(self, refill_eof: bool = True, low_wm: int = 50):
+        super().__init__()
+        self.pending = 0
+        self.refill_eof = bool(refill_eof)
+        self.low_wm = max(1, int(low_wm))
+        self.refill_evt = asyncio.Event()
+        self.low_evt = asyncio.Event()
+
+    def put_nowait(self, item):
+        super().put_nowait(item)
+        self.pending += 1
+
+    def task_done(self):
+        self.pending = max(0, self.pending - 1)
+        super().task_done()
+
+async def _pull_batch_refill(cb, combo_q, stats_d: dict, lock: asyncio.Lock, vpn_coord=None, vpnpool_cfg: dict | None = None) -> int:
+    """Pull next combo batch into live queue without tearing down Chrome or proxy leases."""
+    if cb is None or getattr(combo_q, 'refill_eof', True):
+        return 0
+    if (vpn_coord and vpn_coord.ovpn_failed) or (vpnpool_cfg and vpnpool_cfg.get('api_lease_dead')):
+        combo_q.refill_eof = True
+        combo_q.refill_evt.set()
+        return -1
+    async with lock:
+        if getattr(combo_q, 'refill_eof', True):
+            return 0
+        try:
+            res = cb()
+            if inspect.isawaitable(res):
+                res = await res
+        except Exception as _rb_ex:
+            dbg(f"batch refill cb err: {_rb_ex}")
+            res = None
+        new_items = list(res) if res else []
+        if new_items:
+            for _it in new_items:
+                combo_q.put_nowait(_it)
+            stats_d['total'] = stats_d.get('total', 0) + len(new_items)
+            combo_q.refill_evt.set()
+            return len(new_items)
+        combo_q.refill_eof = True
+        combo_q.refill_evt.set()
+        return -1
 _PROXY_FAILS: dict[tuple[str, str], int] = {}
 _PROXY_WAF_STREAK: dict[tuple[str, str], int] = {}
 _PROXY_LOAD: dict[str, int] = {}
@@ -7457,11 +7491,13 @@ def _next_err_recheck_count(err_map: dict[str, tuple[str, str]], done_set: set[s
 
 
 def _needs_browser_drag_lock(shared_browser: bool, n_tabs: int, cdp_per_worker: bool = False) -> tuple[bool, bool]:
-    """Return (use_mouse_lock, bring_front): isolated cdp_per_worker 1-tab browsers never need bring_front."""
+    """Return (use_mouse_lock, bring_front): WinGUI shares OS desktop focus so it always serializes bring_front; isolated Linux Xvfb 1-tab skips it."""
     if _PLAT.get('is_termux_native') or (_PLAT.get('is_android') and not _USING_PATCHRIGHT):
         return False, False
     if HEADLESS and not _USING_STEALTH_PATCH:
         return False, False
+    if _PLAT.get('is_win') and cdp_per_worker and (_USING_STEALTH_PATCH or not HEADLESS):
+        return True, True
     if cdp_per_worker and int(n_tabs) <= 1:
         return True, False
     return True, bool(shared_browser or n_tabs > 1)
@@ -7591,7 +7627,8 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     browser_state['zero_evt'].set()
 
     def _can_hotswap_cdp(force_respawn: bool = False) -> bool:
-        if (not _use_cdp_def) or force_respawn:
+        # Never reuse a CDP browser across IP rotations: Chrome keeps H2 proxy sockets and Aliyun state bound to the old IP.
+        if PROXY_ENABLED or (not _use_cdp_def) or force_respawn:
             return False
         if browser_state is not None and browser_state.get('force_recycle'):
             return False
@@ -8378,16 +8415,36 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             ctx_cond.notify_all()
                 ok_slot = await _PERF.wait_for_slot(
                     wid,
-                    lambda: (combo_q.pending <= 0) or bool(wave_limit and _checked_plus_pending() >= wave_limit) or bool(vpn_coord and vpn_coord.ovpn_failed) or bool(_VPNPOOL_CFG.get('api_lease_dead')),
+                    lambda: (combo_q.pending <= 0 and getattr(combo_q, 'refill_eof', True)) or bool(wave_limit and _checked_plus_pending() >= wave_limit) or bool(vpn_coord and vpn_coord.ovpn_failed) or bool(_VPNPOOL_CFG.get('api_lease_dead')),
                 )
                 if not ok_slot:
                     break
                 if wid > 0 and _PERF.target_workers >= 4:
                     await asyncio.sleep(min(0.8, (wid % 8) * 0.08))
                 continue
-            try:
-                u, pw = combo_q.get_nowait()
-            except asyncio.QueueEmpty:
+            u = pw = None
+            while True:
+                if wave_limit and _checked_plus_pending() >= wave_limit:
+                    break
+                if (vpn_coord and vpn_coord.ovpn_failed) or _VPNPOOL_CFG.get('api_lease_dead'):
+                    break
+                try:
+                    u, pw = combo_q.get_nowait()
+                    if not getattr(combo_q, 'refill_eof', True) and combo_q.qsize() <= getattr(combo_q, 'low_wm', 50):
+                        combo_q.low_evt.set()
+                    break
+                except asyncio.QueueEmpty:
+                    if getattr(combo_q, 'refill_eof', True):
+                        break
+                    combo_q.low_evt.set()
+                    combo_q.refill_evt.clear()
+                    if not combo_q.empty() or getattr(combo_q, 'refill_eof', True):
+                        continue
+                    try:
+                        await asyncio.wait_for(combo_q.refill_evt.wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+            if u is None:
                 break
 
             done_item = False
@@ -8854,7 +8911,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
         if wid >= _PERF.target_workers:
             if not await _PERF.wait_for_slot(
                 wid,
-                lambda: (combo_q.pending <= 0) or bool(wave_limit and _checked_plus_pending() >= wave_limit) or bool(vpn_coord and vpn_coord.ovpn_failed) or bool(_VPNPOOL_CFG.get('api_lease_dead')),
+                lambda: (combo_q.pending <= 0 and getattr(combo_q, 'refill_eof', True)) or bool(wave_limit and _checked_plus_pending() >= wave_limit) or bool(vpn_coord and vpn_coord.ovpn_failed) or bool(_VPNPOOL_CFG.get('api_lease_dead')),
             ):
                 return
         if is_metered_slot and wid > 0 and not (wave_limit and _checked_plus_pending() >= wave_limit):
@@ -8875,7 +8932,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
             if (vpn_coord and vpn_coord.ovpn_failed) or _VPNPOOL_CFG.get('api_lease_dead'):
                 return
             if not _TUI_ACTIVE: p_out(f"{c(RED)}[!] Worker {wid} failed startup ({_last_ctx_err}), retrying...{W}")
-            if combo_q.pending > 0:
+            if combo_q.pending > 0 or not getattr(combo_q, 'refill_eof', True):
                 raise RuntimeError(f"w{wid}_boot:{_last_ctx_err}")
             return
         tab_tasks = [asyncio.create_task(_tab_loop(ti)) for ti in range(n_tabs)]
@@ -8893,7 +8950,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
             if not t.done():
                 t.cancel()
         await asyncio.gather(*tab_tasks, return_exceptions=True)
-        if combo_q.pending > 0:
+        if combo_q.pending > 0 or not getattr(combo_q, 'refill_eof', True):
             raise
     finally:
         await _close_ctx()
@@ -9101,7 +9158,7 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
     cpus = max(0.5, float(hw['cpus']))
     avail_mb = float(hw['avail_mb'])
     no_swap = bool(hw.get('no_swap', False))
-    _per_ctx_mb = 280.0 if cdp_per_worker else 0.0
+    _per_ctx_mb = 520.0 if (_PLAT.get('is_win') and cdp_per_worker) else (340.0 if cdp_per_worker else 0.0)
     if browser is None:
         fallback_n = min(4, max(1, int(hw['hw_max'])))
         return fallback_n, False, fallback_n, f"CPU/RAM estimate: {cpus} vCPU · {avail_mb/1024:.1f} GB RAM -> {fallback_n}w"
@@ -9189,13 +9246,26 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
 
     slow_host = t1_js >= 240.0 or last_steal >= 8.0 or no_swap
     headroom_max = min(safe_cap, best_n + (1 if (safe_cap > best_n and slow_host) else (2 if safe_cap > best_n else 0)))
+    if _PLAT['is_win'] and cdp_per_worker and t1_js <= 90.0 and last_steal < 4.0 and safe_cap >= 2:
+        # Windows WinGUI shares one desktop focus queue: 2 ctx x 2 tab (max 3w) avoids respawn focus-theft spirals while staying ~1-1.5GB RAM.
+        best_n = 2
+        headroom_max = min(safe_cap, 3)
     # Linux SwiftShader (V8>=95ms) janks Aliyun slider frames & click stability when >=2 Chromium+Xvfb processes contend on CPU
-    if not _PLAT['is_win'] and t1_js >= 95.0:
+    _wsl_gpu = _has_wsl_d3d12_gpu()
+    if not _PLAT['is_win'] and t1_js >= 95.0 and not _wsl_gpu:
         best_n = min(best_n, 1)
         headroom_max = min(headroom_max, 1)
+    elif _wsl_gpu:
+        _wsl_cap_s = (os.environ.get('UFASPROXY_WSL_MAX_CTX') or '').strip()
+        if cdp_per_worker or t1_js >= 95.0 or (_wsl_cap_s.isdigit() and int(_wsl_cap_s) > 0):
+            _wsl_cap = int(_wsl_cap_s) if (_wsl_cap_s.isdigit() and int(_wsl_cap_s) > 0) else 2
+            if cdp_per_worker and t1_js <= 200.0 and last_steal < 6.0 and safe_cap >= 2 and cpus >= 4.0 and avail_mb >= 2800:
+                best_n = max(best_n, min(2, _wsl_cap))
+            best_n = min(best_n, _wsl_cap)
+            headroom_max = min(safe_cap, _wsl_cap, max(headroom_max, best_n))
     # Multi-tab (2-tab): for cdp_per_worker prefer 1 tab/Chrome when >=2 isolated contexts are viable (eliminates LOCK 10%, bring_front, 2x WAF/IP)
     _can_two_t = bool(choose_two_tab and t1_js <= 200.0 and last_steal < 6.0 and avail_mb >= 1400)
-    two_t = False if (cdp_per_worker and best_n >= 2) else _can_two_t
+    two_t = _can_two_t if (_PLAT.get('is_win') and cdp_per_worker) else (False if (cdp_per_worker and best_n >= 2) else _can_two_t)
     steal_str = f" steal:{last_steal:.0f}%" if last_steal >= 1.0 else ""
     tier = "slow/oversub" if (t1_js >= 250.0 or last_steal >= 10.0) else ("medium" if t1_js >= 175.0 else "fast")
     swap_str = " no-swap" if no_swap else ""
@@ -10093,18 +10163,8 @@ async def async_main():
     interrupted = False
     work_finished = False
     stats['start'] = time.time()
-    class _TrackQueue(asyncio.Queue):
-        def __init__(self):
-            super().__init__()
-            self.pending = 0
-        def put_nowait(self, item):
-            super().put_nowait(item)
-            self.pending += 1
-        def task_done(self):
-            self.pending = max(0, self.pending - 1)
-            super().task_done()
-
-    combo_q = _TrackQueue()
+    combo_q = _TrackQueue(refill_eof=(_BATCH_REFILL_CB is None))
+    _refill_lock = asyncio.Lock()
     valid_lookup_q = asyncio.Queue()
     lookup_tasks: list[asyncio.Task] = []
     stats['lookup_pending'] = 0
@@ -10112,6 +10172,7 @@ async def async_main():
     _hb_task = None
     _api_hb_task = None
     _hb_rot_task = None
+    _refill_task = None
     activate_cloak_license(args.license_key)
     p_out(f"{c(CYAN)}[*] Preparing browser engine...{W}")
     def _new_bstate():
@@ -10233,14 +10294,15 @@ async def async_main():
         if not _skip_boot_probe:
             await ensure_browser_slot(0)
 
-        spawn_w = min(NUM_CONTEXTS, max(1, len(queue)))
+        _q_cap = max(NUM_CONTEXTS, len(queue)) if _BATCH_REFILL_CB is not None else max(1, len(queue))
+        spawn_w = min(NUM_CONTEXTS, _q_cap)
         start_w = spawn_w
         if auto_workers:
             p_out(f"{c(CYAN)}[*] Benchmarking VPS CPU speed & RAM capacity (auto worker)...{W}")
             _is_cdp_pw = _is_cdp_non_incognito_browser(browser_slots[0]['browser']) or _will_use_cdp_chrome()
             _bw, _b2t, _bhmax, _bmsg = await _benchmark_vps_capacity(browser_slots[0]['browser'], hw=hw_info, choose_two_tab=auto_two_tab, cdp_per_worker=_is_cdp_pw)
-            start_w = min(_bw, max(1, len(queue)))
-            spawn_w = min(max(1, len(queue)), max(start_w, _bhmax))
+            start_w = min(_bw, _q_cap)
+            spawn_w = min(_q_cap, max(start_w, _bhmax))
             NUM_CONTEXTS = workers = spawn_w
             if auto_two_tab:
                 TWO_TAB = _b2t
@@ -10554,7 +10616,7 @@ async def async_main():
         stats['total'] = len(queue)
         stats['start'] = time.time()
         _PERF.reset()
-        _PERF.configure_workers(min_w=min(2, spawn_w), start_w=start_w, max_w=spawn_w, auto_scale=True)
+        _PERF.configure_workers(min_w=min(2, start_w, spawn_w), start_w=start_w, max_w=spawn_w, auto_scale=True)
         stats['workers_total'] = spawn_w
         stats['workers'] = _PERF.target_workers
         stats['proxy_label'] = (
@@ -10656,6 +10718,22 @@ async def async_main():
                 except Exception as _hb_ex:
                     dbg(f"tui_heartbeat err: {_hb_ex}")
         _hb_task = asyncio.create_task(_tui_heartbeat())
+        async def _batch_refill_feeder():
+            while not combo_q.refill_eof and not (vpn_coord and vpn_coord.ovpn_failed) and not _VPNPOOL_CFG.get('api_lease_dead'):
+                if combo_q.qsize() <= combo_q.low_wm:
+                    if await _pull_batch_refill(_BATCH_REFILL_CB, combo_q, stats, _refill_lock, vpn_coord=vpn_coord, vpnpool_cfg=_VPNPOOL_CFG) < 0:
+                        break
+                    continue
+                combo_q.low_evt.clear()
+                if combo_q.qsize() <= combo_q.low_wm:
+                    continue
+                try:
+                    await asyncio.wait_for(combo_q.low_evt.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+        if _BATCH_REFILL_CB is not None:
+            combo_q.low_wm = max(50, spawn_w * 8)
+            _refill_task = asyncio.create_task(_batch_refill_feeder())
         _lookup_workers_n = min(24, max(8, NUM_CONTEXTS * 2)) if ((INFO_OK and dm) or _induk_lookup_cfg()[0]) else 4
         lookup_tasks = [
             asyncio.create_task(_valid_lookup_worker(valid_lookup_q, dm, wid=li, vpn_coord=vpn_coord))
@@ -10689,7 +10767,7 @@ async def async_main():
             w_tabs = max(1, min(6, tabs_per_ctx)) if tabs_per_ctx else 1
             async def _ensure_slot(force_relaunch: bool = False, stale_browser=None):
                 return await ensure_browser_slot(b_idx, force_relaunch=force_relaunch, stale_browser=stale_browser)
-            while (combo_q.pending > 0) and not (wave_limit and _checked_plus_pending() >= wave_limit) and not (vpn_coord and vpn_coord.ovpn_failed) and not _VPNPOOL_CFG.get('api_lease_dead'):
+            while (combo_q.pending > 0 or not combo_q.refill_eof) and not (wave_limit and _checked_plus_pending() >= wave_limit) and not (vpn_coord and vpn_coord.ovpn_failed) and not _VPNPOOL_CFG.get('api_lease_dead'):
                 started_at = time.time()
                 checked_start = _checked_plus_pending()
                 try:
@@ -10704,11 +10782,12 @@ async def async_main():
                         err_retry_map=pass_err_map,
                         cdp_non_incognito=cdp_per_worker,
                     )
-                    if combo_q.pending <= 0 or (wave_limit and _checked_plus_pending() >= wave_limit) or (vpn_coord and vpn_coord.ovpn_failed) or _VPNPOOL_CFG.get('api_lease_dead'):
+                    if (combo_q.pending <= 0 and combo_q.refill_eof) or (wave_limit and _checked_plus_pending() >= wave_limit) or (vpn_coord and vpn_coord.ovpn_failed) or _VPNPOOL_CFG.get('api_lease_dead'):
                         break  # wave finished / all items processed
-                    while combo_q.empty() and combo_q.pending > 0 and not (wave_limit and _checked_plus_pending() >= wave_limit) and not (vpn_coord and vpn_coord.ovpn_failed) and not _VPNPOOL_CFG.get('api_lease_dead'):
-                        await asyncio.sleep(0.5)
-                    if combo_q.pending <= 0 or (wave_limit and _checked_plus_pending() >= wave_limit) or (vpn_coord and vpn_coord.ovpn_failed) or _VPNPOOL_CFG.get('api_lease_dead'):
+                    while combo_q.empty() and (combo_q.pending > 0 or not combo_q.refill_eof) and not (wave_limit and _checked_plus_pending() >= wave_limit) and not (vpn_coord and vpn_coord.ovpn_failed) and not _VPNPOOL_CFG.get('api_lease_dead'):
+                        combo_q.low_evt.set()
+                        await asyncio.sleep(0.25)
+                    if (combo_q.pending <= 0 and combo_q.refill_eof) or (wave_limit and _checked_plus_pending() >= wave_limit) or (vpn_coord and vpn_coord.ovpn_failed) or _VPNPOOL_CFG.get('api_lease_dead'):
                         break
                 except asyncio.CancelledError:
                     raise  # propagate Ctrl+C
@@ -10739,7 +10818,7 @@ async def async_main():
             wave_idx = 0
             err_retry_pass = 0
             prev_recheck_n = 0
-            while combo_q.pending > 0 and not (vpn_coord and vpn_coord.ovpn_failed) and not _VPNPOOL_CFG.get('api_lease_dead'):
+            while (combo_q.pending > 0 or not combo_q.refill_eof) and not (vpn_coord and vpn_coord.ovpn_failed) and not _VPNPOOL_CFG.get('api_lease_dead'):
                 _PROXY_FAILS.clear()
                 _PROXY_WAF_STREAK.clear()
                 _PROXY_LOAD.clear()
@@ -10751,7 +10830,7 @@ async def async_main():
                 _ram_pressured = bool(_hw_wave.get('avail_mb', 0) > 0 and _hw_wave.get('avail_mb', 0) < (520.0 if _hw_wave.get('no_swap') else 420.0))
                 _eff_wave_every = 3000 if (_METER_PROXY is not None and not _ram_pressured) else WAVE_REFRESH_EVERY
                 wave_limit = checked_before + _eff_wave_every
-                num_workers = min(NUM_CONTEXTS, max(1, combo_q.pending))
+                num_workers = NUM_CONTEXTS if not combo_q.refill_eof else min(NUM_CONTEXTS, max(1, combo_q.pending))
                 if num_workers < _PERF.max_workers:
                     _PERF.max_workers = num_workers
                     _PERF.min_workers = min(_PERF.min_workers, num_workers)
@@ -10797,6 +10876,15 @@ async def async_main():
                             _LIVE_LOGS.append(f" {c(CYAN)}*{W}  {c(CYAN)}File done: rechecking {_rc_n} error/WAF account(s)...{W}")
                             if not _TUI_ACTIVE:
                                 p_out(f"\n{c(CYAN)}[*] File done — rechecking {_rc_n} error/WAF account(s)...{W}")
+                            continue
+                    if not combo_q.refill_eof and _BATCH_REFILL_CB is not None and not (vpn_coord and vpn_coord.ovpn_failed) and not _VPNPOOL_CFG.get('api_lease_dead'):
+                        if await _pull_batch_refill(_BATCH_REFILL_CB, combo_q, stats, _refill_lock, vpn_coord=vpn_coord, vpnpool_cfg=_VPNPOOL_CFG) > 0:
+                            err_retry_pass = 0
+                            prev_recheck_n = 0
+                            err_retry_map.clear()
+                            wave_idx += 1
+                            for _sl in browser_slots:
+                                _sl['state']['force_recycle'] = False
                             continue
                     work_finished = True
                     break
@@ -10848,7 +10936,7 @@ async def async_main():
     finally:
         # Cancel tasks non-blocking and release gateway lease FIRST (before awaiting joins/browser teardown)
         # so SIGTERM/STOP frees VPN slots immediately instead of losing up to 5s+ and hitting SIGKILL timeout.
-        for _t_bg in (_pre_hb_task, _hb_task, _api_hb_task, _hb_rot_task):
+        for _t_bg in (_pre_hb_task, _hb_task, _api_hb_task, _hb_rot_task, _refill_task):
             if _t_bg is not None and not _t_bg.done():
                 _t_bg.cancel()
         _rot_tasks = list(_VPNPOOL_CFG['tasks'])
@@ -10895,7 +10983,7 @@ async def async_main():
             except BaseException:
                 pass
         tasks = []
-        for _t_bg in (_pre_hb_task, _hb_task, _api_hb_task, _hb_rot_task):
+        for _t_bg in (_pre_hb_task, _hb_task, _api_hb_task, _hb_rot_task, _refill_task):
             if _t_bg is not None:
                 try:
                     await asyncio.wait_for(_t_bg, timeout=1.0)

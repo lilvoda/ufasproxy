@@ -397,3 +397,105 @@ def test_cli_proxy_slot_modes_avoid_sea_cursor_and_info_pool(tmp_path: Path, mon
     r3 = _info.get_full_upas_info(779, "sess", dm, upas="u3:p3", deadline_s=2.0)
     assert r3 is not None and _PooledFakeConn.resolver_instances == 2
     _info._get_resolver_pool().clear()
+
+
+def test_cli_proxy_warm_batch_refill_cb(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(cp, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(cp, "_CHUNK_THRESHOLD_BYTES", 50)
+    cp._DONE_CACHE.clear()
+
+    # 1. Large-file multi-slice warm refill invokes obv.async_main() ONCE across all slices
+    big_file = tmp_path / "warm_slices.txt"
+    lines = [f"wuser{i}:Wpass{i}!" for i in range(15)]
+    big_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out_d = tmp_path / "out_warm_slice"
+    # Pre-seed slice #1 (6 items) + cursor so _BATCH_REFILL_CB streams slices #2 (6 items) and #3 (3 items) -> None
+    cp._write_unchecked_chunk(big_file, tmp_path / ".cli_file_chunk.txt", out_d, 6)
+
+    slice_cfg = {
+        "proxies": ["http://u:p@1.2.3.4:8080"],
+        "protocol": "http",
+        "region_mode": "all",
+        "combo_mode": "2",
+        "combo_file": str(big_file),
+        "batch_size": 1000,
+        "countries": [],
+        "gender": "all",
+        "out_dir": str(out_d),
+        "workers": "2",
+        "tabs": "2",
+        "browsers": "1",
+        "headless": True,
+        "lookup": False,
+    }
+    orig_write = cp._write_unchecked_chunk
+    monkeypatch.setattr(cp, "_write_unchecked_chunk", lambda cf, chf, od, _lim, **kw: orig_write(cf, chf, od, 6, **kw))
+    monkeypatch.setattr(obv, "_emergency_cleanup", lambda: None)
+
+    slice_batches: list[int] = []
+    async_main_calls = [0]
+
+    async def _fake_slice_main():
+        async_main_calls[0] += 1
+        out_d.mkdir(parents=True, exist_ok=True)
+        cur = cp._parse_unchecked_combos(Path(cp.sys.argv[1]), out_d)
+        while cur:
+            slice_batches.append(len(cur))
+            with (out_d / "invalid.txt").open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(f"{u}:{p}" for u, p in cur) + "\n")
+            cur = await obv._BATCH_REFILL_CB()
+        obv.stats["status"] = "DONE"
+
+    monkeypatch.setattr(obv, "async_main", _fake_slice_main)
+    asyncio.run(cp.run_cli_session(slice_cfg))
+    assert async_main_calls[0] == 1
+    assert slice_batches == [6, 6, 3]
+    assert obv._BATCH_REFILL_CB is None
+
+    # 2. Auto-Loop warm refill via _BATCH_REFILL_CB runs multiple batches inside ONE obv.async_main() call
+    gen_batches = iter([
+        [("genA1:PassA1",), ("genA2:PassA2",)],
+        [("genB1:PassB1",), ("genB2:PassB2",)],
+        [],
+    ])
+    def _fake_gen(out_f: Path, cnt: int, **_kw):
+        rows = [r[0] for r in next(gen_batches, [])]
+        out_f.parent.mkdir(parents=True, exist_ok=True)
+        out_f.write_text("\n".join(rows) + ("\n" if rows else ""), encoding="utf-8")
+        return len(rows)
+
+    monkeypatch.setattr(cp, "generate_batch_file", _fake_gen)
+    loop_out = tmp_path / "out_warm_loop"
+    loop_cfg = {**slice_cfg, "combo_mode": "1", "combo_file": "", "out_dir": str(loop_out), "batch_size": 2}
+    loop_batches: list[list[str]] = []
+    loop_main_calls = [0]
+
+    async def _fake_loop_main():
+        loop_main_calls[0] += 1
+        loop_out.mkdir(parents=True, exist_ok=True)
+        cur = cp._parse_unchecked_combos(Path(cp.sys.argv[1]), loop_out)
+        while cur:
+            loop_batches.append([u for u, _ in cur])
+            with (loop_out / "invalid.txt").open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(f"{u}:{p}" for u, p in cur) + "\n")
+            cur = await obv._BATCH_REFILL_CB()
+        obv.stats["status"] = "DONE"
+
+    monkeypatch.setattr(obv, "async_main", _fake_loop_main)
+    asyncio.run(cp.run_cli_session(loop_cfg))
+    assert loop_main_calls[0] == 1
+    assert loop_batches == [["genA1", "genA2"], ["genB1", "genB2"]]
+    assert obv._BATCH_REFILL_CB is None
+
+    # 3. Single-shot small file (<= threshold) leaves _BATCH_REFILL_CB as None and cleans up
+    small_f = tmp_path / "small.txt"
+    small_f.write_text("sm1:Pass1!\nsm2:Pass2!\n", encoding="utf-8")
+    small_refill = []
+    async def _fake_small_main():
+        small_refill.append(obv._BATCH_REFILL_CB)
+        obv.stats["status"] = "DONE"
+
+    monkeypatch.setattr(obv, "async_main", _fake_small_main)
+    asyncio.run(cp.run_cli_session({**slice_cfg, "combo_mode": "2", "combo_file": str(small_f)}))
+    assert small_refill == [None]
+    assert obv._BATCH_REFILL_CB is None
