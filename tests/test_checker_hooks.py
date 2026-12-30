@@ -5807,6 +5807,54 @@ def test_smart_rotate_idle_first_and_late_slider_early_catch(monkeypatch):
         obv._USING_STEALTH_PATCH = saved_sp
         obv._PROXY_LOAD.clear()
 
+    # Single waf_challenge_unsolved on fresh CDP context (ctx_accts==0) refreshes in place without rotating slot or killing browser
+    rot_cdp = []
+    launch_cnt = [0]
+    monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda px, force=False, reason="": rot_cdp.append((px["server"], reason)))
+    monkeypatch.setattr(obv, "PROXY_ENABLED", True)
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+    monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", True)
+    class _CPg:
+        url = obv.LOGIN_PAGE
+        def set_default_timeout(self, ms): pass
+        async def goto(self, *a, **kw): return None
+        async def reload(self, *a, **kw): return None
+        async def evaluate(self, js, *a): return 'input[type="password"]' in js
+        async def unroute_all(self, **kw): pass
+        async def close(self): pass
+        def is_closed(self): return False
+    class _CCtx:
+        pages = [_CPg()]
+        async def new_page(self): return _CPg()
+        async def new_cdp_session(self, p):
+            class _S:
+                async def send(self, *a, **kw): return None
+            return _S()
+        async def clear_cookies(self): pass
+        async def unroute_all(self, **kw): pass
+        async def close(self): pass
+    class _CB:
+        contexts = [_CCtx()]
+        def is_connected(self): return True
+    async def _cdp_launch(**kw):
+        launch_cnt[0] += 1
+        return _CB()
+    monkeypatch.setattr(obv, "launch_browser_smart", _cdp_launch)
+    seq_c = iter([("WAF", {"message": "waf_challenge_unsolved"}), ("INVALID", {"code": 1001, "message": "Error_PasswdError"})])
+    async def _cdp_login(*a, **kw): return next(seq_c)
+    monkeypatch.setattr(obv, "do_login_via_browser", _cdp_login)
+    class _CQ(_asyncio.Queue):
+        pending = 1
+        def task_done(self):
+            super().task_done()
+            self.pending = max(0, self.pending - 1)
+    cq = _CQ()
+    cq.put_nowait(("cuser", "cpw1"))
+    obv._PROXY_FAILS.clear()
+    obv._PROXY_WAF_STREAK.clear()
+    _asyncio.run(obv.run_worker(0, [], cq, None, None, base_proxy_info=p_busy, proxy_pool=[p_busy, p_idle], tabs_per_ctx=1, shared_browser=False, cdp_non_incognito=True))
+    assert launch_cnt[0] == 1 and rot_cdp == []
+
 
 
 

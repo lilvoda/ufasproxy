@@ -3158,8 +3158,8 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                 return 1.04
             return 1.04 if cur_m < 1.0 else 0.96
 
-        if _USING_PATCHRIGHT and not getattr(page, '_obv_warmed', False):
-            # Aliyun Captcha needs a brief beat after cold DOM mount for pointer/sensor init before mousedown.
+        if _USING_PATCHRIGHT and (not getattr(page, '_obv_warmed', False) or not _PLAT['is_win']):
+            # Aliyun Captcha needs a brief beat after DOM mount for pointer/sensor init before mousedown.
             await asyncio.sleep(0.18 if _PLAT['is_win'] else 0.28)
         mult = 1.0
         for _try_idx in range(3):
@@ -8823,7 +8823,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                 stats['waf_blocked'] += 1
                                 _PERF.on_outcome('WAF_BLK', 0.0)
                                 _PERF.record_stall('waf_blk', 2.0)
-                            _is_hard_waf = (err_msg == 'waf_challenge_unsolved')
+                            _is_hard_waf = (err_msg == 'waf_challenge_unsolved') and (ctx_waf_hits >= 2 or _PROXY_WAF_STREAK.get(pk, 0) >= 2)
                             _is_px_tr = _is_px_exh or (_ret_pfx == '__px:')
                             _bump = 5 if _is_waf_blk else (3 if (_is_px_exh or _is_hard_waf) else 1)
                             _PROXY_FAILS[pk] = _PROXY_FAILS.get(pk, 0) + _bump
@@ -8849,7 +8849,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             ctx_ok_streak = 0
                         _is_waf_blk = (err_msg == 'waf_ip_blocked')
                         _hard_waf = (err_msg == 'waf_challenge_unsolved') and not (
-                            _use_cdp_def and ctx_accts >= 1 and _acct_retries[retry_key] < 2 and ctx_waf_hits < 2
+                            _use_cdp_def and _acct_retries[retry_key] < 2 and ctx_waf_hits < 2
                         )
                         _is_post_405 = (err_msg == 'waf_post_405')
                         _repeat_405 = False
