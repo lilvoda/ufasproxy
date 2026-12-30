@@ -3778,8 +3778,8 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
                 d_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "D")
                 u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
                 drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
-                assert d_idx >= 7
-                assert 18 <= len(drag_pts) <= 26
+                assert d_idx >= 5
+                assert 14 <= len(drag_pts) <= 18
                 assert max(drag_pts) <= 480.0 + 280.0 + 0.01
                 assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 0.01
         finally:
@@ -4436,6 +4436,12 @@ def test_efficiency_cache_prune_blocked_hosts_and_benchmark_scaling(tmp_path, mo
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_tight)
     bn_tight, t2_tight, _, _ = asyncio.run(obv._benchmark_vps_capacity(_FastBrowser(), hw=hw_tight, cdp_per_worker=True))
     assert bn_tight == 1 and t2_tight is False
+    # 4d. Windows SwiftShader CDP caps at 1 ctx x 2 tab to avoid multi-process SwiftShader CPU drag jank
+    monkeypatch.setitem(obv._PLAT, "is_win", True)
+    monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw)
+    bn_win, t2_win, hmax_win, _ = asyncio.run(obv._benchmark_vps_capacity(_FastBrowser(), hw=hw, cdp_per_worker=True))
+    assert bn_win == 1 and t2_win is True and hmax_win == 1
+    monkeypatch.setitem(obv._PLAT, "is_win", False)
 
     # 5. Telemetry host api.moba5v5.com is blocked at socket level too, and _close_cdp_browser flushes Browser.close
     assert obv._is_blocked_host_only("api.moba5v5.com") is True
@@ -4517,8 +4523,8 @@ def test_tier_s_and_a_wingui_redirect_guard_early_slider_fonts_and_cancel_cleanu
         assert cancel_pw not in obv._pw_instances
         assert win_proc.killed is True
         cmd0, kw0 = popen_records[0]
-        assert "--window-position=16,16" in cmd0
-        assert "--window-size=720,700" in cmd0
+        assert "--window-size=1280,720" in cmd0
+        assert "--use-angle=swiftshader" in cmd0
         assert "--force-device-scale-factor=1" not in cmd0
         assert kw0.get("stdin") == obv.subprocess.DEVNULL
     finally:
@@ -4759,11 +4765,11 @@ def test_wsl_gpu_flags_fast_win_start_scale_up_and_warm_batch_refill(tmp_path, m
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_win)
     monkeypatch.setattr(obv.asyncio, "gather", _slow_n4)
     bn_win, t2_win, hmax_win, _ = _asyncio.run(obv._benchmark_vps_capacity(_EarlyStopBrowser(), hw=hw_win, cdp_per_worker=True))
-    assert bn_win == 2 and t2_win is True and hmax_win == 2
+    assert bn_win == 1 and t2_win is True and hmax_win == 1
     hw_win_tight = {"cpus": 12.0, "avail_mb": 3400, "no_swap": False, "hw_max": 12}
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_win_tight)
     bn_wt, t2_wt, hmax_wt, _ = _asyncio.run(obv._benchmark_vps_capacity(_EarlyStopBrowser(), hw=hw_win_tight, cdp_per_worker=True))
-    assert bn_wt == 2 and t2_wt is True and hmax_wt == 2
+    assert bn_wt == 1 and t2_wt is True and hmax_wt == 1
     # WSLg GPU + cdp_per_worker runs 2 ctx x 1 tab (0% lock) even if probe breaks early
     class _WslSlowPage:
         async def evaluate(self, _js):

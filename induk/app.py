@@ -1192,9 +1192,9 @@ def create_app(
             usr = unquote(p.username) if p.username is not None else ""
             pwd = unquote(p.password) if p.password is not None else ""
             if usr and pwd and ("dataimpulse" in host or "__" in usr):
-                clean_u = re.sub(r"__s\.[a-z0-9]+", "", usr, flags=re.I)
+                clean_u = re.sub(r"(?:__s|;sessid)\.[a-z0-9]+", "", usr, flags=re.I)
                 sid = secrets.token_hex(4)
-                return f"{p.scheme or 'http'}://{quote(clean_u, safe='')}__s.{sid}:{quote(pwd, safe='')}@{p.hostname}:{p.port}"
+                return f"{p.scheme or 'http'}://{quote(clean_u, safe='')};sessid.{sid}:{quote(pwd, safe='')}@{p.hostname}:{p.port}"
             is_tprx = ("tprx." in host) or ("trueproxies" in host)
             if usr and pwd and ("proxyrack" in host or is_tprx):
                 clean_u = re.sub(r"(?:-rotate(?=-|$)|-session-[a-z0-9]+)", "", usr, flags=re.I)
@@ -8977,7 +8977,7 @@ def create_app(
                         di_set = set(di_slots)
                         tracked_slots = [s for s in (rec2.get("slots") or []) if isinstance(s, str) and s]
                         vpn_slots = [s for s in tracked_slots if s not in di_set]
-                        looks_like_di = ("__s." in old_px) or ("-session-" in old_px)
+                        looks_like_di = (";sessid." in old_px) or ("__s." in old_px) or ("-session-" in old_px)
                         if not looks_like_di and old_px:
                             try:
                                 op = urlparse(old_px)

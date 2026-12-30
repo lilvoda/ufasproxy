@@ -366,7 +366,7 @@ def _proxy_identity(proxy_url: str, protocol: str = "auto") -> tuple[str, int, s
         usr = unquote(p.username) if p.username is not None else ""
         if usr:
             if "dataimpulse" in host or "__" in usr:
-                usr = re.sub(r"__s\.[a-z0-9]+", "", usr, flags=re.I)
+                usr = re.sub(r"(?:__s|;sessid)\.[a-z0-9]+", "", usr, flags=re.I)
                 usr = re.sub(r"__cr\.[a-z0-9,]+", "", usr, flags=re.I)
             elif is_tprx or "proxyrack" in host:
                 usr = re.sub(r"(?:-rotate(?=-|$)|-session-[a-z0-9]+|-country-[a-z0-9]+)", "", usr, flags=re.I)
@@ -426,12 +426,12 @@ class LocalProxyPool:
             sid = secrets.token_hex(4)
 
             if usr and pwd and ("dataimpulse" in host or "__" in usr):
-                clean_u = re.sub(r"__s\.[a-z0-9]+", "", usr, flags=re.I)
+                clean_u = re.sub(r"(?:__s|;sessid)\.[a-z0-9]+", "", usr, flags=re.I)
                 if self.region_mode == "sea" and not re.search(r"__cr\.[a-z0-9,]+", clean_u, flags=re.I):
                     clean_u = f"{clean_u}__cr.{cc_pick.lower()}"
                 scheme = (p.scheme or "http").lower()
                 port = p.port or (1080 if scheme in ("socks5", "socks5h") else (8443 if scheme == "https" else 823))
-                return f"{scheme}://{quote(clean_u, safe='')}__s.{sid}:{quote(pwd, safe='')}@{p.hostname}:{port}"
+                return f"{scheme}://{quote(clean_u, safe='')};sessid.{sid}:{quote(pwd, safe='')}@{p.hostname}:{port}"
 
             is_tprx = ("tprx." in host) or ("trueproxies" in host)
             if usr and pwd and ("proxyrack" in host or is_tprx):
@@ -1595,7 +1595,7 @@ def _run_selftest() -> None:
         ], region_mode="sea")
         sc_di, d_di = await di_pool.handle_call("POST", "/lease", {"count": 2})
         assert sc_di == 200 and d_di["mode"] == "dataimpulse" and d_di["slot_modes"] == ["dataimpulse", "dataimpulse"]
-        assert "__cr." in d_di["proxies"][0] and "__s." in d_di["proxies"][0]
+        assert "__cr." in d_di["proxies"][0] and ";sessid." in d_di["proxies"][0]
         assert _proxy_identity(di_pool.mint(avoid=d_di["proxies"][0])) != _proxy_identity(d_di["proxies"][0])
 
     asyncio.run(_check_async())

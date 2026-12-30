@@ -89,8 +89,8 @@ def test_dynamic_vpn_first_default_lookup_reserve_and_mixed_hybrid_lease(tmp_pat
         assert d2["mode"] == "hybrid" and d2["metered"] is True
         assert d2["slot_modes"] == ["vpn", "dataimpulse", "dataimpulse"]
         assert len(d2["proxies"]) == 3
-        assert "__s." not in d2["proxies"][0]
-        assert "__s." in d2["proxies"][1] and "__s." in d2["proxies"][2]
+        assert ";sessid." not in d2["proxies"][0]
+        assert ";sessid." in d2["proxies"][1] and ";sessid." in d2["proxies"][2]
         # Verify gateway /lease was called with count=1 and allow_partial=True
         last_lease_call = [c for c in gw_calls if c[1].endswith("/lease")][-1]
         assert last_lease_call[2]["count"] == 1 and last_lease_call[2]["allow_partial"] is True
@@ -280,7 +280,7 @@ def test_hybrid_rotate_heartbeat_release_quota_and_gateway_switch_preserve_di(tm
             headers=ah["h1"],
         )
         assert r_rot_di.status_code == 200
-        assert r_rot_di.json()["proxy"] != di_px and "__s." in r_rot_di.json()["proxy"]
+        assert r_rot_di.json()["proxy"] != di_px and ";sessid." in r_rot_di.json()["proxy"]
         assert not gw_ops
 
         # 1b) Stale DI proxy rotate returns 404 unknown proxy in lease WITHOUT forwarding to gateway or popping live hybrid lease
@@ -313,7 +313,7 @@ def test_hybrid_rotate_heartbeat_release_quota_and_gateway_switch_preserve_di(tm
         assert r_hb.status_code == 200 and r_hb.json()["mode"] == "hybrid"
         hb_j = r_hb.json()
         assert len(hb_j["proxies"]) == 2 and "http://vpn_new:p@10.0.0.1:22099" in hb_j["proxies"]
-        assert any("__s." in p for p in hb_j["proxies"])
+        assert any(";sessid." in p for p in hb_j["proxies"])
         assert hb_j["dead_proxies"] == ["http://vpn1:p@10.0.0.1:22001"]
         assert hb_j["active_proxies"] == 2 and hb_j["count"] == 3
         assert any(p.endswith("/heartbeat") for _, p, _ in gw_ops)

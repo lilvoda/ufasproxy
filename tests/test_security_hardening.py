@@ -1483,7 +1483,7 @@ def test_hybrid_dataimpulse_overflow_rotate_quota_and_traffic_accounting(tmp_pat
         d2 = r2.json()
         assert d2["mode"] == "dataimpulse" and d2["metered"] is True and d2["lease_id"].startswith("di_")
         assert len(d2["proxies"]) == 4 and len(set(d2["proxies"])) == 4
-        assert all("__s." in p for p in d2["proxies"])
+        assert all(";sessid." in p for p in d2["proxies"])
         assert not gw_calls  # zero calls to VPN gateway on overflow!
 
         # Single-gateway GET /api/v1/vpn/gateway MUST also return hybrid state and [DI] leases
@@ -1497,7 +1497,7 @@ def test_hybrid_dataimpulse_overflow_rotate_quota_and_traffic_accounting(tmp_pat
             json={"lease_id": d2["lease_id"], "proxy": d2["proxies"][0], "traffic_delta": {"tx": 200000, "rx": 300000}},
             headers=ah2,
         )
-        assert r_rot.status_code == 200 and r_rot.json()["proxy"] != d2["proxies"][0] and "__s." in r_rot.json()["proxy"]
+        assert r_rot.status_code == 200 and r_rot.json()["proxy"] != d2["proxies"][0] and ";sessid." in r_rot.json()["proxy"]
 
         # Heartbeat pushes cumulative bytes over 0.001 GB (1,000,000 B) -> 403 quota limit
         r_hb = c1.post(

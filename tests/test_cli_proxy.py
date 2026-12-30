@@ -29,7 +29,7 @@ def test_cli_proxy_parse_mint_rotate_and_lookup(monkeypatch):
         sc, res = await pool.handle_call("POST", "/lease", {"count": 3})
         assert sc == 200 and len(res["proxies"]) == 3
         assert res["proxies"][0].startswith("http://usr-session-") and "{rand}" not in res["proxies"][0]
-        assert "__s." in res["proxies"][1]
+        assert ";sessid." in res["proxies"][1]
         assert res["proxies"][2] == "socks5://1.2.3.4:1080"
 
         sc_r, res_r = await pool.handle_call("POST", "/rotate", {"proxy": "socks5://1.2.3.4:1080"})
@@ -277,8 +277,8 @@ def test_cli_proxy_slot_modes_avoid_sea_cursor_and_info_pool(tmp_path: Path, mon
         assert sc == 200 and d["mode"] == "hybrid" and d["metered"] is True
         assert d["slot_modes"] == ["dataimpulse", "vpn", "dataimpulse"]
         # SEA injects __cr.<cc> for DI without explicit __cr., preserves explicit __cr.jp
-        assert "__cr." in d["proxies"][0] and "__s." in d["proxies"][0]
-        assert "__cr.jp__s." in d["proxies"][2]
+        assert "__cr." in d["proxies"][0] and ";sessid." in d["proxies"][0]
+        assert "__cr.jp;sessid." in d["proxies"][2]
         # avoid matches minted URL against raw base via (host, port, base_user)
         rot_pool = cp.LocalProxyPool([
             "http://u1:p1@gw.dataimpulse.com:823",

@@ -2406,7 +2406,7 @@ def parse_dataimpulse_user(user_str: str) -> tuple[str, list[str]]:
     regions = []
     for p in parts[1:]:
         if p.startswith('cr.'):
-            regions = [s.strip().lower() for s in p[3:].split(',') if s.strip()]
+            regions = [s.strip().lower() for s in p[3:].split(';')[0].split(',') if s.strip()]
     return token, (regions if regions else DATAIMPULSE_REGIONS)
 
 def rotated_user(base_user: str, server: str = '', session_id: str = '') -> dict:
@@ -2451,7 +2451,7 @@ def rotated_user(base_user: str, server: str = '', session_id: str = '') -> dict
         region_counter += 1
     name = c_map.get(reg) or reg.upper()
     return {
-        'user': f"{token}__cr.{reg}__s_{sess}",
+        'user': f"{token}__cr.{reg};sessid.{sess}",
         'region': reg.upper(),
         'countryName': name,
         'session': sess
@@ -2897,7 +2897,7 @@ async def test_proxies(raw_proxies, browser=None, concurrency=16, timeout_s: flo
         if '__cr.' in usr:
             for seg in usr.split('__'):
                 if seg.startswith('cr.'):
-                    for raw_cc in seg[3:].split(','):
+                    for raw_cc in seg[3:].split(';')[0].split(','):
                         cc = raw_cc.strip().lower()
                         if cc and cc not in _TUNNEL_BLACKLIST and cc not in fast_ccs:
                             fast_ccs.append(cc)
@@ -2925,40 +2925,70 @@ async def _touch(cdp, etype, x, y, keep=False):
     pts = [] if keep else [{"x": float(x), "y": float(y), "radiusX": 6, "radiusY": 6, "force": 1, "id": 1}]
     await cdp.send("Input.dispatchTouchEvent", {"type": etype, "touchPoints": pts})
 
+_WIN_HR_TIMER = None
+
+async def _win_hr_sleep(sec: float):
+    """Sub-ms Windows sleep via waitable timer so drag timing avoids 15.6ms OS tick quantization."""
+    if sec <= 0.001:
+        return
+    if os.name == 'nt':
+        global _WIN_HR_TIMER
+        if _WIN_HR_TIMER is None:
+            try:
+                import ctypes
+                from ctypes import wintypes
+                k32 = ctypes.windll.kernel32
+                k32.CreateWaitableTimerExW.restype = wintypes.HANDLE
+                _WIN_HR_TIMER = k32.CreateWaitableTimerExW(None, None, 0x2, 0x1F0003) or False
+            except Exception:
+                _WIN_HR_TIMER = False
+        if _WIN_HR_TIMER:
+            import ctypes
+            li = ctypes.c_int64(-int(sec * 10_000_000))
+            ctypes.windll.kernel32.SetWaitableTimer(_WIN_HR_TIMER, ctypes.byref(li), 0, None, None, False)
+            ctypes.windll.kernel32.WaitForSingleObject(_WIN_HR_TIMER, 2000)
+            await asyncio.sleep(0)
+            return
+    await asyncio.sleep(sec)
+
 async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
     try:
         use_touch = _PLAT['is_termux_native'] or (_PLAT['is_android'] and not _USING_PATCHRIGHT and not _USING_STEALTH_PATCH)
         if not use_touch:
             R = lambda a, b: a + random.random() * (b - a)
             if _USING_PATCHRIGHT or _USING_STEALTH_PATCH:
-                # Off-knob Bezier approach + smooth minimum-jerk S-curve drag (no initial 62px snap, no overshoot past track wall)
+                # Off-knob Bezier approach + high-res wall-clock S-curve drag (~0.42-0.56s fast, avoids 15.6ms Windows tick quantization)
                 ax0 = max(10.0, sx + R(-140.0, 160.0))
                 ay0 = max(10.0, sy + R(-240.0, -80.0))
-                app_steps = random.randint(9, 12)
-                cx_off = R(-28.0, 28.0)
-                cy_off = R(-22.0, 22.0)
-                tx_end = sx + R(-1.2, 1.2)
-                ty_end = sy + R(-1.2, 1.2)
+                app_steps = random.randint(7, 10)
+                cx_off = R(-24.0, 24.0)
+                cy_off = R(-18.0, 18.0)
+                tx_end = sx + R(-1.0, 1.0)
+                ty_end = sy + R(-1.0, 1.0)
                 for i in range(app_steps + 1):
                     t = i / app_steps
                     mt = 1.0 - t
                     px = mt * mt * ax0 + 2 * mt * t * ((ax0 + tx_end) / 2 + cx_off) + t * t * tx_end
                     py = mt * mt * ay0 + 2 * mt * t * ((ay0 + ty_end) / 2 + cy_off) + t * t * ty_end
                     await page.mouse.move(px, py)
-                    await asyncio.sleep(R(0.006, 0.012))
-                await asyncio.sleep(R(0.018, 0.032))
+                    await _win_hr_sleep(R(0.005, 0.010))
+                await _win_hr_sleep(R(0.015, 0.030))
                 await page.mouse.down()
-                await asyncio.sleep(R(0.025, 0.045))
-                dsteps = random.randint(18, 22) if fast else random.randint(22, 26)
+                await _win_hr_sleep(R(0.025, 0.045))
+                dsteps = random.randint(14, 18) if fast else random.randint(18, 22)
                 arc_amp = R(-4.5, 4.5)
                 span_x = (sx + dist) - tx_end
+                total_target = R(0.42, 0.56) if fast else R(0.52, 0.68)
+                t_drag0 = time.perf_counter()
                 for i in range(1, dsteps + 1):
                     t = i / dsteps
                     e = t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
                     dy = math.sin(t * math.pi) * arc_amp + (R(-0.25, 0.25) if i < dsteps else 0.0)
                     await page.mouse.move(tx_end + span_x * e, ty_end + dy)
-                    await asyncio.sleep(R(0.009, 0.017) if fast else R(0.012, 0.021))
-                await asyncio.sleep(R(0.025, 0.048))
+                    rem = (t_drag0 + total_target * t) - time.perf_counter()
+                    if rem > 0.001:
+                        await _win_hr_sleep(rem)
+                await _win_hr_sleep(R(0.020, 0.040))
                 await page.mouse.up()
                 return True
             if fast and not _USING_STEALTH_PATCH:
@@ -3199,7 +3229,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                         for _ in range(18):
                             await asyncio.sleep(0.25)
                             refreshed_box = await page.evaluate(_SLIDER_BOX_JS)
-                            if refreshed_box:
+                            if refreshed_box and (refreshed_box.get('tx') is None or abs(refreshed_box['x'] - refreshed_box['tx']) <= 3):
                                 break
                         if refreshed_box:
                             if _USING_PATCHRIGHT:
@@ -4766,7 +4796,6 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
             '--disable-extensions',
             '--disable-sync',
             '--no-pings',
-            '--renderer-process-limit=1',
             '--disk-cache-size=33554432',
             '--media-cache-size=1048576',
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
@@ -4803,8 +4832,10 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
         _xvfb_owned = None
         _disp_lbl = 'WinGUI'
         if _PLAT['is_win']:
+            # Desktop 1280x720 + SwiftShader matches Linux Xvfb reliability vs <768px / D3D11 F001 spikes.
+            pr_args.extend(['--use-gl=angle', '--use-angle=swiftshader'])
             if headless:
-                pr_args.extend(['--window-position=16,16', '--window-size=720,700'])
+                pr_args.append('--window-size=1280,720')
             eff_headless = False
         else:
             disp = _ensure_xvfb_display(force_new=True)
@@ -4830,11 +4861,6 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
                 _popen_kw = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'env': launch_env}
                 if os.name == 'nt':
                     _popen_kw['creationflags'] = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x00000200)
-                    # Launch WinGUI Chrome without stealing OS foreground focus from active dragging workers (SW_SHOWNOACTIVATE=4).
-                    _si = subprocess.STARTUPINFO()
-                    _si.dwFlags |= getattr(subprocess, 'STARTF_USESHOWWINDOW', 0x00000001)
-                    _si.wShowWindow = 4
-                    _popen_kw['startupinfo'] = _si
                 cdp_proc = subprocess.Popen(cmd_pr, **_popen_kw)
                 pr_pid = cdp_proc.pid
                 if pr_pid:
@@ -9251,10 +9277,10 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
 
     slow_host = t1_js >= 240.0 or last_steal >= 8.0 or no_swap
     headroom_max = min(safe_cap, best_n + (1 if (safe_cap > best_n and slow_host) else (2 if safe_cap > best_n else 0)))
-    if _PLAT['is_win'] and cdp_per_worker and t1_js <= 90.0 and last_steal < 4.0 and safe_cap >= 2:
-        # Windows WinGUI shares one desktop focus queue: 2 ctx x 2 tab avoids respawn focus-theft & proxy burst F001.
-        best_n = 2
-        headroom_max = 2
+    # Windows CDP uses SwiftShader for Aliyun slider parity; >=2 SwiftShader Chrome processes jank drags to ~4-7s.
+    if _PLAT['is_win'] and cdp_per_worker:
+        best_n = min(best_n, 1)
+        headroom_max = min(headroom_max, 1)
     # Linux SwiftShader (V8>=95ms) janks Aliyun slider frames & click stability when >=2 Chromium+Xvfb processes contend on CPU
     _wsl_gpu = _has_wsl_d3d12_gpu()
     if not _PLAT['is_win'] and t1_js >= 95.0 and not _wsl_gpu:
