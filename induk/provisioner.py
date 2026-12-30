@@ -558,7 +558,8 @@ async def provision_via_ssh(
         if on_ready is not None:
             await on_ready(os_tag, {})
 
-        code_tar = _pack_sftp_code_tar(_resolve_repo_dir(), _SFTP_CLIENT_CODE_PATHS)
+        use_sftp_bundle = os.environ.get("UFASPROXY_SFTP_DEPLOY", "").strip() == "1"
+        code_tar = _pack_sftp_code_tar(_resolve_repo_dir(), _SFTP_CLIENT_CODE_PATHS) if use_sftp_bundle else ""
         try:
             if code_tar:
                 await _log(f"[{vps_id}] Uploading client code bundle via SFTP...")
@@ -806,8 +807,9 @@ async def provision_gateway_via_ssh(
     await _log(f"[vpn-gateway] Connecting SSH {username}@{clean_host}:{ssh_port}...")
     async with await _ssh_connect_with_retry(conn_kw, _log, "vpn-gateway") as conn:
         os_tag, _ = await _verify_ssh_host(conn, username, _log, "vpn-gateway")
-        await _log("[vpn-gateway] Uploading gateway backup + code bundles via SFTP...")
-        code_tar = _pack_sftp_code_tar(_resolve_repo_dir(), _SFTP_GW_CODE_PATHS)
+        await _log("[vpn-gateway] Uploading gateway backup via SFTP...")
+        use_sftp_bundle = os.environ.get("UFASPROXY_SFTP_DEPLOY", "").strip() == "1"
+        code_tar = _pack_sftp_code_tar(_resolve_repo_dir(), _SFTP_GW_CODE_PATHS) if use_sftp_bundle else ""
         try:
             async with conn.start_sftp_client() as sftp:
                 await sftp.put(backup_tar_path, "/tmp/ufasvpn_gw_restore.tar.gz")

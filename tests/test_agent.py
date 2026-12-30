@@ -1168,6 +1168,56 @@ def test_update_code_bootstraps_git_when_sftp_deployed_without_git(tmp_path, mon
     assert not (sftp_ws / ".ufp_version").exists()
 
 
+def test_provisioner_skips_sftp_code_tar_by_default(monkeypatch):
+    import asyncio
+    import types
+    import induk.provisioner as prov
+
+    monkeypatch.delenv("UFASPROXY_SFTP_DEPLOY", raising=False)
+    packed = []
+    monkeypatch.setattr(prov, "_pack_sftp_code_tar", lambda *a: packed.append(a) or "should_not_exist.tar.gz")
+    monkeypatch.setattr(prov, "_verify_ssh_host", lambda *a, **kw: asyncio.sleep(0, result=("ubuntu-22.04", {})))
+
+    async def _prep(*a, **kw):
+        return {}, "1.2.3.4", "root", 22
+
+    monkeypatch.setattr(prov, "_prepare_ssh_conn_kw", _prep)
+    sftp_puts = []
+
+    class _Proc:
+        stdout = None
+        async def wait(self):
+            return types.SimpleNamespace(exit_status=0)
+
+    class _AsyncStdout:
+        def __aiter__(self):
+            return self
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+    class _FakeSftp:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def put(self, *a): sftp_puts.append(a)
+        async def chmod(self, *a): pass
+
+    class _FakeConn:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        def start_sftp_client(self): return _FakeSftp()
+        async def create_process(self, cmd, input=None, stderr=None):
+            p = _Proc()
+            p.stdout = _AsyncStdout()
+            return p
+
+    monkeypatch.setattr(prov, "_ssh_connect_with_retry", lambda *a, **kw: asyncio.sleep(0, result=_FakeConn()))
+    monkeypatch.setitem(sys.modules, "asyncssh", types.SimpleNamespace(STDOUT=-1))
+    res = asyncio.run(prov.provision_via_ssh("1.2.3.4", 22, "root", "pw", None, "vps-1", "tok", "http://induk.example"))
+    assert res == {"os_info": "ubuntu-22.04"}
+    assert packed == []
+    assert sftp_puts == []
+
+
 
 
 
