@@ -5855,6 +5855,26 @@ def test_smart_rotate_idle_first_and_late_slider_early_catch(monkeypatch):
     _asyncio.run(obv.run_worker(0, [], cq, None, None, base_proxy_info=p_busy, proxy_pool=[p_busy, p_idle], tabs_per_ctx=1, shared_browser=False, cdp_non_incognito=True))
     assert launch_cnt[0] == 1 and rot_cdp == []
 
+    # Linux CDP _human_drag uses Input.dispatchTouchEvent when ctx exposes new_cdp_session (keeps Win untouched)
+    touch_evs = []
+    class _TCdp:
+        async def send(self, m, params=None):
+            if m == "Input.dispatchTouchEvent":
+                touch_evs.append(params.get("type"))
+    class _TCtx:
+        async def new_cdp_session(self, pg): return _TCdp()
+    class _TPg:
+        pass
+    saved_plat = (obv._PLAT.get("is_win"), obv._PLAT.get("is_android"), obv._PLAT.get("is_termux_native"))
+    try:
+        obv._PLAT["is_win"] = False
+        obv._PLAT["is_android"] = False
+        obv._PLAT["is_termux_native"] = False
+        assert _asyncio.run(obv._human_drag(_TPg(), _TCtx(), 120.0, 260.0, 240.0)) is True
+        assert touch_evs[0] == "touchStart" and touch_evs[-1] == "touchEnd" and "touchMove" in touch_evs
+    finally:
+        obv._PLAT["is_win"], obv._PLAT["is_android"], obv._PLAT["is_termux_native"] = saved_plat
+
 
 
 

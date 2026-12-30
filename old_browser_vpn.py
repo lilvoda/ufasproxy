@@ -2915,7 +2915,11 @@ async def _win_hr_sleep(sec: float):
 
 async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
     try:
-        use_touch = _PLAT['is_termux_native'] or (_PLAT['is_android'] and not _USING_PATCHRIGHT and not _USING_STEALTH_PATCH)
+        use_touch = (
+            _PLAT['is_termux_native']
+            or (_PLAT['is_android'] and not _USING_PATCHRIGHT and not _USING_STEALTH_PATCH)
+            or (not _PLAT['is_win'] and not _PLAT['is_android'] and ctx is not None and hasattr(ctx, 'new_cdp_session'))
+        )
         if not use_touch:
             R = lambda a, b: a + random.random() * (b - a)
             if _USING_PATCHRIGHT or _USING_STEALTH_PATCH:
@@ -5560,7 +5564,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
         _wait_dt = time.monotonic() - t_resp0
         if api_result["had_waf"] or _early_slider:
             _PERF.record_stall('waf', _wait_dt)
-        elif api_result["proxy_err"] or _wait_dt >= 2.5:
+        elif api_result["proxy_err"] or _wait_dt >= 4.5:
             _PERF.record_stall('proxy', _wait_dt)
         if api_result["proxy_407"] and not api_result["json"]:
             return 'ERR', {'message': '407_TRAFFIC_EXHAUSTED', 'proxy_407': True}
