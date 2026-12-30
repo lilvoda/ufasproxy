@@ -5693,6 +5693,56 @@ def test_linux_vps_optimizations_and_single_proxy_rotate(monkeypatch):
     assert _asyncio.run(obv._solve_waf_impl(_NoticePage(), None)) is True
     assert len(evals) >= 2 and ".notice-mask" in evals[0]
 
+    # 5. Hung do_login_via_browser hits 75s watchdog -> respawns browser context without falsely rotating healthy proxy
+    orig_wait_for = obv.asyncio.wait_for
+    tmo_calls = [0]
+    async def _fast_75s_tmo(coro, timeout=None, **kw):
+        if timeout == 75.0 and tmo_calls[0] == 0:
+            tmo_calls[0] += 1
+            try:
+                coro.close()
+            except Exception:
+                pass
+            raise _asyncio.TimeoutError()
+        return await orig_wait_for(coro, timeout=timeout, **kw)
+    monkeypatch.setattr(obv.asyncio, "wait_for", _fast_75s_tmo)
+    rot_seen2 = []
+    monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda px, force=False, reason="": rot_seen2.append(reason))
+    ctx_cnt = [0]
+    class _HCtx:
+        pages = [_Pg()]
+        async def add_init_script(self, js): pass
+        async def new_cdp_session(self, p): return _Sess()
+        async def new_page(self): return _Pg()
+        async def unroute_all(self, **kw): pass
+        async def close(self): pass
+    class _HB:
+        contexts = [_HCtx()]
+        def is_connected(self): return True
+    async def _hb_launch(**kw):
+        ctx_cnt[0] += 1
+        return _HB()
+    monkeypatch.setattr(obv, "launch_browser_smart", _hb_launch)
+    calls_h = [0]
+    async def _hung_then_ok(p, ctx, u, pw, wid, **kw):
+        calls_h[0] += 1
+        return "INVALID", {"code": 1001, "message": "Error_PasswdError"}
+    monkeypatch.setattr(obv, "do_login_via_browser", _hung_then_ok)
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+    monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", True)
+    monkeypatch.setattr(obv, "PROXY_ENABLED", True)
+    class _HQ2(_asyncio.Queue):
+        pending = 1
+        def task_done(self):
+            super().task_done()
+            self.pending = max(0, self.pending - 1)
+    hq = _HQ2()
+    hq.put_nowait(("huser", "hpw1"))
+    p_h = {"server": "http://10.0.0.1:20001"}
+    obv._PROXY_FAILS.clear()
+    _asyncio.run(obv.run_worker(0, [], hq, None, None, base_proxy_info=p_h, proxy_pool=[p_h, {"server": "http://10.0.0.1:20002"}], tabs_per_ctx=1, shared_browser=False, cdp_non_incognito=True))
+    assert tmo_calls[0] == 1 and calls_h[0] == 1 and ctx_cnt[0] == 2 and rot_seen2 == []
+
 
 
 
