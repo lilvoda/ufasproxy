@@ -1765,3 +1765,42 @@ def test_bug7_bug8_bug9_hybrid_rotate_avoid_upload_hits_404_and_ui_partial(tmp_p
         assert "JSON.stringify({ reset_traffic: true })" in js_txt
         assert 'scope: "proxy"' in js_txt and 'scope: "vpn"' in js_txt
         assert "num(hyb.max_vpn_slots, 0) < 0" in js_txt and "num(h.max_vpn_slots, 0) < 0" in js_txt
+
+
+def test_disabled_hybrid_with_stale_negative_max_vpn_slots_keeps_auto_idle_working(tmp_path: Path, monkeypatch):
+    import asyncio as _asyncio
+    import time as _t
+
+    _clear_gw_env(monkeypatch)
+    app = create_app(
+        db_path=str(tmp_path / "induk.db"),
+        data_dir=str(tmp_path),
+        repo_dir=str(tmp_path),
+        password="OwnerPass123!",
+        auto_idle_poll_s=0.0,
+    )
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, "active_slots": 0, "max_slots": 79, "leases": []}
+        return 200, {"ok": True}
+
+    app.state.gw_http_call = fake_gw
+
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["omah"])
+        assert client.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://127.0.0.1:8080", "gateway_token": "gw_tok", "verify": True}, headers=oh).status_code == 200
+        # Configure pure-proxy max_vpn_slots=-1 then disable hybrid/proxy mode + allow Windows nodes
+        assert client.post("/api/v1/vpn/hybrid", json={"enabled": False, "max_vpn_slots": -1}, headers=oh).status_code == 200
+        assert client.post("/api/v1/auto-idle", json={"enabled": True, "skip_windows": False}, headers=oh).status_code == 200
+        with client.websocket_connect("/ws/agent", headers=ah["omah"]) as ws:
+            ws.send_json({"type": "telemetry", "agent_state": "IDLE", "os_info": "windows-11"})
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json()["type"] == "pong"
+            app.state.auto_idle_idle_since["omah"] = _t.time() - 600.0
+            app.state.auto_idle_delay_override_s = 1.0
+            app.state.auto_idle_stagger_s = 0.0
+            trig = client.portal.call(app.state.run_auto_idle_tick)
+            assert "omah" in trig
+            assert app.state.vpn_free_state["free_slots"] == 78.0
+        assert client.get("/api/v1/auto-idle", headers=oh).status_code == 200

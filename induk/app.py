@@ -1890,7 +1890,7 @@ def create_app(
         # DataImpulse HTTP proxies reject non-80/443 Moonton game ports (403 PORT_BLOCKED), so lookup only uses TrueProxies/ProxyRack or VPN Gateway.
         pool = _resolve_gw_pool()
         hyb_enabled_lk = bool(hybrid_cfg.get("enabled"))
-        hyb_max_vpn_lk = int(hybrid_cfg.get("max_vpn_slots") or 0)
+        hyb_max_vpn_lk = int(hybrid_cfg.get("max_vpn_slots") or 0) if hyb_enabled_lk else 0
         lookup_proxies = (
             [u for u in list(hybrid_cfg.get("proxies") or []) if _is_lookup_capable_proxy(u)]
             if hyb_enabled_lk
@@ -4723,7 +4723,7 @@ def create_app(
             _vpn_free_since["free_slots"] = 0.0
             return 0
         gw_usable = max(0, int(gw_max) - 1)
-        hyb_max_vpn = int(hybrid_cfg.get("max_vpn_slots") or 0)
+        hyb_max_vpn = int(hybrid_cfg.get("max_vpn_slots") or 0) if bool(hybrid_cfg.get("enabled")) else 0
         eff_cap = 0 if hyb_max_vpn < 0 else (min(gw_usable, hyb_max_vpn) if hyb_max_vpn > 0 else gw_usable)
         _prune_expired_broker_leases_locked(nw)
         vpn_used_broker = sum(
@@ -8483,7 +8483,7 @@ def create_app(
                 _prune_expired_broker_leases_locked(time.time())
                 hyb_cfg_on = bool(hybrid_cfg.get("enabled") and hybrid_cfg.get("proxies"))
                 hyb_quota_hit = hyb_cfg_on and _hybrid_quota_exceeded_locked()
-                hyb_max_vpn = int(hybrid_cfg.get("max_vpn_slots") or 0)
+                hyb_max_vpn = int(hybrid_cfg.get("max_vpn_slots") or 0) if bool(hybrid_cfg.get("enabled")) else 0
                 proxy_pins = set(hybrid_cfg.get("proxy_only_vps") or [])
                 vpn_disallowed = hyb_cfg_on and (hyb_max_vpn < 0 or (vps_id in proxy_pins) or _proxy_only_no_gw(pool))
                 if hyb_quota_hit and vpn_disallowed:
@@ -8719,7 +8719,7 @@ def create_app(
                     if reserved_vpn > 0:
                         pending_vpn_slots[0] = max(0, pending_vpn_slots[0] - reserved_vpn)
                         reserved_vpn = 0
-                    if not hybrid_cfg.get("proxies"):
+                    if not hybrid_cfg.get("enabled") or not hybrid_cfg.get("proxies"):
                         return JSONResponse(status_code=status, content=gw_resp)
                     if _hybrid_quota_exceeded_locked():
                         hyb_max_vpn_now = int(hybrid_cfg.get("max_vpn_slots") or 0)
