@@ -1121,6 +1121,7 @@ class SmartController:
         self.last_scale_t = t
         self.scale_up_cooldown_t = t + 20.0
         self.min_workers = 1
+        self.start_workers = 1
         self.target_workers = 1
         self.max_workers = 1
         self.auto_scale = False
@@ -1145,7 +1146,8 @@ class SmartController:
         t = time.monotonic() if now_t is None else now_t
         self.min_workers = max(1, int(min_w))
         self.max_workers = max(self.min_workers, int(max_w))
-        self.target_workers = max(self.min_workers, min(self.max_workers, int(start_w)))
+        self.start_workers = max(self.min_workers, min(self.max_workers, int(start_w)))
+        self.target_workers = self.start_workers
         self.auto_scale = bool(auto_scale)
         self.last_scale_t = t
         self.scale_up_cooldown_t = t + 20.0
@@ -1302,9 +1304,10 @@ class SmartController:
         self._prune(t)
         elapsed = max(t - self.start_t, 0.0)
         idle_s = max(t - self.last_check_t, 0.0)
-        # ponytail: 12s recent window detects drops fast & clears immediately after recovery instead of waiting 30s
-        recent_span = min(12.0, max(elapsed, 1.0))
-        recent_cut = t - 12.0
+        # Wider window on 1-2 workers avoids 1-check discrete jitter false-drops while keeping >=3w fast.
+        win_s = 24.0 if self.target_workers <= 2 else 12.0
+        recent_span = min(win_s, max(elapsed, 1.0))
+        recent_cut = t - win_s
         recent_cnt = sum(1 for ts in self.samples if ts >= recent_cut)
         cur_rate = 0.0 if idle_s >= 15.0 else (recent_cnt / max(recent_span, 10.0))
         target_peak = max(self.peak_rate, self.session_peak * 0.85)
@@ -1366,13 +1369,29 @@ class SmartController:
                 why_rec = f"RAM {int(avail_mb)}MB" if (avail_mb > 0 and avail_mb < ram_floor_mb) else (tag if is_drop else 'ctx_age')
                 return 'RECYCLE_BROWSER', {'cur_r': cur_r, 'peak_r': peak_r, 'reason': why_rec}
 
-        # Severe VPN/WAF degradation after enough samples -> rotate VPN (avoid rotating every 40s)
+        # Severe VPN/Proxy WAF degradation after enough samples -> rotate IP
         if can_rotate_vpn and (t - self.pause_until_t) >= 22.0 and (t - self.last_heal_t) >= 45.0:
-            bad_stat = (n_out >= 16 and (waf_r + tmo_r) >= 0.65)
+            bad_stat = (n_out >= 12 and (waf_r + tmo_r) >= 0.60)
             heal_drop, _, _, _ = self.should_auto_heal(t)
             if bad_stat or (heal_drop and tag != 'LOCK'):
                 why = f"WAF/TMO {int((waf_r+tmo_r)*100)}%" if bad_stat else f"{cur_r:.2f}/{peak_r:.2f}/s ({tag})"
                 return 'ROTATE_VPN', {'tag': tag, 'cur_r': cur_r, 'peak_r': peak_r, 'reason': why}
+
+        # AIMD step-down only above initial start_w when post-scale contention/WAF/RAM pressure appears.
+        if (
+            self.auto_scale
+            and self.target_workers > max(self.min_workers, self.start_workers)
+            and (t - self.last_scale_t) >= 15.0
+            and t >= self.pause_until_t
+            and (
+                (n_out >= 8 and (waf_r >= 0.25 or tmo_r >= 0.20))
+                or (is_drop and lock_r >= 0.40)
+                or (avail_mb > 0 and avail_mb < ram_floor_mb + 120.0)
+            )
+        ):
+            self.scale_up_cooldown_t = max(self.scale_up_cooldown_t, t + 60.0)
+            why_dn = f"RAM {int(avail_mb)}MB" if (avail_mb > 0 and avail_mb < ram_floor_mb + 120.0) else (f"WAF {int(waf_r*100)}%" if waf_r >= 0.25 else tag)
+            return 'SCALE_DOWN', {'new_w': self.target_workers - 1, 'cur_r': cur_r, 'reason': why_dn}
 
         # Healthy state & still below max_workers -> try gradual +1 scale up
         if (
@@ -1397,10 +1416,15 @@ class SmartController:
         t = time.monotonic() if now_t is None else now_t
         is_drop, tag, desc, pct, cur_r, peak_r = self.evaluate(t)
         if is_drop:
+            drop_pct = max(0, min(99, int((1.0 - cur_r / max(peak_r, 0.01)) * 100)))
+            n_out, waf_r, tmo_r, lock_r = self._window_ratios(t)
+            idle_s = max(t - self.last_check_t, 0.0)
+            # Suppress routine 1-check variance alerts while sliders and requests are healthy.
+            if tag in ('WAF', 'SLOW') and drop_pct < 65 and idle_s < 12.0 and n_out >= 6 and waf_r < 0.15 and tmo_r < 0.15 and lock_r < 0.25:
+                return None
             if not self.was_drop or (t - self.last_alert_t) >= 25.0:
                 self.was_drop = True
                 self.last_alert_t = t
-                drop_pct = max(0, min(99, int((1.0 - cur_r / max(peak_r, 0.01)) * 100)))
                 why = f"{desc} {pct}%" if pct else desc
                 msg = f"DROP -{drop_pct}% ({cur_r:.2f} vs {peak_r:.2f}/s) -> {why}"
                 _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}{msg[:54]}{W}")
@@ -9236,9 +9260,11 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
     except Exception:
         pass
 
+    _wsl_gpu = _has_wsl_d3d12_gpu()
+    _fixed_one_ctx = bool((_PLAT['is_win'] and cdp_per_worker) or (not _PLAT['is_win'] and t1_js >= 95.0 and not _wsl_gpu))
     safe_cap = _calc_auto_safe_cap(cpus, avail_mb, t1_js, steal_pct=0.0, no_swap=no_swap, per_ctx_mb=_per_ctx_mb)
-    levels = sorted({v for v in (2, 4, 6, 8, 10, 12, 16, 20, safe_cap) if 2 <= v <= safe_cap})
-    if not levels:
+    levels = [] if _fixed_one_ctx else sorted({v for v in (2, 4, 6, 8, 10, 12, 16, 20, safe_cap) if 2 <= v <= safe_cap})
+    if not levels and not _fixed_one_ctx:
         levels = [1]
 
     best_n = 1
@@ -10647,7 +10673,7 @@ async def async_main():
         stats['total'] = len(queue)
         stats['start'] = time.time()
         _PERF.reset()
-        _PERF.configure_workers(min_w=min(2, start_w, spawn_w), start_w=start_w, max_w=spawn_w, auto_scale=True)
+        _PERF.configure_workers(min_w=min(2, start_w, spawn_w), start_w=start_w, max_w=spawn_w, auto_scale=bool(auto_workers))
         stats['workers_total'] = spawn_w
         stats['workers'] = _PERF.target_workers
         stats['proxy_label'] = (
@@ -10701,22 +10727,23 @@ async def async_main():
                     _hw_now = _detect_vps_hw()
                     avail_mb = _hw_now.get('avail_mb', 0.0)
                     _ram_floor = 450.0 if _hw_now.get('no_swap') else 360.0
-                    can_rot = vpn_coord is not None and (len(vpn_coord.ovpn_files) > 1 or bool(vpn_coord.vpn_cmd))
+                    can_rot_vpn = vpn_coord is not None and (len(vpn_coord.ovpn_files) > 1 or bool(vpn_coord.vpn_cmd))
+                    can_rot_proxy = bool(PROXY_ENABLED and live_pool and vpn_coord is None)
                     ctx_age = stats['checked'] - min(sl['state'].get('born_chk', 0) for sl in browser_slots)
                     any_recycling = any(sl['state'].get('recycling', False) for sl in browser_slots)
                     act, info = _PERF.decide_action(
-                        avail_mb, can_rot, ctx_age, any_recycling,
+                        avail_mb, (can_rot_vpn or can_rot_proxy), ctx_age, any_recycling,
                         ram_floor_mb=_ram_floor,
                         ctx_age_limit=(3000 if _METER_PROXY is not None else 0),
                     )
                     if act == 'NONE':
                         continue
                     _PERF.last_action_t = time.monotonic()
-                    if act == 'SCALE_UP':
+                    if act in ('SCALE_UP', 'SCALE_DOWN'):
                         new_w = int(info.get('new_w', _PERF.target_workers))
                         old_w = _PERF.target_workers
                         why = info.get('reason', f"{info.get('cur_r', 0.0):.1f}/s")
-                        tag_n = f"{new_w}/{_PERF.max_workers}w +"
+                        tag_n = f"{new_w}/{_PERF.max_workers}w {'+' if act == 'SCALE_UP' else '-'}"
                         await _PERF.set_target_workers(new_w, tag_n)
                         _last_heal_info = {'cause': act, 'action': f"{old_w}->{new_w}w ({why})", 'cur': round(float(info.get('cur_r', 0.0)), 2), 'peak': round(float(_PERF.session_peak), 2), 'at': time.time()}
                         msg = f"SMART {old_w}->{new_w}w ({why})"
@@ -10734,16 +10761,27 @@ async def async_main():
                             p_out(f"  {c(GOLD)}[SMART] {info.get('reason', 'LOCK')} -> recycle Chromium...{W}")
                         for _sl in browser_slots:
                             _sl['state']['force_recycle'] = True
-                    elif act == 'ROTATE_VPN' and can_rot:
+                    elif act == 'ROTATE_VPN' and (can_rot_vpn or can_rot_proxy):
                         _PERF.last_heal_t = time.monotonic()
                         _PERF.drop_since_t = 0.0
                         h_tag = info.get('tag', 'SLOW')
-                        _last_heal_info = {'cause': h_tag, 'action': 'rotate_vpn', 'cur': round(float(info.get('cur_r', 0.0)), 2), 'peak': round(float(_PERF.session_peak), 2), 'at': time.time()}
-                        _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}SMART VPN: {info.get('reason', h_tag)} -> rotating VPN{W}")
-                        if not _TUI_ACTIVE:
-                            p_out(f"  {c(GOLD)}[SMART] {info.get('reason', h_tag)} -> rotating VPN...{W}")
-                        if _hb_rot_task is None or _hb_rot_task.done():
-                            _hb_rot_task = asyncio.create_task(_hb_run_vpn_rot(f"slow:{h_tag.lower()}"))
+                        _last_heal_info = {'cause': h_tag, 'action': ('rotate_vpn' if can_rot_vpn else 'rotate_proxy'), 'cur': round(float(info.get('cur_r', 0.0)), 2), 'peak': round(float(_PERF.session_peak), 2), 'at': time.time()}
+                        if can_rot_vpn:
+                            _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}SMART VPN: {info.get('reason', h_tag)} -> rotating VPN{W}")
+                            if not _TUI_ACTIVE:
+                                p_out(f"  {c(GOLD)}[SMART] {info.get('reason', h_tag)} -> rotating VPN...{W}")
+                            if _hb_rot_task is None or _hb_rot_task.done():
+                                _hb_rot_task = asyncio.create_task(_hb_run_vpn_rot(f"slow:{h_tag.lower()}"))
+                        else:
+                            _PERF.pause_until_t = time.monotonic() + 20.0
+                            _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}SMART PROXY: {info.get('reason', h_tag)} -> rotating proxy{W}")
+                            if not _TUI_ACTIVE:
+                                p_out(f"  {c(GOLD)}[SMART] {info.get('reason', h_tag)} -> rotating proxy...{W}")
+                            for _px in list(live_pool):
+                                if not _is_metered_slot_url(_px):
+                                    _maybe_rotate_vpnpool_slot(_px, reason=f"smart_{h_tag.lower()}")
+                            for _sl in browser_slots:
+                                _sl['state']['force_recycle'] = True
                 except asyncio.CancelledError:
                     raise
                 except Exception as _hb_ex:

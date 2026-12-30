@@ -4742,6 +4742,22 @@ def test_wsl_gpu_flags_fast_win_start_scale_up_and_warm_batch_refill(tmp_path, m
     assert act_early_pause == "NONE"  # < pause_until_t + 6.0
     act_ok, info_ok = sc.decide_action(avail_mb=2000.0, can_rotate_vpn=False, ctx_age=10, is_recycling=False, now_t=22.0)
     assert act_ok == "SCALE_UP" and info_ok["new_w"] == 5
+    # AIMD SCALE_DOWN steps back to start_w on post-scale WAF spike and sets anti-oscillation cooldown
+    _asyncio.run(sc.set_target_workers(5, "UP", now_t=22.0))
+    for _wi in range(10):
+        sc.on_outcome("WAF" if _wi < 4 else "OK", resp_dt=2.0, now_t=30.0 + _wi * 0.5)
+    act_dn, info_dn = sc.decide_action(avail_mb=2000.0, can_rotate_vpn=False, ctx_age=10, is_recycling=False, now_t=38.0)
+    assert act_dn == "SCALE_DOWN" and info_dn["new_w"] == 4 and sc.scale_up_cooldown_t >= 95.0
+    # Routine 1-check variance on 1-2w does not emit false WAF DROP alerts when recent solves are healthy
+    sc_q = obv.SmartController()
+    sc_q.reset(now_t=10.0)
+    sc_q.configure_workers(min_w=1, start_w=1, max_w=1, auto_scale=True, now_t=10.0)
+    for _qi in range(18):
+        sc_q.mark_check(now_t=11.0 + _qi * 1.0)
+        sc_q.on_outcome("OK", resp_dt=1.5, now_t=11.0 + _qi * 1.0)
+    sc_q.record_stall("waf", 5.0, now_t=29.0)
+    sc_q.session_peak = 0.60
+    assert sc_q.maybe_alert(now_t=29.5) is None
 
     class _EarlyStopPage:
         async def evaluate(self, _js):
