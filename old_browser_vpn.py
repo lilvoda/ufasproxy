@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # ============================================================================
-#  MLBB Checker v9.0 VPN Edition — CloakBrowser 0.6.5 Keyless / System Chromium
+#  MLBB Checker v9.0 VPN Edition — Patchright / System Chromium
 #
 #  Cross-platform : Windows, Linux, Termux (Native Bionic Chromium & proot-distro)
 #  Network mode   : VPN-First (gate/cooldown/IP rotation coordination via --vpn-cmd / --vpn-wait)
@@ -75,18 +75,11 @@ def _track_bg_task(coro) -> asyncio.Task:
     t.add_done_callback(_BG_TASKS.discard)
     return t
 _BROWSER_META: "weakref.WeakKeyDictionary[object, tuple]" = weakref.WeakKeyDictionary()
+_LAUNCHED_BROWSERS: "weakref.WeakSet[object]" = weakref.WeakSet()
 _CDP_PROCS: dict[int, tuple] = {}
 _CDP_XVFBS: dict[int, tuple] = {}
 _LAUNCH_LOCK: asyncio.Lock | None = None
 _ACTIVE_TABS = 1
-_FAST_HUMAN_CONFIG = {
-    'mouse_time_base': 42,
-    'mouse_time_per_bit': 16,
-    'mouse_overshoot_chance': 0.05,
-    'click_aim_delay_button': (12, 25),
-    'click_hold_button': (12, 25),
-    'idle_between_actions': False,
-}
 
 def _get_browser_mouse_lock(browser) -> asyncio.Lock:
     if browser is None:
@@ -112,72 +105,6 @@ def _calc_browser_count(workers: int, avail_mb: float = 0.0, no_swap: bool = Fal
         ram_cap = 1 + int(extra_mb / 280.0)
         want = min(want, max(1, ram_cap))
     return max(1, min(6, want, w))
-
-def _resolve_cloak_cache_dir(env_dir: str, script_dir: str, home_dir: str = '') -> str:
-    """Use CLOAKBROWSER_OLD_CACHE_DIR when set, else reuse existing ~/.cloakbrowser cache before .cloak_old_cache."""
-    explicit = (env_dir or '').strip()
-    if explicit:
-        return explicit
-    local_cache = os.path.join(script_dir, '.cloak_old_cache')
-    user_cache = os.path.join(home_dir or os.path.expanduser('~'), '.cloakbrowser')
-    try:
-        has_local = os.path.isdir(local_cache) and any(not n.startswith('.') for n in os.listdir(local_cache))
-    except OSError:
-        has_local = False
-    if not has_local:
-        try:
-            if os.path.isdir(user_cache) and any(not n.startswith('.') for n in os.listdir(user_cache)):
-                return user_cache
-        except OSError:
-            pass
-    return local_cache
-
-
-CLOAKBROWSER_LICENSE_KEY_DEFAULT = ""
-os.environ["CLOAKBROWSER_CACHE_DIR"] = _resolve_cloak_cache_dir(
-    os.environ.get("CLOAKBROWSER_OLD_CACHE_DIR", ""), _script_dir, os.path.expanduser("~")
-)
-_CONFIGURED_LICENSE_KEY = ""
-_ACTIVE_LICENSE_KEY = ""
-_LICENSE_SESSION_ACTIVE = False
-
-def _cloak_cache_dir() -> str:
-    try:
-        from cloakbrowser.config import get_cache_dir
-        return str(get_cache_dir())
-    except Exception:
-        return os.environ.get("CLOAKBROWSER_CACHE_DIR") or os.path.join(os.path.expanduser("~"), ".cloakbrowser")
-
-def activate_cloak_license(explicit_key: str = "") -> str:
-    """Activate the CloakBrowser license key ephemerally for this run session only."""
-    global _CONFIGURED_LICENSE_KEY, _ACTIVE_LICENSE_KEY, _LICENSE_SESSION_ACTIVE
-    if explicit_key and explicit_key.strip():
-        _CONFIGURED_LICENSE_KEY = explicit_key.strip()
-    key = (_CONFIGURED_LICENSE_KEY or "").strip()
-    if key:
-        _ACTIVE_LICENSE_KEY = key
-        os.environ["CLOAKBROWSER_LICENSE_KEY"] = key
-        _LICENSE_SESSION_ACTIVE = True
-    else:
-        _ACTIVE_LICENSE_KEY = ""
-        _LICENSE_SESSION_ACTIVE = False
-        os.environ.pop("CLOAKBROWSER_LICENSE_KEY", None)
-    return key
-
-def withdraw_cloak_license() -> None:
-    """Withdraw the CloakBrowser license key & cache from this device after the run ends."""
-    global _ACTIVE_LICENSE_KEY, _LICENSE_SESSION_ACTIVE
-    _ACTIVE_LICENSE_KEY = ""
-    _LICENSE_SESSION_ACTIVE = False
-    os.environ.pop("CLOAKBROWSER_LICENSE_KEY", None)
-    cdir = _cloak_cache_dir()
-    for fname in ("license.key", ".license_cache", ".license_cache.tmp", ".free_claim"):
-        fp = os.path.join(cdir, fname)
-        try:
-            if os.path.exists(fp):
-                os.unlink(fp)
-        except Exception:
-            pass
 
 def _detect_platform() -> dict:
     is_win = (os.name == 'nt')
@@ -222,7 +149,6 @@ def _find_system_chromium() -> str | None:
     prefix_bin = os.path.join(os.environ.get('PREFIX', '/data/data/com.termux/files/usr'), 'bin')
     cands = [
         os.environ.get('CHROMIUM_PATH', ''),
-        os.environ.get('CLOAKBROWSER_BINARY_PATH', ''),
         shutil.which('chromium') or '',
         shutil.which('chromium-browser') or '',
         shutil.which('google-chrome') or '',
@@ -257,10 +183,29 @@ def _find_google_chrome() -> str | None:
         shutil.which('google-chrome-stable') or '',
     ]
     if _PLAT['is_win']:
+        import glob as _glob
         for root_env in ('LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)'):
             base_p = os.environ.get(root_env, '')
             if base_p:
                 cands.append(os.path.join(base_p, 'Google', 'Chrome', 'Application', 'chrome.exe'))
+        cands.extend([
+            os.environ.get('UFASPROXY_CHROMIUM_PATH', ''),
+            shutil.which('chrome') or '',
+        ])
+        for root_env in ('LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)'):
+            base_p = os.environ.get(root_env, '')
+            if base_p:
+                cands.append(os.path.join(base_p, 'Chromium', 'Application', 'chrome.exe'))
+        local_app = os.environ.get('LOCALAPPDATA', '')
+        if local_app:
+            ms_pw = os.path.join(local_app, 'ms-playwright')
+            for _pat in ('chromium-*/chrome-win*/chrome.exe',):
+                cands.extend(sorted(_glob.glob(os.path.join(ms_pw, _pat)), reverse=True))
+        for root_env in ('LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)'):
+            base_p = os.environ.get(root_env, '')
+            if base_p:
+                cands.append(os.path.join(base_p, 'Microsoft', 'Edge', 'Application', 'msedge.exe'))
+        cands.append(shutil.which('msedge') or '')
     else:
         cands.extend(['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'])
         if not _PLAT['is_termux_native']:
@@ -551,8 +496,8 @@ async def _close_cdp_browser(b_obj) -> None:
         def _proc_clean():
             _terminate_cdp_proc_entry(entry)
             _kill_pid_tree(meta_pid)
-        _clean_coros.append(_run_daemon_blocking(_proc_clean, timeout_s=2.5))
-        _stop_xvfb_entry(xv_entry)
+            _stop_xvfb_entry(xv_entry)
+        _clean_coros.append(_run_daemon_blocking(_proc_clean, timeout_s=3.5))
         _driver_pids.discard(meta_pid)
         if _driver_pid == meta_pid:
             _driver_pid = None
@@ -570,14 +515,13 @@ async def _close_cdp_browser(b_obj) -> None:
             await asyncio.gather(*_clean_coros, return_exceptions=True)
 
 def _is_cdp_non_incognito_browser(b_obj) -> bool:
-    return bool(_USING_PATCHRIGHT and not _PLAT['is_termux_native'] and b_obj is not None and b_obj in _BROWSER_META)
+    return bool(_USING_PATCHRIGHT and not _PLAT['is_termux_native'] and b_obj is not None and b_obj in _BROWSER_META and b_obj not in _LAUNCHED_BROWSERS)
 
 def _will_use_cdp_chrome() -> bool:
     return bool(
         not _PLAT['is_termux_native']
         and _PATCHRIGHT_AVAILABLE
         and _pr_async_playwright is not None
-        and os.environ.get('UFASPROXY_USE_CLOAKBROWSER') != '1'
         and _find_google_chrome()
     )
 
@@ -817,8 +761,6 @@ def _emergency_cleanup():
                 except Exception:
                     if '_rollback_meter_traffic' in globals():
                         _rollback_meter_traffic(_td_em, _mp_em)
-    if _LICENSE_SESSION_ACTIVE:
-        withdraw_cloak_license()
 
 atexit.register(_emergency_cleanup)
 
@@ -879,23 +821,14 @@ try:
 except ImportError:
     pass
 
-_CLOAKBROWSER_AVAILABLE = False
-launch_async = None
-try:
-    from cloakbrowser import launch_async as _cb_launch_async
-    launch_async = _cb_launch_async
-    _CLOAKBROWSER_AVAILABLE = True
-except ImportError:
-    pass
-
-if (not _PATCHRIGHT_AVAILABLE) and (_PLAT['is_termux_native'] or not _CLOAKBROWSER_AVAILABLE):
+if (not _PATCHRIGHT_AVAILABLE) or _PLAT['is_termux_native']:
     try:
         from playwright.async_api import async_playwright as _pw_check  # noqa: F401
     except ImportError:
         if _PLAT['is_termux_native']:
             print("[!] Playwright is not installed in Termux. Run: pip install playwright (or use proot-distro ubuntu)")
         else:
-            print("[!] patchright/cloakbrowser/playwright not installed: pip install patchright playwright")
+            print("[!] patchright/playwright not installed: pip install patchright playwright")
         sys.exit(1)
 
 try:
@@ -2488,7 +2421,7 @@ async def rotated_user_async(base_user: str, server: str = '', session_id: str =
 
 # ── General Proxy Parsing (Universal Multi-Format Support) ─────────────────
 def parse_proxy(raw: str):
-    """Return a proxy dict for Playwright/CloakBrowser.
+    """Return a proxy dict for Patchright/Playwright.
     Supports types: HTTP, HTTPS, SOCKS5, SOCKS5H, SOCKS4, SOCKS4A.
     Supports formats:
       - scheme://[user:pass@]host:port
@@ -3015,13 +2948,6 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                 await _win_hr_sleep(R(0.020, 0.040))
                 await page.mouse.up()
                 return True
-            if fast and not _USING_STEALTH_PATCH:
-                # ponytail: CloakBrowser humanize=True + _FAST_HUMAN_CONFIG generates curved Bezier motion in one move (~0.45s)
-                await page.mouse.move(sx + R(-1.5, 1.5), sy + R(-1.5, 1.5))
-                await page.mouse.down()
-                await page.mouse.move(sx + dist, sy + R(-0.8, 0.8))
-                await page.mouse.up()
-                return True
             await page.mouse.move(sx + R(-2.0, 2.0), sy + R(-2.0, 2.0))
             await asyncio.sleep(R(0.05, 0.08) if _USING_PATCHRIGHT else R(0.02, 0.04))
             await page.mouse.down()
@@ -3350,6 +3276,8 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                 except Exception as ex:
                     if 'execution context was destroyed' in str(ex).lower():
                         await asyncio.sleep(0.25)
+                        if not t001_seen and verdict_q and verdict_q[-1] == 'T001':
+                            t001_seen = True
                         try:
                             st_now = await page.evaluate(_SLIDER_STATE_JS)
                             still = bool(st_now and st_now.get('vis'))
@@ -3357,6 +3285,9 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                                 break
                         except Exception:
                             pass
+                        if t001_seen:
+                            still = False
+                            break
                     still = True
                     break
                 if _USING_PATCHRIGHT and not ver_req_evt.is_set() and not verdict_q and not t001_seen and (time.monotonic() - _drag_done_t) >= 2.2:
@@ -4724,8 +4655,7 @@ def _build_proxy_host_resolver_rules() -> str:
     return 'MAP * ~NOTFOUND , ' + ' , '.join(f'EXCLUDE {h}' for h in excludes)
 
 
-# ── Smart Browser Launcher (CloakBrowser Keyless / Termux / System Chromium) ─
-_CB_BIN_READY = False
+# ── Smart Browser Launcher (Patchright Chrome CDP / Chromium / Termux) ─────
 
 async def launch_browser_smart(headless=True, humanize=True, proxy_server: str = '', disk_cache_dir: str = ''):
     global _LAUNCH_LOCK
@@ -4738,7 +4668,7 @@ async def launch_browser_smart(headless=True, humanize=True, proxy_server: str =
         return await _launch_browser_smart_locked(headless=headless, humanize=humanize, proxy_server=proxy_server, disk_cache_dir=disk_cache_dir)
 
 async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_server: str = '', disk_cache_dir: str = ''):
-    global _driver_pid, _pw_instance, _USING_STEALTH_PATCH, _USING_PATCHRIGHT, _USING_PATCHRIGHT_LINUX, _CB_BIN_READY, _CLOAKBROWSER_AVAILABLE
+    global _driver_pid, _pw_instance, _USING_STEALTH_PATCH, _USING_PATCHRIGHT, _USING_PATCHRIGHT_LINUX
     is_root = (os.name != 'nt' and hasattr(os, 'geteuid') and os.geteuid() == 0)
     _bg_kill_args = [
         '--overscroll-history-navigation=0',
@@ -4802,7 +4732,7 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
     _USING_PATCHRIGHT = False
     _USING_PATCHRIGHT_LINUX = False
     chrome_bin = _find_google_chrome() if (not _PLAT['is_termux_native'] and _PATCHRIGHT_AVAILABLE and _pr_async_playwright is not None) else None
-    if chrome_bin and os.environ.get('UFASPROXY_USE_CLOAKBROWSER') != '1':
+    if chrome_bin:
         pr_args = [
             '--disable-dev-shm-usage',
             '--no-first-run',
@@ -4950,88 +4880,14 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
                     raise
                 dbg(f"Patchright Chrome launch failed ({pr_err}) → falling back")
 
-    lic_key = _ACTIVE_LICENSE_KEY or activate_cloak_license()
-    last_err = None
-    if not _PLAT['is_termux_native'] and _CLOAKBROWSER_AVAILABLE and launch_async is not None:
-        for _try in range(3):
-            before_pids = set(_proc_descendants(os.getpid())) if os.name != 'nt' else set()
-            try:
-                if _try == 0 and not _CB_BIN_READY:
-                    _cache_root = os.environ.get('CLOAKBROWSER_CACHE_DIR', '')
-                    _cached_exe = None
-                    if _cache_root and os.path.isdir(_cache_root):
-                        for _cr, _cd, _cf in os.walk(_cache_root):
-                            for _fn in _cf:
-                                if _fn.lower() in ('chrome', 'chrome.exe', 'chromium', 'chromium.exe'):
-                                    _fp = os.path.join(_cr, _fn)
-                                    if os.path.isfile(_fp) and os.path.getsize(_fp) > 5 * 1024 * 1024:
-                                        _cached_exe = _fp
-                                        break
-                            if _cached_exe:
-                                break
-                    if _cached_exe:
-                        _CB_BIN_READY = True
-                    else:
-                        from cloakbrowser.download import ensure_binary as _ensure_cb_binary
-                        try:
-                            await asyncio.wait_for(asyncio.to_thread(_ensure_cb_binary, license_key=lic_key or None), timeout=20.0)
-                            _CB_BIN_READY = True
-                        except asyncio.TimeoutError:
-                            dbg("cloakbrowser ensure_binary timeout 20s; continuing with cached binary")
-                _cb_kw = {'headless': headless, 'humanize': humanize, 'args': _bg_kill_args, 'license_key': lic_key or None}
-                if humanize:
-                    _cb_kw['human_config'] = _FAST_HUMAN_CONFIG
-                try:
-                    b = await asyncio.wait_for(launch_async(**_cb_kw), timeout=30.0)
-                except TypeError:
-                    _cb_kw.pop('human_config', None)
-                    b = await asyncio.wait_for(launch_async(**_cb_kw), timeout=30.0)
-                _USING_STEALTH_PATCH = False
-                mode_lbl = "Pro" if lic_key else "Free (0.6.5 keyless)"
-                if not _TUI_ACTIVE: p_out(f"{c(GREEN)}[*] CloakBrowser {mode_lbl} [{_PLAT['tag']}] ready ✓{W}")
-                try:
-                    _bp = b._impl_obj._connection._transport._proc.pid
-                    _driver_pid = _bp
-                    if _bp:
-                        _driver_pids.add(_bp)
-                        _BROWSER_META[b] = (_bp, None)
-                except Exception:
-                    pass
-                return b
-            except BaseException as e:
-                if os.name != 'nt':
-                    _keep_pids = {p for p in (_ovpn_pid,) if p} | set(_driver_pids)
-                    for _opid in (set(_proc_descendants(os.getpid())) - before_pids - _keep_pids):
-                        try:
-                            os.kill(_opid, signal.SIGKILL)
-                        except Exception:
-                            pass
-                if isinstance(e, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
-                    raise
-                last_err = e
-                if 'unsupported platform' in str(e).lower():
-                    _CLOAKBROWSER_AVAILABLE = False
-                    break
-                if _try < 2:
-                    wait_s = (10.0 if _try == 0 else 15.0) if 'session limit' in str(e).lower() else 2.0
-                    dbg(f"CloakBrowser launch retry {_try + 1}/3: {e} (wait {int(wait_s)}s)")
-                    await asyncio.sleep(wait_s)
-                    continue
-        if 'session limit' in str(last_err or '').lower() and not _TUI_ACTIVE:
-            p_out(f"\n  {c(RED)}[!] CloakBrowser Pro: session limit reached!{W}")
-            p_out(f"  {c(GOLD)}    Wait ~4 minutes for the old seat to clear, or close another session.{W}\n")
-        if PROXY_ENABLED and not (_PLAT['is_proot'] or _PLAT['arch'] in ('aarch64', 'arm64')):
-            raise RuntimeError(f"CloakBrowser failed to launch ({last_err}) — aborting non-stealth fallback to avoid wasting proxy")
-        dbg(f"CloakBrowser failed ({last_err}) → falling back to Playwright/System Chromium")
-    elif _PLAT['is_termux_native']:
-        dbg("Termux-Native (Bionic) detected → using system Chromium + Playwright")
-
-    try:
-        from playwright.async_api import async_playwright
-    except ImportError:
-        if _pr_async_playwright is None:
-            raise
+    using_pr_fallback = False
+    if not _PLAT['is_termux_native'] and _pr_async_playwright is not None:
         async_playwright = _pr_async_playwright
+        using_pr_fallback = True
+    else:
+        if _PLAT['is_termux_native']:
+            dbg("Termux-Native (Bionic) detected → using system Chromium + Playwright")
+        from playwright.async_api import async_playwright
     pw = await async_playwright().start()
     _pw_instance = pw
     _local_pw_pid = None
@@ -5051,18 +4907,27 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
             _driver_pid = None
         _pw_instance = None
         raise RuntimeError("Termux-Native requires chromium: run 'pkg update && pkg install chromium' (or use proot-distro ubuntu)")
+    fb_headless = headless
+    fb_args = list(c_args)
+    if _PLAT['is_win']:
+        fb_args.extend(['--use-gl=angle', '--use-angle=swiftshader'])
+        if headless:
+            fb_args.append('--window-size=1280,720')
+        fb_headless = False
     try:
         b = None
         if sys_bin:
-            b = await pw.chromium.launch(executable_path=sys_bin, headless=headless, args=c_args)
+            b = await pw.chromium.launch(executable_path=sys_bin, headless=fb_headless, args=fb_args)
         else:
             try:
-                b = await pw.chromium.launch(channel='chrome', headless=headless, args=c_args)
+                b = await pw.chromium.launch(channel='chrome', headless=fb_headless, args=fb_args)
             except Exception:
-                b = await pw.chromium.launch(headless=headless, args=c_args)
+                b = await pw.chromium.launch(headless=fb_headless, args=fb_args)
         _USING_STEALTH_PATCH = True
+        if using_pr_fallback:
+            _USING_PATCHRIGHT = True
         if not _TUI_ACTIVE:
-            lbl = os.path.basename(sys_bin) if sys_bin else "Playwright Chromium"
+            lbl = os.path.basename(sys_bin) if sys_bin else ("Patchright Chromium" if using_pr_fallback else "Playwright Chromium")
             p_out(f"{c(GOLD)}[*] {lbl} [{_PLAT['tag']}] active (VPN stealth patch){W}")
         _pw_instances.append(pw)
         try:
@@ -5071,6 +4936,7 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
             if _bp:
                 _driver_pids.add(_bp)
             _BROWSER_META[b] = (_bp, pw)
+            _LAUNCHED_BROWSERS.add(b)
         except Exception:
             pass
         return b
@@ -7272,7 +7138,7 @@ _PROXY_BRIDGE: _LocalMeteringProxy | None = None
 async def _get_proxy_bridge() -> _LocalMeteringProxy:
     global _PROXY_BRIDGE
     if _PROXY_BRIDGE is None:
-        _PROXY_BRIDGE = _LocalMeteringProxy(enforce_allowlist=False, allow_cdn_direct=True, track_stats=False)
+        _PROXY_BRIDGE = _LocalMeteringProxy(enforce_allowlist=False, allow_cdn_direct=False, track_stats=False)
         await _PROXY_BRIDGE.start()
     return _PROXY_BRIDGE
 
@@ -8764,18 +8630,14 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         continue
 
                     err_low = err_msg.lower()
-                    if any(k in err_low for k in ('cloakbrowser', 'license key', 'session limit', 'browser has been closed', 'browser closed', 'connection closed', 'target page, context or browser has been closed')) and ('net::' not in err_low and 'err_' not in err_low):
-                        is_lic = any(k in err_low for k in ('cloakbrowser', 'license key', 'session limit'))
-                        b_dead = is_lic or (cur_browser is None)
+                    if any(k in err_low for k in ('browser has been closed', 'browser closed', 'connection closed', 'target page, context or browser has been closed')) and ('net::' not in err_low and 'err_' not in err_low):
+                        b_dead = cur_browser is None
                         if not b_dead:
                             try:
                                 b_dead = not cur_browser.is_connected()
                             except Exception:
                                 b_dead = True
                         if b_dead:
-                            activate_cloak_license()
-                            if 'session limit' in err_low:
-                                await asyncio.sleep(15.0)
                             if ensure_browser:
                                 async with ctx_cond:
                                     while recovering:
@@ -8812,7 +8674,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                             ctx_cond.notify_all()
                                 else:
                                     continue
-                            raise RuntimeError(f"w{wid}_browser_license_restart")
+                            raise RuntimeError(f"w{wid}_browser_relaunch_failed")
                         if not await _recover_ctx(my_gen, 'rotate'):
                             raise RuntimeError(f"w{wid}_ctx_recovery_failed")
                         continue
@@ -9415,7 +9277,6 @@ async def async_main():
     pa.add_argument('--waf-cooldown', type=float, default=25.0, help='VPN cooldown seconds when WAF threshold is reached')
     pa.add_argument('--vpn-rotate-every', type=int, default=0, help='Proactive VPN rotate/pause every N accounts')
     pa.add_argument('--no-vpn-ip-check', action='store_true', help='Skip VPN public IP check')
-    pa.add_argument('--license-key', type=str, default='')
     pa.add_argument('--two-tab', dest='two_tab', action='store_true', default=None)
     pa.add_argument('--no-two-tab', dest='two_tab', action='store_false', default=None)
     pa.add_argument('--tabs', type=int, default=0, help='Tabs per context (1-6, 0=auto/follow --two-tab)')
@@ -9587,7 +9448,6 @@ async def async_main():
         assert _calc_browser_count(12, 5200.0, no_swap=True) == 4
         assert _calc_browser_count(2, 5200.0, no_swap=True) == 2
         assert _calc_browser_count(2, 800.0, no_swap=True) == 1
-        assert _FAST_HUMAN_CONFIG['mouse_time_base'] < 100 and _FAST_HUMAN_CONFIG['idle_between_actions'] is False
         # Gate wait_for_slot wakes when target_workers scales up
         await sc.set_target_workers(4, 'DN')
         async def _wake_up():
@@ -10268,7 +10128,7 @@ async def async_main():
     elif INFO_IMPORT_ERR:
         p_out(f"{c(GOLD)}[!] Player Info Lookup DISABLED ({INFO_IMPORT_ERR}){W}")
 
-    # Ensure only 1 instance of browser.py runs so CloakBrowser seats & CPU do not collide
+    # Ensure only 1 instance of old_browser_vpn.py runs so browser & CPU resources do not collide
     _inst_lock = None
     aborted_on_errors = False
     interrupted = False
@@ -10284,7 +10144,6 @@ async def async_main():
     _api_hb_task = None
     _hb_rot_task = None
     _refill_task = None
-    activate_cloak_license(args.license_key)
     p_out(f"{c(CYAN)}[*] Preparing browser engine...{W}")
     def _new_bstate():
         st = {'born_ctx': 0, 'born_chk': 0, 'force_recycle': False, 'active': 0, 'recycling': False, 'last_relaunch': 0.0, 'gate': asyncio.Event(), 'zero_evt': asyncio.Event()}
@@ -11215,9 +11074,6 @@ async def async_main():
             if not _bt.done():
                 _bt.cancel()
         _BG_TASKS.clear()
-        if _LICENSE_SESSION_ACTIVE:
-            withdraw_cloak_license()
-            p_out(f"{c(GRAY)}[*] CloakBrowser license key withdrawn from device ✓{W}")
         _VPNPOOL_CFG['started'] = False
         _VPNPOOL_CFG['sh'] = ''
         if multi_vpn_started and multi_vpn_sh:

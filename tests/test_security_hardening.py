@@ -1623,3 +1623,86 @@ def test_local_metering_proxy_exact_wire_bytes_and_host_block(monkeypatch):
             up_srv.close()
 
     asyncio.run(_run())
+
+
+def test_provisioner_sftp_version_trap_win_offline_and_microsocks(tmp_path: Path):
+    import json
+    import os
+    import tarfile
+    from induk.provisioner import (
+        _SFTP_GW_CODE_PATHS,
+        _pack_sftp_code_tar,
+        _render_bootstrap_body,
+        _render_bootstrap_windows_body,
+        _render_gateway_setup_script,
+        _resolve_repo_dir,
+    )
+
+    repo_dir = _resolve_repo_dir()
+    assert not os.path.exists(os.path.join(repo_dir, ".ufp_version"))
+    tar_p = _pack_sftp_code_tar(repo_dir, _SFTP_GW_CODE_PATHS)
+    assert tar_p and os.path.isfile(tar_p)
+    try:
+        with tarfile.open(tar_p, "r:gz") as tf:
+            names = tf.getnames()
+            assert ".ufp_version" in names
+            ver = json.loads(tf.extractfile(".ufp_version").read().decode("utf-8"))  # type: ignore[union-attr]
+            assert isinstance(ver.get("commit"), str) and len(ver["commit"]) >= 7
+            assert "ts" in ver and "subject" in ver
+    finally:
+        os.unlink(tar_p)
+    assert not os.path.exists(os.path.join(repo_dir, ".ufp_version"))
+
+    boot_unix = _render_bootstrap_body("https://induk.test", "vps-1", "tok1")
+    assert 'trap \'rm -f "$INNER" /tmp/ufasproxy_code.tar.gz\' EXIT' in boot_unix
+
+    boot_win = _render_bootstrap_windows_body("https://induk.test", "win-1", "tok1")
+    assert "Write-Warning" in boot_win and "$global:LASTEXITCODE=0" in boot_win
+
+    gw_sc = _render_gateway_setup_script("203.0.113.55", 22, "43.128.98.125", 8080, 80, "", "https://github.com/lilvoda/ufasproxy.git")
+    assert "dnf install -y microsocks || true" in gw_sc
+    assert "pacman -Sy --noconfirm --needed microsocks || true" in gw_sc
+
+
+def test_latest_versions_ufp_version_fallback_and_github_offline_cooldown(tmp_path: Path, monkeypatch):
+    import json
+    import subprocess
+    import time
+
+    repo_dir = tmp_path / "sftp_repo"
+    repo_dir.mkdir()
+    (repo_dir / ".ufp_version").write_text(
+        json.dumps({"commit": "abc1234", "ts": 1700000000, "subject": "sftp deploy"}),
+        encoding="utf-8",
+    )
+    data_dir = tmp_path / "data"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(repo_dir), password="OwnerPass123!")
+
+    ls_remote_calls: list[float] = []
+    real_run = subprocess.run
+
+    def _fake_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and len(cmd) >= 2 and cmd[0] == "git":
+            if "ls-remote" in cmd:
+                ls_remote_calls.append(float(kwargs.get("timeout") or 0.0))
+                raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout") or 2.0)
+            if "log" in cmd:
+                return subprocess.CompletedProcess(cmd, 128, "", "fatal: not a git repository")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    with TestClient(app) as client:
+        ohdr = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        r1 = client.get("/api/v1/vps", headers=ohdr)
+        assert r1.status_code == 200
+        assert r1.json()["latest_version"] == {"commit": "abc1234", "ts": 1700000000, "subject": "sftp deploy"}
+        assert ls_remote_calls == [2.0]
+        assert app.state._latest_ver_cache["client_fail_until"] > time.monotonic()
+
+        # Simulate 60s cache expiry: cooldown suppresses repeated git ls-remote stalls
+        app.state._latest_ver_cache["ts"] = 0.0
+        r2 = client.get("/api/v1/vps", headers=ohdr)
+        assert r2.status_code == 200
+        assert r2.json()["latest_version"] == {"commit": "abc1234", "ts": 1700000000, "subject": "sftp deploy"}
+        assert ls_remote_calls == [2.0]

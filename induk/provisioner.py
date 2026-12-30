@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import ipaddress
+import json
 import os
 import re
 import shlex
+import subprocess
 import tarfile
 import tempfile
 import time
@@ -32,6 +35,32 @@ def _resolve_repo_dir() -> str:
     ).strip()
 
 
+def _read_repo_version_meta(repo_dir: str) -> dict | None:
+    """Read HEAD commit|ts|subject from git in repo_dir without modifying the working tree."""
+    try:
+        rc = subprocess.run(
+            ["git", "-c", f"safe.directory={repo_dir}", "-C", repo_dir, "log", "-1", "--abbrev=7", "--format=%h|%ct|%s"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            timeout=2.0,
+        )
+        if rc.returncode == 0 and "|" in (rc.stdout or ""):
+            h, ts_s, subj = (rc.stdout.strip().split("|", 2) + ["", "", ""])[:3]
+            commit = h.strip()[:7]
+            if commit:
+                return {
+                    "commit": commit,
+                    "ts": int(ts_s) if ts_s.isdigit() else 0,
+                    "subject": subj.strip()[:80],
+                }
+    except Exception:
+        pass
+    return None
+
+
 def _pack_sftp_code_tar(repo_dir: str, rel_paths: tuple[str, ...]) -> str:
     """Bundle local source files into a temp .tar.gz for SFTP deploy when GitHub is unavailable."""
     base = os.path.abspath(repo_dir or "")
@@ -40,6 +69,7 @@ def _pack_sftp_code_tar(repo_dir: str, rel_paths: tuple[str, ...]) -> str:
     found = [rel for rel in rel_paths if os.path.isfile(os.path.join(base, *rel.split("/")))]
     if not found:
         return ""
+    ver_meta = _read_repo_version_meta(base)
     fd, tmp_p = tempfile.mkstemp(prefix=".ufp_code_", suffix=".tar.gz")
     os.close(fd)
     try:
@@ -47,6 +77,13 @@ def _pack_sftp_code_tar(repo_dir: str, rel_paths: tuple[str, ...]) -> str:
             for rel in found:
                 src = os.path.join(base, *rel.split("/"))
                 tf.add(src, arcname=rel.replace("\\", "/"))
+            if ver_meta is not None:
+                payload = json.dumps(ver_meta, separators=(",", ":")).encode("utf-8")
+                ti = tarfile.TarInfo(name=".ufp_version")
+                ti.size = len(payload)
+                ti.mode = 0o644
+                ti.mtime = int(time.time())
+                tf.addfile(ti, io.BytesIO(payload))
         if os.name != "nt":
             os.chmod(tmp_p, 0o600)
         return tmp_p
@@ -98,7 +135,7 @@ def validate_supported_os_release(os_release_text: str) -> tuple[str, str]:
     if not os_id:
         raise UnsupportedOSError("Unsupported OS: missing ID in /etc/os-release")
     if os_id == "alpine":
-        raise UnsupportedOSError("Unsupported OS: alpine (musl libc is incompatible with Chromium/CloakBrowser client)")
+        raise UnsupportedOSError("Unsupported OS: alpine (musl libc is incompatible with Chromium/Patchright client)")
     pkg_mgr = _DISTRO_PKG_MGR.get(os_id, "")
     if not pkg_mgr:
         id_like = kv.get("ID_LIKE", "").lower().split()
@@ -249,7 +286,7 @@ fi
 mkdir -p "$BOOT_TMP"
 INNER="$(mktemp "$BOOT_TMP/ufp_boot.XXXXXX")"
 chmod 600 "$INNER"
-trap 'rm -f "$INNER"' EXIT
+trap 'rm -f "$INNER" /tmp/ufasproxy_code.tar.gz' EXIT
 cat > "$INNER" <<'UFP_BOOT_INNER'
 {linux_body}
 UFP_BOOT_INNER
@@ -319,7 +356,7 @@ def _render_bootstrap_windows_body(
         "$env:GIT_TERMINAL_PROMPT='0'\n"
         "$wd=if((Test-Path '.\\agent.py')-and(Test-Path '.\\.git')){(Get-Location).Path}else{Join-Path $env:USERPROFILE 'ufasproxy'}\n"
         "$wds=$wd.Replace('\\','/')\n"
-        f"if(-not(Test-Path(Join-Path $wd '.git'))){{if(Test-Path $wd){{Remove-Item -Recurse -Force $wd}};& git clone -- {_ps_quote(repo_url)} $wd;if($LASTEXITCODE -ne 0){{exit $LASTEXITCODE}}}}else{{& git -c \"safe.directory=$wds\" -C $wd pull --ff-only;if($LASTEXITCODE -ne 0){{exit $LASTEXITCODE}}}}\n"
+        f"if(-not(Test-Path(Join-Path $wd '.git'))){{if(Test-Path $wd){{Remove-Item -Recurse -Force $wd}};& git clone -- {_ps_quote(repo_url)} $wd;if($LASTEXITCODE -ne 0){{exit $LASTEXITCODE}}}}else{{& git -c \"safe.directory=$wds\" -C $wd pull --ff-only;if($LASTEXITCODE -ne 0){{Write-Warning 'git pull failed (offline?); continuing with existing checkout';$global:LASTEXITCODE=0}}}}\n"
         + ";".join(env_set) + "\n"
         "& (Join-Path $wd 'install.ps1') -StartAgent\n"
     )
@@ -618,8 +655,10 @@ def _render_gateway_setup_script(
         '  [ "$_apt_ok" -eq 1 ] || exit 100',
         "elif command -v dnf >/dev/null 2>&1; then",
         "  dnf install -y git python3 curl ca-certificates openssl openvpn ufw fail2ban iproute",
+        "  dnf install -y microsocks || true",
         "elif command -v pacman >/dev/null 2>&1; then",
         "  pacman -Sy --noconfirm --needed git python curl ca-certificates openssl openvpn ufw fail2ban iproute2",
+        "  pacman -Sy --noconfirm --needed microsocks || true",
         "else",
         '  echo "[!] Unsupported package manager for gateway" >&2; exit 1',
         "fi",

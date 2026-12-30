@@ -138,7 +138,25 @@ def _read_git_version(work_dir: str) -> dict:
         )
         if rc.returncode == 0 and "|" in (rc.stdout or ""):
             h, ts_s, subj = (rc.stdout.strip().split("|", 2) + ["", "", ""])[:3]
-            return {"commit": h.strip()[:7], "ts": int(ts_s) if ts_s.isdigit() else 0, "subject": subj.strip()[:80], "track": track}
+            h_clean = h.strip()[:7]
+            if h_clean and h_clean.lower() != "unknown":
+                return {"commit": h_clean, "ts": int(ts_s) if ts_s.isdigit() else 0, "subject": subj.strip()[:80], "track": track}
+    except Exception:
+        pass
+    ver_fp = os.path.join(work_dir, ".ufp_version")
+    try:
+        if os.path.isfile(ver_fp):
+            data = json.loads(open(ver_fp, "r", encoding="utf-8-sig").read() or "{}")
+            if isinstance(data, dict):
+                c_val = str(data.get("commit") or "").strip()[:7]
+                if c_val and c_val.lower() != "unknown":
+                    try:
+                        ts_val = int(data.get("ts", 0))
+                    except (TypeError, ValueError):
+                        ts_val = 0
+                    subj_val = str(data.get("subject") or "").strip()[:80]
+                    trk_val = str(data.get("track") or track).strip() or track
+                    return {"commit": c_val, "ts": ts_val, "subject": subj_val, "track": trk_val}
     except Exception:
         pass
     return {"commit": "unknown", "ts": 0, "subject": "", "track": track}
@@ -245,6 +263,7 @@ class MuseAgent:
         self._inflight_cmds: dict[str, dict] = {}
         self._stop_requested = False
         self._dead_crash_logs: list[str] = []
+        self._pointer_fail_until: float = 0.0
         self._start_linux_chrome_deps_bg()
 
     def _linux_chrome_deps_needed(self) -> bool:
@@ -889,6 +908,8 @@ class MuseAgent:
     def resolve_pointer_config(self, pointer_url: str) -> dict[str, str]:
         if not pointer_url:
             return {}
+        if time.monotonic() < getattr(self, "_pointer_fail_until", 0.0):
+            return {}
         try:
             sp = urllib.parse.urlsplit(pointer_url)
             if sp.scheme.lower() != "https" and (sp.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
@@ -897,7 +918,7 @@ class MuseAgent:
                 pointer_url,
                 headers={"User-Agent": "ufasproxy-agent/1.0", "Cache-Control": "no-cache"},
             )
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with urllib.request.urlopen(req, timeout=4) as r:
                 raw_p = r.read(256 * 1024 + 1)
                 if len(raw_p) > 256 * 1024:
                     return {}
@@ -907,8 +928,10 @@ class MuseAgent:
                 clean = self._is_valid_http_url(str(data.get(k) or ""))
                 if clean:
                     out[k] = clean
+            self._pointer_fail_until = 0.0
             return out
         except Exception:
+            self._pointer_fail_until = time.monotonic() + 120.0
             return {}
 
     def resolve_pointer_url(self, pointer_url: str) -> str | None:
@@ -2348,10 +2371,12 @@ def load_agent_env_defaults(work_dir: str, environ: dict[str, str] | None = None
     cands = [os.path.join(work_dir, ".agent_state", "agent.env"), os.path.join(work_dir, ".env")]
     if os.name != "nt":
         cands.append("/etc/ufasproxy-agent/env")
-    cands.append(os.path.join(work_dir, "token.env"))
+    tok_env_fp = os.path.join(work_dir, "token.env")
+    cands.append(tok_env_fp)
     for fp in cands:
         if not os.path.isfile(fp):
             continue
+        is_tok_env = (fp == tok_env_fp)
         loaded_any = False
         with contextlib.suppress(OSError):
             for raw in open(fp, encoding="utf-8-sig", errors="ignore"):
@@ -2364,6 +2389,8 @@ def load_agent_env_defaults(work_dir: str, environ: dict[str, str] | None = None
                 k, v = k.strip(), v.strip()
                 if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
                     v = v[1:-1]
+                if k == "UFASPROXY_TOKEN" and is_tok_env and MuseAgent._is_induk_vpn_url(env.get("UFASPROXY_URL", "")):
+                    continue
                 if k in keys and v and not env.get(k):
                     env[k] = v
                     loaded_any = True

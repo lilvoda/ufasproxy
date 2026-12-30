@@ -2,7 +2,7 @@ import json
 import sys
 import types
 
-# Allow running unit tests inside .venv_induk without full Playwright/CloakBrowser binaries
+# Allow running unit tests inside .venv_induk without full Patchright/Playwright binaries
 if "playwright" not in sys.modules:
     try:
         import playwright.async_api  # noqa: F401
@@ -997,7 +997,7 @@ def test_parallel_cdp_drag_waf_streak_and_graceful_signal(monkeypatch):
         monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", False)
         ok1 = await obv._human_drag(page, None, 50.0, 20.0, 200.0, fast=True)
         assert ok1 is True and moves[0][0] == "move" and moves[1] == ("down",) and moves[-1] == ("up",)
-        assert abs(moves[2][1] - 250.0) < 0.01
+        assert len(moves) >= 4 and abs(moves[-2][1] - 250.0) < 0.01
 
     _asyncio.run(_run_mouse())
 
@@ -1023,15 +1023,6 @@ def test_parallel_cdp_drag_waf_streak_and_graceful_signal(monkeypatch):
 
     # Preserve swapless OOM budget guard in _calc_browser_count
     assert obv._calc_browser_count(12, 5200.0, no_swap=True) == 4
-
-    # CloakBrowser cache helper reuses populated ~/.cloakbrowser when .cloak_old_cache is empty
-    import os as _os, tempfile as _tf
-    with _tf.TemporaryDirectory() as _td_cb:
-        _sc = _os.path.join(_td_cb, "repo")
-        _hm = _os.path.join(_td_cb, "home")
-        _os.makedirs(_os.path.join(_hm, ".cloakbrowser", "chromium-1"), exist_ok=True)
-        assert obv._resolve_cloak_cache_dir("", _sc, _hm) == _os.path.join(_hm, ".cloakbrowser")
-        assert obv._resolve_cloak_cache_dir("/custom/cb", _sc, _hm) == "/custom/cb"
 
     # Graceful loop cancellation avoids raw SystemExit inside select()
     async def _run_sig():
@@ -1115,7 +1106,6 @@ def test_cross_os_platform_and_windows_chromium_detection(tmp_path, monkeypatch)
     fake_chrome.parent.mkdir(parents=True)
     fake_chrome.write_text("", encoding="utf-8")
     monkeypatch.setitem(obv._PLAT, "is_win", True)
-    monkeypatch.delenv("CLOAKBROWSER_BINARY_PATH", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setenv("PROGRAMFILES", "")
     monkeypatch.setenv("PROGRAMFILES(X86)", "")
@@ -3412,7 +3402,6 @@ def test_patchright_clean_chrome_cdp_launch_and_cleanup(tmp_path, monkeypatch):
     monkeypatch.setattr(obv, "_ensure_xvfb_display", lambda force_new=False: ":91")
     monkeypatch.setitem(obv._PLAT, "is_win", False)
     monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
-    monkeypatch.delenv("UFASPROXY_USE_CLOAKBROWSER", raising=False)
     monkeypatch.setattr(obv, "_alloc_free_port", lambda: 41234)
     ud_root = tmp_path / "cdp_profile"
     monkeypatch.setattr(obv.tempfile, "mkdtemp", lambda prefix="obv_cdp_": (ud_root.mkdir(exist_ok=True) or str(ud_root)))
@@ -4011,7 +4000,6 @@ def test_cross_os_xvfb_arm64_proot_and_termux_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(obv, "_ensure_xvfb_display", lambda force_new=False: None)
     monkeypatch.setitem(obv._PLAT, "is_proot", True)
     monkeypatch.setitem(obv._PLAT, "is_android", True)
-    monkeypatch.delenv("UFASPROXY_USE_CLOAKBROWSER", raising=False)
     monkeypatch.setattr(obv, "_alloc_free_port", lambda: 42345)
     monkeypatch.setattr(obv.subprocess, "Popen", lambda cmd, **kw: (launched_cmds.append(cmd) or _FakeProc()))
     monkeypatch.setattr(obv.urllib.request, "build_opener", lambda *a: _Opener())
@@ -4227,7 +4215,7 @@ def test_patchright_perf_flags_bridge_and_slider_inner_edge(monkeypatch):
     obv._PROXY_BRIDGE = None
     try:
         pb = _asyncio.run(obv._get_proxy_bridge())
-        assert pb.allow_cdn_direct is True
+        assert pb.allow_cdn_direct is False
     finally:
         if obv._PROXY_BRIDGE is not None:
             _asyncio.run(obv._PROXY_BRIDGE.stop())
@@ -4470,7 +4458,6 @@ def test_tier_s_and_a_wingui_redirect_guard_early_slider_fonts_and_cancel_cleanu
     monkeypatch.setitem(obv._PLAT, "is_win", True)
     monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
     monkeypatch.setitem(obv._PLAT, "is_proot", False)
-    monkeypatch.delenv("UFASPROXY_USE_CLOAKBROWSER", raising=False)
     monkeypatch.setattr(obv, "_alloc_free_port", lambda: 43210)
     ud_win = tmp_path / "win_cdp"
     monkeypatch.setattr(obv.tempfile, "mkdtemp", lambda prefix="obv_cdp_": (ud_win.mkdir(exist_ok=True) or str(ud_win)))
@@ -4671,7 +4658,6 @@ def test_wsl_gpu_flags_fast_win_start_scale_up_and_warm_batch_refill(tmp_path, m
     fake_chrome.write_text("", encoding="utf-8")
     monkeypatch.setattr(obv, "_find_google_chrome", lambda: str(fake_chrome))
     monkeypatch.setattr(obv, "_PATCHRIGHT_AVAILABLE", True)
-    monkeypatch.delenv("UFASPROXY_USE_CLOAKBROWSER", raising=False)
     monkeypatch.setattr(obv, "_alloc_free_port", lambda: 43211)
     monkeypatch.setattr(obv, "_ensure_xvfb_display", lambda force_new=False: ":99")
     monkeypatch.setattr(obv, "_LAST_XVFB", None)
@@ -5070,6 +5056,131 @@ def test_info_https_proxy_tls_wrap_and_default_443(monkeypatch):
     assert wrapped == [(raw_sock, "tls.proxy.example")]
     assert b"CONNECT game.mlbb.example:5500 HTTP/1.1" in bytes(tls_sock.sent)
     assert b"Proxy-Authorization: Basic " in bytes(tls_sock.sent)
+
+
+def test_client_bugfixes_bridge_chrome_xvfb_and_t001_nav_race(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+    import old_browser_vpn as obv
+
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", obv._USING_PATCHRIGHT)
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT_LINUX", obv._USING_PATCHRIGHT_LINUX)
+    monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", obv._USING_STEALTH_PATCH)
+    monkeypatch.setattr(obv, "_driver_pid", obv._driver_pid)
+    monkeypatch.setattr(obv, "_pw_instance", obv._pw_instance)
+
+    # 1. _get_proxy_bridge disables allow_cdn_direct so non-metered slots never leak CDN IPs
+    saved_pb = obv._PROXY_BRIDGE
+    obv._PROXY_BRIDGE = None
+    try:
+        pb = _asyncio.run(obv._get_proxy_bridge())
+        assert pb.allow_cdn_direct is False
+    finally:
+        if obv._PROXY_BRIDGE is not None:
+            _asyncio.run(obv._PROXY_BRIDGE.stop())
+        obv._PROXY_BRIDGE = saved_pb
+
+    # 2a. Windows _find_google_chrome falls back to ms-playwright Chromium / Edge when Google Chrome is absent
+    monkeypatch.setitem(obv._PLAT, "is_win", True)
+    monkeypatch.delenv("UFASPROXY_CHROME_PATH", raising=False)
+    monkeypatch.delenv("UFASPROXY_CHROMIUM_PATH", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("PROGRAMFILES", "")
+    monkeypatch.setenv("PROGRAMFILES(X86)", "")
+    monkeypatch.setattr(obv.shutil, "which", lambda _n: None)
+    edge_exe = tmp_path / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+    edge_exe.parent.mkdir(parents=True)
+    edge_exe.write_text("", encoding="utf-8")
+    assert obv._find_google_chrome() == str(edge_exe)
+    pw_chr = tmp_path / "ms-playwright" / "chromium-1200" / "chrome-win64" / "chrome.exe"
+    pw_chr.parent.mkdir(parents=True)
+    pw_chr.write_text("", encoding="utf-8")
+    assert obv._find_google_chrome() == str(pw_chr)
+
+    # 2b. _launch_browser_smart_locked fallback honors WinGUI + SwiftShader when chrome_bin is None
+    launch_calls = []
+    class _FbBrowser:
+        pass
+    class _FbPW:
+        def __init__(self):
+            class _C:
+                async def launch(self, **kw):
+                    launch_calls.append(kw)
+                    return _FbBrowser()
+            self.chromium = _C()
+        async def start(self): return self
+        async def stop(self): pass
+    monkeypatch.setattr(obv, "_find_google_chrome", lambda: None)
+    monkeypatch.setattr(obv, "_find_system_chromium", lambda: None)
+    monkeypatch.setattr(obv, "_pr_async_playwright", lambda: _FbPW())
+    monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+    monkeypatch.setitem(obv._PLAT, "is_proot", False)
+    fb_b = _asyncio.run(obv._launch_browser_smart_locked(headless=True))
+    assert fb_b is not None and len(launch_calls) == 1
+    assert launch_calls[0]["headless"] is False
+    assert "--use-gl=angle" in launch_calls[0]["args"]
+    assert "--use-angle=swiftshader" in launch_calls[0]["args"]
+    assert "--window-size=1280,720" in launch_calls[0]["args"]
+    obv._BROWSER_META.pop(fb_b, None)
+    obv._LAUNCHED_BROWSERS.discard(fb_b)
+    obv._pw_instances.clear()
+    obv._pw_instance = None
+
+    # 3. _close_cdp_browser stops Xvfb inside _proc_clean after Chrome termination, off event-loop thread
+    order = []
+    class _FakeB2:
+        async def close(self): pass
+    b2 = _FakeB2()
+    obv._BROWSER_META[b2] = (999123, None)
+    obv._CDP_PROCS[999123] = ("proc_entry", None)
+    obv._CDP_XVFBS[999123] = ("xv_entry", ":99")
+    monkeypatch.setattr(obv, "_terminate_cdp_proc_entry", lambda e: order.append(("term", e)))
+    monkeypatch.setattr(obv, "_kill_pid_tree", lambda p: order.append(("kill", p)))
+    monkeypatch.setattr(obv, "_stop_xvfb_entry", lambda x: order.append(("xvfb", x)))
+    async def _fake_blocking(fn, *a, **kw):
+        order.append(("blocking_enter", None))
+        fn(*a)
+        order.append(("blocking_exit", None))
+    monkeypatch.setattr(obv, "_run_daemon_blocking", _fake_blocking)
+    _asyncio.run(obv._close_cdp_browser(b2))
+    assert order == [
+        ("blocking_enter", None),
+        ("term", ("proc_entry", None)),
+        ("kill", 999123),
+        ("xvfb", ("xv_entry", ":99")),
+        ("blocking_exit", None),
+    ]
+
+    # 4. _solve_waf_impl breaks with success when T001 arrives and navigation destroys execution context
+    class _NavPage:
+        def __init__(self):
+            self._handlers = {}
+            self.eval_calls = 0
+        def on(self, ev, fn):
+            self._handlers.setdefault(ev, []).append(fn)
+        def remove_listener(self, ev, fn):
+            pass
+        async def evaluate(self, js, *a):
+            self.eval_calls += 1
+            if self.eval_calls == 1:
+                return {"vis": True, "failed": False}
+            if self.eval_calls == 2:
+                return {"x": 50, "y": 50, "w": 40, "h": 40, "mt": 180, "tx": 50}
+            class _Resp:
+                url = "https://example.com/verify"
+                headers = {"content-type": "application/json"}
+                async def text(self):
+                    return '{"VerifyCode":"T001","VerifyResult":true}'
+            for fn in self._handlers.get("response", []):
+                await fn(_Resp())
+            raise RuntimeError("Page.evaluate: Execution context was destroyed, most likely because of a navigation")
+    async def _fast_drag(*a, **kw):
+        return True
+    monkeypatch.setattr(obv, "_human_drag", _fast_drag)
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", False)
+    nav_page = _NavPage()
+    assert _asyncio.run(obv._solve_waf_impl(nav_page, None)) is True
+    assert nav_page.eval_calls == 4
+
 
 
 

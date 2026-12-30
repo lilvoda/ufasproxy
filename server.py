@@ -222,6 +222,9 @@ def discover_multi_ovpn_configs(
     auth_map: dict[str, str] = {}
     fallback_auth = ""
     for d in dirs:
+        if not os.path.isdir(d):
+            LOG.warning("Skipping missing ovpn_dir: %s", d)
+            continue
         cfgs, d_auth = discover_ovpn_configs(d, shuffle=False)
         abs_auth = os.path.abspath(d_auth) if d_auth else ""
         if abs_auth and not fallback_auth:
@@ -4470,12 +4473,14 @@ class GatewayServer:
             if os.path.isfile(af):
                 os.remove(af)
         os.makedirs(backup_dir, exist_ok=True)
-        for cfg in glob.glob(os.path.join(abs_d, "*.ovpn")):
-            target = os.path.join(backup_dir, os.path.basename(cfg))
-            if os.path.exists(target):
-                os.remove(cfg)
-            else:
-                shutil.move(cfg, target)
+        with os.scandir(abs_d) as it:
+            for ent in it:
+                if ent.is_file() and ent.name.lower().endswith((".ovpn", ".crt", ".key", ".pem")):
+                    target = os.path.join(backup_dir, ent.name)
+                    if os.path.exists(target):
+                        os.remove(ent.path)
+                    else:
+                        shutil.move(ent.path, target)
         shutil.rmtree(abs_d, ignore_errors=True)
 
     def _detach_auth_dir(self, dpath: str, reason: str) -> tuple[str, list[str]] | None:

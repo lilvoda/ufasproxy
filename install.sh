@@ -704,7 +704,7 @@ EOF
 
 install_client() {
   if [[ "$IS_TERMUX_NATIVE" -eq 1 ]]; then
-    echo "[*] Native Termux detected — setting up proot-distro Ubuntu (glibc required for Playwright/CloakBrowser)..."
+    echo "[*] Native Termux detected — setting up proot-distro Ubuntu (glibc required for Patchright/Chromium)..."
     pkg update -y
     pkg install -y proot-distro
     local pd_root="${PREFIX:-/data/data/com.termux/files/usr}/var/lib/proot-distro/installed-rootfs/ubuntu"
@@ -807,12 +807,7 @@ EOF
       echo "[!] Unrecognized package manager; skipping Chromium OS library install (install manually if launch fails)." >&2
     fi
   fi
-  if [[ "$(uname -m)" != "x86_64" ]] && ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
-    "$vpy" -m patchright install chromium 2>/dev/null || "$vpy" -m playwright install chromium || true
-  fi
-  if ! CLOAKBROWSER_CACHE_DIR="$SCRIPT_DIR/.cloak_old_cache" \
-    "$vpy" -c "from cloakbrowser.download import ensure_binary; p=ensure_binary(license_key=None); print('[*] CloakBrowser binary:', p)"; then
-    echo "[!] CloakBrowser binary unavailable; installing Patchright/Playwright Chromium fallback..."
+  if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
     "$vpy" -m patchright install chromium 2>/dev/null || "$vpy" -m playwright install chromium || true
   fi
 

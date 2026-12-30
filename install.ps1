@@ -50,21 +50,24 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $Vpy -m pip install -r (Join-Path $ScriptDir "requirements.txt")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# [3/4] CloakBrowser binary (reuse ~/.cloakbrowser if present, fallback to Playwright Chromium)
-Write-Host "[3/4] Checking CloakBrowser binary..."
-$UserCb = Join-Path $env:USERPROFILE ".cloakbrowser"
-if (Test-Path $UserCb) {
-    $env:CLOAKBROWSER_CACHE_DIR = $UserCb
+# [3/4] Chrome / Patchright Chromium binary
+Write-Host "[3/4] Checking Chrome / Patchright Chromium binary..."
+$ChromeCands = @(
+    $env:UFASPROXY_CHROME_PATH,
+    $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Google\Chrome\Application\chrome.exe" }),
+    $(if ($env:PROGRAMFILES) { Join-Path $env:PROGRAMFILES "Google\Chrome\Application\chrome.exe" }),
+    $(if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} "Google\Chrome\Application\chrome.exe" })
+) | Where-Object { $_ -and (Test-Path $_ -PathType Leaf) }
+if ($ChromeCands) {
+    Write-Host "[*] System Chrome found: $($ChromeCands[0])"
 } else {
-    $env:CLOAKBROWSER_CACHE_DIR = Join-Path $ScriptDir ".cloak_old_cache"
-}
-try {
-    & $Vpy -c "from cloakbrowser.download import ensure_binary; print('[*] CloakBrowser binary:', ensure_binary(license_key=None))"
-    if ($LASTEXITCODE -ne 0) { throw "ensure_binary exit $LASTEXITCODE" }
-} catch {
-    Write-Host "[!] CloakBrowser binary unavailable; installing Playwright Chromium fallback..."
-    & $Vpy -m playwright install chromium
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Write-Host "[*] System Chrome not found; installing Patchright Chromium..."
+    & $Vpy -m patchright install chromium
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[!] Patchright Chromium install failed; trying Playwright Chromium fallback..."
+        & $Vpy -m playwright install chromium
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
 }
 
 # [4/4] Self-test

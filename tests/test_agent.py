@@ -553,6 +553,7 @@ def test_cross_os_env_defaults_os_info_and_venv_resolution(tmp_path, monkeypatch
     (tmp_path / "token.env").write_text("UFASPROXY_URL=http://1.2.3.4:8080\nUFASPROXY_TOKEN=gw-tok\n", encoding="utf-8")
     orig_isfile = ag_mod.os.path.isfile
     monkeypatch.setattr(ag_mod.os.path, "isfile", lambda p: False if str(p) == "/etc/ufasproxy-agent/env" else orig_isfile(p))
+    monkeypatch.delenv("UFASPROXY_TOKEN", raising=False)
     env = {"VPS_ID": "override-id"}
     ag_mod.load_agent_env_defaults(str(tmp_path), env)
     assert env["VPS_ID"] == "override-id"
@@ -1016,6 +1017,88 @@ def test_agent_transient_resume_failure_and_quota_exceeded_preserved(tmp_path, m
     st_f.write_text(json.dumps({"stats": {"status": "DONE", "total": 10, "checked": 10}}), encoding="utf-8")
     reattached_d = ag.load_or_reattach_job()
     assert reattached_d is None and ag.active_job is None and uploaded == [True]
+
+
+def test_agent_bugfixes_token_env_pointer_cooldown_and_ufp_version(tmp_path, monkeypatch):
+    import agent as ag_mod
+
+    # 1. load_agent_env_defaults skips token.env UFASPROXY_TOKEN when UFASPROXY_URL targets /api/v1/agent/vpn
+    st = tmp_path / ".agent_state"
+    st.mkdir()
+    (st / "agent.env").write_text(
+        "VPS_ID=w-1\nINDUK_URL=https://induk.example\nAGENT_TOKEN=ag-secret\n"
+        "UFASPROXY_URL=https://induk.example/api/v1/agent/vpn\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "token.env").write_text("UFASPROXY_URL=http://1.2.3.4:8080\nUFASPROXY_TOKEN=stale-gw-tok\n", encoding="utf-8")
+    orig_isfile = ag_mod.os.path.isfile
+    monkeypatch.setattr(ag_mod.os.path, "isfile", lambda p: False if str(p) == "/etc/ufasproxy-agent/env" else orig_isfile(p))
+    monkeypatch.delenv("UFASPROXY_TOKEN", raising=False)
+    env = ag_mod.load_agent_env_defaults(str(tmp_path), {})
+    assert env["UFASPROXY_URL"] == "https://induk.example/api/v1/agent/vpn"
+    assert "UFASPROXY_TOKEN" not in env
+    ag = MuseAgent(
+        vps_id=env["VPS_ID"],
+        induk_url=env["INDUK_URL"],
+        token=env["AGENT_TOKEN"],
+        work_dir=str(tmp_path),
+        ufasproxy_url=env["UFASPROXY_URL"],
+        ufasproxy_token=env.get("UFASPROXY_TOKEN", ""),
+    )
+    assert ag.ufasproxy_token == "ag-secret"
+
+    # 2. resolve_pointer_config uses timeout=4, sets 120s cooldown on error, and resets on success
+    seen_calls = []
+    fail_mode = {"fail": True}
+    class _FakeResp:
+        def __init__(self, body: bytes):
+            self._b = body
+        def read(self, _n=-1):
+            return self._b
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    def _fake_urlopen(req, timeout=None):
+        seen_calls.append(timeout)
+        if fail_mode["fail"]:
+            raise OSError("network unreachable")
+        return _FakeResp(b'{"induk_url":"https://induk2.example/"}')
+    monkeypatch.setattr(ag_mod.urllib.request, "urlopen", _fake_urlopen)
+    assert ag.resolve_pointer_config("https://raw.githubusercontent.com/u/r/main/ptr.json") == {}
+    assert seen_calls == [4]
+    assert ag._pointer_fail_until > ag_mod.time.monotonic()
+    # Second call during cooldown skips urlopen completely
+    assert ag.resolve_pointer_config("https://raw.githubusercontent.com/u/r/main/ptr.json") == {}
+    assert seen_calls == [4]
+    # After cooldown expires, success resets _pointer_fail_until
+    ag._pointer_fail_until = 0.0
+    fail_mode["fail"] = False
+    assert ag.resolve_pointer_config("https://raw.githubusercontent.com/u/r/main/ptr.json") == {"induk_url": "https://induk2.example"}
+    assert seen_calls == [4, 4]
+    assert ag._pointer_fail_until == 0.0
+
+    # 3. _read_git_version falls back to .ufp_version when git fails or returns unknown
+    ver_dir = tmp_path / "sftp_worker"
+    ver_dir.mkdir()
+    (ver_dir / ".ufp_version").write_text(
+        json.dumps({"commit": "abc1234", "ts": 1700000000, "subject": "sftp release", "track": "client"}),
+        encoding="utf-8",
+    )
+    class _FailGit:
+        returncode = 128
+        stdout = ""
+    monkeypatch.setattr(ag_mod.subprocess, "run", lambda *a, **kw: _FailGit())
+    assert ag_mod._read_git_version(str(ver_dir)) == {
+        "commit": "abc1234",
+        "ts": 1700000000,
+        "subject": "sftp release",
+        "track": "client",
+    }
+    class _UnknownGit:
+        returncode = 0
+        stdout = "unknown|0|"
+    monkeypatch.setattr(ag_mod.subprocess, "run", lambda *a, **kw: _UnknownGit())
+    assert ag_mod._read_git_version(str(ver_dir))["commit"] == "abc1234"
+
 
 
 

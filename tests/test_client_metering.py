@@ -11,7 +11,7 @@ _REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_DIR not in sys.path:
     sys.path.insert(0, _REPO_DIR)
 
-# Allow running unit tests inside .venv_induk without full Playwright/CloakBrowser binaries
+# Allow running unit tests inside .venv_induk without full Patchright/Playwright binaries
 if "playwright" not in sys.modules:
     try:
         import playwright.async_api  # noqa: F401

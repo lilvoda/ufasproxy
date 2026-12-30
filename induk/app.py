@@ -2831,7 +2831,8 @@ def create_app(
         await _release_broker_leases(owner_user=uname)
         return {"ok": True, "deleted": uname}
 
-    _latest_ver_cache: dict = {"ts": 0.0, "owner": None, "client": None}
+    _latest_ver_cache: dict = {"ts": 0.0, "owner": None, "client": None, "client_fail_until": 0.0}
+    app.state._latest_ver_cache = _latest_ver_cache
     _latest_ver_lock = asyncio.Lock()
 
     async def _get_latest_versions(force: bool = False) -> tuple[dict, dict]:
@@ -2860,8 +2861,10 @@ def create_app(
 
             prev_client = dict(_latest_ver_cache["client"]) if _latest_ver_cache["client"] else {"commit": "", "ts": 0, "subject": "ufas-client"}
             client_repo_url = (os.environ.get("UFASPROXY_CLIENT_REPO_URL") or "https://github.com/lilvoda/ufas-client.git").strip()
+            fail_until_cur = float(_latest_ver_cache.get("client_fail_until") or 0.0)
+            skip_client_remote = (not force) and (now_m2 < fail_until_cur)
 
-            def _fetch_sync() -> tuple[dict, dict]:
+            def _fetch_sync() -> tuple[dict, dict, float]:
                 owner_res = {"commit": "", "ts": 0, "subject": ""}
                 git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
                 try:
@@ -2879,33 +2882,55 @@ def create_app(
                         owner_res = {"commit": h.strip()[:7], "ts": int(ts_s) if ts_s.isdigit() else 0, "subject": subj.strip()[:80]}
                 except Exception:
                     pass
-
-                client_res = dict(prev_client)
-                if client_repo_url and client_repo_url.lower() not in ("off", "none"):
+                if not owner_res["commit"]:
+                    ver_file = os.path.join(resolved_repo, ".ufp_version")
                     try:
-                        rc2 = subprocess.run(
-                            ["git", "ls-remote", client_repo_url, "HEAD"],
-                            capture_output=True,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                            env=git_env,
-                            timeout=4.0,
-                        )
-                        if rc2.returncode == 0 and rc2.stdout:
-                            m_sha = re.match(r"^([0-9a-fA-F]{7,40})\s+", rc2.stdout.strip())
-                            if m_sha:
-                                client_res = {"commit": m_sha.group(1)[:7], "ts": 0, "subject": "ufas-client"}
+                        if os.path.isfile(ver_file):
+                            with open(ver_file, "r", encoding="utf-8") as fh:
+                                vd = json.load(fh)
+                            if isinstance(vd, dict) and str(vd.get("commit") or "").strip():
+                                ts_raw = vd.get("ts")
+                                ts_val = int(ts_raw) if isinstance(ts_raw, (int, float)) or (isinstance(ts_raw, str) and ts_raw.isdigit()) else 0
+                                owner_res = {
+                                    "commit": str(vd["commit"]).strip()[:7],
+                                    "ts": ts_val,
+                                    "subject": str(vd.get("subject") or "").strip()[:80],
+                                }
                     except Exception:
                         pass
+
+                client_res = dict(prev_client)
+                new_fail_until = fail_until_cur
+                if client_repo_url and client_repo_url.lower() not in ("off", "none"):
+                    if not skip_client_remote:
+                        try:
+                            rc2 = subprocess.run(
+                                ["git", "ls-remote", client_repo_url, "HEAD"],
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                env=git_env,
+                                timeout=2.0,
+                            )
+                            m_sha = re.match(r"^([0-9a-fA-F]{7,40})\s+", (rc2.stdout or "").strip()) if rc2.returncode == 0 else None
+                            if m_sha:
+                                client_res = {"commit": m_sha.group(1)[:7], "ts": 0, "subject": "ufas-client"}
+                                new_fail_until = 0.0
+                            else:
+                                new_fail_until = time.monotonic() + 300.0
+                        except Exception:
+                            new_fail_until = time.monotonic() + 300.0
                 else:
                     client_res = {"commit": "", "ts": 0, "subject": "ufas-client"}
-                return owner_res, client_res
+                    new_fail_until = 0.0
+                return owner_res, client_res, new_fail_until
 
-            owner_ver, client_ver = await asyncio.to_thread(_fetch_sync)
+            owner_ver, client_ver, new_fail_until = await asyncio.to_thread(_fetch_sync)
             _latest_ver_cache["ts"] = time.monotonic()
             _latest_ver_cache["owner"] = owner_ver
             _latest_ver_cache["client"] = client_ver
+            _latest_ver_cache["client_fail_until"] = new_fail_until
             return dict(owner_ver), dict(client_ver)
 
     async def _list_nodes_live(self_db=None, owner_user: str | None = None) -> tuple[list[dict], dict]:

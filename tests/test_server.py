@@ -3511,3 +3511,40 @@ def test_udp_mssfix_clamps_to_low_wan_mtu(tmp_path):
     assert cmd[idx + 1] == "1140"
     mgr._wan_mtu = 600
     assert mgr._udp_mssfix() == 576
+
+
+def test_discover_multi_skips_missing_dir_and_cleanup_preserves_certs(tmp_path):
+    import pytest
+
+    with pytest.raises(FileNotFoundError):
+        _srv.discover_ovpn_configs(str(tmp_path / "does-not-exist"))
+
+    d_ok = tmp_path / "vpns-proton"
+    d_ok.mkdir()
+    (d_ok / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (d_ok / "sg-01.protonvpn.udp.ovpn").write_text("client\nproto udp\nremote 198.51.100.1 1194\n", encoding="utf-8")
+    d_miss = tmp_path / "vpns-missing"
+
+    cfgs, auth_map, fb = _srv.discover_multi_ovpn_configs([str(d_ok), str(d_miss)], udp_only=True)
+    assert len(cfgs) == 1 and cfgs[0].endswith("sg-01.protonvpn.udp.ovpn")
+    assert auth_map[cfgs[0]] == str((d_ok / "auth.txt").resolve())
+    assert fb == str((d_ok / "auth.txt").resolve())
+
+    # GatewayServer._api_reload survives a missing dir in _ovpn_dir_raw
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(d_ok), auth_file=str(d_ok / "auth.txt"), state_dir=str(tmp_path / "st"))
+    gw = _srv.GatewayServer(ovpn_dir=[str(d_ok), str(d_miss)], max_slots=1, public_ip="127.0.0.1", slot_manager=mgr)
+    st, res = asyncio.run(gw._api_reload())
+    assert st == 200 and res["ok"] is True and res["total_configs"] == 1
+
+    # _cleanup_auth_dir_files preserves .ovpn, .crt, .key, .pem into _ovpn_backup/<prov>
+    d_bad = tmp_path / "vpns-nord"
+    d_bad.mkdir()
+    for fn in ("us1.nordvpn.com.udp.ovpn", "ca.crt", "client.key", "ta.pem", "auth.txt", "expire.txt", "extra.auth"):
+        (d_bad / fn).write_text(f"data:{fn}", encoding="utf-8")
+    _srv.GatewayServer._cleanup_auth_dir_files(str(d_bad))
+    assert not d_bad.exists()
+    bak = tmp_path / "_ovpn_backup" / "nord"
+    for fn in ("us1.nordvpn.com.udp.ovpn", "ca.crt", "client.key", "ta.pem"):
+        assert (bak / fn).read_text(encoding="utf-8") == f"data:{fn}"
+    for fn in ("auth.txt", "expire.txt", "extra.auth"):
+        assert not (bak / fn).exists()
