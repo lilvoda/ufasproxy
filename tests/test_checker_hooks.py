@@ -4424,11 +4424,11 @@ def test_efficiency_cache_prune_blocked_hosts_and_benchmark_scaling(tmp_path, mo
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_tight)
     bn_tight, t2_tight, _, _ = asyncio.run(obv._benchmark_vps_capacity(_FastBrowser(), hw=hw_tight, cdp_per_worker=True))
     assert bn_tight == 1 and t2_tight is False
-    # 4d. Windows SwiftShader CDP caps at 1 ctx x 2 tab to avoid multi-process SwiftShader CPU drag jank
+    # 4d. Windows native GPU CDP does not force the SwiftShader 1-ctx cap
     monkeypatch.setitem(obv._PLAT, "is_win", True)
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw)
     bn_win, t2_win, hmax_win, _ = asyncio.run(obv._benchmark_vps_capacity(_FastBrowser(), hw=hw, cdp_per_worker=True))
-    assert bn_win == 1 and t2_win is True and hmax_win == 1
+    assert bn_win >= 4 and t2_win is False and hmax_win >= bn_win
     monkeypatch.setitem(obv._PLAT, "is_win", False)
 
     # 5. Telemetry host api.moba5v5.com is blocked at socket level too, and _close_cdp_browser flushes Browser.close
@@ -4511,7 +4511,7 @@ def test_tier_s_and_a_wingui_redirect_guard_early_slider_fonts_and_cancel_cleanu
         assert win_proc.killed is True
         cmd0, kw0 = popen_records[0]
         assert "--window-size=1280,720" in cmd0
-        assert "--use-angle=swiftshader" in cmd0
+        assert "--use-angle=swiftshader" not in cmd0
         assert "--force-device-scale-factor=1" not in cmd0
         assert kw0.get("stdin") == obv.subprocess.DEVNULL
     finally:
@@ -4767,11 +4767,11 @@ def test_wsl_gpu_flags_fast_win_start_scale_up_and_warm_batch_refill(tmp_path, m
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_win)
     monkeypatch.setattr(obv.asyncio, "gather", _slow_n4)
     bn_win, t2_win, hmax_win, _ = _asyncio.run(obv._benchmark_vps_capacity(_EarlyStopBrowser(), hw=hw_win, cdp_per_worker=True))
-    assert bn_win == 1 and t2_win is True and hmax_win == 1
+    assert bn_win == 2 and t2_win is False and hmax_win >= 3
     hw_win_tight = {"cpus": 12.0, "avail_mb": 3400, "no_swap": False, "hw_max": 12}
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_win_tight)
     bn_wt, t2_wt, hmax_wt, _ = _asyncio.run(obv._benchmark_vps_capacity(_EarlyStopBrowser(), hw=hw_win_tight, cdp_per_worker=True))
-    assert bn_wt == 1 and t2_wt is True and hmax_wt == 1
+    assert bn_wt == 2 and t2_wt is False and hmax_wt >= 2
     # WSLg GPU + cdp_per_worker runs 2 ctx x 1 tab (0% lock) even if probe breaks early
     class _WslSlowPage:
         async def evaluate(self, _js):
@@ -5079,7 +5079,7 @@ def test_client_bugfixes_bridge_chrome_xvfb_and_t001_nav_race(tmp_path, monkeypa
             _asyncio.run(obv._PROXY_BRIDGE.stop())
         obv._PROXY_BRIDGE = saved_pb
 
-    # 2a. Windows _find_google_chrome falls back to ms-playwright Chromium / Edge when Google Chrome is absent
+    # 2a. Windows _find_google_chrome prefers Chrome -> Brave -> Edge -> Chromium -> ms-playwright Chromium
     monkeypatch.setitem(obv._PLAT, "is_win", True)
     monkeypatch.delenv("UFASPROXY_CHROME_PATH", raising=False)
     monkeypatch.delenv("UFASPROXY_CHROMIUM_PATH", raising=False)
@@ -5087,16 +5087,28 @@ def test_client_bugfixes_bridge_chrome_xvfb_and_t001_nav_race(tmp_path, monkeypa
     monkeypatch.setenv("PROGRAMFILES", "")
     monkeypatch.setenv("PROGRAMFILES(X86)", "")
     monkeypatch.setattr(obv.shutil, "which", lambda _n: None)
-    edge_exe = tmp_path / "Microsoft" / "Edge" / "Application" / "msedge.exe"
-    edge_exe.parent.mkdir(parents=True)
-    edge_exe.write_text("", encoding="utf-8")
-    assert obv._find_google_chrome() == str(edge_exe)
     pw_chr = tmp_path / "ms-playwright" / "chromium-1200" / "chrome-win64" / "chrome.exe"
     pw_chr.parent.mkdir(parents=True)
     pw_chr.write_text("", encoding="utf-8")
     assert obv._find_google_chrome() == str(pw_chr)
+    chrm_exe = tmp_path / "Chromium" / "Application" / "chrome.exe"
+    chrm_exe.parent.mkdir(parents=True)
+    chrm_exe.write_text("", encoding="utf-8")
+    assert obv._find_google_chrome() == str(chrm_exe)
+    edge_exe = tmp_path / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+    edge_exe.parent.mkdir(parents=True)
+    edge_exe.write_text("", encoding="utf-8")
+    assert obv._find_google_chrome() == str(edge_exe)
+    brave_exe = tmp_path / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe"
+    brave_exe.parent.mkdir(parents=True)
+    brave_exe.write_text("", encoding="utf-8")
+    assert obv._find_google_chrome() == str(brave_exe)
+    chrome_exe = tmp_path / "Google" / "Chrome" / "Application" / "chrome.exe"
+    chrome_exe.parent.mkdir(parents=True)
+    chrome_exe.write_text("", encoding="utf-8")
+    assert obv._find_google_chrome() == str(chrome_exe)
 
-    # 2b. _launch_browser_smart_locked fallback honors WinGUI + SwiftShader when chrome_bin is None
+    # 2b. _launch_browser_smart_locked fallback honors WinGUI without forcing SwiftShader when chrome_bin is None
     launch_calls = []
     class _FbBrowser:
         pass
@@ -5117,8 +5129,7 @@ def test_client_bugfixes_bridge_chrome_xvfb_and_t001_nav_race(tmp_path, monkeypa
     fb_b = _asyncio.run(obv._launch_browser_smart_locked(headless=True))
     assert fb_b is not None and len(launch_calls) == 1
     assert launch_calls[0]["headless"] is False
-    assert "--use-gl=angle" in launch_calls[0]["args"]
-    assert "--use-angle=swiftshader" in launch_calls[0]["args"]
+    assert "--use-angle=swiftshader" not in launch_calls[0]["args"]
     assert "--window-size=1280,720" in launch_calls[0]["args"]
     obv._BROWSER_META.pop(fb_b, None)
     obv._LAUNCHED_BROWSERS.discard(fb_b)
@@ -5180,6 +5191,383 @@ def test_client_bugfixes_bridge_chrome_xvfb_and_t001_nav_race(tmp_path, monkeypa
     nav_page = _NavPage()
     assert _asyncio.run(obv._solve_waf_impl(nav_page, None)) is True
     assert nav_page.eval_calls == 4
+
+
+def test_proxy_bridge_concurrent_startup_cdp_fallback_guard_and_bring_front_retry(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+    import old_browser_vpn as obv
+
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", obv._USING_PATCHRIGHT)
+    monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", obv._USING_STEALTH_PATCH)
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT_LINUX", obv._USING_PATCHRIGHT_LINUX)
+
+    # 1. Concurrent _get_proxy_bridge() and _open_cdp_proxy_bridge() share one started bridge with valid port
+    saved_pb = obv._PROXY_BRIDGE
+    obv._PROXY_BRIDGE = None
+    try:
+        async def _run_bridge_race():
+            bridges = await _asyncio.gather(*(obv._get_proxy_bridge() for _ in range(4)))
+            assert len({id(b) for b in bridges}) == 1
+            assert bridges[0].port > 0
+            px_confs = [{"server": f"http://127.0.0.1:{50000 + i}", "username": f"u{i}", "password": f"p{i}"} for i in range(4)]
+            opened = await _asyncio.gather(*(obv._open_cdp_proxy_bridge(c) for c in px_confs))
+            for url, (pb_obj, b_port, loc_slot) in opened:
+                assert pb_obj is bridges[0]
+                assert pb_obj.port > 0 and b_port > 0 and loc_slot.startswith("m")
+                assert url == f"http://127.0.0.1:{b_port}"
+                assert loc_slot in pb_obj._slots
+        _asyncio.run(_run_bridge_race())
+    finally:
+        if obv._PROXY_BRIDGE is not None:
+            _asyncio.run(obv._PROXY_BRIDGE.stop())
+        obv._PROXY_BRIDGE = saved_pb
+
+    # 2. PROXY_ENABLED refuses unstealthed bare pw.chromium.launch when chrome_bin/sys_bin unavailable; CDP timeout retries once
+    monkeypatch.setattr(obv, "PROXY_ENABLED", True)
+    monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+    monkeypatch.setitem(obv._PLAT, "is_win", True)
+    monkeypatch.setitem(obv._PLAT, "is_proot", False)
+    monkeypatch.setattr(obv, "_find_google_chrome", lambda: None)
+    monkeypatch.setattr(obv, "_find_system_chromium", lambda: None)
+    fb_called = []
+    class _FailIfCalledPW:
+        class _C:
+            async def launch(self, **kw):
+                fb_called.append(kw)
+                return object()
+        chromium = _C()
+        async def start(self): return self
+        async def stop(self): pass
+    monkeypatch.setattr(obv, "_pr_async_playwright", lambda: _FailIfCalledPW())
+    try:
+        try:
+            _asyncio.run(obv._launch_browser_smart_locked(headless=True))
+            raise AssertionError("Expected RuntimeError refusing unstealthed fallback in proxy mode")
+        except RuntimeError as exc:
+            assert "refusing unstealthed" in str(exc)
+        assert fb_called == []
+    finally:
+        obv._pw_instance = None
+
+    # CDP timeout on first attempt retries once and succeeds on second attempt
+    fake_ch = tmp_path / "brave.exe"
+    fake_ch.write_text("", encoding="utf-8")
+    monkeypatch.setattr(obv, "_find_google_chrome", lambda: str(fake_ch))
+    monkeypatch.setattr(obv, "_PATCHRIGHT_AVAILABLE", True)
+    monkeypatch.setattr(obv, "_alloc_free_port", lambda: 44444)
+    ud_r = tmp_path / "cdp_retry"
+    monkeypatch.setattr(obv.tempfile, "mkdtemp", lambda prefix="obv_cdp_": (ud_r.mkdir(exist_ok=True) or str(ud_r)))
+    monkeypatch.setattr(obv, "_kill_pid_tree", lambda _pid: None)
+    class _PProc:
+        pid = 77111
+        returncode = None
+        def poll(self): return None
+        def terminate(self): pass
+        def wait(self, timeout=None): return 0
+        def kill(self): pass
+    monkeypatch.setattr(obv.subprocess, "Popen", lambda cmd, **kw: _PProc())
+    class _OkR:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    class _OkO:
+        def open(self, url, timeout=1.0): return _OkR()
+    monkeypatch.setattr(obv.urllib.request, "build_opener", lambda *a: _OkO())
+    cdp_attempts = []
+    class _RetryB:
+        async def close(self): pass
+    class _RetryPW:
+        def __init__(self):
+            class _C:
+                async def connect_over_cdp(self, url):
+                    cdp_attempts.append(url)
+                    if len(cdp_attempts) == 1:
+                        raise _asyncio.TimeoutError("cdp connect timeout")
+                    return _RetryB()
+            self.chromium = _C()
+        async def start(self): return self
+        async def stop(self): pass
+    monkeypatch.setattr(obv, "_pr_async_playwright", lambda: _RetryPW())
+    try:
+        rb = _asyncio.run(obv._launch_browser_smart_locked(headless=True))
+        assert rb is not None and len(cdp_attempts) == 2
+        obv._BROWSER_META.pop(rb, None)
+        obv._LAUNCHED_BROWSERS.discard(rb)
+    finally:
+        obv._pw_instances.clear()
+        obv._pw_instance = None
+        obv._kill_driver_tree()
+
+    # 3. _pr_fill_and_submit calls bring_to_front() on _ftry == 0 and retries btn.click(timeout=1500) on non-slider error
+    async def _run_bring_front():
+        saved_pr = obv._USING_PATCHRIGHT
+        obv._USING_PATCHRIGHT = True
+        try:
+            events = []
+            click_timeouts = []
+            class _Inp:
+                def __init__(self, v): self._v = v
+                async def evaluate(self, *a): return None
+                async def input_value(self): return self._v
+                async def click(self): events.append("inp_click")
+            in_e, in_p = _Inp("u@m.com"), _Inp("Pass1234!")
+            class _Kb:
+                async def insert_text(self, t): events.append(("ins", t))
+            class _Pg:
+                url = obv.LOGIN_PAGE
+                _obv_warmed = True
+                keyboard = _Kb()
+                def __init__(self):
+                    self.listeners = {}
+                    self.clicks = 0
+                def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+                def remove_listener(self, ev, fn):
+                    if fn in self.listeners.get(ev, []):
+                        self.listeners[ev].remove(fn)
+                async def bring_to_front(self):
+                    events.append("bring_to_front")
+                async def wait_for_selector(self, *a, **kw): return None
+                async def query_selector_all(self, s): return [in_e, in_p]
+                async def query_selector(self, s):
+                    if ".content-but" in s:
+                        return _Btn(self)
+                    return in_e if ("text" in s or "email" in s) else in_p
+                async def evaluate(self, js, *a):
+                    if ".notice-mask" in js:
+                        return False
+                    if "vis" in js and "failed" in js:
+                        return {"vis": False, "failed": False}
+                    return True
+            class _Btn:
+                def __init__(self, pg): self._pg = pg
+                async def get_attribute(self, k): return "content-but"
+                async def click(self, **kw):
+                    click_timeouts.append(kw.get("timeout"))
+                    self._pg.clicks += 1
+                    events.append(("btn_click", self._pg.clicks))
+                    if self._pg.clicks == 1:
+                        raise TimeoutError("click timeout on background tab")
+                    class _Req:
+                        method = "POST"; url = "https://accountmtapi.mobilelegends.com/"; post_data = '{"op":"new_login_pwd"}'
+                    class _Rsp:
+                        status = 200; url = _Req.url; request = _Req()
+                        async def text(self): return '{"code":1086}'
+                    for fn in list(self._pg.listeners.get("request", [])):
+                        fn(_Req())
+                    for fn in list(self._pg.listeners.get("response", [])):
+                        await fn(_Rsp())
+            pg = _Pg()
+            k, r = await obv.do_login_via_browser(pg, None, "u@m.com", "Pass1234!", wid=0, bring_front=True, fill_lock=_asyncio.Lock())
+            assert k == "OTP"
+            assert events[0] == "bring_to_front"
+            assert events.count("bring_to_front") == 2
+            assert click_timeouts == [2500, 2500]
+        finally:
+            obv._USING_PATCHRIGHT = saved_pr
+    _asyncio.run(_run_bring_front())
+
+
+def test_on_resp_http200_body_timeout_and_shared_cdp_context_bridge(monkeypatch):
+    import asyncio as _asyncio
+    import time as _time
+    import old_browser_vpn as obv
+
+    # (a) on_resp() wraps HTTP 200 resp.text() with 5s timeout instead of hanging forever
+    async def _run_resp_timeout():
+        saved_pr = obv._USING_PATCHRIGHT
+        obv._USING_PATCHRIGHT = True
+        orig_wf = _asyncio.wait_for
+        seen_5s = []
+        async def _cap_wf(coro, timeout=None):
+            if timeout == 5.0:
+                seen_5s.append(timeout)
+                return await orig_wf(coro, timeout=0.05)
+            return await orig_wf(coro, timeout=timeout)
+        monkeypatch.setattr(obv.asyncio, "wait_for", _cap_wf)
+        monkeypatch.setattr(obv._PERF, "adaptive_wait_s", lambda _s: 0.2)
+        try:
+            class _Inp:
+                def __init__(self, v): self._v = v
+                async def evaluate(self, *a): return None
+                async def input_value(self): return self._v
+            in_e, in_p = _Inp("u@m.com"), _Inp("Pass1234!")
+            class _Kb:
+                async def insert_text(self, t): pass
+            class _Pg:
+                url = obv.LOGIN_PAGE
+                _obv_warmed = True
+                keyboard = _Kb()
+                def __init__(self): self.listeners = {}
+                def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+                def remove_listener(self, ev, fn):
+                    if fn in self.listeners.get(ev, []):
+                        self.listeners[ev].remove(fn)
+                async def wait_for_selector(self, *a, **kw): return None
+                async def query_selector_all(self, s): return [in_e, in_p]
+                async def query_selector(self, s):
+                    if ".content-but" in s: return _Btn(self)
+                    return in_e if ("text" in s or "email" in s) else in_p
+                async def evaluate(self, js, *a):
+                    if "vis" in js and "failed" in js: return {"vis": False, "failed": False}
+                    return False
+            class _Btn:
+                def __init__(self, pg): self._pg = pg
+                async def get_attribute(self, k): return "content-but"
+                async def click(self, **kw):
+                    class _Req:
+                        method = "POST"; url = "https://accountmtapi.mobilelegends.com/"; post_data = '{"op":"new_login_pwd"}'
+                    class _HungResp:
+                        status = 200; url = _Req.url; request = _Req()
+                        async def text(self):
+                            await _asyncio.sleep(30.0)
+                            return '{"code":0}'
+                    for fn in list(self._pg.listeners.get("request", [])):
+                        fn(_Req())
+                    _asyncio.create_task(self._emit_hung(_HungResp()))
+                async def _emit_hung(self, r):
+                    for fn in list(self._pg.listeners.get("response", [])):
+                        await fn(r)
+            t0 = _time.monotonic()
+            k, r = await obv.do_login_via_browser(_Pg(), None, "u@m.com", "Pass1234!", wid=0)
+            assert (_time.monotonic() - t0) < 2.0
+            assert seen_5s == [5.0]
+            assert k == "ERR" and r.get("message") == "timeout_waiting_response"
+        finally:
+            obv._USING_PATCHRIGHT = saved_pr
+    _asyncio.run(_run_resp_timeout())
+
+    # (c) _pr_fill_and_submit dismisses .notice-mask overlay if btn.click fails and retries btn.click cleanly
+    async def _run_notice_mask():
+        saved_pr = obv._USING_PATCHRIGHT
+        obv._USING_PATCHRIGHT = True
+        try:
+            notice_state = {"mask": False, "dismiss_calls": 0, "clicks": 0, "bring_front": 0}
+            class _Inp:
+                def __init__(self, v): self._v = v
+                async def evaluate(self, *a): return None
+                async def input_value(self): return self._v
+            in_e, in_p = _Inp("u@m.com"), _Inp("Pass1234!")
+            class _Kb:
+                async def insert_text(self, t): pass
+            class _Pg:
+                url = obv.LOGIN_PAGE
+                _obv_warmed = True
+                keyboard = _Kb()
+                def __init__(self): self.listeners = {}
+                def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+                def remove_listener(self, ev, fn):
+                    if fn in self.listeners.get(ev, []):
+                        self.listeners[ev].remove(fn)
+                async def bring_to_front(self):
+                    notice_state["bring_front"] += 1
+                async def wait_for_selector(self, *a, **kw): return None
+                async def query_selector_all(self, s): return [in_e, in_p]
+                async def query_selector(self, s):
+                    if ".content-but" in s: return _Btn(self)
+                    return in_e if ("text" in s or "email" in s) else in_p
+                async def evaluate(self, js, *a):
+                    if ".notice-mask" in js:
+                        notice_state["dismiss_calls"] += 1
+                        if notice_state["mask"]:
+                            notice_state["mask"] = False
+                            return True
+                        return False
+                    if "vis" in js and "failed" in js:
+                        return {"vis": False, "failed": False}
+                    return False
+            class _Btn:
+                def __init__(self, pg): self._pg = pg
+                async def get_attribute(self, k): return "content-but"
+                async def click(self, **kw):
+                    notice_state["clicks"] += 1
+                    if notice_state["clicks"] == 1:
+                        notice_state["mask"] = True  # simulate popup appearing right after pre-check
+                        raise TimeoutError("click intercepted by .notice-mask")
+                    class _Req:
+                        method = "POST"; url = "https://accountmtapi.mobilelegends.com/"; post_data = '{"op":"new_login_pwd"}'
+                    class _Rsp:
+                        status = 200; url = _Req.url; request = _Req()
+                        async def text(self): return '{"code":1086}'
+                    for fn in list(self._pg.listeners.get("request", [])):
+                        fn(_Req())
+                    for fn in list(self._pg.listeners.get("response", [])):
+                        await fn(_Rsp())
+            k, _ = await obv.do_login_via_browser(_Pg(), None, "u@m.com", "Pass1234!", wid=0, bring_front=True, fill_lock=_asyncio.Lock())
+            assert k == "OTP"
+            assert notice_state["dismiss_calls"] == 2
+            assert notice_state["clicks"] == 2
+            assert notice_state["bring_front"] == 1
+        finally:
+            obv._USING_PATCHRIGHT = saved_pr
+    _asyncio.run(_run_notice_mask())
+
+    # (b) Shared Chrome CDP (cdp_per_worker=False) bridges proxy via _open_cdp_proxy_bridge before b.new_context()
+    saved_pb = obv._PROXY_BRIDGE
+    obv._PROXY_BRIDGE = None
+    ctx_proxy_seen = []
+    class _SharedPage:
+        url = obv.LOGIN_PAGE
+        def set_default_timeout(self, ms): pass
+        async def goto(self, *a, **kw): return None
+        async def wait_for_selector(self, *a, **kw): return None
+        async def evaluate(self, js, *a):
+            if "vis" in js and "failed" in js:
+                return {"vis": False, "failed": False}
+            return 'input[type="password"]' in js
+        async def unroute_all(self, **kw): pass
+        async def close(self): pass
+        def is_closed(self): return False
+    class _SharedCtx:
+        pages = []
+        async def new_page(self): return _SharedPage()
+        async def unroute_all(self, **kw): pass
+        async def close(self): pass
+    class _SharedCdpBrowser:
+        def is_connected(self): return True
+        async def new_context(self, **kw):
+            ctx_proxy_seen.append(kw.get("proxy"))
+            return _SharedCtx()
+    shared_b = _SharedCdpBrowser()
+    monkeypatch.setattr(obv, "PROXY_ENABLED", True)
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT_LINUX", False)
+    monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", True)
+    monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+    obv._BROWSER_META[shared_b] = (12345, None)
+    obv._LAUNCHED_BROWSERS.discard(shared_b)
+    async def _fake_rot(u, s, session_id=""):
+        return {"user": f"{u}-s1", "region": "sg"}
+    monkeypatch.setattr(obv, "rotated_user_async", _fake_rot)
+    async def _done_login(*a, **kw):
+        return "INVALID", {"code": 1001, "message": "Error_PasswdError"}
+    monkeypatch.setattr(obv, "do_login_via_browser", _done_login)
+    monkeypatch.setattr(obv, "handle_result", lambda *a, **kw: _asyncio.sleep(0, result=None))
+    monkeypatch.setattr(obv, "print_progress", lambda: None)
+    class _Q(_asyncio.Queue):
+        pending = 1
+        def task_done(self):
+            super().task_done()
+            self.pending = max(0, self.pending - 1)
+    try:
+        async def _run_shared():
+            q = _Q()
+            await q.put(("u@m.com", "Pass1234!"))
+            px = {"server": "http://127.0.0.1:59999", "username": "usr", "password": "pwd"}
+            await obv.run_worker(0, [], q, shared_b, None, base_proxy_info=px, proxy_pool=[px], tabs_per_ctx=1, shared_browser=True, cdp_non_incognito=False)
+        _asyncio.run(_run_shared())
+        assert len(ctx_proxy_seen) == 1
+        assert isinstance(ctx_proxy_seen[0], dict)
+        assert set(ctx_proxy_seen[0].keys()) == {"server"}
+        assert ctx_proxy_seen[0]["server"].startswith("http://127.0.0.1:")
+        assert ctx_proxy_seen[0]["server"] != "http://127.0.0.1:59999"
+        assert obv._PROXY_BRIDGE is not None and len(obv._PROXY_BRIDGE._slots) == 0
+    finally:
+        obv._BROWSER_META.pop(shared_b, None)
+        if obv._PROXY_BRIDGE is not None:
+            _asyncio.run(obv._PROXY_BRIDGE.stop())
+        obv._PROXY_BRIDGE = saved_pb
+
+
 
 
 

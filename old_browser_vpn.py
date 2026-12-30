@@ -192,20 +192,22 @@ def _find_google_chrome() -> str | None:
             os.environ.get('UFASPROXY_CHROMIUM_PATH', ''),
             shutil.which('chrome') or '',
         ])
-        for root_env in ('LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)'):
-            base_p = os.environ.get(root_env, '')
-            if base_p:
-                cands.append(os.path.join(base_p, 'Chromium', 'Application', 'chrome.exe'))
+        for _rel, _which in (
+            (('BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'), 'brave'),
+            (('Microsoft', 'Edge', 'Application', 'msedge.exe'), 'msedge'),
+            (('Chromium', 'Application', 'chrome.exe'), ''),
+        ):
+            for root_env in ('LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)'):
+                base_p = os.environ.get(root_env, '')
+                if base_p:
+                    cands.append(os.path.join(base_p, *_rel))
+            if _which:
+                cands.append(shutil.which(_which) or '')
         local_app = os.environ.get('LOCALAPPDATA', '')
         if local_app:
             ms_pw = os.path.join(local_app, 'ms-playwright')
             for _pat in ('chromium-*/chrome-win*/chrome.exe',):
                 cands.extend(sorted(_glob.glob(os.path.join(ms_pw, _pat)), reverse=True))
-        for root_env in ('LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)'):
-            base_p = os.environ.get(root_env, '')
-            if base_p:
-                cands.append(os.path.join(base_p, 'Microsoft', 'Edge', 'Application', 'msedge.exe'))
-        cands.append(shutil.which('msedge') or '')
     else:
         cands.extend(['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'])
         if not _PLAT['is_termux_native']:
@@ -4786,8 +4788,7 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
         _xvfb_owned = None
         _disp_lbl = 'WinGUI'
         if _PLAT['is_win']:
-            # Desktop 1280x720 + SwiftShader matches Linux Xvfb reliability vs <768px / D3D11 F001 spikes.
-            pr_args.extend(['--use-gl=angle', '--use-angle=swiftshader'])
+            # Use native Windows ANGLE/GPU (SwiftShader forces CPU rasterization and stalls multi-browser drags to ~8s).
             if headless:
                 pr_args.append('--window-size=1280,720')
             eff_headless = False
@@ -4803,82 +4804,92 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
                 eff_headless = False
                 _disp_lbl = 'HeadlessNew'
         if not eff_headless:
-            pw_pr = None
-            pr_pid = None
-            cdp_proc = None
-            cdp_dir = None
-            try:
-                # Launch clean Chrome without Playwright's ~25 automation flags; attach via connect_over_cdp.
-                cdp_port = _alloc_free_port()
-                cdp_dir = tempfile.mkdtemp(prefix='obv_cdp_')
-                cmd_pr = [chrome_bin, f'--remote-debugging-port={cdp_port}', f'--user-data-dir={cdp_dir}', *pr_args]
-                _popen_kw = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'env': launch_env}
-                if os.name == 'nt':
-                    _popen_kw['creationflags'] = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x00000200)
-                cdp_proc = subprocess.Popen(cmd_pr, **_popen_kw)
-                pr_pid = cdp_proc.pid
-                if pr_pid:
-                    _driver_pid = pr_pid
-                    _driver_pids.add(pr_pid)
-                    _CDP_PROCS[pr_pid] = (cdp_proc, cdp_dir)
-                    if _xvfb_owned:
-                        _CDP_XVFBS[pr_pid] = _xvfb_owned
-                        _xvfb_owned = None
-                opener_no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                cdp_url = f"http://127.0.0.1:{cdp_port}"
-                cdp_ready = False
-                dl_cdp = time.monotonic() + 15.0
-                while time.monotonic() < dl_cdp:
-                    if cdp_proc.poll() is not None:
-                        raise RuntimeError(f"Chrome exited early ({cdp_proc.returncode})")
-                    try:
-                        def _probe_cdp():
-                            with opener_no_proxy.open(f"{cdp_url}/json/version", timeout=0.4) as r:
-                                return r.status == 200
-                        if await _run_daemon_blocking(_probe_cdp, timeout_s=1.0):
-                            cdp_ready = True
-                            break
-                    except Exception:
-                        pass
-                    await asyncio.sleep(0.03)
-                if not cdp_ready:
-                    raise RuntimeError("Chrome CDP endpoint timeout")
-                pw_pr = await _pr_async_playwright().start()
-                _pw_instance = pw_pr
-                if pw_pr not in _pw_instances:
-                    _pw_instances.append(pw_pr)
-                b = await asyncio.wait_for(
-                    pw_pr.chromium.connect_over_cdp(cdp_url),
-                    timeout=15.0,
-                )
-                _USING_STEALTH_PATCH = True
-                _USING_PATCHRIGHT = True
-                # Keep native Chrome platform/UA/WebGL unspoofed (Win32 spoof triggers Aliyun F001).
-                _USING_PATCHRIGHT_LINUX = False
-                _BROWSER_META[b] = (pr_pid, pw_pr)
-                if not _TUI_ACTIVE:
-                    p_out(f"{c(GREEN)}[*] Patchright Chrome CDP ({_disp_lbl}) [{_PLAT['tag']}] ready ✓{W}")
-                return b
-            except BaseException as pr_err:
-                if pw_pr is not None:
-                    with contextlib.suppress(BaseException):
-                        await asyncio.wait_for(asyncio.shield(pw_pr.stop()), timeout=1.0)
-                    if pw_pr in _pw_instances:
-                        _pw_instances.remove(pw_pr)
-                if pr_pid:
-                    _cleanup_cdp_proc(pr_pid)
-                    _kill_pid_tree(pr_pid)
-                    _driver_pids.discard(pr_pid)
-                elif cdp_dir:
-                    shutil.rmtree(cdp_dir, ignore_errors=True)
-                _stop_xvfb_entry(_xvfb_owned)
-                _xvfb_owned = None
-                if _driver_pid == pr_pid:
-                    _driver_pid = None
-                _pw_instance = None
-                if isinstance(pr_err, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
-                    raise
-                dbg(f"Patchright Chrome launch failed ({pr_err}) → falling back")
+            for _cdp_try in range(2):
+                pw_pr = None
+                pr_pid = None
+                cdp_proc = None
+                cdp_dir = None
+                if _cdp_try > 0 and not _PLAT['is_win'] and _disp_lbl == 'Xvfb' and _xvfb_owned is None:
+                    disp = _ensure_xvfb_display(force_new=True)
+                    _xvfb_owned = _LAST_XVFB
+                    if disp:
+                        launch_env = {**os.environ, 'DISPLAY': disp}
+                try:
+                    # Launch clean Chrome without Playwright's ~25 automation flags; attach via connect_over_cdp.
+                    cdp_port = _alloc_free_port()
+                    cdp_dir = tempfile.mkdtemp(prefix='obv_cdp_')
+                    cmd_pr = [chrome_bin, f'--remote-debugging-port={cdp_port}', f'--user-data-dir={cdp_dir}', *pr_args]
+                    _popen_kw = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'env': launch_env}
+                    if os.name == 'nt':
+                        _popen_kw['creationflags'] = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x00000200)
+                    cdp_proc = subprocess.Popen(cmd_pr, **_popen_kw)
+                    pr_pid = cdp_proc.pid
+                    if pr_pid:
+                        _driver_pid = pr_pid
+                        _driver_pids.add(pr_pid)
+                        _CDP_PROCS[pr_pid] = (cdp_proc, cdp_dir)
+                        if _xvfb_owned:
+                            _CDP_XVFBS[pr_pid] = _xvfb_owned
+                            _xvfb_owned = None
+                    opener_no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    cdp_url = f"http://127.0.0.1:{cdp_port}"
+                    cdp_ready = False
+                    dl_cdp = time.monotonic() + 15.0
+                    while time.monotonic() < dl_cdp:
+                        if cdp_proc.poll() is not None:
+                            raise RuntimeError(f"Chrome exited early ({cdp_proc.returncode})")
+                        try:
+                            def _probe_cdp():
+                                with opener_no_proxy.open(f"{cdp_url}/json/version", timeout=0.4) as r:
+                                    return r.status == 200
+                            if await _run_daemon_blocking(_probe_cdp, timeout_s=1.0):
+                                cdp_ready = True
+                                break
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.03)
+                    if not cdp_ready:
+                        raise RuntimeError("Chrome CDP endpoint timeout")
+                    pw_pr = await _pr_async_playwright().start()
+                    _pw_instance = pw_pr
+                    if pw_pr not in _pw_instances:
+                        _pw_instances.append(pw_pr)
+                    b = await asyncio.wait_for(
+                        pw_pr.chromium.connect_over_cdp(cdp_url),
+                        timeout=15.0,
+                    )
+                    _USING_STEALTH_PATCH = True
+                    _USING_PATCHRIGHT = True
+                    # Keep native Chrome platform/UA/WebGL unspoofed (Win32 spoof triggers Aliyun F001).
+                    _USING_PATCHRIGHT_LINUX = False
+                    _BROWSER_META[b] = (pr_pid, pw_pr)
+                    if not _TUI_ACTIVE:
+                        p_out(f"{c(GREEN)}[*] Patchright Chrome CDP ({_disp_lbl}) [{_PLAT['tag']}] ready ✓{W}")
+                    return b
+                except BaseException as pr_err:
+                    if pw_pr is not None:
+                        with contextlib.suppress(BaseException):
+                            await asyncio.wait_for(asyncio.shield(pw_pr.stop()), timeout=1.0)
+                        if pw_pr in _pw_instances:
+                            _pw_instances.remove(pw_pr)
+                    if pr_pid:
+                        _cleanup_cdp_proc(pr_pid)
+                        _kill_pid_tree(pr_pid)
+                        _driver_pids.discard(pr_pid)
+                    elif cdp_dir:
+                        shutil.rmtree(cdp_dir, ignore_errors=True)
+                    _stop_xvfb_entry(_xvfb_owned)
+                    _xvfb_owned = None
+                    if _driver_pid == pr_pid:
+                        _driver_pid = None
+                    _pw_instance = None
+                    if isinstance(pr_err, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                        raise
+                    if _cdp_try == 0 and (isinstance(pr_err, (TimeoutError, asyncio.TimeoutError)) or 'timeout' in str(pr_err).lower()):
+                        dbg(f"Patchright Chrome CDP timeout ({pr_err}) → retrying once")
+                        continue
+                    dbg(f"Patchright Chrome launch failed ({pr_err}) → falling back")
+                    break
 
     using_pr_fallback = False
     if not _PLAT['is_termux_native'] and _pr_async_playwright is not None:
@@ -4888,6 +4899,11 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
         if _PLAT['is_termux_native']:
             dbg("Termux-Native (Bionic) detected → using system Chromium + Playwright")
         from playwright.async_api import async_playwright
+    sys_bin = _find_system_chromium()
+    if _PLAT['is_termux_native'] and not sys_bin:
+        raise RuntimeError("Termux-Native requires chromium: run 'pkg update && pkg install chromium' (or use proot-distro ubuntu)")
+    if PROXY_ENABLED and not _PLAT['is_termux_native'] and (not sys_bin or not using_pr_fallback):
+        raise RuntimeError("Proxy mode requires system Chrome/Brave/Edge via Patchright; refusing unstealthed Chromium fallback")
     pw = await async_playwright().start()
     _pw_instance = pw
     _local_pw_pid = None
@@ -4896,21 +4912,9 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
         _driver_pid = _local_pw_pid
     except Exception:
         pass
-    sys_bin = _find_system_chromium()
-    if _PLAT['is_termux_native'] and not sys_bin:
-        try:
-            await asyncio.wait_for(pw.stop(), timeout=3.0)
-        except BaseException:
-            if _local_pw_pid:
-                _kill_pid_tree(_local_pw_pid)
-        if _driver_pid == _local_pw_pid:
-            _driver_pid = None
-        _pw_instance = None
-        raise RuntimeError("Termux-Native requires chromium: run 'pkg update && pkg install chromium' (or use proot-distro ubuntu)")
     fb_headless = headless
     fb_args = list(c_args)
     if _PLAT['is_win']:
-        fb_args.extend(['--use-gl=angle', '--use-angle=swiftshader'])
         if headless:
             fb_args.append('--window-size=1280,720')
         fb_headless = False
@@ -4986,6 +4990,9 @@ _WAF_BLOCK_DOM_JS = """() => {
     const txt = (document.body ? document.body.innerText : '').toLowerCase();
     return txt.includes('you have been blocked') || txt.includes('has been blocked') || txt.includes('405 not allowed') || txt.includes('potential threats to the server');
 }"""
+
+
+_DISMISS_NOTICE_JS = "() => { const m = document.querySelector('.notice-mask'); if (!m) return false; const b = m.querySelector('button'); if (b) b.click(); else m.remove(); return true; }"
 
 
 def _is_hard_waf_block_html(body_low: str) -> bool:
@@ -5120,7 +5127,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                         api_result["proxy_err_detail"] = f"HTTP_{resp.status}"
                     resp_event.set()
                     return
-                body = await resp.text()
+                body = await asyncio.wait_for(resp.text(), timeout=5.0)
                 if not TRACK_BYTES and _METER_PROXY is None:
                     stats['bytes_used'] += len(body.encode('utf-8', 'ignore')) + 450
                 body_stripped = body.strip().lstrip('\ufeff').strip()
@@ -5342,62 +5349,80 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                         with contextlib.suppress(Exception):
                             await page.evaluate(_STUB_VUE_JUMP_JS)
                         _flk = fill_lock if fill_lock is not None else (_get_win_fill_lock() if _PLAT.get('is_win') else contextlib.nullcontext())
-                        async with _flk:
-                            for _ftry in range(3):
+                        for _ftry in range(2):
+                            if _ftry > 0 and (req_sent.is_set() or resp_event.is_set() or api_result["had_waf"] or api_result["json"]):
+                                return 'SUBMITTED'
+                            async with _flk:
                                 if _ftry > 0:
                                     inputs_cur = await page.query_selector_all('input')
                                     if len(inputs_cur) >= 2:
                                         email_input = await page.query_selector('input[type="text"], input[type="email"]') or inputs_cur[0]
                                         pwd_input = await page.query_selector('input[type="password"]') or inputs_cur[1]
-                                    if bring_front and hasattr(page, 'bring_to_front'):
-                                        with contextlib.suppress(Exception):
-                                            await page.bring_to_front()
+                                if bring_front and hasattr(page, 'bring_to_front'):
+                                    with contextlib.suppress(Exception):
+                                        await page.bring_to_front()
                                 if hasattr(email_input, 'evaluate') and hasattr(page, 'keyboard') and hasattr(page.keyboard, 'insert_text'):
-                                    if _ftry > 0 and hasattr(email_input, 'click'):
-                                        with contextlib.suppress(Exception):
-                                            await email_input.click()
                                     await email_input.evaluate("el => { el.focus(); if (el.setSelectionRange) el.setSelectionRange(0, (el.value||'').length); else if (el.select) el.select(); }")
                                     await page.keyboard.insert_text(user)
-                                    if _ftry > 0 and hasattr(pwd_input, 'click'):
-                                        with contextlib.suppress(Exception):
-                                            await pwd_input.click()
                                     await pwd_input.evaluate("el => { el.focus(); if (el.setSelectionRange) el.setSelectionRange(0, (el.value||'').length); else if (el.select) el.select(); }")
                                     await page.keyboard.insert_text(passw)
                                 else:
                                     await email_input.fill(user)
                                     await pwd_input.fill(passw)
                                 await asyncio.sleep(0.02 if _ftry == 0 else 0.06)
-                                if await _inputs_match():
-                                    break
-                            else:
-                                return 'INPUT_NOT_READY'
-                            btn = await page.query_selector('.content-but')
-                            if btn:
-                                _cls = (await btn.get_attribute('class')) or ''
-                                if 'content-but-no' in _cls:
-                                    for _ in range(6):
+                                if not await _inputs_match():
+                                    if _ftry == 1:
+                                        return 'INPUT_NOT_READY'
+                                    continue
+                                btn = await page.query_selector('.content-but')
+                                if btn:
+                                    _cls = (await btn.get_attribute('class')) or ''
+                                    if 'content-but-no' in _cls:
+                                        for _ in range(6):
+                                            try:
+                                                if await page.evaluate(_client_err_js, [user, passw]):
+                                                    with contextlib.suppress(Exception):
+                                                        page._obv_warmed = True
+                                                    return 'CLIENT_INVALID_FMT'
+                                            except Exception:
+                                                break
+                                            await asyncio.sleep(0.04)
+                                            _cls = (await btn.get_attribute('class')) or ''
+                                            if 'content-but-no' not in _cls:
+                                                break
+                                    async def _click_btn():
                                         try:
-                                            if await page.evaluate(_client_err_js, [user, passw]):
-                                                with contextlib.suppress(Exception):
-                                                    page._obv_warmed = True
-                                                return 'CLIENT_INVALID_FMT'
-                                        except Exception:
+                                            await btn.click(timeout=2500, no_wait_after=True)
+                                        except TypeError:
+                                            await btn.click(timeout=2500)
+                                    with contextlib.suppress(Exception):
+                                        await page.evaluate(_DISMISS_NOTICE_JS)
+                                    try:
+                                        await _click_btn()
+                                    except Exception:
+                                        if req_sent.is_set() or resp_event.is_set() or api_result["had_waf"] or api_result["json"]:
                                             break
-                                        await asyncio.sleep(0.04)
-                                        _cls = (await btn.get_attribute('class')) or ''
-                                        if 'content-but-no' not in _cls:
-                                            break
-                                try:
-                                    await btn.click(timeout=3000)
-                                except Exception:
-                                    _st_clk = await page.evaluate(_SLIDER_STATE_JS)
-                                    if _st_clk and _st_clk.get('vis'):
-                                        api_result["had_waf"] = True
-                                        _skip_initial_submit = True
-                                    else:
-                                        raise
-                            else:
-                                await page.keyboard.press('Enter')
+                                        _dismissed = False
+                                        with contextlib.suppress(Exception):
+                                            _dismissed = bool(await page.evaluate(_DISMISS_NOTICE_JS))
+                                        if _dismissed:
+                                            try:
+                                                await _click_btn()
+                                                break
+                                            except Exception:
+                                                if req_sent.is_set() or resp_event.is_set() or api_result["had_waf"] or api_result["json"]:
+                                                    break
+                                        _st_clk = await page.evaluate(_SLIDER_STATE_JS)
+                                        if _st_clk and _st_clk.get('vis'):
+                                            api_result["had_waf"] = True
+                                            _skip_initial_submit = True
+                                        elif _ftry < 1:
+                                            continue
+                                        else:
+                                            raise
+                                else:
+                                    await page.keyboard.press('Enter')
+                                break
                         with contextlib.suppress(Exception):
                             page._obv_warmed = True
                         return 'SUBMITTED'
@@ -5531,14 +5556,14 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                                 nc: !!(document.querySelector('[id*="sliding"], #waf_nc_block, script[src*="nocaptcha"], script[src*="awsc"]'))
                             })""")
                             if isinstance(_dom_st, dict):
-                                sl_wait_ms = (12500 if _USING_PATCHRIGHT else 3500) if (_dom_st.get('thumb') or _dom_st.get('nc')) else (9000 if _USING_PATCHRIGHT else 1200)
+                                sl_wait_ms = (12500 if _USING_PATCHRIGHT else 3500) if (_dom_st.get('thumb') or _dom_st.get('nc')) else (5000 if _USING_PATCHRIGHT else 1200)
                             else:
-                                sl_wait_ms = (12500 if _USING_PATCHRIGHT else 3500) if _dom_st else (9000 if _USING_PATCHRIGHT else 1200)
+                                sl_wait_ms = (12500 if _USING_PATCHRIGHT else 3500) if _dom_st else (5000 if _USING_PATCHRIGHT else 1200)
                         except Exception:
-                            sl_wait_ms = 9000 if _USING_PATCHRIGHT else 1500
+                            sl_wait_ms = 5000 if _USING_PATCHRIGHT else 1500
                     try:
                         await page.wait_for_selector(
-                            '#aliyunCaptcha-sliding-slider, .btn_slide, [id*="sliding-slider"]',
+                            '#aliyunCaptcha-sliding-slider, .btn_slide, [id*="sliding-slider"], .nc_scale, #waf_nc_block',
                             state='visible', timeout=sl_wait_ms
                         )
                     except Exception:
@@ -7134,12 +7159,22 @@ class _LocalMeteringProxy:
 
 _METER_PROXY: _LocalMeteringProxy | None = None
 _PROXY_BRIDGE: _LocalMeteringProxy | None = None
+_PROXY_BRIDGE_LOCKS: "weakref.WeakKeyDictionary[object, asyncio.Lock]" = weakref.WeakKeyDictionary()
 
 async def _get_proxy_bridge() -> _LocalMeteringProxy:
     global _PROXY_BRIDGE
-    if _PROXY_BRIDGE is None:
-        _PROXY_BRIDGE = _LocalMeteringProxy(enforce_allowlist=False, allow_cdn_direct=False, track_stats=False)
-        await _PROXY_BRIDGE.start()
+    if _PROXY_BRIDGE is not None:
+        return _PROXY_BRIDGE
+    loop = asyncio.get_running_loop()
+    lk = _PROXY_BRIDGE_LOCKS.get(loop)
+    if lk is None:
+        lk = asyncio.Lock()
+        _PROXY_BRIDGE_LOCKS[loop] = lk
+    async with lk:
+        if _PROXY_BRIDGE is None:
+            pb = _LocalMeteringProxy(enforce_allowlist=False, allow_cdn_direct=False, track_stats=False)
+            await pb.start()
+            _PROXY_BRIDGE = pb
     return _PROXY_BRIDGE
 
 def _build_raw_proxy_url(px_conf: dict) -> str:
@@ -7507,7 +7542,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
     ctx              = None
     owned_cdp_b      = None
     owned_bridge_ref = None
-    _use_cdp_def     = bool(cdp_non_incognito or _is_cdp_non_incognito_browser(browser))
+    _use_cdp_def     = bool(cdp_non_incognito)
     worker_cache_dir = tempfile.mkdtemp(prefix=f"obv_cache_{os.getpid()}_{wid}_") if _use_cdp_def else ''
     pages: list      = [None] * n_tabs
     cur_browser      = browser
@@ -7628,6 +7663,8 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 "s.textContent = 'html, body { overscroll-behavior-x: none !important; overscroll-behavior: none !important; }'; "
                 "tgt.appendChild(s); }"
             )
+        with contextlib.suppress(Exception):
+            await p.evaluate(_DISMISS_NOTICE_JS)
         if not TRACK_BYTES and _METER_PROXY is None and goto_resp is not None:
             try:
                 _cl_g = goto_resp.headers.get('content-length')
@@ -8070,6 +8107,16 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         _cmaj = _detect_chrome_major(_find_google_chrome() or 'google-chrome')
                         ctx_opts['user_agent'] = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{_cmaj}.0.0.0 Safari/537.36"
                         ctx_opts['locale'] = 'en-US'
+                    if PROXY_ENABLED and ctx_opts.get('proxy') and _is_cdp_non_incognito_browser(b):
+                        if owned_bridge_ref is not None:
+                            try:
+                                _pb_obj, _pb_port, _pb_slot = owned_bridge_ref
+                                _pb_obj.close_zero_auth_port(_pb_port, remove_slot_user=_pb_slot)
+                            except Exception:
+                                pass
+                            owned_bridge_ref = None
+                        px_srv_ctx, owned_bridge_ref = await _open_cdp_proxy_bridge(ctx_opts['proxy'])
+                        ctx_opts['proxy'] = {'server': px_srv_ctx}
                     _ctx_task = asyncio.create_task(b.new_context(**ctx_opts))
                     try:
                         ctx = await asyncio.wait_for(_ctx_task, timeout=12.0)
@@ -8523,7 +8570,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         if _use_lk_t and _PLAT.get('is_win') and _use_bf_t:
                             _win_fg_lk = _get_win_fill_lock()
                             _mlk = _win_fg_lk
-                            _wflk = _win_fg_lk
+                            _wflk = _get_browser_mouse_lock(cur_browser) if cur_browser is not None else _win_fg_lk
                         else:
                             _mlk = _get_browser_mouse_lock(cur_browser) if _use_lk_t else None
                             _wflk = (_mlk if _use_lk_t else contextlib.nullcontext()) if _use_cdp_def else (_get_win_fill_lock() if _PLAT.get('is_win') else _mlk)
@@ -9172,7 +9219,7 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
         pass
 
     _wsl_gpu = _has_wsl_d3d12_gpu()
-    _fixed_one_ctx = bool((_PLAT['is_win'] and cdp_per_worker) or (not _PLAT['is_win'] and t1_js >= 95.0 and not _wsl_gpu))
+    _fixed_one_ctx = bool(not _PLAT['is_win'] and t1_js >= 95.0 and not _wsl_gpu)
     safe_cap = _calc_auto_safe_cap(cpus, avail_mb, t1_js, steal_pct=0.0, no_swap=no_swap, per_ctx_mb=_per_ctx_mb)
     levels = [] if _fixed_one_ctx else sorted({v for v in (2, 4, 6, 8, 10, 12, 16, 20, safe_cap) if 2 <= v <= safe_cap})
     if not levels and not _fixed_one_ctx:
@@ -9214,10 +9261,6 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
 
     slow_host = t1_js >= 240.0 or last_steal >= 8.0 or no_swap
     headroom_max = min(safe_cap, best_n + (1 if (safe_cap > best_n and slow_host) else (2 if safe_cap > best_n else 0)))
-    # Windows CDP uses SwiftShader for Aliyun slider parity; >=2 SwiftShader Chrome processes jank drags to ~4-7s.
-    if _PLAT['is_win'] and cdp_per_worker:
-        best_n = min(best_n, 1)
-        headroom_max = min(headroom_max, 1)
     # Linux SwiftShader (V8>=95ms) janks Aliyun slider frames & click stability when >=2 Chromium+Xvfb processes contend on CPU
     _wsl_gpu = _has_wsl_d3d12_gpu()
     if not _PLAT['is_win'] and t1_js >= 95.0 and not _wsl_gpu:
@@ -9233,7 +9276,7 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
             headroom_max = min(safe_cap, _wsl_cap, max(headroom_max, best_n))
     # Multi-tab (2-tab): for cdp_per_worker prefer 1 tab/Chrome when >=2 isolated contexts are viable (eliminates LOCK 10%, bring_front, 2x WAF/IP)
     _can_two_t = bool(choose_two_tab and t1_js <= 200.0 and last_steal < 6.0 and avail_mb >= 1400)
-    two_t = _can_two_t if (_PLAT.get('is_win') and cdp_per_worker) else (False if (cdp_per_worker and best_n >= 2) else _can_two_t)
+    two_t = False if (cdp_per_worker and best_n >= 2) else _can_two_t
     steal_str = f" steal:{last_steal:.0f}%" if last_steal >= 1.0 else ""
     tier = "slow/oversub" if (t1_js >= 250.0 or last_steal >= 10.0) else ("medium" if t1_js >= 175.0 else "fast")
     swap_str = " no-swap" if no_swap else ""
@@ -10461,16 +10504,22 @@ async def async_main():
             num_browsers = 1
         while len(browser_slots) < num_browsers:
             browser_slots.append({'browser': None, 'lock': asyncio.Lock(), 'state': _new_bstate()})
-        cdp_per_worker = _skip_boot_probe or _is_cdp_non_incognito_browser(browser_slots[0]['browser'])
+        cdp_per_worker = (not (0 < req_browsers < spawn_w)) and (_skip_boot_probe or _is_cdp_non_incognito_browser(browser_slots[0]['browser']))
         async def _launch_extra_browsers():
             nonlocal num_browsers
             if cdp_per_worker:
                 return
-            if num_browsers > 1:
-                extra_res = await asyncio.gather(*(ensure_browser_slot(si) for si in range(1, num_browsers)), return_exceptions=True)
-                ok_slots = [browser_slots[0]] + [browser_slots[1 + idx] for idx, r in enumerate(extra_res) if not isinstance(r, BaseException) and r is not None]
-                browser_slots[:] = ok_slots
-                num_browsers = len(browser_slots)
+            start_si = 0 if browser_slots[0]['browser'] is None else 1
+            if start_si == 0 or num_browsers > 1:
+                extra_res = await asyncio.gather(*(ensure_browser_slot(si) for si in range(start_si, num_browsers)), return_exceptions=True)
+                ok_slots = ([] if start_si == 0 else [browser_slots[0]]) + [
+                    browser_slots[start_si + idx]
+                    for idx, r in enumerate(extra_res)
+                    if not isinstance(r, BaseException) and r is not None
+                ]
+                if ok_slots:
+                    browser_slots[:] = ok_slots
+                    num_browsers = len(browser_slots)
                 p_out(f"{c(GREEN)}[*] Sharded browser pool : {num_browsers} Chromium processes x {tabs_per_ctx}-tab ✓{W}")
 
         async def _rank_and_assign_proxies():

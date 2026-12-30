@@ -52,11 +52,16 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # [3/4] Chrome / Patchright Chromium binary
 Write-Host "[3/4] Checking Chrome / Patchright Chromium binary..."
-$ChromeCands = @(
-    $env:UFASPROXY_CHROME_PATH,
-    $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Google\Chrome\Application\chrome.exe" }),
-    $(if ($env:PROGRAMFILES) { Join-Path $env:PROGRAMFILES "Google\Chrome\Application\chrome.exe" }),
-    $(if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} "Google\Chrome\Application\chrome.exe" })
+$ChromeRels = @(
+    "Google\Chrome\Application\chrome.exe",
+    "BraveSoftware\Brave-Browser\Application\brave.exe",
+    "Microsoft\Edge\Application\msedge.exe"
+)
+$ChromeRoots = @($env:LOCALAPPDATA, $env:PROGRAMFILES, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
+$ChromeCands = @($env:UFASPROXY_CHROME_PATH) + @(
+    foreach ($rel in $ChromeRels) {
+        foreach ($rt in $ChromeRoots) { Join-Path $rt $rel }
+    }
 ) | Where-Object { $_ -and (Test-Path $_ -PathType Leaf) }
 if ($ChromeCands) {
     Write-Host "[*] System Chrome found: $($ChromeCands[0])"
