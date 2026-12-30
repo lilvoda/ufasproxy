@@ -5526,20 +5526,37 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
             except Exception:
                 pass
 
+        async def _wait_resp_or_slider(pre_s: float, t_base: float, post_s: float | None = None) -> bool:
+            """Wait for resp_event while catching late pre-POST Aliyun sliders within ~0.2s."""
+            dl_pre = time.monotonic() + max(0.0, pre_s)
+            while not resp_event.is_set() and not req_sent.is_set():
+                rem = dl_pre - time.monotonic()
+                if rem <= 0:
+                    break
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(resp_event.wait(), timeout=min(0.20, rem))
+                if resp_event.is_set() or req_sent.is_set():
+                    break
+                try:
+                    _st_m = await page.evaluate(_SLIDER_STATE_JS)
+                    if _st_m and _st_m.get('vis'):
+                        return True
+                except Exception:
+                    pass
+            if not resp_event.is_set() and req_sent.is_set():
+                _rem_s = post_s if post_s is not None else max(1.5, _PERF.adaptive_wait_s(True) - (time.monotonic() - t_base))
+                if _rem_s > 0:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(resp_event.wait(), timeout=_rem_s)
+            return False
+
         # Adaptive timeout: skip straight to slider if frontend already opened it; extend only when POST launched mid-wait
         t_resp0 = time.monotonic()
         if not _early_slider and not resp_event.is_set():
             was_sent_pre = req_sent.is_set()
             _resp_wait_s = _PERF.adaptive_wait_s(was_sent_pre)
-            try:
-                await asyncio.wait_for(resp_event.wait(), timeout=_resp_wait_s)
-            except asyncio.TimeoutError:
-                if (not was_sent_pre) and req_sent.is_set() and not resp_event.is_set():
-                    _extra_s = max(1.5, _PERF.adaptive_wait_s(True) - (time.monotonic() - t_resp0))
-                    try:
-                        await asyncio.wait_for(resp_event.wait(), timeout=_extra_s)
-                    except asyncio.TimeoutError:
-                        pass
+            if await _wait_resp_or_slider(_resp_wait_s, t_resp0, post_s=(_resp_wait_s if was_sent_pre else None)):
+                _early_slider = True
         _wait_dt = time.monotonic() - t_resp0
         if api_result["had_waf"] or _early_slider:
             _PERF.record_stall('waf', _wait_dt)
@@ -5610,10 +5627,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                     if req_sent.is_set():
                         # Captcha callback already auto-dispatched the login POST; wait for its response without double-submitting
                         did_resubmit_ok = True
-                        try:
-                            await asyncio.wait_for(resp_event.wait(), timeout=10.0)
-                        except asyncio.TimeoutError:
-                            pass
+                        await _wait_resp_or_slider(10.0, time.monotonic(), post_s=10.0)
                     else:
                         req_sent.clear()
                         did_resubmit = False
@@ -5660,10 +5674,7 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                                     return 'INVALID', {'message': 'Client_InvalidPasswordRule'}
                             except Exception:
                                 pass
-                        try:
-                            await asyncio.wait_for(resp_event.wait(), timeout=10.0)
-                        except asyncio.TimeoutError:
-                            pass
+                        await _wait_resp_or_slider(10.0, time.monotonic(), post_s=10.0)
                 if api_result["proxy_407"] and not api_result["json"]:
                     return 'ERR', {'message': '407_TRAFFIC_EXHAUSTED', 'proxy_407': True}
                 if api_result["proxy_err"] and not api_result["had_waf"] and not api_result["json"]:
@@ -9328,7 +9339,7 @@ def _smart_rotate_proxy_pool(live_pool, browser_slots, reason: str = '') -> bool
     ]
     if not cands:
         return False
-    worst = max(cands, key=lambda p: (_PROXY_FAILS.get(_proxy_key(p), 0), -_SMART_ROT_TS.get(_proxy_key(p), 0.0)))
+    worst = max(cands, key=lambda p: (_PROXY_FAILS.get(_proxy_key(p), 0), -_PROXY_LOAD.get(_proxy_key(p), 0), -_SMART_ROT_TS.get(_proxy_key(p), 0.0)))
     _SMART_ROT_TS[_proxy_key(worst)] = now_t
     _maybe_rotate_vpnpool_slot(worst, reason=reason)
     if len(pool_list) <= 1:

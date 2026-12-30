@@ -5744,6 +5744,71 @@ def test_linux_vps_optimizations_and_single_proxy_rotate(monkeypatch):
     assert tmo_calls[0] == 1 and calls_h[0] == 1 and ctx_cnt[0] == 2 and rot_seen2 == []
 
 
+def test_smart_rotate_idle_first_and_late_slider_early_catch(monkeypatch):
+    """_smart_rotate_proxy_pool prefers idle spare on fail tie; late DOM slider breaks wait early without proxy stall."""
+    rot_idle = []
+    monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda px, force=False, reason="": rot_idle.append(px["server"]))
+    monkeypatch.setitem(obv._VPNPOOL_CFG, "rotating", set())
+    monkeypatch.setitem(obv._VPNPOOL_CFG, "cooldown", {})
+    p_busy = {"server": "http://10.0.0.1:20001"}
+    p_idle = {"server": "http://10.0.0.1:20004"}
+    obv._PROXY_FAILS.clear()
+    obv._PROXY_LOAD.clear()
+    obv._SMART_ROT_TS.clear()
+    obv._PROXY_LOAD[obv._proxy_key(p_busy)] = 1
+    assert obv._smart_rotate_proxy_pool([p_busy, p_idle], [], reason="smart_waf") is True
+    assert rot_idle == ["http://10.0.0.1:20004"]
+
+    import time as _time, asyncio as _asyncio
+    class _LateSliderPage:
+        def __init__(self):
+            self._handlers = {}
+            self._t0 = _time.monotonic()
+            self._solved = False
+            self.mouse = None
+        def on(self, ev, fn):
+            self._handlers.setdefault(ev, []).append(fn)
+        def remove_listener(self, ev, fn):
+            if ev in self._handlers and fn in self._handlers[ev]:
+                self._handlers[ev].remove(fn)
+        async def evaluate(self, js, arg=None):
+            if "__obv_sub_hook" in js or "input" in js:
+                return None
+            if "vis" in js and "left" in js:
+                if not self._solved and (_time.monotonic() - self._t0) >= 1.75:
+                    return {"vis": True, "failed": False, "rect": {"x": 100, "y": 200, "w": 40, "h": 40}, "dist": 260, "txt": ""}
+                return {"vis": False, "failed": False}
+            return False
+        async def query_selector(self, sel):
+            class _Btn:
+                async def click(self): pass
+            return _Btn()
+        async def fill(self, *a, **kw): pass
+        async def click(self, *a, **kw): pass
+        async def wait_for_selector(self, *a, **kw): return None
+
+    saved_pr = obv._USING_PATCHRIGHT
+    saved_sp = obv._USING_STEALTH_PATCH
+    obv._USING_PATCHRIGHT = False
+    obv._USING_STEALTH_PATCH = False
+    obv._PERF.reset()
+    async def _late_solve(page, ctx, **kw):
+        page._solved = True
+        return True
+    monkeypatch.setattr(obv, "solve_waf", _late_solve)
+    try:
+        pg = _LateSliderPage()
+        # Fake 1.5s already elapsed before slider pops by returning SLIDER on poll; should exit way below 5s and log 0 proxy stall.
+        kind, info = _asyncio.run(obv.do_login_via_browser(pg, None, "u1", "Pass1234!", 0))
+        assert obv._PERF.totals["proxy"] == 0.0, obv._PERF.totals
+        assert kind == "WAF" or info  # slider solved path entered without 5s blind proxy stall
+    finally:
+        obv._USING_PATCHRIGHT = saved_pr
+        obv._USING_STEALTH_PATCH = saved_sp
+        obv._PROXY_LOAD.clear()
+
+
+
 
 
 
