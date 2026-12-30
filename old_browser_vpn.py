@@ -99,6 +99,8 @@ def _calc_browser_count(workers: int, avail_mb: float = 0.0, no_swap: bool = Fal
     if w <= 1 or _PLAT.get('is_android') or _PLAT.get('is_termux_native'):
         return 1
     want = 2 if (w == 2 and avail_mb >= 2400) else max(1, (w + 2) // 3)
+    if (not _PLAT.get('is_win')) and (not _PLAT.get('is_android')) and w <= 4 and (avail_mb <= 0 or avail_mb >= 700.0 + w * 420.0):
+        want = w
     if avail_mb > 0:
         reserve = 700.0 if no_swap else 500.0
         extra_mb = max(0.0, avail_mb - reserve - w * 140.0)
@@ -3074,7 +3076,12 @@ _SLIDER_STATE_JS = """() => {
     return { vis, failed: txt.includes('Verification failed') };
 }"""
 
+_DISMISS_NOTICE_JS = "() => { const m = document.querySelector('.notice-mask'); if (!m) return false; const b = m.querySelector('button'); if (b) b.click(); else m.remove(); return true; }"
+
 async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, bring_front: bool = False) -> bool:
+    if _USING_PATCHRIGHT:
+        with contextlib.suppress(Exception):
+            await page.evaluate(_DISMISS_NOTICE_JS)
     try:
         st0 = await page.evaluate(_SLIDER_STATE_JS)
         has = bool(st0 and st0.get('vis'))
@@ -4777,7 +4784,7 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
             if _has_wsl_d3d12_gpu():
                 pr_args.extend(['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=gl', '--disable-gpu-vsync'])
             else:
-                pr_args.extend(['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=swiftshader', '--num-raster-threads=1', '--disable-gpu-vsync'])
+                pr_args.extend(['--disable-gpu', '--window-size=1280,720'])
         if proxy_server:
             pr_args.append(f'--proxy-server={proxy_server}')
             pr_args.append('--proxy-bypass-list=<-loopback>')
@@ -4996,9 +5003,6 @@ _WAF_BLOCK_DOM_JS = """() => {
     const txt = (document.body ? document.body.innerText : '').toLowerCase();
     return txt.includes('you have been blocked') || txt.includes('has been blocked') || txt.includes('405 not allowed') || txt.includes('potential threats to the server');
 }"""
-
-
-_DISMISS_NOTICE_JS = "() => { const m = document.querySelector('.notice-mask'); if (!m) return false; const b = m.querySelector('button'); if (b) b.click(); else m.remove(); return true; }"
 
 
 def _is_hard_waf_block_html(body_low: str) -> bool:
@@ -7724,7 +7728,10 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
             except Exception:
                 pass
         if _USING_PATCHRIGHT:
-            await _apply_cdp_asset_blocks(p, ctx)
+            await _apply_cdp_asset_blocks(
+                p, ctx,
+                enabled=(None if (_PLAT['is_win'] or 'UFASPROXY_CDP_BLOCK_FONTS' in os.environ) else True),
+            )
         if (not _USING_PATCHRIGHT) and not getattr(ctx, '_route_installed', False):
             await p.route("**/*" if _METER_PROXY is not None else _ROUTE_RE, _route_filter)
         await _goto_login_and_prep(p)
@@ -8090,6 +8097,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         await _run_daemon_blocking(_seed_worker_cache_dir, worker_cache_dir, timeout_s=4.0)
                         _launch_kw['disk_cache_dir'] = worker_cache_dir
                     cdp_b = await launch_browser_smart(**_launch_kw)
+                    t_ctx0 = time.monotonic()
                     owned_cdp_b = cdp_b
                     b = cur_browser = cdp_b
                     if browser_state is not None and browser_state.get('force_recycle'):
@@ -9224,12 +9232,8 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
     except Exception:
         pass
 
-    _wsl_gpu = _has_wsl_d3d12_gpu()
-    _fixed_one_ctx = bool(not _PLAT['is_win'] and t1_js >= 95.0 and not _wsl_gpu)
     safe_cap = _calc_auto_safe_cap(cpus, avail_mb, t1_js, steal_pct=0.0, no_swap=no_swap, per_ctx_mb=_per_ctx_mb)
-    levels = [] if _fixed_one_ctx else sorted({v for v in (2, 4, 6, 8, 10, 12, 16, 20, safe_cap) if 2 <= v <= safe_cap})
-    if not levels and not _fixed_one_ctx:
-        levels = [1]
+    levels = sorted({v for v in (2, 4, 6, 8, 10, 12, 16, 20, safe_cap) if 2 <= v <= safe_cap}) or [1]
 
     best_n = 1
     best_tp = 1.0 / max(t1, 0.08)
@@ -9267,12 +9271,8 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
 
     slow_host = t1_js >= 240.0 or last_steal >= 8.0 or no_swap
     headroom_max = min(safe_cap, best_n + (1 if (safe_cap > best_n and slow_host) else (2 if safe_cap > best_n else 0)))
-    # Linux SwiftShader (V8>=95ms) janks Aliyun slider frames & click stability when >=2 Chromium+Xvfb processes contend on CPU
     _wsl_gpu = _has_wsl_d3d12_gpu()
-    if not _PLAT['is_win'] and t1_js >= 95.0 and not _wsl_gpu:
-        best_n = min(best_n, 1)
-        headroom_max = min(headroom_max, 1)
-    elif _wsl_gpu:
+    if _wsl_gpu:
         _wsl_cap_s = (os.environ.get('UFASPROXY_WSL_MAX_CTX') or '').strip()
         if cdp_per_worker or t1_js >= 95.0 or (_wsl_cap_s.isdigit() and int(_wsl_cap_s) > 0):
             _wsl_cap = int(_wsl_cap_s) if (_wsl_cap_s.isdigit() and int(_wsl_cap_s) > 0) else 2
@@ -9291,6 +9291,17 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
         f"{avail_mb/1024:.1f}GB{swap_str} -> {best_n} ctx x {2 if two_t else 1} tab (max {headroom_max}w)"
     )
     return best_n, two_t, headroom_max, summary
+
+
+def _smart_rotate_proxy_pool(live_pool, browser_slots, reason: str = '') -> None:
+    """Rotate only the worst non-metered proxy in live_pool; recycle browsers only if <=1 proxy exists."""
+    cands = [px for px in list(live_pool or ()) if not _is_metered_slot_url(px)]
+    if cands:
+        worst = max(cands, key=lambda p: _PROXY_FAILS.get(_proxy_key(p), 0))
+        _maybe_rotate_vpnpool_slot(worst, reason=reason)
+    if len(live_pool or ()) <= 1:
+        for sl in (browser_slots or ()):
+            sl['state']['force_recycle'] = True
 
 # ── Main Entrypoint ──────────────────────────────────────────────────────────
 async def async_main():
@@ -10745,11 +10756,7 @@ async def async_main():
                             _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}SMART PROXY: {info.get('reason', h_tag)} -> rotating proxy{W}")
                             if not _TUI_ACTIVE:
                                 p_out(f"  {c(GOLD)}[SMART] {info.get('reason', h_tag)} -> rotating proxy...{W}")
-                            for _px in list(live_pool):
-                                if not _is_metered_slot_url(_px):
-                                    _maybe_rotate_vpnpool_slot(_px, reason=f"smart_{h_tag.lower()}")
-                            for _sl in browser_slots:
-                                _sl['state']['force_recycle'] = True
+                            _smart_rotate_proxy_pool(live_pool, browser_slots, reason=f"smart_{h_tag.lower()}")
                 except asyncio.CancelledError:
                     raise
                 except Exception as _hb_ex:

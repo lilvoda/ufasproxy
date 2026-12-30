@@ -4385,7 +4385,7 @@ def test_efficiency_cache_prune_blocked_hosts_and_benchmark_scaling(tmp_path, mo
     best_n, two_t, headroom_max, _ = asyncio.run(obv._benchmark_vps_capacity(_FastBrowser(), hw=hw))
     assert best_n >= 4 and two_t is True and headroom_max >= best_n
 
-    # 4. Linux SwiftShader (is_win=False, V8>=95ms) stays capped at 1 context to prevent slider jank & click timeouts
+    # 4. Non-WSL Linux _benchmark_vps_capacity allows >1 context when CPU/RAM fit (no SwiftShader 1-ctx cap)
     class _SwiftPage:
         async def evaluate(self, _js):
             return 125.0
@@ -4400,11 +4400,11 @@ def test_efficiency_cache_prune_blocked_hosts_and_benchmark_scaling(tmp_path, mo
     monkeypatch.setitem(obv._PLAT, "is_win", False)
     monkeypatch.setenv("UFASPROXY_WSL_GPU", "0")
     bn_sw, t2_sw, hmax_sw, _ = asyncio.run(obv._benchmark_vps_capacity(_SwiftBrowser(), hw=hw))
-    assert bn_sw == 1 and t2_sw is True and hmax_sw == 1
+    assert bn_sw > 1 and t2_sw is True and hmax_sw >= bn_sw
     hw_small = {"cpus": 2.0, "avail_mb": 2000, "no_swap": False, "hw_max": 4}
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_small)
     bn_sm, t2_sm, hmax_sm, _ = asyncio.run(obv._benchmark_vps_capacity(_SwiftBrowser(), hw=hw_small))
-    assert bn_sm == 1 and t2_sm is True and hmax_sm == 1
+    assert bn_sm > 1 and t2_sm is True and hmax_sm >= bn_sm
     # 4c. WSLg D3D12 GPU lifts SwiftShader 1-ctx cap and honors UFASPROXY_WSL_MAX_CTX
     monkeypatch.setenv("UFASPROXY_WSL_GPU", "1")
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw)
@@ -4711,7 +4711,7 @@ def test_wsl_gpu_flags_fast_win_start_scale_up_and_warm_batch_refill(tmp_path, m
     cmd_d3d12, cmd_sw = popen_cmds[0], popen_cmds[1]
     assert "--use-angle=gl" in cmd_d3d12 and "--use-gl=angle" in cmd_d3d12 and "--ignore-gpu-blocklist" in cmd_d3d12
     assert "--use-angle=swiftshader" not in cmd_d3d12 and "--disable-gpu" not in cmd_d3d12
-    assert "--use-angle=swiftshader" in cmd_sw and "--num-raster-threads=1" in cmd_sw and "--use-angle=gl" not in cmd_sw
+    assert "--disable-gpu" in cmd_sw and "--window-size=1280,720" in cmd_sw and "--use-angle=swiftshader" not in cmd_sw and "--use-angle=gl" not in cmd_sw
 
     # 2. Faster SmartController SCALE_UP (6 checks, pause+6s, 12s scale interval) & Windows fast cdp_per_worker start
     sc = obv.SmartController()
@@ -5566,6 +5566,117 @@ def test_on_resp_http200_body_timeout_and_shared_cdp_context_bridge(monkeypatch)
         if obv._PROXY_BRIDGE is not None:
             _asyncio.run(obv._PROXY_BRIDGE.stop())
         obv._PROXY_BRIDGE = saved_pb
+
+
+def test_linux_vps_optimizations_and_single_proxy_rotate(monkeypatch):
+    import asyncio as _asyncio
+    import old_browser_vpn as obv
+
+    # 1. _calc_browser_count gives w<=4 Linux workers 1 Chrome each when RAM fits, keeping Windows & no_swap=True guards
+    monkeypatch.setitem(obv._PLAT, "is_win", False)
+    monkeypatch.setitem(obv._PLAT, "is_android", False)
+    monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+    assert obv._calc_browser_count(3, 4000.0) == 3
+    assert obv._calc_browser_count(12, 5200.0, no_swap=True) == 4
+    monkeypatch.setitem(obv._PLAT, "is_win", True)
+    assert obv._calc_browser_count(3, 4000.0) == 1
+
+    # 2. Linux _attach_page blocks fonts/sourcemaps by default when env unset, and boot time is excluded from 'proxy' stall
+    monkeypatch.setitem(obv._PLAT, "is_win", False)
+    monkeypatch.delenv("UFASPROXY_CDP_BLOCK_FONTS", raising=False)
+    monkeypatch.setattr(obv, "PROXY_ENABLED", False)
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT_LINUX", False)
+    monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", True)
+    monkeypatch.setattr(obv, "TRACK_BYTES", False)
+    monkeypatch.setattr(obv, "print_progress", lambda: None)
+    monkeypatch.setattr(obv, "handle_result", lambda *a, **kw: _asyncio.sleep(0, result=None))
+    monkeypatch.setattr(obv, "_close_cdp_browser", lambda *a, **kw: _asyncio.sleep(0, result=None))
+    async def _done_login(*a, **kw):
+        return "INVALID", {"code": 1001, "message": "Error_PasswdError"}
+    monkeypatch.setattr(obv, "do_login_via_browser", _done_login)
+
+    cdp_cmds = []
+    class _Sess:
+        async def send(self, m, params=None):
+            cdp_cmds.append((m, params))
+    class _Pg:
+        url = obv.LOGIN_PAGE
+        def set_default_timeout(self, ms): pass
+        async def goto(self, *a, **kw): return None
+        async def evaluate(self, js, *a):
+            if "vis" in js and "failed" in js:
+                return {"vis": False, "failed": False}
+            return 'input[type="password"]' in js
+        async def unroute_all(self, **kw): pass
+        async def close(self): pass
+        def is_closed(self): return False
+    class _Ctx:
+        pages = [_Pg()]
+        async def new_cdp_session(self, p): return _Sess()
+        async def unroute_all(self, **kw): pass
+        async def close(self): pass
+    class _CdpB:
+        contexts = [_Ctx()]
+        def is_connected(self): return True
+
+    import time as _time
+    _orig_mono = _time.monotonic
+    _boot_off = [0.0]
+    monkeypatch.setattr(obv.time, "monotonic", lambda: _orig_mono() + _boot_off[0])
+    async def _slow_boot_launch(**kw):
+        _boot_off[0] += 6.5  # >4s Chrome+Xvfb boot must NOT count as 'proxy' stall
+        return _CdpB()
+    monkeypatch.setattr(obv, "launch_browser_smart", _slow_boot_launch)
+    class _Q(_asyncio.Queue):
+        pending = 1
+        def task_done(self):
+            super().task_done()
+            self.pending = max(0, self.pending - 1)
+    obv._PERF.reset()
+    try:
+        async def _run_boot():
+            q = _Q()
+            await q.put(("u@m.com", "Pass1234!"))
+            await obv.run_worker(0, [], q, None, None, tabs_per_ctx=1, shared_browser=False, cdp_non_incognito=True)
+        _asyncio.run(_run_boot())
+        assert any(m == "Network.setBlockedURLs" and "*.woff2" in (p or {}).get("urls", []) for m, p in cdp_cmds)
+        assert obv._PERF.totals["proxy"] == 0.0
+    finally:
+        obv._PERF.reset()
+
+    # 3. _smart_rotate_proxy_pool rotates only worst non-metered proxy and only recycles browsers when <=1 pool slot
+    rot_seen = []
+    monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda px, force=False, reason="": rot_seen.append((px["server"], reason)))
+    p_di = {"server": "socks5://127.0.0.1:1081", "username": "di_u", "password": "p"}
+    p_ok = {"server": "socks5://10.200.1.2:1080"}
+    p_bad = {"server": "socks5://10.200.2.2:1080"}
+    monkeypatch.setattr(obv, "_is_metered_slot_url", lambda px: (px or {}).get("username") == "di_u")
+    obv._PROXY_FAILS.clear()
+    obv._PROXY_FAILS[obv._proxy_key(p_ok)] = 1
+    obv._PROXY_FAILS[obv._proxy_key(p_bad)] = 7
+    slots = [{"state": {"force_recycle": False}}, {"state": {"force_recycle": False}}]
+    obv._smart_rotate_proxy_pool([p_di, p_ok, p_bad], slots, reason="smart_slow")
+    assert rot_seen == [("socks5://10.200.2.2:1080", "smart_slow")]
+    assert all(not sl["state"]["force_recycle"] for sl in slots)
+    rot_seen.clear()
+    obv._smart_rotate_proxy_pool([p_ok], slots, reason="smart_slow")
+    assert rot_seen == [("socks5://10.200.1.2:1080", "smart_slow")]
+    assert all(sl["state"]["force_recycle"] for sl in slots)
+    obv._PROXY_FAILS.clear()
+
+    # 4. _solve_waf_impl dismisses .notice-mask before slider check when _USING_PATCHRIGHT is True
+    evals = []
+    class _NoticePage:
+        async def evaluate(self, js, *a):
+            evals.append(js)
+            if ".notice-mask" in js:
+                return True
+            return {"vis": False, "failed": False}
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+    assert _asyncio.run(obv._solve_waf_impl(_NoticePage(), None)) is True
+    assert len(evals) >= 2 and ".notice-mask" in evals[0]
+
 
 
 
