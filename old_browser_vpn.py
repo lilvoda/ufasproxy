@@ -2940,7 +2940,7 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                 dsteps = (random.randint(14, 18) if fast else random.randint(18, 22)) if _PLAT['is_win'] else random.randint(24, 30)
                 arc_amp = R(-4.5, 4.5)
                 span_x = (sx + dist) - tx_end
-                total_target = (R(0.42, 0.56) if fast else R(0.52, 0.68)) if _PLAT['is_win'] else (R(0.58, 0.74) if fast else R(0.68, 0.86))
+                total_target = (R(0.42, 0.56) if fast else R(0.52, 0.68)) if _PLAT['is_win'] else (R(0.66, 0.82) if fast else R(0.74, 0.90))
                 t_drag0 = time.perf_counter()
                 for i in range(1, dsteps + 1):
                     t = i / dsteps
@@ -3160,7 +3160,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
 
         if _USING_PATCHRIGHT and not getattr(page, '_obv_warmed', False):
             # Aliyun Captcha needs a brief beat after cold DOM mount for pointer/sensor init before mousedown.
-            await asyncio.sleep(0.18)
+            await asyncio.sleep(0.18 if _PLAT['is_win'] else 0.28)
         mult = 1.0
         for _try_idx in range(3):
             if _try_idx > 0:
@@ -10412,7 +10412,8 @@ async def async_main():
                 p_out(f"{c(RED)}[!] Multi-VPN failed to start -> check nesting=1 / auth.txt / .ovpn.{W}")
                 return
         if vpn_api_url:
-            need_slots = _calc_multi_vpn_slots(spawn_w)
+            _base_slots = _calc_multi_vpn_slots(spawn_w)
+            need_slots = min(48, _base_slots + (1 if spawn_w >= 2 else 0))
             lease_timeout = max(195.0, need_slots * 8.0)
             _lease_client = (os.environ.get('INDUK_VPS_ID') or socket.gethostname())[:32]
             _replace_client = bool(os.environ.get('INDUK_VPS_ID'))
