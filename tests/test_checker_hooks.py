@@ -5663,6 +5663,14 @@ def test_linux_vps_optimizations_and_single_proxy_rotate(monkeypatch):
     obv._smart_rotate_proxy_pool([p_ok], slots, reason="smart_slow")
     assert rot_seen == [("socks5://10.200.1.2:1080", "smart_slow")]
     assert all(sl["state"]["force_recycle"] for sl in slots)
+    rot_seen.clear()
+    # Skip cascading rotation when any slot is already rotating or all candidates are in cooldown
+    obv._VPNPOOL_CFG["rotating"].add(obv._proxy_key(p_ok))
+    try:
+        assert obv._smart_rotate_proxy_pool([p_ok, p_bad], slots, reason="smart_slow") is False
+        assert rot_seen == []
+    finally:
+        obv._VPNPOOL_CFG["rotating"].discard(obv._proxy_key(p_ok))
     obv._PROXY_FAILS.clear()
 
     # 4. _solve_waf_impl dismisses .notice-mask before slider check when _USING_PATCHRIGHT is True

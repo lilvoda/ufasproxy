@@ -3245,13 +3245,13 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
             t001_seen = False
             if _USING_PATCHRIGHT and not verdict_q and not ver_req_evt.is_set():
                 # Only skip wait if verify.captcha never fired and knob snapped back left.
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.25 if _PLAT['is_win'] else 0.45)
                 if not verdict_q and not ver_req_evt.is_set():
                     try:
                         _b_post = await page.evaluate(_SLIDER_BOX_JS)
                         _st_post = await page.evaluate(_SLIDER_STATE_JS)
                         if _b_post and _st_post and _st_post.get('vis') and not _st_post.get('failed') and (_b_post['x'] - _b_post['tx']) < 15:
-                            await asyncio.sleep(0.15)
+                            await asyncio.sleep(0.15 if _PLAT['is_win'] else 0.25)
                             if not verdict_q and not ver_req_evt.is_set():
                                 mult = _next_mult(mult)
                                 continue
@@ -8759,7 +8759,9 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     retry_key = f"{_ret_pfx}{k_id}"
                     _acct_retries[retry_key] = _acct_retries.get(retry_key, 0) + 1
                     _out_kind = 'WAF' if kind in ('WAF', 'RATE') else ('TMO' if err_msg == 'timeout_waiting_response' else 'NET')
-                    if (_acct_retries.get(k_id, 0) + _acct_retries.get(px_k_id, 0)) == 1:
+                    _tot_r = _acct_retries.get(k_id, 0) + _acct_retries.get(px_k_id, 0)
+                    _out_thr = 2 if err_msg == 'waf_challenge_unsolved' else 1
+                    if _tot_r == _out_thr:
                         _PERF.on_outcome(_out_kind, time.monotonic() - t_try)
                     # ponytail: don't double-count full t_try when WAF/proxy wait already recorded its seconds
                     if kind != 'WAF' and err_msg not in ('timeout_waiting_response', 'PROXY_HTTP_ERR', '407_TRAFFIC_EXHAUSTED'):
@@ -9293,15 +9295,26 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
     return best_n, two_t, headroom_max, summary
 
 
-def _smart_rotate_proxy_pool(live_pool, browser_slots, reason: str = '') -> None:
-    """Rotate only the worst non-metered proxy in live_pool; recycle browsers only if <=1 proxy exists."""
-    cands = [px for px in list(live_pool or ()) if not _is_metered_slot_url(px)]
-    if cands:
-        worst = max(cands, key=lambda p: _PROXY_FAILS.get(_proxy_key(p), 0))
-        _maybe_rotate_vpnpool_slot(worst, reason=reason)
-    if len(live_pool or ()) <= 1:
+def _smart_rotate_proxy_pool(live_pool, browser_slots, reason: str = '') -> bool:
+    """Rotate one worst non-metered idle proxy unless a rotation is already active; recycle only if <=1 slot."""
+    pool_list = list(live_pool or ())
+    rot_set = _VPNPOOL_CFG.get('rotating') or set()
+    if any((_proxy_key(px)[0] in rot_set or _proxy_key(px) in rot_set) for px in pool_list):
+        return False
+    now_t = time.monotonic()
+    cd = _VPNPOOL_CFG.get('cooldown') or {}
+    cands = [
+        px for px in pool_list
+        if not _is_metered_slot_url(px) and now_t >= cd.get(_proxy_key(px), 0.0)
+    ]
+    if not cands:
+        return False
+    worst = max(cands, key=lambda p: _PROXY_FAILS.get(_proxy_key(p), 0))
+    _maybe_rotate_vpnpool_slot(worst, reason=reason)
+    if len(pool_list) <= 1:
         for sl in (browser_slots or ()):
             sl['state']['force_recycle'] = True
+    return True
 
 # ── Main Entrypoint ──────────────────────────────────────────────────────────
 async def async_main():
@@ -10752,11 +10765,13 @@ async def async_main():
                             if _hb_rot_task is None or _hb_rot_task.done():
                                 _hb_rot_task = asyncio.create_task(_hb_run_vpn_rot(f"slow:{h_tag.lower()}"))
                         else:
-                            _PERF.pause_until_t = time.monotonic() + 20.0
-                            _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}SMART PROXY: {info.get('reason', h_tag)} -> rotating proxy{W}")
-                            if not _TUI_ACTIVE:
-                                p_out(f"  {c(GOLD)}[SMART] {info.get('reason', h_tag)} -> rotating proxy...{W}")
-                            _smart_rotate_proxy_pool(live_pool, browser_slots, reason=f"smart_{h_tag.lower()}")
+                            _did_px_rot = _smart_rotate_proxy_pool(live_pool, browser_slots, reason=f"smart_{h_tag.lower()}")
+                            _PERF.resume()
+                            _PERF.pause_until_t = time.monotonic() + (28.0 if _did_px_rot else 15.0)
+                            if _did_px_rot:
+                                _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}SMART PROXY: {info.get('reason', h_tag)} -> rotating proxy{W}")
+                                if not _TUI_ACTIVE:
+                                    p_out(f"  {c(GOLD)}[SMART] {info.get('reason', h_tag)} -> rotating proxy...{W}")
                 except asyncio.CancelledError:
                     raise
                 except Exception as _hb_ex:
