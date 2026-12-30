@@ -4891,6 +4891,187 @@ def test_wsl_gpu_flags_fast_win_start_scale_up_and_warm_batch_refill(tmp_path, m
     _asyncio.run(_run_refill())
 
 
+def test_parse_dataimpulse_user_strips_sessid_and_rotated_user_no_double():
+    tok, regs = obv.parse_dataimpulse_user("myuser;sessid.old123")
+    assert tok == "myuser" and regs == obv.DATAIMPULSE_REGIONS
+    tok2, regs2 = obv.parse_dataimpulse_user("myuser;sessid.old123__cr.sg,my")
+    assert tok2 == "myuser" and regs2 == ["sg", "my"]
+    tok3, _ = obv.parse_dataimpulse_user("myuser__s.abc123")
+    assert tok3 == "myuser"
+
+    rot = obv.rotated_user("myuser;sessid.old123", server="gw.dataimpulse.com:823")
+    assert rot["user"].count(";sessid.") == 1
+    assert rot["user"].startswith("myuser__cr.")
+
+
+def test_metering_proxy_socks4_and_rotate_reason(monkeypatch):
+    import asyncio as _asyncio
+    import struct as _struct
+
+    seen_socks4_reqs = []
+
+    async def _run_socks4_test():
+        async def _socks4_srv(reader, writer):
+            try:
+                hdr = await reader.readexactly(8)
+                vn, cd, port = _struct.unpack("!BBH", hdr[:4])
+                dst_ip = hdr[4:8]
+                uid = bytearray()
+                while (b := await reader.readexactly(1)) != b"\x00":
+                    uid.extend(b)
+                dom = bytearray()
+                if dst_ip == b"\x00\x00\x00\x01":
+                    while (b := await reader.readexactly(1)) != b"\x00":
+                        dom.extend(b)
+                seen_socks4_reqs.append((vn, cd, port, dst_ip, bytes(uid), bytes(dom)))
+                writer.write(b"\x00\x5a" + _struct.pack("!H", port) + b"\x7f\x00\x00\x01")
+                await writer.drain()
+                data = await reader.read(64)
+                if data:
+                    writer.write(b"ECHO:" + data)
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        s4_srv = await _asyncio.start_server(_socks4_srv, "127.0.0.1", 0)
+        s4_port = s4_srv.sockets[0].getsockname()[1]
+        mp = obv._LocalMeteringProxy(enforce_allowlist=False, allow_cdn_direct=False, track_stats=False)
+        await mp.start()
+        try:
+            slot_url = mp.register_slot(f"socks4a://uid4@127.0.0.1:{s4_port}")
+            sp = obv.urllib.parse.urlsplit(slot_url)
+            assert sp.username and sp.password
+            import base64 as _b64
+            auth = _b64.b64encode(f"{sp.username}:{sp.password}".encode()).decode()
+
+            r, w = await _asyncio.open_connection("127.0.0.1", mp.port)
+            w.write(f"CONNECT target.example.com:443 HTTP/1.1\r\nHost: target.example.com:443\r\nProxy-Authorization: Basic {auth}\r\n\r\n".encode())
+            await w.drain()
+            head = await r.readuntil(b"\r\n\r\n")
+            assert b"200 Connection Established" in head
+            w.write(b"ping")
+            await w.drain()
+            echo = await r.read(32)
+            assert echo == b"ECHO:ping"
+            w.close()
+        finally:
+            await mp.stop()
+            s4_srv.close()
+            await s4_srv.wait_closed()
+
+        assert seen_socks4_reqs == [(4, 1, 443, b"\x00\x00\x00\x01", b"uid4", b"target.example.com")]
+        assert mp.tx_bytes > 0 and mp.rx_bytes > 0
+
+        # _rotate_metered_slot_now forwards non-empty reason and omits empty reason
+        mp2 = obv._LocalMeteringProxy(track_stats=False)
+        mp2.port = 19999
+        reg_u = mp2.register_slot("http://u1:p1@gw.dataimpulse.com:823")
+        rot_calls = []
+
+        async def _fake_gw(api_url, tok, method, path, payload=None, timeout_s=20.0):
+            rot_calls.append((path, dict(payload or {})))
+            return 200, {"ok": True, "proxy": "http://u1__cr.my;sessid.new1:p1@gw.dataimpulse.com:823"}
+
+        monkeypatch.setattr(obv, "_METER_PROXY", mp2)
+        monkeypatch.setattr(obv, "_gw_api_call", _fake_gw)
+        monkeypatch.setitem(obv._VPNPOOL_CFG, "api_url", "http://127.0.0.1:8000/api/v1/agent/vpn")
+        monkeypatch.setitem(obv._VPNPOOL_CFG, "api_lease_id", "lease-r1")
+        monkeypatch.setitem(obv._VPNPOOL_CFG, "api_token", "tok-r1")
+        assert await obv._rotate_metered_slot_now(reg_u, reason="waf_blocked") is True
+        assert await obv._rotate_metered_slot_now(reg_u) is True
+        assert rot_calls[0][1].get("reason") == "waf_blocked"
+        assert "reason" not in rot_calls[1][1]
+
+    _asyncio.run(_run_socks4_test())
+
+
+def test_async_main_resets_proxy_bridge_and_agent_token_fallback(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+    import sys as _sys
+
+    for attr in ("PROXY_ENABLED", "PROXY_FILE", "OUTPUT_DIR", "NUM_CONTEXTS", "TWO_TAB", "HEADLESS", "DEBUG", "TRACK_BYTES", "_ACTIVE_TABS", "_METER_PROXY", "_STATUS_FLUSH_CB"):
+        monkeypatch.setattr(obv, attr, getattr(obv, attr))
+    prev_stats = dict(obv.stats)
+    prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
+
+    combo = tmp_path / "c.txt"
+    combo.write_text("u1:p1\n", encoding="utf-8")
+    seen_gw = []
+
+    class _FakeBridge:
+        def __init__(self):
+            self.stopped = False
+        async def stop(self):
+            self.stopped = True
+
+    fb = _FakeBridge()
+    monkeypatch.setattr(obv, "_PROXY_BRIDGE", fb)
+    monkeypatch.setattr(obv, "_load_gw_env", lambda *_a, **_kw: {"AGENT_TOKEN": "agent-tok-xyz"})
+    monkeypatch.setattr(obv, "_acquire_instance_lock", lambda: None)
+    monkeypatch.setattr(obv, "_will_use_cdp_chrome", lambda: True)
+
+    async def _fake_gw(api_url, tok, method, path, payload=None, timeout_s=12.0):
+        seen_gw.append((api_url, tok, method, path))
+        return 401, {"error": "test_stop"}
+
+    monkeypatch.setattr(obv, "_gw_api_call", _fake_gw)
+    monkeypatch.setattr(
+        _sys,
+        "argv",
+        ["old_browser_vpn.py", str(combo), "--no-prompt", "--vpn-api-url", "https://induk.example/api/v1/agent/vpn", "--workers", "1", "--out", str(tmp_path / "out")],
+    )
+    try:
+        _asyncio.run(obv.async_main())
+        assert fb.stopped is True
+        assert obv._PROXY_BRIDGE is None
+        assert seen_gw and seen_gw[0] == ("https://induk.example/api/v1/agent/vpn", "agent-tok-xyz", "POST", "/lease")
+    finally:
+        obv.stats.clear()
+        obv.stats.update(prev_stats)
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(prev_cfg)
+        obv._LEASED_PROXIES_MEM.clear()
+
+
+def test_info_https_proxy_tls_wrap_and_default_443(monkeypatch):
+    import ssl as _ssl
+
+    dialed = []
+    wrapped = []
+
+    class _FakeSock:
+        def __init__(self):
+            self.sent = bytearray()
+            self.closed = False
+            self.timeout = None
+        def settimeout(self, t):
+            self.timeout = t
+        def sendall(self, data):
+            self.sent.extend(data)
+        def recv(self, _n):
+            return b"HTTP/1.1 200 Connection Established\r\n\r\n"
+        def close(self):
+            self.closed = True
+
+    raw_sock = _FakeSock()
+    tls_sock = _FakeSock()
+
+    class _FakeCtx:
+        def wrap_socket(self, sock, server_hostname=None):
+            wrapped.append((sock, server_hostname))
+            return tls_sock
+
+    monkeypatch.setattr(_info.socket, "create_connection", lambda addr, timeout=None: dialed.append((addr, timeout)) or raw_sock)
+    monkeypatch.setattr(_ssl, "create_default_context", lambda: _FakeCtx())
+
+    out = _info._open_http_connect_socket("https://u1:p1@tls.proxy.example", "game.mlbb.example", 5500, 4.0)
+    assert out is tls_sock
+    assert dialed == [(("tls.proxy.example", 443), 4.0)]
+    assert wrapped == [(raw_sock, "tls.proxy.example")]
+    assert b"CONNECT game.mlbb.example:5500 HTTP/1.1" in bytes(tls_sock.sent)
+    assert b"Proxy-Authorization: Basic " in bytes(tls_sock.sent)
+
+
 
 
 

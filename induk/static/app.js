@@ -1191,26 +1191,26 @@ function _syncGwLogsVisibility(hasLogs) {
 function renderGateway() {
   const d = state.gwData;
   const relAllBtn = $("gw-rel-all-btn");
-  if (!d || !d.ok) {
-    const unconf = Boolean(d && d.configured === false);
-    _setGwStatus(false, unconf ? "UNCONFIGURED" : "OFFLINE");
-    if ($("gw-meta")) $("gw-meta").textContent = unconf ? "Proxy pool not configured" : "Proxy broker offline";
+  if (!d || !d.hybrid) {
+    _setGwStatus(false, "OFFLINE");
+    if ($("gw-meta")) $("gw-meta").textContent = "Proxy broker offline";
     const offLs = ((d && d.leases) || []).filter((x) => x && (x.mode === "dataimpulse" || x.mode === "hybrid"));
     _renderGwLeases(offLs, "No active proxy leases.", "gw-leases");
     if (relAllBtn) relAllBtn.classList.toggle("hidden", !offLs.length);
-    if (d && d.hybrid) renderHybridBox(d.hybrid);
     const offLogs = (d && Array.isArray(d.logs)) ? d.logs : [];
     _syncGwLogsVisibility(offLogs.length > 0);
     _renderGwLogs(offLogs, "gw-logs");
     scheduleMasonry();
     return;
   }
-  const hyb = d.hybrid || {};
+  const hyb = d.hybrid;
   const ls = (d.leases || []).filter((x) => x && (x.mode === "dataimpulse" || x.mode === "hybrid"));
   const logs = Array.isArray(d.logs) ? d.logs : [];
   const regLbl = String(hyb.region_mode || "all").toLowerCase() === "sea" ? "SEA" : "ALL REGIONS";
   const protoLbl = _normProxyProto(hyb.protocol).toUpperCase();
-  _setGwStatus(true, hyb.enabled ? "PURE PROXY" : "PROXY OFF");
+  const hybOn = Boolean(hyb.enabled);
+  const hybLbl = !hybOn ? "PROXY OFF" : (num(hyb.max_vpn_slots, 0) < 0 ? "PURE PROXY" : "HYBRID");
+  _setGwStatus(hybOn, hybLbl);
   _syncGwLogsVisibility(logs.length > 0);
   const actPx = num(hyb.active_hybrid_slots);
   const actLs = num(hyb.active_hybrid_leases);
@@ -1318,6 +1318,7 @@ function _normProxyProto(v) {
 }
 
 let _hybHydrated = false;
+let _hybPerNodeVpnPct = 0;
 function _fmtCountryStats(cs) {
   if (!cs || typeof cs !== "object") return "";
   const entries = Object.entries(cs)
@@ -1344,6 +1345,7 @@ function _fmtCountryStats(cs) {
 function renderHybridBox(h) {
   const stEl = $("hyb-stats");
   if (!stEl || !h) return;
+  _hybPerNodeVpnPct = Math.max(0, Math.min(100, num(h.per_node_vpn_pct, 0)));
   const usedTot = num(h.used_bytes_total);
   const txB = num(h.used_bytes_tx);
   const rxB = num(h.used_bytes_rx);
@@ -1354,10 +1356,11 @@ function renderHybridBox(h) {
   if ($("hyb-summary")) {
     $("hyb-summary").textContent = `Proxy Settings (${protocol.toUpperCase()} · ${num(h.proxy_count)} proxy · ${regionMode === "sea" ? "SEA" : "ALL"})`;
   }
+  const isPureProxy = num(h.max_vpn_slots, 0) < 0;
   const badge = h.enabled
     ? (h.quota_exceeded
       ? `<span class="err gw-fw">QUOTA LIMIT</span>`
-      : `<span class="ok gw-fw">PURE PROXY ON</span>`)
+      : `<span class="ok gw-fw">${isPureProxy ? "PURE PROXY ON" : "HYBRID ON"}</span>`)
     : `<span class="muted gw-fw">OFF</span>`;
   const modePill = `<span class="hyb-mode-pill">${esc(protocol.toUpperCase())} · ${regionMode === "sea" ? "SEA" : "ALL REGIONS"}</span>`;
   const txMbps = num(h.tx_mbps);
@@ -1404,7 +1407,7 @@ if ($("gw-rel-all-btn")) {
       const res = await api("/api/v1/vpn/gateway/release", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ all: true }),
+        body: JSON.stringify({ all: true, scope: "proxy" }),
       });
       $("sys-msg").textContent = `Released ${res.released_leases.length} leases (${res.released_slots} slots).`;
       await loadGateway();
@@ -1462,7 +1465,7 @@ if ($("vpngw-rel-all-btn")) {
       const res = await api("/api/v1/vpn/gateway/release", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ all: true }),
+        body: JSON.stringify({ all: true, scope: "vpn" }),
       });
       $("sys-msg").textContent = `Released ${res.released_leases.length} leases (${res.released_slots} slots).`;
       await loadGateway();
@@ -1875,6 +1878,7 @@ function _readHybridFormPayload(extra = {}) {
   return {
     enabled: !!($("hyb-enabled") && $("hyb-enabled").checked),
     max_vpn_slots: maxVpnSlots,
+    per_node_vpn_pct: _hybPerNodeVpnPct,
     quota_limit_gb: quotaLimitGb,
     plan_limit_mbps: planLimitMbps,
     region_mode: regionMode,
@@ -1942,7 +1946,7 @@ if ($("hyb-reset-btn")) {
       const res = await api("/api/v1/vpn/hybrid", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(_readHybridFormPayload({ reset_traffic: true })),
+        body: JSON.stringify({ reset_traffic: true }),
       });
       renderHybridBox(res);
       if ($("hyb-msg")) $("hyb-msg").textContent = "Traffic meter direset ke 0 ✓";

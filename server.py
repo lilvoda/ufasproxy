@@ -3486,9 +3486,6 @@ class GatewayServer:
     ) -> None:
         owner_chk = expected_owner or lease_id
         slots = sorted(e.slot for e in entries)
-        async with self._lock:
-            if lease_id is not None:
-                self._pending_leases.pop(lease_id, None)
         async with contextlib.AsyncExitStack() as stack:
             for s in slots:
                 await stack.enter_async_context(self._slot_locks[s])
@@ -3511,6 +3508,7 @@ class GatewayServer:
                         self._slot_owners.pop(s, None)
                         self._reserved_cfgs.pop(s, None)
                 if lease_id is not None:
+                    self._pending_leases.pop(lease_id, None)
                     self._pending_clients.pop(lease_id, None)
                     self._pending_tenants.pop(lease_id, None)
                     self._pending_aborts.pop(lease_id, None)
@@ -3760,13 +3758,13 @@ class GatewayServer:
                 tenant=tenant,
             )
             async with self._lock:
-                self._pending_leases.pop(lease_id, None)
-                self._pending_clients.pop(lease_id, None)
-                self._pending_tenants.pop(lease_id, None)
-                self._pending_aborts.pop(lease_id, None)
                 if not self._stopping and not abort_event.is_set() and all(
                     e.alive and e.cfg and self._reserved_cfgs.get(e.slot) == e.cfg for e in commit_entries
                 ):
+                    self._pending_leases.pop(lease_id, None)
+                    self._pending_clients.pop(lease_id, None)
+                    self._pending_tenants.pop(lease_id, None)
+                    self._pending_aborts.pop(lease_id, None)
                     self._leases[lease_id] = lease
                     committed = True
             if not committed:
@@ -3788,6 +3786,7 @@ class GatewayServer:
                 await self._rollback_reserved(entries, lease_id=lease_id)
             raise
         finally:
+            self._pending_leases.pop(lease_id, None)
             self._pending_clients.pop(lease_id, None)
             self._pending_tenants.pop(lease_id, None)
             self._pending_aborts.pop(lease_id, None)
@@ -3834,9 +3833,14 @@ class GatewayServer:
                 code = 503 if self._stopping else (404 if (cur_lease is None or cur_lease.released) else 0)
                 if not code:
                     if bridge_to_stop is not None:
+                        assert cur_lease is not None
                         entry.cfg = cfg_to_clear
                         entry.bridge = bridge_to_stop
                         entry.alive = True
+                        self._fail_streaks.pop(cfg_to_clear, None)
+                        self._clear_auth_failures(cfg_to_clear)
+                        cur_lease.deadline_mono = time.monotonic() + cur_lease.ttl_s
+                        cur_lease.expires_at = time.time() + cur_lease.ttl_s
                     return None
                 if self._reserved_cfgs.get(entry.slot) == cfg_to_clear:
                     self._reserved_cfgs.pop(entry.slot, None)
@@ -4011,11 +4015,6 @@ class GatewayServer:
                         raise
                     if aborted is not None:
                         return aborted
-                    async with self._lock:
-                        self._fail_streaks.pop(new_cfg, None)
-                        self._clear_auth_failures(new_cfg)
-                        lease.deadline_mono = time.monotonic() + lease.ttl_s
-                        lease.expires_at = time.time() + lease.ttl_s
                     self._notify_tg_dirty()
                     return 200, {"ok": True, "proxy": entry.proxy_url}
 
@@ -4223,6 +4222,9 @@ class GatewayServer:
 
     def _sync_systemd_ovpn_dirs(self, dirs: list[str]) -> None:
         unit_path = getattr(self, "_systemd_unit_path", self.SYSTEMD_UNIT_PATH)
+        # Never clobber host systemd unit during pytest runs when unit path is not overridden.
+        if unit_path == self.SYSTEMD_UNIT_PATH and os.environ.get("PYTEST_CURRENT_TEST"):
+            return
         if not unit_path or not os.path.isfile(unit_path) or not os.access(unit_path, os.W_OK):
             return
         try:
@@ -4266,78 +4268,94 @@ class GatewayServer:
     async def _default_auth_probe(self, cfg_path: str, auth_path: str) -> str:
         abs_cfg = os.path.abspath(cfg_path)
         abs_auth = os.path.abspath(auth_path)
-        cmd = [
-            "openvpn",
-            "--ignore-unknown-option", "block-outside-dns", "route-method",
-            "--cd", os.path.dirname(abs_cfg),
-            "--config", abs_cfg,
-            "--auth-user-pass", abs_auth,
-            "--route-nopull",
-            "--ifconfig-noexec",
-            "--dev", "null",
-            "--connect-retry-max", "1",
-            "--hand-window", "8",
-            "--verb", "3",
-            "--script-security", "1",
-            "--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC:AES-128-CBC",
-            "--data-ciphers-fallback", "AES-256-CBC",
-            "--auth-nocache",
-        ]
+        try:
+            with open(abs_cfg, "r", encoding="utf-8", errors="replace") as fh:
+                sanitized_cfg, _ = _sanitize_ovpn_content(fh.read())
+        except OSError as exc:
+            LOG.warning("auth probe read error for %s: %s", abs_cfg, exc)
+            return "TIMEOUT"
         async with self._handshake_gate(abs_cfg):
+            tmp_cfg = ""
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-            except Exception as exc:
-                LOG.warning("auth probe launch error for %s: %s", abs_cfg, exc)
-                return "TIMEOUT"
-            deadline = time.monotonic() + 12.0
-            result = "TIMEOUT"
-            try:
-                assert proc.stdout is not None
-                while True:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        break
-                    raw_ln = await asyncio.wait_for(proc.stdout.readline(), timeout=rem)
-                    if not raw_ln:
-                        break
-                    line = raw_ln.decode("utf-8", "replace")
-                    if "AUTH_FAILED" in line:
-                        result = "AUTH_FAILED"
-                        break
-                    if "Initialization Sequence Completed" in line:
-                        result = "OK"
-                        break
-            except asyncio.CancelledError:
-                if proc.returncode is None:
-                    with contextlib.suppress(ProcessLookupError, OSError):
-                        proc.kill()
-                    reap_fn = getattr(self.slot_manager, "_schedule_reap", None)
-                    if callable(reap_fn):
-                        reap_fn(proc)
-                raise
-            except Exception:
+                fd, tmp_cfg = tempfile.mkstemp(prefix="ufp_probe_", suffix=".ovpn")
+                os.chmod(tmp_cfg, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(sanitized_cfg)
+                cmd = [
+                    "openvpn",
+                    "--ignore-unknown-option", "block-outside-dns", "route-method",
+                    "--cd", os.path.dirname(abs_cfg),
+                    "--config", tmp_cfg,
+                    "--auth-user-pass", abs_auth,
+                    "--route-nopull",
+                    "--ifconfig-noexec",
+                    "--dev", "null",
+                    "--connect-retry-max", "1",
+                    "--hand-window", "8",
+                    "--verb", "3",
+                    "--script-security", "1",
+                    "--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC:AES-128-CBC",
+                    "--data-ciphers-fallback", "AES-256-CBC",
+                    "--auth-nocache",
+                ]
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                    )
+                except Exception as exc:
+                    LOG.warning("auth probe launch error for %s: %s", abs_cfg, exc)
+                    return "TIMEOUT"
+                deadline = time.monotonic() + 12.0
                 result = "TIMEOUT"
-            finally:
-                if proc.returncode is None:
-                    with contextlib.suppress(ProcessLookupError, OSError):
-                        proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=1.5)
-                    except asyncio.TimeoutError:
+                try:
+                    assert proc.stdout is not None
+                    while True:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        raw_ln = await asyncio.wait_for(proc.stdout.readline(), timeout=rem)
+                        if not raw_ln:
+                            break
+                        line = raw_ln.decode("utf-8", "replace")
+                        if "AUTH_FAILED" in line:
+                            result = "AUTH_FAILED"
+                            break
+                        if "Initialization Sequence Completed" in line:
+                            result = "OK"
+                            break
+                except asyncio.CancelledError:
+                    if proc.returncode is None:
                         with contextlib.suppress(ProcessLookupError, OSError):
                             proc.kill()
+                        reap_fn = getattr(self.slot_manager, "_schedule_reap", None)
+                        if callable(reap_fn):
+                            reap_fn(proc)
+                    raise
+                except Exception:
+                    result = "TIMEOUT"
+                finally:
+                    if proc.returncode is None:
+                        with contextlib.suppress(ProcessLookupError, OSError):
+                            proc.terminate()
                         try:
                             await asyncio.wait_for(proc.wait(), timeout=1.5)
-                        except Exception:
-                            reap_fn = getattr(self.slot_manager, "_schedule_reap", None)
-                            if callable(reap_fn):
-                                reap_fn(proc)
-            return result
+                        except asyncio.TimeoutError:
+                            with contextlib.suppress(ProcessLookupError, OSError):
+                                proc.kill()
+                            try:
+                                await asyncio.wait_for(proc.wait(), timeout=1.5)
+                            except Exception:
+                                reap_fn = getattr(self.slot_manager, "_schedule_reap", None)
+                                if callable(reap_fn):
+                                    reap_fn(proc)
+                return result
+            finally:
+                if tmp_cfg:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_cfg)
 
     async def _probe_auth_dir(self, dpath: str, force: bool = False) -> str:
         """Probe an ovpn auth directory: check expire.txt, active slots, cache TTL, and up to 2 configs."""
@@ -4375,7 +4393,9 @@ class GatewayServer:
         ev_ts = auth_ev.get(auth_file) or auth_ev.get(abs_d)
         checked_prev = float((self._auth_status_cache.get(abs_d) or {}).get("checked_at") or 0)
         has_recent_auth_fail = ev_ts is not None and (time.monotonic() - ev_ts) < self.AUTH_CHECK_TTL_S and ev_ts > 0
-        if not force and has_live_slot and not has_recent_auth_fail:
+        cap = self._auth_cap_for(auth_file, ovpns[0])
+        at_cap_live = has_live_slot and not has_recent_auth_fail and cap > 0 and active_counts.get(abs_d, 0) >= cap
+        if (not force or at_cap_live) and has_live_slot and not has_recent_auth_fail:
             self._auth_status_cache[abs_d] = {"status": "OK", "checked_at": int(now_wall)}
             return "OK"
 
@@ -4409,7 +4429,7 @@ class GatewayServer:
             if st == "AUTH_FAILED":
                 auth_fails += 1
 
-        if auth_fails >= need_fails and need_fails > 0:
+        if auth_fails >= need_fails and need_fails > 0 and not at_cap_live:
             final_st = "AUTH_FAILED"
         elif has_live_slot and not has_recent_auth_fail:
             # Alive tunnel already passing traffic; extra probe may hit per-account connection cap.
@@ -4474,6 +4494,15 @@ class GatewayServer:
                     if cfg and os.path.dirname(os.path.abspath(cfg)) in removed_set:
                         slots_set.add(s)
                         lease_map[s] = (lid, entry)
+            for lid, entries in list(self._pending_leases.items()):
+                for entry in entries:
+                    cfg = entry.cfg or self._reserved_cfgs.get(entry.slot, "")
+                    if cfg and os.path.dirname(os.path.abspath(cfg)) in removed_set:
+                        slots_set.add(entry.slot)
+                        lease_map[entry.slot] = (lid, entry)
+                        ev = self._pending_aborts.get(lid)
+                        if ev is not None:
+                            ev.set()
             for s, cfg in list(self._reserved_cfgs.items()):
                 if cfg and os.path.dirname(os.path.abspath(cfg)) in removed_set:
                     slots_set.add(s)
@@ -4522,6 +4551,12 @@ class GatewayServer:
                             if not lease.slots:
                                 lease.released = True
                                 self._leases.pop(lid, None)
+                        elif lid in self._pending_leases:
+                            rem_pending = [e for e in self._pending_leases[lid] if e.slot != s]
+                            if rem_pending:
+                                self._pending_leases[lid] = rem_pending
+                            else:
+                                self._pending_leases.pop(lid, None)
                 self._notify_tg_dirty()
         return len(evicted_slots)
 
@@ -4700,113 +4735,126 @@ class GatewayServer:
             if not new_dir:
                 return 409, {"ok": False, "error": f"too many directories for {provider}"}
 
-            os.makedirs(new_dir, mode=0o755, exist_ok=False)
-            try:
-                if ovpn_zip_b64.strip():
-                    b64_txt = ovpn_zip_b64.strip()
-                    if b64_txt.startswith("data:") and "," in b64_txt:
-                        b64_txt = b64_txt.split(",", 1)[1]
-                    b64_txt = "".join(b64_txt.split())
-                    try:
-                        raw_zip = base64.b64decode(b64_txt, validate=True)
-                        zf = zipfile.ZipFile(io.BytesIO(raw_zip))
-                    except Exception:
-                        shutil.rmtree(new_dir, ignore_errors=True)
-                        return 400, {"ok": False, "error": "invalid ovpn_zip_b64"}
-                    total_sz = 0
-                    with zf:
-                        for info in zf.infolist():
-                            if info.is_dir():
-                                continue
-                            rel = info.filename.replace("\\", "/")
-                            parts = rel.split("/")
-                            if rel.startswith("/") or ".." in parts or ":" in rel:
+            def _prepare_auth_files() -> tuple[tuple[int, dict[str, Any]] | None, list[str]]:
+                os.makedirs(new_dir, mode=0o755, exist_ok=False)
+                try:
+                    if ovpn_zip_b64.strip():
+                        b64_txt = ovpn_zip_b64.strip()
+                        if b64_txt.startswith("data:") and "," in b64_txt:
+                            b64_txt = b64_txt.split(",", 1)[1]
+                        b64_txt = "".join(b64_txt.split())
+                        try:
+                            raw_zip = base64.b64decode(b64_txt, validate=True)
+                            zf = zipfile.ZipFile(io.BytesIO(raw_zip))
+                        except Exception:
+                            shutil.rmtree(new_dir, ignore_errors=True)
+                            return (400, {"ok": False, "error": "invalid ovpn_zip_b64"}), []
+                        total_sz = 0
+                        with zf:
+                            for info in zf.infolist():
+                                if info.is_dir():
+                                    continue
+                                rel = info.filename.replace("\\", "/")
+                                parts = rel.split("/")
+                                if rel.startswith("/") or ".." in parts or ":" in rel:
+                                    shutil.rmtree(new_dir, ignore_errors=True)
+                                    return (400, {"ok": False, "error": "unsafe path in zip"}), []
+                                if "__MACOSX" in parts:
+                                    continue
+                                bn = os.path.basename(rel)
+                                if not bn or not bn.lower().endswith(allowed_exts):
+                                    continue
+                                if info.file_size > 2 * 1024 * 1024 or total_sz + info.file_size > 32 * 1024 * 1024:
+                                    shutil.rmtree(new_dir, ignore_errors=True)
+                                    return (400, {"ok": False, "error": "zip content exceeds size limit"}), []
+                                dest = os.path.abspath(os.path.join(new_dir, bn))
+                                if os.path.dirname(dest) != new_dir:
+                                    shutil.rmtree(new_dir, ignore_errors=True)
+                                    return (400, {"ok": False, "error": "unsafe filename in zip"}), []
+                                data = zf.read(info.filename)
+                                total_sz += len(data)
+                                with open(dest, "wb") as fh:
+                                    fh.write(data)
+                    elif ovpn_files:
+                        for item in ovpn_files:
+                            if not isinstance(item, dict):
                                 shutil.rmtree(new_dir, ignore_errors=True)
-                                return 400, {"ok": False, "error": "unsafe path in zip"}
-                            if "__MACOSX" in parts:
-                                continue
-                            bn = os.path.basename(rel)
-                            if not bn or not bn.lower().endswith(allowed_exts):
-                                continue
-                            if info.file_size > 2 * 1024 * 1024 or total_sz + info.file_size > 32 * 1024 * 1024:
+                                return (400, {"ok": False, "error": "ovpn_files items must be objects"}), []
+                            fn = item.get("name")
+                            content = item.get("content")
+                            if (
+                                not isinstance(fn, str)
+                                or not isinstance(content, str)
+                                or not fn
+                                or "/" in fn
+                                or "\\" in fn
+                                or ".." in fn
+                                or any(ord(c) < 32 or ord(c) == 127 for c in fn)
+                                or not fn.lower().endswith(allowed_exts)
+                            ):
                                 shutil.rmtree(new_dir, ignore_errors=True)
-                                return 400, {"ok": False, "error": "zip content exceeds size limit"}
-                            dest = os.path.abspath(os.path.join(new_dir, bn))
+                                return (400, {"ok": False, "error": f"invalid filename in ovpn_files: {fn!r}"}), []
+                            dest = os.path.abspath(os.path.join(new_dir, fn))
                             if os.path.dirname(dest) != new_dir:
                                 shutil.rmtree(new_dir, ignore_errors=True)
-                                return 400, {"ok": False, "error": "unsafe filename in zip"}
-                            data = zf.read(info.filename)
-                            total_sz += len(data)
-                            with open(dest, "wb") as fh:
-                                fh.write(data)
-                elif ovpn_files:
-                    for item in ovpn_files:
-                        if not isinstance(item, dict):
-                            shutil.rmtree(new_dir, ignore_errors=True)
-                            return 400, {"ok": False, "error": "ovpn_files items must be objects"}
-                        fn = item.get("name")
-                        content = item.get("content")
-                        if (
-                            not isinstance(fn, str)
-                            or not isinstance(content, str)
-                            or not fn
-                            or "/" in fn
-                            or "\\" in fn
-                            or ".." in fn
-                            or any(ord(c) < 32 or ord(c) == 127 for c in fn)
-                            or not fn.lower().endswith(allowed_exts)
-                        ):
-                            shutil.rmtree(new_dir, ignore_errors=True)
-                            return 400, {"ok": False, "error": f"invalid filename in ovpn_files: {fn!r}"}
-                        dest = os.path.abspath(os.path.join(new_dir, fn))
-                        if os.path.dirname(dest) != new_dir:
-                            shutil.rmtree(new_dir, ignore_errors=True)
-                            return 400, {"ok": False, "error": "unsafe filename"}
-                        with open(dest, "w", encoding="utf-8", newline="\n") as fh:
-                            fh.write(content)
-                else:
-                    siblings = [
-                        d for d in dirs
-                        if _provider_label(os.path.join(os.path.abspath(d), "_")) == provider
-                    ]
-                    siblings.sort(
-                        key=lambda d: (
-                            0 if os.path.basename(os.path.abspath(d)).lower() == f"vpns-{provider}" else 1,
-                            1 if "free" in os.path.basename(os.path.abspath(d)).lower() else 0,
+                                return (400, {"ok": False, "error": "unsafe filename"}), []
+                            with open(dest, "w", encoding="utf-8", newline="\n") as fh:
+                                fh.write(content)
+                    else:
+                        siblings = [
+                            d for d in dirs
+                            if _provider_label(os.path.join(os.path.abspath(d), "_")) == provider
+                        ]
+                        siblings.sort(
+                            key=lambda d: (
+                                0 if os.path.basename(os.path.abspath(d)).lower() == f"vpns-{provider}" else 1,
+                                1 if "free" in os.path.basename(os.path.abspath(d)).lower() else 0,
+                            )
                         )
+                        backup_cand = os.path.join(base_root, "_ovpn_backup", provider)
+                        if os.path.isdir(backup_cand):
+                            siblings.append(backup_cand)
+                        for src_dir in siblings:
+                            if not os.path.isdir(src_dir):
+                                continue
+                            copied_ovpn = 0
+                            with os.scandir(src_dir) as it:
+                                for ent in it:
+                                    if ent.is_file() and ent.name.lower().endswith(allowed_exts):
+                                        shutil.copy2(ent.path, os.path.join(new_dir, ent.name))
+                                        if ent.name.lower().endswith(".ovpn"):
+                                            copied_ovpn += 1
+                            if copied_ovpn > 0:
+                                break
+
+                    ovpns_local, _ = discover_ovpn_configs(new_dir, shuffle=False)
+                    if not ovpns_local:
+                        shutil.rmtree(new_dir, ignore_errors=True)
+                        return (
+                            400,
+                            {
+                                "ok": False,
+                                "error": f"No .ovpn configs found for {provider}; please upload .ovpn or .zip",
+                            },
+                        ), []
+
+                    OvpnSlotManager._write_private_file(
+                        os.path.join(new_dir, "auth.txt"),
+                        f"{username}\n{password}\n",
+                        0o600,
                     )
-                    backup_cand = os.path.join(base_root, "_ovpn_backup", provider)
-                    if os.path.isdir(backup_cand):
-                        siblings.append(backup_cand)
-                    for src_dir in siblings:
-                        if not os.path.isdir(src_dir):
-                            continue
-                        copied_ovpn = 0
-                        with os.scandir(src_dir) as it:
-                            for ent in it:
-                                if ent.is_file() and ent.name.lower().endswith(allowed_exts):
-                                    shutil.copy2(ent.path, os.path.join(new_dir, ent.name))
-                                    if ent.name.lower().endswith(".ovpn"):
-                                        copied_ovpn += 1
-                        if copied_ovpn > 0:
-                            break
-
-                ovpns, _ = discover_ovpn_configs(new_dir, shuffle=False)
-                if not ovpns:
+                    return None, ovpns_local
+                except Exception:
                     shutil.rmtree(new_dir, ignore_errors=True)
-                    return 400, {
-                        "ok": False,
-                        "error": f"No .ovpn configs found for {provider}; please upload .ovpn or .zip",
-                    }
+                    raise
 
-                OvpnSlotManager._write_private_file(
-                    os.path.join(new_dir, "auth.txt"),
-                    f"{username}\n{password}\n",
-                    0o600,
-                )
+            try:
+                prep_err, ovpns = await asyncio.to_thread(_prepare_auth_files)
+                if prep_err is not None:
+                    return prep_err
                 probe_st = await self._probe_auth_dir(new_dir, force=True)
                 if probe_st == "AUTH_FAILED":
-                    shutil.rmtree(new_dir, ignore_errors=True)
+                    await asyncio.to_thread(shutil.rmtree, new_dir, True)
                     self._auth_status_cache.pop(new_dir, None)
                     return 400, {"ok": False, "error": "AUTH_FAILED (username/password salah atau expired)"}
 
@@ -5502,7 +5550,11 @@ async def _selftest_gateway_async() -> None:
         async def _no_tun(slot: int) -> bool:
             return False
 
+        async def _ok_reset(slot: int) -> bool:
+            return True
+
         mgr._tun_is_up = _no_tun  # type: ignore[method-assign]
+        mgr._reset_slot_routes = _ok_reset  # type: ignore[method-assign]
         mgr._slot_killswitch[5] = True
         mgr._slots[5] = ("k.ovpn", [ovpn_sub, ms_keep])
         w5 = asyncio.create_task(mgr._watch_ovpn_exit(5, ovpn_sub, ms_keep))
@@ -6191,7 +6243,7 @@ async def _selftest_gateway_async() -> None:
                 st_l, res_l = await gw_tg._api_lease({"count": 1, "client": "<bad&client>"})
                 assert st_l == 200, (st_l, res_l)
                 st_s, res_s = await gw_tg._api_status()
-                assert st_s == 200 and res_s["providers"] == [{"provider": "pia", "active": 1, "cap": 5, "ready": 1, "total": 1, "next_cd_s": 0.0}], res_s
+                assert st_s == 200 and res_s["providers"] == [{"provider": "pia", "active": 1, "cap": 5, "ready": 1, "total": 1, "blocked_405": 0, "next_cd_s": 0.0}], res_s
                 assert await gw_tg._push_tg_status() is True
                 assert tg_calls[-1][0] == "editMessageText", tg_calls[-1]
                 txt_edit = tg_calls[-1][1]["text"]

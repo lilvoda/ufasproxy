@@ -209,6 +209,8 @@ class MuseAgent:
         self.pointer_url = pointer_url.strip()
         self.ufasproxy_url = ufasproxy_url.strip().rstrip("/")
         self.ufasproxy_token = (ufasproxy_token or os.environ.get("UFASPROXY_TOKEN") or "").strip()
+        if not self.ufasproxy_token and self._is_induk_vpn_url(self.ufasproxy_url):
+            self.ufasproxy_token = self.token
         self.state_dir = os.path.join(self.work_dir, ".agent_state")
         os.makedirs(self.state_dir, exist_ok=True)
         if os.name != "nt":
@@ -651,21 +653,24 @@ class MuseAgent:
     LEASE_RESUME_DELAY_S = 3.0
 
     def _maybe_auto_resume_dead_job(self) -> bool:
+        return self._try_auto_resume_dead_job()[0]
+
+    def _try_auto_resume_dead_job(self) -> tuple[bool, str]:
         if not self._lifecycle_lock.acquire(blocking=False):
-            return False
+            return False, "busy"
         try:
             with self._job_lock:
                 if self.proc is not None:
                     self.proc.poll()
                 job = dict(self.active_job) if self.active_job else None
                 if not job:
-                    return False
+                    return False, "no_job"
                 pid = int(job.get("pid") or 0)
                 if self.proc is None and pid and os.name != "nt":
                     with contextlib.suppress(ChildProcessError, OSError):
                         os.waitpid(pid, os.WNOHANG)
                 if pid and _is_checker_pid_alive(pid, str(job.get("cmd_marker") or "")):
-                    return False
+                    return False, "alive"
                 snap = {}
                 st_p = str(job.get("status_json") or "")
                 if st_p and os.path.isfile(st_p):
@@ -674,23 +679,22 @@ class MuseAgent:
                 exit_reason = self._read_status_exit_reason(snap)
                 if exit_reason == "quota_exceeded":
                     self._dead_crash_logs = ["[agent] Hybrid DataImpulse quota limit reached — paused (IDLE)"]
-                    return False
+                    return False, "quota_exceeded"
                 can_res, payload, prev_resumes = self._can_auto_resume(job)
                 if not can_res:
-                    return False
+                    return False, "non_resumable"
                 is_promote = exit_reason == "promote_to_vpn"
                 is_lease_lost = (not is_promote) and (
                     str(((snap.get("stats") or {}).get("status") or "")).upper() == "VPN_LEASE_LOST"
                 )
                 orig_jid = str(job.get("job_id") or "")
+                prev_life = int(job.get("lifetime_resumes") or prev_resumes)
                 if is_promote:
                     next_resumes = prev_resumes
+                    next_life = prev_life
                 else:
                     next_resumes = prev_resumes + 1
-                    next_life = int(job.get("lifetime_resumes") or prev_resumes) + 1
-                    self.active_job["auto_resumes"] = next_resumes
-                    self.active_job["lifetime_resumes"] = next_life
-                    self.save_active_job(self.active_job)
+                    next_life = prev_life + 1
             if is_lease_lost:
                 base_d = float(getattr(self, "_lease_resume_delay_s", self.LEASE_RESUME_DELAY_S))
                 delay_s = min(30.0, base_d * (2 ** min(4, prev_resumes)))
@@ -709,19 +713,34 @@ class MuseAgent:
                             or cur_job.get("stop_requested")
                             or cur_job.get("output_uploaded")
                         ):
-                            return False
+                            return False, "non_resumable"
                         cur_pid = int(cur_job.get("pid") or 0)
                         if cur_pid and _is_checker_pid_alive(cur_pid, str(cur_job.get("cmd_marker") or "")):
-                            return False
+                            return False, "alive"
+            if not is_promote:
+                with self._job_lock:
+                    if self.active_job and str(self.active_job.get("job_id") or "") == orig_jid:
+                        self.active_job["auto_resumes"] = next_resumes
+                        self.active_job["lifetime_resumes"] = next_life
+                        self.save_active_job(self.active_job)
             try:
                 if is_promote:
                     self._clear_status_exit_reason(st_p)
                 self._safe_flush_hits()
                 self._start_checker(payload, upload_prev=False, auto_resumes=next_resumes)
-                return True
-            except Exception as exc:
+                return True, "resumed"
+            except (ValueError, FileNotFoundError) as exc:
                 self._dead_crash_logs = [f"[agent auto-resume failed: {str(exc)[:160]}]"]
-                return False
+                return False, "non_resumable"
+            except Exception as exc:
+                if not is_promote:
+                    with self._job_lock:
+                        if self.active_job and str(self.active_job.get("job_id") or "") == orig_jid:
+                            self.active_job["auto_resumes"] = prev_resumes
+                            self.active_job["lifetime_resumes"] = prev_life
+                            self.save_active_job(self.active_job)
+                self._dead_crash_logs = [f"[agent auto-resume failed: {str(exc)[:160]}]"]
+                return False, "transient_error"
         finally:
             self._lifecycle_lock.release()
 
@@ -738,19 +757,27 @@ class MuseAgent:
             self.active_job = info
             return info
         self.active_job = info
-        if self._maybe_auto_resume_dead_job():
+        resumed, res_reason = self._try_auto_resume_dead_job()
+        if resumed or res_reason == "transient_error":
             return self.active_job
-        tail = self._read_checker_log_tail(str(info.get("job_id") or ""))
-        if tail:
-            self._dead_crash_logs = tail
+        if res_reason != "quota_exceeded":
+            tail = self._read_checker_log_tail(str(info.get("job_id") or ""))
+            if tail:
+                self._dead_crash_logs = tail
         try:
             self.flush_hits_sync()
             self.upload_finished_output_sync(force=True)
-            self.save_active_job(None)
+            if res_reason != "quota_exceeded":
+                self.save_active_job(None)
         except Exception:
             pass
-        self.adopt_manual_job_sync()
+        if res_reason != "quota_exceeded":
+            self.adopt_manual_job_sync()
         return self.active_job
+
+    @staticmethod
+    def _is_induk_vpn_url(url: str) -> bool:
+        return "/api/v1/agent/vpn" in (urllib.parse.urlsplit(url or "").path or "").lower()
 
     @staticmethod
     def _is_valid_http_url(url: str) -> str:
@@ -1997,7 +2024,8 @@ class MuseAgent:
                             await asyncio.to_thread(self._safe_sync_manual_job)
                             await asyncio.to_thread(self._safe_flush_hits)
                             await asyncio.to_thread(self._safe_sync_partial_output)
-                            if not await asyncio.to_thread(self._maybe_auto_resume_dead_job):
+                            resumed, res_reason = await asyncio.to_thread(self._try_auto_resume_dead_job)
+                            if not resumed and res_reason not in ("busy", "transient_error", "alive"):
                                 await asyncio.to_thread(self._safe_upload_finished_output)
                             for _ in range(30):
                                 if self._reconnect_needed:
@@ -2121,7 +2149,8 @@ class MuseAgent:
                 if self.pointer_url and (time.monotonic() - disconnected_since) >= 60.0:
                     cfg = await asyncio.to_thread(self.resolve_pointer_config, self.pointer_url)
                     if cfg.get("ufasproxy_url") and cfg["ufasproxy_url"] != self.ufasproxy_url:
-                        await asyncio.to_thread(self.apply_new_ufasproxy, cfg["ufasproxy_url"])
+                        new_gw_tok = self.token if self._is_induk_vpn_url(cfg["ufasproxy_url"]) else ""
+                        await asyncio.to_thread(self.apply_new_ufasproxy, cfg["ufasproxy_url"], new_gw_tok)
                     cand = cfg.get("induk_url")
                     if cand and cand != self.induk_url:
                         if await asyncio.to_thread(self.apply_new_induk, cand):

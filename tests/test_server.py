@@ -3122,10 +3122,11 @@ def test_auth_remove_and_forced_check_evict_active_slots(tmp_path):
             gw._leases["L1"] = _srv._Lease("L1", "c", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: e1, 2: e2, 3: e3})
             gw._slot_owners = {1: "L1", 2: "L1", 3: "L1"}
             gw._reserved_cfgs = {1: c1, 2: c2, 3: c3}
+            gw._leases["L1"].slots[1].alive = True
+            gw.slot_manager._auth_failed_events[str((d_nord / "auth.txt").resolve())] = time.monotonic()
 
-            # 1. Forced /auths/check MUST probe active directories:
-            # vpns-nord -> AUTH_FAILED -> removed + slot 1 evicted;
-            # vpns-nord-2 -> TIMEOUT on live healthy slot -> stays OK!
+            # 1. Forced /auths/check probes active dir with recent auth fail (vpns-nord -> AUTH_FAILED -> removed + slot 1 evicted)
+            # while at-cap healthy vpns-nord-2 without recent auth fail stays OK!
             st, res = await gw._api_auths_check({"force": True})
             assert st == 200 and res["removed"] == ["vpns-nord"]
             assert res["max_slots"] == 10 and res["active_slots"] == 2
@@ -3146,3 +3147,351 @@ def test_auth_remove_and_forced_check_evict_active_slots(tmp_path):
             await gw.stop()
 
     asyncio.run(_run())
+
+
+def test_evict_removed_auth_slots_stops_pending_lease_bridge_without_port_leak(tmp_path):
+    import socket
+
+    d_nord = tmp_path / "vpns-nord"
+    d_proton = tmp_path / "vpns-proton"
+    d_nord.mkdir()
+    d_proton.mkdir()
+    (d_nord / "auth.txt").write_text("u1\np1\n", encoding="utf-8")
+    (d_proton / "auth.txt").write_text("u2\np2\n", encoding="utf-8")
+    c_nord = d_nord / "sg1.nordvpn.com.udp.ovpn"
+    c_proton = d_proton / "sg1.protonvpn.udp.ovpn"
+    c_nord.write_text("client\nproto udp\nremote 198.51.100.1 1194\n", encoding="utf-8")
+    c_proton.write_text("client\nproto udp\nremote 198.51.100.2 1194\n", encoding="utf-8")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        base_port = s.getsockname()[1]
+
+    started_nord = asyncio.Event()
+    release_proton = asyncio.Event()
+    stopped_batches: list[list[int]] = []
+
+    class _PendingMgr:
+        def __init__(self):
+            self._auth_failed_events = {}
+
+        async def start_slot(self, slot: int, cfg: str) -> bool:
+            if "vpns-nord" in cfg:
+                return True
+            started_nord.set()
+            await release_proton.wait()
+            return True
+
+        async def stop_slot(self, slot: int) -> None:
+            stopped_batches.append([slot])
+
+        async def stop_slots_batch(self, slots) -> None:
+            stopped_batches.append(list(slots))
+
+        async def stop_all(self) -> None:
+            pass
+
+    async def _run():
+        gw = _srv.GatewayServer(
+            ovpn_dir=[str(d_nord), str(d_proton)],
+            host="127.0.0.1",
+            base_proxy_port=base_port,
+            max_slots=10,
+            public_ip="127.0.0.1",
+            slot_manager=_PendingMgr(),
+            auth_check_interval_s=0.0,
+        )
+        try:
+            lease_task = asyncio.create_task(gw._api_lease({"count": 2, "client": "pending-cli"}))
+            await asyncio.wait_for(started_nord.wait(), timeout=3.0)
+            # Wait briefly for the nord slot inside _start_one to bind its HttpToSocksBridge
+            nord_entry = None
+            for _ in range(50):
+                for ents in gw._pending_leases.values():
+                    for ent in ents:
+                        if ent.alive and ent.bridge is not None and "vpns-nord" in ent.cfg:
+                            nord_entry = ent
+                            break
+                if nord_entry is not None:
+                    break
+                await asyncio.sleep(0.01)
+            assert nord_entry is not None, f"expected started pending nord slot, got {gw._pending_leases}"
+            bound_port = nord_entry.port
+
+            # Evict vpns-nord while sibling proton slot is still pending start
+            evict_task = asyncio.create_task(gw._remove_auth_dir(str(d_nord), "AUTH_FAILED"))
+            await asyncio.sleep(0.05)
+            release_proton.set()
+
+            removed = await asyncio.wait_for(evict_task, timeout=5.0)
+            st, res = await asyncio.wait_for(lease_task, timeout=5.0)
+            assert removed is True
+            assert st == 503 and res["ok"] is False
+            assert gw._pending_leases == {} and gw._slot_owners == {} and gw._reserved_cfgs == {}
+
+            # Bridge port must be freed (no leaked HttpToSocksBridge listener)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+                probe_sock.bind(("127.0.0.1", bound_port))
+        finally:
+            release_proton.set()
+            await gw.stop()
+
+    asyncio.run(_run())
+
+
+def test_forced_auths_check_skips_prune_when_at_cap_healthy_without_recent_fail(tmp_path):
+    d_nord = tmp_path / "vpns-nord"
+    d_proton = tmp_path / "vpns-proton"
+    d_nord.mkdir()
+    d_proton.mkdir()
+    (d_nord / "auth.txt").write_text("u1\np1\n", encoding="utf-8")
+    (d_proton / "auth.txt").write_text("u2\np2\n", encoding="utf-8")
+    c_nord = d_nord / "sg1.nordvpn.com.udp.ovpn"
+    c_proton = d_proton / "sg1.protonvpn.udp.ovpn"
+    c_nord.write_text("client\nproto udp\nremote 198.51.100.1 1194\n", encoding="utf-8")
+    c_proton.write_text("client\nproto udp\nremote 198.51.100.2 1194\n", encoding="utf-8")
+
+    probe_calls: list[str] = []
+
+    class _Mgr:
+        def __init__(self):
+            self._auth_failed_events = {}
+
+        async def stop_all(self) -> None:
+            pass
+
+    async def _probe(cfg_path: str, auth_path: str) -> str:
+        probe_calls.append(Path(auth_path).parent.name)
+        return "AUTH_FAILED" if Path(auth_path).parent.name == "vpns-nord" else "OK"
+
+    async def _run():
+        gw = _srv.GatewayServer(
+            ovpn_dir=[str(d_nord), str(d_proton)],
+            max_slots=10,
+            public_ip="127.0.0.1",
+            slot_manager=_Mgr(),
+            auth_check_interval_s=0.0,
+            auth_probe_fn=_probe,
+        )
+        try:
+            c1 = str(c_nord.resolve())
+            e1 = _srv._SlotEntry(1, 20001, "u", "p", "http://u:p@127.0.0.1:20001", c1, alive=True)
+            gw._leases["L1"] = _srv._Lease("L1", "c", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: e1})
+            gw._slot_owners = {1: "L1"}
+            gw._reserved_cfgs = {1: c1}
+
+            st, res = await gw._api_auths_check({"force": True})
+            assert st == 200 and res["removed"] == []
+            assert {c["name"]: c["status"] for c in res["checked"]}["vpns-nord"] == "OK"
+            assert "vpns-nord" not in probe_calls
+            assert d_nord.exists() and 1 in gw._slot_owners
+        finally:
+            await gw.stop()
+
+    asyncio.run(_run())
+
+
+def test_default_auth_probe_sanitizes_temp_ovpn_and_auths_add_uses_to_thread(tmp_path, monkeypatch):
+    import base64
+    import io
+    import os
+    import stat
+    import zipfile
+
+    d_base = tmp_path / "vpns-ipvanish"
+    d_base.mkdir()
+    auth_f = d_base / "auth.txt"
+    auth_f.write_text("user\npass\n", encoding="utf-8")
+    raw_cfg = d_base / "sg1.ovpn"
+    raw_cfg.write_text(
+        "client\nproto udp\nremote 198.51.100.9 443\nkeysize 256\nup /bin/evil\nplugin /tmp/bad.so\nscript-security 2\n",
+        encoding="utf-8",
+    )
+
+    class _Mgr:
+        def __init__(self):
+            self._auth_failed_events = {}
+
+        async def stop_all(self) -> None:
+            pass
+
+    captured: dict[str, object] = {}
+
+    class _FakeStdout:
+        def __init__(self):
+            self._lines = [b"Initialization Sequence Completed\n"]
+
+        async def readline(self) -> bytes:
+            return self._lines.pop(0) if self._lines else b""
+
+    class _FakeProc:
+        def __init__(self):
+            self.stdout = _FakeStdout()
+            self.returncode = 0
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_exec(*cmd, **_kw):
+        cfg_idx = list(cmd).index("--config") + 1
+        tmp_cfg = cmd[cfg_idx]
+        captured["cmd"] = list(cmd)
+        captured["tmp_cfg"] = tmp_cfg
+        captured["txt"] = Path(tmp_cfg).read_text(encoding="utf-8")
+        captured["mode"] = stat.S_IMODE(os.stat(tmp_cfg).st_mode)
+        return _FakeProc()
+
+    async def _run():
+        gw = _srv.GatewayServer(
+            ovpn_dir=str(d_base),
+            max_slots=4,
+            public_ip="127.0.0.1",
+            slot_manager=_Mgr(),
+            auth_check_interval_s=0.0,
+        )
+        gw._systemd_unit_path = str(tmp_path / "ufasproxy.service")
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+                res_probe = await gw._default_auth_probe(str(raw_cfg), str(auth_f))
+
+            assert res_probe == "OK"
+            tmp_cfg = str(captured["tmp_cfg"])
+            assert tmp_cfg != str(raw_cfg.resolve())
+            assert not os.path.exists(tmp_cfg), "sanitized probe temp file must be removed in finally"
+            if os.name != "nt":
+                assert captured["mode"] == 0o600
+            san_txt = str(captured["txt"])
+            assert "remote 198.51.100.9 443" in san_txt
+            for bad in ("keysize", "up /bin/evil", "plugin", "script-security"):
+                assert bad not in san_txt
+
+            # Verify _api_auths_add offloads file prep to asyncio.to_thread
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("sg2.ovpn", "client\nproto udp\nremote 198.51.100.10 443\n")
+            zip_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+            to_thread_calls: list[str] = []
+            orig_to_thread = asyncio.to_thread
+
+            async def _spy_to_thread(func, /, *args, **kwargs):
+                to_thread_calls.append(getattr(func, "__name__", repr(func)))
+                return await orig_to_thread(func, *args, **kwargs)
+
+            gw._auth_probe_fn = lambda _c, _a: asyncio.sleep(0, result="OK")
+            with monkeypatch.context() as m:
+                m.setattr(asyncio, "to_thread", _spy_to_thread)
+                st_add, res_add = await gw._api_auths_add(
+                    {"provider": "proton", "username": "u2", "password": "p2", "ovpn_zip_b64": zip_b64}
+                )
+            assert st_add == 200 and res_add["ok"] is True
+            assert "_prepare_auth_files" in to_thread_calls
+            assert (tmp_path / "vpns-proton" / "sg2.ovpn").is_file()
+        finally:
+            await gw.stop()
+
+    asyncio.run(_run())
+
+
+def test_api_rotate_commits_streaks_and_ttl_under_single_lock(tmp_path):
+    d_p = tmp_path / "vpns-proton"
+    d_p.mkdir()
+    auth_f = d_p / "auth.txt"
+    auth_f.write_text("u\np\n", encoding="utf-8")
+    c1 = d_p / "sg1.protonvpn.udp.ovpn"
+    c2 = d_p / "sg2.protonvpn.udp.ovpn"
+    c1.write_text("client\nproto udp\nremote 198.51.100.1 1194\n", encoding="utf-8")
+    c2.write_text("client\nproto udp\nremote 198.51.100.2 1194\n", encoding="utf-8")
+    c1_s = str(c1.resolve())
+    c2_s = str(c2.resolve())
+    auth_s = str(auth_f.resolve())
+
+    class _Mgr:
+        def __init__(self):
+            self._auth_failed_events = {}
+            self._last_fail_kind = {}
+            self._last_rtt_ms = {}
+
+        async def rotate_slot(self, slot: int, cfg: str) -> bool:
+            return True
+
+        async def stop_slot(self, slot: int) -> None:
+            pass
+
+        async def stop_all(self) -> None:
+            pass
+
+    lock_acquires_after_bridge: list[int] = []
+    bridge_started = False
+
+    class _SpyBridge:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def start(self, *a, **kw) -> None:
+            nonlocal bridge_started
+            bridge_started = True
+
+        async def stop(self) -> None:
+            pass
+
+    orig_br = _srv.HttpToSocksBridge
+    _srv.HttpToSocksBridge = _SpyBridge  # type: ignore[misc]
+    try:
+        async def _run():
+            gw = _srv.GatewayServer(
+                ovpn_dir=str(d_p),
+                max_slots=2,
+                public_ip="127.0.0.1",
+                slot_manager=_Mgr(),
+                auth_check_interval_s=0.0,
+            )
+            orig_lock = gw._lock
+
+            class _LockSpy:
+                async def __aenter__(self):
+                    if bridge_started:
+                        lock_acquires_after_bridge.append(1)
+                    return await orig_lock.__aenter__()
+
+                async def __aexit__(self, *exc):
+                    return await orig_lock.__aexit__(*exc)
+
+            gw._lock = _LockSpy()  # type: ignore[assignment]
+            try:
+                ent = _srv._SlotEntry(
+                    slot=1, port=20001, user="u1", passwd="p1",
+                    proxy_url="http://u1:p1@127.0.0.1:20001", cfg=c1_s,
+                    bridge=_SpyBridge(), alive=True,  # type: ignore[arg-type]
+                )
+                old_dl = time.monotonic() + 5.0
+                lease = _srv._Lease("L_ROT", "cli", 180.0, time.time() + 5.0, old_dl, {1: ent})
+                gw._leases["L_ROT"] = lease
+                gw._slot_owners[1] = "L_ROT"
+                gw._reserved_cfgs[1] = c1_s
+                gw._fail_streaks[c2_s] = 3
+                gw._hard_bad_cfgs[c2_s] = time.monotonic() + 60.0
+                gw._auth_fail_streaks[auth_s] = 2
+                gw._auth_cooldowns[auth_s] = time.monotonic() + 60.0
+
+                st, res = await gw._api_rotate({"lease_id": "L_ROT", "proxy": ent.proxy_url})
+                assert st == 200 and res["ok"] is True
+                assert len(lock_acquires_after_bridge) == 1, f"expected single commit lock, got {len(lock_acquires_after_bridge)}"
+                assert ent.cfg == c2_s and ent.alive is True
+                assert c2_s not in gw._fail_streaks and c2_s not in gw._hard_bad_cfgs
+                assert auth_s not in gw._auth_fail_streaks and auth_s not in gw._auth_cooldowns
+                assert lease.deadline_mono > old_dl + 100.0
+            finally:
+                gw._lock = orig_lock
+                await gw.stop()
+
+        asyncio.run(_run())
+    finally:
+        _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]

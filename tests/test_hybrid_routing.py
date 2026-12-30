@@ -1460,3 +1460,308 @@ def test_global_proxy_formats_templates_auto_protocol_lookup_and_rotation(tmp_pa
         assert r_s5.status_code == 200
         px_s5 = client.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah["gp1"]).json()["proxies"][0]
         assert px_s5 == "socks5://usr1:pwd1@1.2.3.4:1080"
+
+
+def test_bug1_vip_byop_own_proxy_restored_across_restart(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_bug1"
+    db_p = str(data_dir / "induk.db")
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        return 200, {"ok": True, "max_slots": 10, "active_slots": 0, "providers": [], "leases": []}
+
+    app1 = create_app(db_path=db_p, data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app1.state.gw_http_call = fake_gw
+    with TestClient(app1) as c1:
+        oh = {"X-UI-Token": c1.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        assert c1.post("/api/v1/users", json={"username": "vip_r", "password": "VipPass123!", "tier": "vip20"}, headers=oh).status_code == 201
+        vh = {"X-UI-Token": c1.post("/api/v1/auth/login", json={"username": "vip_r", "password": "VipPass123!"}).json()["token"]}
+        tok_v = c1.post("/api/v1/vps", json={"vps_id": "vr1", "owner_user": "vip_r"}, headers=oh).json()["agent_token"]
+        ah_v = {"Authorization": f"Bearer {tok_v}"}
+        assert c1.post("/api/v1/vip/proxy", json={"proxies_text": "http://vipu:vipp@gw.vip.local:8080", "protocol": "http"}, headers=vh).status_code == 200
+        assert c1.post("/api/v1/vpn/hybrid", json={"enabled": True, "proxies_text": "http://ownu:ownp@gw.owner.local:8080", "quota_limit_gb": 0.0001}, headers=oh).status_code == 200
+        app1.state.hybrid_cfg["used_bytes_tx"] = 500_000
+
+        rl = c1.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah_v)
+        assert rl.status_code == 200
+        lid = rl.json()["lease_id"]
+        assert lid.startswith("di_vip_") and rl.json()["own_proxy"] is True
+
+    # Also test legacy broker_leases.json missing explicit own_proxy flag on di_vip_*
+    bl_path = data_dir / "broker_leases.json"
+    bl_raw = json.loads(bl_path.read_text(encoding="utf-8"))
+    bl_raw[lid].pop("own_proxy", None)
+    bl_path.write_text(json.dumps(bl_raw), encoding="utf-8")
+
+    app2 = create_app(db_path=db_p, data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app2.state.gw_http_call = fake_gw
+    with TestClient(app2) as c2:
+        tok_v2 = c2.post("/api/v1/auth/login", json={"username": "vip_r", "password": "VipPass123!"}).json()["token"]
+        nodes_v = c2.get("/api/v1/vps", headers={"X-UI-Token": tok_v2}).json()["nodes"]
+        assert nodes_v[0]["vps_id"] == "vr1"
+        assert app2.state.active_broker_leases[lid]["own_proxy"] is True
+
+        ah_v = {"Authorization": f"Bearer {tok_v}"}
+        rr = c2.post("/api/v1/agent/vpn/rotate", json={"lease_id": lid, "proxy": "http://vipu:vipp@gw.vip.local:8080"}, headers=ah_v)
+        assert rr.status_code == 200 and rr.json()["own_proxy"] is True
+        assert "gw.vip.local:8080" in rr.json()["proxy"] and "gw.owner.local" not in rr.json()["proxy"]
+
+        rhb = c2.post("/api/v1/agent/vpn/heartbeat", json={"lease_id": lid, "traffic_total": {"tx": 1000, "rx": 1000}}, headers=ah_v)
+        assert rhb.status_code == 200 and rhb.json()["own_proxy"] is True
+        assert "promote_to_vpn" not in rhb.json()
+
+
+def test_bug2_bug3_numeric_pass_parse_and_di_mint_ipv6_default_port_semicolon(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_bug23"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["p1"])
+        r_cfg = client.post(
+            "/api/v1/vpn/hybrid",
+            json={
+                "enabled": True,
+                "protocol": "auto",
+                "max_vpn_slots": -1,
+                "proxies_text": "\n".join([
+                    "u_num:1234:gate.host.com:8080",
+                    "u_big:999999:gate2.host.com:8080",
+                    "1.2.3.4:8080:u_h:5678",
+                    "socks5://u_di__cr.id:pw_di@[2001:db8::1]",
+                ]),
+            },
+            headers=oh,
+        )
+        assert r_cfg.status_code == 200 and r_cfg.json()["proxy_count"] == 4
+        pxs = client.post("/api/v1/agent/vpn/lease", json={"count": 4, "ttl_s": 300}, headers=ah["p1"]).json()["proxies"]
+        assert "http://u_num:1234@gate.host.com:8080" in pxs
+        assert "http://u_big:999999@gate2.host.com:8080" in pxs
+        assert "http://u_h:5678@1.2.3.4:8080" in pxs
+        di_px = [p for p in pxs if "2001:db8::1" in p]
+        assert len(di_px) == 1
+        assert di_px[0].startswith("socks5://u_di__cr.id;sessid.")
+        assert ";sessid." in di_px[0] and "%3B" not in di_px[0] and ":None" not in di_px[0]
+        assert "@[2001:db8::1]:1080" in di_px[0]
+
+
+def test_bug4_quota_exceeded_transient_vpn_errors_when_vpn_allowed(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_bug4"
+    gw_mode = {"status": 503}
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, "max_slots": 3, "active_slots": 0, "providers": [], "leases": []}
+        if method == "POST" and path.endswith("/lease"):
+            if gw_mode["status"] == 503:
+                return 503, {"ok": False, "error": "busy"}
+            return 409, {"ok": False, "error": "no free slots"}
+        return 200, {"ok": True}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["v_ok", "v_pin"])
+        assert client.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://10.0.0.1:8080", "gateway_token": "tok1", "verify": True}, headers=oh).status_code == 200
+        assert client.post(
+            "/api/v1/vpn/hybrid",
+            json={"enabled": True, "proxies_text": "gw.dataimpulse.com:823:u1:p1", "max_vpn_slots": 0, "quota_limit_gb": 0.0001, "proxy_only_vps": ["v_pin"]},
+            headers=oh,
+        ).status_code == 200
+        app.state.hybrid_cfg["used_bytes_tx"] = 500_000
+
+        # Node that CAN use VPN gets transient 503 / 409 instead of 403 quota_exceeded
+        r503 = client.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah["v_ok"])
+        assert r503.status_code == 503
+        gw_mode["status"] = 409
+        r409 = client.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah["v_ok"])
+        assert r409.status_code == 409
+
+        # Pinned proxy-only node and max_vpn_slots=-1 still get 403 quota_exceeded
+        r_pin = client.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah["v_pin"])
+        assert r_pin.status_code == 403 and r_pin.json()["error_code"] == "quota_exceeded"
+        assert client.post("/api/v1/vpn/hybrid", json={"max_vpn_slots": -1}, headers=oh).status_code == 200
+        r_pure = client.post("/api/v1/agent/vpn/lease", json={"count": 1, "ttl_s": 300}, headers=ah["v_ok"])
+        assert r_pure.status_code == 403 and r_pure.json()["error_code"] == "quota_exceeded"
+
+
+def test_bug5_release_orphans_and_scoped_all(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_bug5"
+    gw_leases: dict[str, int] = {"vpn_live": 2, "hyb_live": 1}
+    released_calls: list[str] = []
+
+    class _MockGw(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            body = {
+                "ok": True,
+                "max_slots": 10,
+                "active_slots": sum(gw_leases.values()),
+                "leases": [{"lease_id": k, "count": v} for k, v in gw_leases.items()],
+            }
+            self.wfile.write(json.dumps(body).encode())
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or "0")
+            pl = json.loads(self.rfile.read(ln) or b"{}")
+            lid = str(pl.get("lease_id") or "")
+            released_calls.append(lid)
+            if lid not in gw_leases:
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b'{"ok":false,"error":"unknown lease"}')
+                return
+            cnt = gw_leases.pop(lid)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": True, "released": cnt}).encode())
+
+    srv = HTTPServer(("127.0.0.1", 0), _MockGw)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    try:
+        app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+        with TestClient(app) as client:
+            oh, _ = _setup_owner_and_nodes(client, ["n1"])
+            gw_u = f"http://127.0.0.1:{srv.server_port}"
+            assert client.post("/api/v1/vpn/gateway/switch", json={"gateway_url": gw_u, "gateway_token": "tok1", "verify": True}, headers=oh).status_code == 200
+            now_t = time.time()
+            app.state.active_broker_leases.update({
+                "vpn_live": {"owner": "lilvoda", "vps_id": "n1", "count": 2, "vpn_count": 2, "expires_at": now_t + 300, "gw_url": gw_u, "mode": "vpn"},
+                "hyb_live": {"owner": "lilvoda", "vps_id": "n1", "count": 3, "vpn_count": 1, "di_slots": ["p1", "p2"], "expires_at": now_t + 300, "gw_url": gw_u, "mode": "hybrid"},
+                "hyb_orphan": {"owner": "lilvoda", "vps_id": "n1", "count": 2, "vpn_count": 1, "di_slots": ["p3"], "expires_at": now_t + 300, "gw_url": gw_u, "mode": "hybrid"},
+                "di_pure": {"owner": "lilvoda", "vps_id": "n1", "count": 2, "vpn_count": 0, "expires_at": now_t + 300, "gw_url": "hybrid:dataimpulse", "mode": "dataimpulse"},
+            })
+
+            # 1) Single-lease release clears orphaned hybrid lease even when GW returns 404
+            r_orph = client.post("/api/v1/vpn/gateway/release", json={"lease_id": "hyb_orphan"}, headers=oh)
+            assert r_orph.status_code == 200 and r_orph.json()["released_leases"] == ["hyb_orphan"]
+            assert "hyb_orphan" not in app.state.active_broker_leases
+
+            # 2) scope="proxy" releases hyb_live + di_pure, leaving vpn_live untouched
+            r_px = client.post("/api/v1/vpn/gateway/release", json={"all": True, "scope": "proxy"}, headers=oh)
+            assert r_px.status_code == 200
+            assert set(r_px.json()["released_leases"]) == {"hyb_live", "di_pure"}
+            assert "vpn_live" in gw_leases and "vpn_live" in app.state.active_broker_leases
+
+            # 3) scope="vpn" releases vpn_live + orphaned vpn/hybrid, leaving di_keep untouched
+            app.state.active_broker_leases["di_keep"] = {"owner": "lilvoda", "vps_id": "n1", "count": 1, "vpn_count": 0, "expires_at": now_t + 300, "gw_url": "hybrid:dataimpulse", "mode": "dataimpulse"}
+            app.state.active_broker_leases["vpn_orphan"] = {"owner": "lilvoda", "vps_id": "n1", "count": 1, "vpn_count": 1, "expires_at": now_t + 300, "gw_url": gw_u, "mode": "vpn"}
+            r_vpn = client.post("/api/v1/vpn/gateway/release", json={"all": True, "scope": "vpn"}, headers=oh)
+            assert r_vpn.status_code == 200
+            assert set(r_vpn.json()["released_leases"]) == {"vpn_live", "vpn_orphan"}
+            assert "di_keep" in app.state.active_broker_leases
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=2.0)
+
+
+def test_bug6_switch_loopback_false_pool_decomm_and_remove_gw(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    monkeypatch.setenv("UFASPROXY_URL", "http://203.0.113.10:8080")
+    monkeypatch.setenv("UFASPROXY_TOKEN", "tok1")
+    data_dir = tmp_path / "d_bug6"
+    decomms: list[str] = []
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, "max_slots": 5, "active_slots": 0}
+        if method == "POST" and path.endswith("/decommission"):
+            decomms.append(path)
+            return 200, {"ok": True}
+        return 200, {"ok": True}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+    with TestClient(app) as client:
+        oh, _ = _setup_owner_and_nodes(client, ["n1"])
+        # Switching to the same public URL from UFASPROXY_URL must NOT self-decommission
+        r_same = client.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://203.0.113.10:8080", "gateway_token": "tok1", "verify": True}, headers=oh)
+        assert r_same.status_code == 200 and r_same.json()["old_gateway_decommission"] == "skipped"
+        assert not decomms
+
+        # Add a second GW, attach a hybrid lease to it, then remove it -> _gw_cap_cache invalidated + _recent_closed_leases saved
+        assert client.post("/api/v1/vpn/gateway/add", json={"gateway_url": "http://203.0.113.20:8080", "gateway_token": "tok2", "verify": True}, headers=oh).status_code == 200
+        app.state.active_broker_leases["h_rm"] = {
+            "owner": "lilvoda", "vps_id": "n1", "count": 2, "vpn_count": 1, "di_slots": ["p1"],
+            "expires_at": time.time() + 300, "gw_url": "http://203.0.113.20:8080", "mode": "hybrid", "last_tx": 123, "last_rx": 456,
+        }
+        r_rm = client.post("/api/v1/vpn/gateway/remove", json={"gateway_url": "http://203.0.113.20:8080", "decommission": True}, headers=oh)
+        assert r_rm.status_code == 200 and r_rm.json()["decommission"] == "decommissioned"
+        assert "http://203.0.113.20:8080/decommission" in decomms
+        assert "h_rm" not in app.state.active_broker_leases
+
+        # Re-add second GW and switch to third GW -> BOTH replaced pool URLs decommissioned
+        decomms.clear()
+        assert client.post("/api/v1/vpn/gateway/add", json={"gateway_url": "http://203.0.113.20:8080", "gateway_token": "tok2", "verify": True}, headers=oh).status_code == 200
+        r_sw = client.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://203.0.113.30:8080", "gateway_token": "tok3", "verify": True}, headers=oh)
+        assert r_sw.status_code == 200 and r_sw.json()["old_gateway_decommission"] == "decommissioned"
+        assert set(decomms) == {"http://203.0.113.10:8080/decommission", "http://203.0.113.20:8080/decommission"}
+
+
+def test_bug7_bug8_bug9_hybrid_rotate_avoid_upload_hits_404_and_ui_partial(tmp_path: Path, monkeypatch):
+    _clear_gw_env(monkeypatch)
+    data_dir = tmp_path / "d_bug789"
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, "max_slots": 2, "active_slots": 0, "providers": [], "leases": []}
+        if method == "POST" and path.endswith("/lease"):
+            return 200, {"lease_id": "gw-h-1", "proxies": ["http://v:p@10.0.0.1:20001"], "expires_at": time.time() + 100.0}
+        return 200, {"ok": True}
+
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), repo_dir=str(tmp_path), password="OwnerPass123!")
+    app.state.gw_http_call = fake_gw
+    with TestClient(app) as client:
+        oh, ah = _setup_owner_and_nodes(client, ["n1"])
+        assert client.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://10.0.0.1:8080", "gateway_token": "tok1", "verify": True}, headers=oh).status_code == 200
+        assert client.post(
+            "/api/v1/vpn/hybrid",
+            json={
+                "enabled": True,
+                "proxies_text": "gw1.dataimpulse.com:823:u1:p1\ngw2.dataimpulse.com:823:u2:p2",
+                "max_vpn_slots": 0,
+                "per_node_vpn_pct": 50,
+                "region_mode": "sea",
+                "protocol": "http",
+            },
+            headers=oh,
+        ).status_code == 200
+
+        # Bug 9: partial {reset_traffic: true} preserves per_node_vpn_pct & all other fields
+        r_rst = client.post("/api/v1/vpn/hybrid", json={"reset_traffic": True}, headers=oh)
+        assert r_rst.status_code == 200
+        rj = r_rst.json()
+        assert rj["enabled"] is True and rj["per_node_vpn_pct"] == 50 and rj["region_mode"] == "sea" and rj["protocol"] == "http"
+
+        # Bug 7: hybrid DI rotate avoids old minted endpoint host:port and refreshes expires_at
+        rl = client.post("/api/v1/agent/vpn/lease", json={"count": 2, "ttl_s": 120}, headers=ah["n1"]).json()
+        assert rl["mode"] == "hybrid"
+        di_slot = rl["proxies"][1]
+        app.state.active_broker_leases[rl["lease_id"]]["expires_at"] = time.time() + 10.0
+        r_rot = client.post("/api/v1/agent/vpn/rotate", json={"lease_id": rl["lease_id"], "proxy": di_slot}, headers=ah["n1"])
+        assert r_rot.status_code == 200
+        new_px = r_rot.json()["proxy"]
+        old_host = di_slot.split("@", 1)[1]
+        assert old_host not in new_px
+        assert r_rot.json()["expires_at"] > time.time() + 300.0
+
+        # Bug 8: upload_hits rejects unknown non-manual_ job_id with 404
+        r_hit_404 = client.post("/api/v1/agent/hits", json={"job_id": "rc_ghost_99", "hit_type": "VALID", "lines": ["u:p|t|1|n|2026"]}, headers=ah["n1"])
+        assert r_hit_404.status_code == 404
+        jobs_list = client.get("/api/v1/jobs", headers=oh).json()["jobs"]
+        assert not any(j["job_id"] == "rc_ghost_99" for j in jobs_list)
+
+        # Bug 9: app.js guards
+        js_txt = (Path(__file__).resolve().parents[1] / "induk" / "static" / "app.js").read_text(encoding="utf-8")
+        assert "if (!d || !d.hybrid)" in js_txt
+        assert "per_node_vpn_pct: _hybPerNodeVpnPct" in js_txt
+        assert "JSON.stringify({ reset_traffic: true })" in js_txt
+        assert 'scope: "proxy"' in js_txt and 'scope: "vpn"' in js_txt
+        assert "num(hyb.max_vpn_slots, 0) < 0" in js_txt and "num(h.max_vpn_slots, 0) < 0" in js_txt

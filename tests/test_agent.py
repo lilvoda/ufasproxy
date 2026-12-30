@@ -931,6 +931,93 @@ def test_auto_resume_allows_vpn_lease_lost_and_blocks_aborted(tmp_path):
     assert ok_cr is False
 
 
+def test_agent_induk_vpn_token_fallback_and_pointer_repoint(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+
+    env_file = tmp_path / "agent.env"
+    env_file.write_text("VPS_ID=v1\nINDUK_URL=http://1.1.1.1:8000\nAGENT_TOKEN=ag-tok-123\nUFASPROXY_TOKEN=old-gw-tok\n", encoding="utf-8")
+    monkeypatch.delenv("UFASPROXY_TOKEN", raising=False)
+
+    ag = MuseAgent(
+        vps_id="v1",
+        induk_url="http://1.1.1.1:8000",
+        token="ag-tok-123",
+        work_dir=str(tmp_path),
+        env_file=str(env_file),
+        ufasproxy_url="https://induk.example/api/v1/agent/vpn",
+        ufasproxy_token="",
+    )
+    assert ag.ufasproxy_token == "ag-tok-123"
+
+    # Repointing from standalone gateway to Induk /api/v1/agent/vpn via pointer.json switches token to self.token
+    ag.ufasproxy_url = "http://old-gw:8080"
+    ag.ufasproxy_token = "old-gw-tok"
+    ag.pointer_url = "https://ptr.example/pointer.json"
+    monkeypatch.setattr(ag, "resolve_pointer_config", lambda _u: {"ufasproxy_url": "https://induk2.example/api/v1/agent/vpn"})
+
+    async def _drive_repoint():
+        cfg = await _asyncio.to_thread(ag.resolve_pointer_config, ag.pointer_url)
+        if cfg.get("ufasproxy_url") and cfg["ufasproxy_url"] != ag.ufasproxy_url:
+            new_gw_tok = ag.token if ag._is_induk_vpn_url(cfg["ufasproxy_url"]) else ""
+            await _asyncio.to_thread(ag.apply_new_ufasproxy, cfg["ufasproxy_url"], new_gw_tok)
+
+    _asyncio.run(_drive_repoint())
+    assert ag.ufasproxy_url == "https://induk2.example/api/v1/agent/vpn"
+    assert ag.ufasproxy_token == "ag-tok-123"
+    assert "UFASPROXY_TOKEN=ag-tok-123" in env_file.read_text(encoding="utf-8")
+
+
+def test_agent_transient_resume_failure_and_quota_exceeded_preserved(tmp_path, monkeypatch):
+    ag = MuseAgent(vps_id="v1", induk_url="http://127.0.0.1:8000", token="tok", work_dir=str(tmp_path))
+    jdir = tmp_path / ".agent_state" / "jobs" / "j_tr"
+    odir = tmp_path / "output" / "j_tr"
+    jdir.mkdir(parents=True)
+    odir.mkdir(parents=True)
+    (jdir / "combo.txt").write_text("u1:p1\n", encoding="utf-8")
+    st_f = jdir / "status.json"
+    st_f.write_text(json.dumps({"stats": {"status": "STOPPED", "total": 10, "checked": 1}}), encoding="utf-8")
+
+    job = {
+        "pid": 9999999,
+        "job_id": "j_tr",
+        "output_dir": str(odir),
+        "status_json": str(st_f),
+        "offsets": {},
+        "auto_resumes": 0,
+        "lifetime_resumes": 0,
+        "started_at": time.time(),
+        "payload": {"job_id": "j_tr"},
+    }
+    ag.save_active_job(job)
+
+    uploaded = []
+    monkeypatch.setattr(ag, "flush_hits_sync", lambda: None)
+    monkeypatch.setattr(ag, "upload_finished_output_sync", lambda force=False: uploaded.append(force) or True)
+    monkeypatch.setattr(ag, "_start_checker", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("network down")))
+
+    # Transient _start_checker error must NOT clear active_job, upload output, or burn auto_resumes
+    reattached = ag.load_or_reattach_job()
+    assert reattached is not None and reattached["job_id"] == "j_tr"
+    assert ag.active_job is not None and ag.active_job["auto_resumes"] == 0
+    assert uploaded == []
+    assert (tmp_path / ".agent_state" / "active_job.json").is_file()
+
+    # Quota exceeded at startup must preserve active_job so build_telemetry() reports QUOTA_EXCEEDED
+    st_f.write_text(json.dumps({"stats": {"status": "QUOTA_EXCEEDED", "exit_reason": "quota_exceeded", "total": 10, "checked": 1}}), encoding="utf-8")
+    reattached_q = ag.load_or_reattach_job()
+    assert reattached_q is not None and ag.active_job is not None
+    tel = ag.build_telemetry()
+    assert tel["agent_state"] == "IDLE"
+    assert tel["progress"]["status"] == "QUOTA_EXCEEDED"
+    assert tel["progress"]["exit_reason"] == "quota_exceeded"
+
+    # Non-resumable DONE completion still uploads output and clears active_job
+    uploaded.clear()
+    st_f.write_text(json.dumps({"stats": {"status": "DONE", "total": 10, "checked": 10}}), encoding="utf-8")
+    reattached_d = ag.load_or_reattach_job()
+    assert reattached_d is None and ag.active_job is None and uploaded == [True]
+
+
 
 
 

@@ -499,3 +499,87 @@ def test_cli_proxy_warm_batch_refill_cb(tmp_path: Path, monkeypatch):
     asyncio.run(cp.run_cli_session({**slice_cfg, "combo_mode": "2", "combo_file": str(small_f)}))
     assert small_refill == [None]
     assert obv._BATCH_REFILL_CB is None
+
+
+def test_cli_proxy_lookup_mixed_pool_ipv6_and_mode3_outdir(tmp_path: Path, monkeypatch):
+    # 1. Exclude custom-host DataImpulse (__ in username), mint cands[idx] in mixed pool, and bracket IPv6 hosts
+    di_ipv6 = cp.LocalProxyPool(["http://u_di__cr.sg:p_di@[2001:db8::1]:823"], region_mode="sea")
+    assert "@[2001:db8::1]:823" in di_ipv6.mint()
+    rand_ipv6 = cp.LocalProxyPool(["http://u-{rand}:p@[2001:db8::2]:8080"], protocol="http", region_mode="sea")
+    assert "@[2001:db8::2]:8080" in rand_ipv6.mint()
+
+    mix = cp.LocalProxyPool([
+        "http://u_custom__cr.sg:p_di@custom.example.com:823",
+        "http://usr-session-{rand}:pw@gate.example.com:8000",
+    ], lookup_enabled=True)
+    cands = mix.lookup_capable_proxies()
+    assert cands == ["http://usr-session-{rand}:pw@gate.example.com:8000"]
+
+    import info as _info_mod
+    seen_lk_proxies = []
+    monkeypatch.setattr(mix, "_get_dm", lambda: object())
+    monkeypatch.setattr(_info_mod, "set_lookup_proxy", lambda px: (seen_lk_proxies.append(px), "")[1])
+    monkeypatch.setattr(obv, "get_full_upas_info", lambda guid, sess, dm, upas: {"ok": True, "guid": guid})
+    res_lk = mix.run_lookup_sync(12345, "sess_a", "u:p")
+    assert res_lk == {"ok": True, "guid": 12345}
+    assert len(seen_lk_proxies) == 2 and "{rand}" not in seen_lk_proxies[0] and seen_lk_proxies[0].startswith("http://usr-session-")
+
+    # 2. combo_mode == "3" with empty out_dir uses output/<combo_stem> for BOTH _run_batch and _next_loop_batch_items dedup
+    monkeypatch.setattr(cp, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(cp, "_CHUNK_THRESHOLD_BYTES", 10_000_000)
+    monkeypatch.setattr(obv, "_emergency_cleanup", lambda: None)
+    cp._DONE_CACHE.clear()
+
+    combo_f = tmp_path / "my_combo.txt"
+    combo_f.write_text("file1:Pass1!\n", encoding="utf-8")
+    expected_out = tmp_path / "output" / "my_combo"
+
+    gen_calls = [0]
+
+    def _fake_gen_m3(out_f: Path, _cnt: int, **_kw):
+        gen_calls[0] += 1
+        out_f.parent.mkdir(parents=True, exist_ok=True)
+        if gen_calls[0] == 1:
+            # loop1:already_done must be deduplicated against output/my_combo/invalid.txt!
+            out_f.write_text("loop1:DonePass1\nloop2:FreshPass2\n", encoding="utf-8")
+            return 2
+        out_f.write_text("", encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(cp, "generate_batch_file", _fake_gen_m3)
+    seen_out_arg = []
+    refill_items = []
+
+    async def _fake_m3_main():
+        argv = list(cp.sys.argv)
+        seen_out_arg.append(argv[argv.index("--out") + 1] if "--out" in argv else "")
+        expected_out.mkdir(parents=True, exist_ok=True)
+        (expected_out / "invalid.txt").write_text("file1:Pass1!\nloop1:DonePass1\n", encoding="utf-8")
+        cp._DONE_CACHE.clear()
+        nxt = await obv._BATCH_REFILL_CB()
+        refill_items.append(nxt)
+        if nxt:
+            with (expected_out / "invalid.txt").open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(f"{u}:{p}" for u, p in nxt) + "\n")
+            cp._DONE_CACHE.clear()
+        obv.stats["status"] = "DONE"
+
+    monkeypatch.setattr(obv, "async_main", _fake_m3_main)
+    asyncio.run(cp.run_cli_session({
+        "proxies": ["http://u:p@1.2.3.4:8080"],
+        "protocol": "http",
+        "region_mode": "all",
+        "combo_mode": "3",
+        "combo_file": str(combo_f),
+        "batch_size": 100,
+        "countries": [],
+        "gender": "all",
+        "out_dir": "",
+        "workers": "2",
+        "tabs": "1",
+        "browsers": "1",
+        "headless": True,
+        "lookup": False,
+    }))
+    assert seen_out_arg == [str(expected_out)]
+    assert refill_items == [[("loop2", "FreshPass2")]]

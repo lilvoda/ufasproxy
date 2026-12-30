@@ -5,6 +5,7 @@ import os
 import time
 import random
 import socket
+import ssl
 import struct
 import urllib.parse
 import zlib
@@ -600,7 +601,7 @@ def _open_http_connect_socket(proxy_url: str, target_host: str, target_port: int
     """Connect TCP socket to target_host:target_port through an HTTP CONNECT or SOCKS5 proxy."""
     pr = urllib.parse.urlsplit(proxy_url)
     scheme = (pr.scheme or "").lower()
-    port = pr.port or (1080 if scheme in ("socks5", "socks5h") else None)
+    port = pr.port or (1080 if scheme in ("socks5", "socks5h") else (443 if scheme == "https" else None))
     if not pr.hostname or not port:
         raise ValueError(f"Invalid proxy URL: {proxy_url!r}")
     sock = socket.create_connection((pr.hostname, int(port)), timeout=timeout_s)
@@ -659,6 +660,9 @@ def _open_http_connect_socket(proxy_url: str, target_host: str, target_port: int
                 raise ConnectionError(f"SOCKS5 CONNECT rejected with code {rep[1]}")
             return sock
 
+        if scheme == "https":
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=pr.hostname)
+            sock.settimeout(timeout_s)
         hdrs = [
             f"CONNECT {target_host}:{int(target_port)} HTTP/1.1",
             f"Host: {target_host}:{int(target_port)}",

@@ -399,28 +399,11 @@ class LocalProxyPool:
         self._dm = None
         self._dm_init_err = ""
 
-    def mint(self, avoid: str = "") -> str:
-        avoid_id = _proxy_identity(avoid, self.protocol) if avoid else None
-        with self._lock:
-            n_p = len(self.proxies)
-            idx = self._rr % n_p
-            if avoid and n_p > 1:
-                if self.proxies[idx] == avoid or (avoid_id is not None and self._proxy_identities[idx] == avoid_id):
-                    for step in range(1, n_p):
-                        cand = (idx + step) % n_p
-                        if self.proxies[cand] != avoid and self._proxy_identities[cand] != avoid_id:
-                            idx = cand
-                            break
-                    else:
-                        idx = (idx + 1) % n_p
-            self._rr = (idx + 1) % max(1, n_p)
-            base = self.proxies[idx]
-            cc_pick = _SEA_PRIMARY[self._cc_rr % len(_SEA_PRIMARY)]
-            if self.region_mode == "sea":
-                self._cc_rr += 1
+    def _mint_from_base(self, base: str, cc_pick: str) -> str:
         try:
             p = urlparse(base)
             host = (p.hostname or "").lower()
+            h_fmt = f"[{p.hostname}]" if (p.hostname and ":" in p.hostname) else p.hostname
             usr = unquote(p.username) if p.username is not None else ""
             pwd = unquote(p.password) if p.password is not None else ""
             sid = secrets.token_hex(4)
@@ -431,7 +414,7 @@ class LocalProxyPool:
                     clean_u = f"{clean_u}__cr.{cc_pick.lower()}"
                 scheme = (p.scheme or "http").lower()
                 port = p.port or (1080 if scheme in ("socks5", "socks5h") else (8443 if scheme == "https" else 823))
-                return f"{scheme}://{quote(clean_u, safe='')};sessid.{sid}:{quote(pwd, safe='')}@{p.hostname}:{port}"
+                return f"{scheme}://{quote(clean_u, safe='')};sessid.{sid}:{quote(pwd, safe='')}@{h_fmt}:{port}"
 
             is_tprx = ("tprx." in host) or ("trueproxies" in host)
             if usr and pwd and ("proxyrack" in host or is_tprx):
@@ -456,7 +439,7 @@ class LocalProxyPool:
                             port = 8080
                 if port is None:
                     port = 1080 if scheme in ("socks5", "socks5h") else (8443 if scheme == "https" else 8080)
-                return f"{scheme}://{quote(clean_u, safe='')}-session-{sid}:{quote(pwd, safe='')}@{p.hostname}:{port}"
+                return f"{scheme}://{quote(clean_u, safe='')}-session-{sid}:{quote(pwd, safe='')}@{h_fmt}:{port}"
 
             new_u = _SESSION_PLACEHOLDER_RE.sub(sid, usr) if usr else ""
             new_p = _SESSION_PLACEHOLDER_RE.sub(sid, pwd) if pwd else ""
@@ -465,7 +448,6 @@ class LocalProxyPool:
             if (new_u != usr) or (new_p != pwd):
                 scheme = (p.scheme or "http").lower()
                 port = p.port or (1080 if scheme in ("socks5", "socks5h") else (8443 if scheme == "https" else 8080))
-                h_fmt = f"[{p.hostname}]" if (p.hostname and ":" in p.hostname) else p.hostname
                 if new_u or new_p:
                     return f"{scheme}://{quote(new_u, safe='')}:{quote(new_p, safe='')}@{h_fmt}:{port}"
                 return f"{scheme}://{h_fmt}:{port}"
@@ -473,12 +455,33 @@ class LocalProxyPool:
             pass
         return base
 
+    def mint(self, avoid: str = "") -> str:
+        avoid_id = _proxy_identity(avoid, self.protocol) if avoid else None
+        with self._lock:
+            n_p = len(self.proxies)
+            idx = self._rr % n_p
+            if avoid and n_p > 1:
+                if self.proxies[idx] == avoid or (avoid_id is not None and self._proxy_identities[idx] == avoid_id):
+                    for step in range(1, n_p):
+                        cand = (idx + step) % n_p
+                        if self.proxies[cand] != avoid and self._proxy_identities[cand] != avoid_id:
+                            idx = cand
+                            break
+                    else:
+                        idx = (idx + 1) % n_p
+            self._rr = (idx + 1) % max(1, n_p)
+            base = self.proxies[idx]
+            cc_pick = _SEA_PRIMARY[self._cc_rr % len(_SEA_PRIMARY)]
+            if self.region_mode == "sea":
+                self._cc_rr += 1
+        return self._mint_from_base(base, cc_pick)
+
     def lookup_capable_proxies(self) -> list[str]:
         out: list[str] = []
         for raw in self.proxies:
             try:
                 p = urlparse(raw)
-                if (p.scheme or "").lower() in ("http", "https", "socks5", "socks5h") and p.hostname and "dataimpulse" not in p.hostname.lower():
+                if (p.scheme or "").lower() in ("http", "https", "socks5", "socks5h") and p.hostname and not _is_dataimpulse_proxy(raw):
                     out.append(raw)
             except Exception:
                 continue
@@ -510,8 +513,11 @@ class LocalProxyPool:
         with self._lock:
             idx = self._lk_rr % len(cands)
             self._lk_rr = (idx + 1) % len(cands)
-        px = self.mint() if self.proxies == cands else cands[idx]
-        if "dataimpulse" in px.lower():
+            cc_pick = _SEA_PRIMARY[self._cc_rr % len(_SEA_PRIMARY)]
+            if self.region_mode == "sea":
+                self._cc_rr += 1
+        px = self._mint_from_base(cands[idx], cc_pick)
+        if _is_dataimpulse_proxy(px):
             px = cands[idx]
         set_lk = getattr(obv, "set_lookup_proxy", None)
         if set_lk is None:
@@ -1255,7 +1261,9 @@ async def run_cli_session(cfg: dict) -> None:
 
     with _SafeSigintGuard(loop, session_task) as sig_guard:
         try:
-            out_loop_dir = Path(cfg["out_dir"] or str(BASE_DIR / "output" / "auto_loop"))
+            c_path_cfg = Path(cfg["combo_file"]) if cfg.get("combo_file") else None
+            def_out_dir = (BASE_DIR / "output" / c_path_cfg.stem) if (c_mode in ("2", "3") and c_path_cfg) else (BASE_DIR / "output" / "auto_loop")
+            out_loop_dir = Path(cfg["out_dir"] or str(def_out_dir))
             loop_next_file = BASE_DIR / ".cli_loop_batch_next.txt"
             loop_idx = 0
             loop_prefetched: tuple[int, int] | None = None
@@ -1362,7 +1370,7 @@ async def run_cli_session(cfg: dict) -> None:
                     obv.p_out(f"{obv.c(obv.RED)}[!] File combo tidak ditemukan: {cfg.get('combo_file')}{obv.W}")
                     return
                 if c_path_obj.stat().st_size > _CHUNK_THRESHOLD_BYTES:
-                    file_out = Path(cfg["out_dir"] or str(BASE_DIR / "output" / c_path_obj.stem))
+                    file_out = out_loop_dir
                     chunk_file = BASE_DIR / ".cli_file_chunk.txt"
                     chunk_next_file = BASE_DIR / ".cli_file_chunk_next.txt"
                     cursor_file = chunk_file.parent / ".cli_file_cursor.json"
@@ -1492,12 +1500,12 @@ async def run_cli_session(cfg: dict) -> None:
                     if c_mode == "3":
                         loop_prefetch_task = asyncio.create_task(asyncio.to_thread(_generate_loop_batch_sync, loop_next_file))
                         try:
-                            st = await _run_batch(str(c_path_obj), refill_cb=_refill_loop)
+                            st = await _run_batch(str(c_path_obj), out_ovr=str(out_loop_dir), refill_cb=_refill_loop)
                         finally:
                             stop_now = sig_guard.stop_requested or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED")
                             await _drain_loop_prefetch(stop_now)
                     else:
-                        st = await _run_batch(str(c_path_obj), refill_cb=None)
+                        st = await _run_batch(str(c_path_obj), out_ovr=str(out_loop_dir), refill_cb=None)
                 if sig_guard.stop_requested or c_mode == "2" or st in ("ABORTED", "VPN_LEASE_LOST", "QUOTA_EXCEEDED", "STOPPED") or loop_exhausted:
                     return
 
