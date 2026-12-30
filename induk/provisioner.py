@@ -8,8 +8,54 @@ import ipaddress
 import os
 import re
 import shlex
+import tarfile
+import tempfile
 import time
 from typing import Awaitable, Callable
+
+_SFTP_GW_CODE_PATHS = ("server.py", "requirements.txt", "scripts/login-notify.sh")
+_SFTP_CLIENT_CODE_PATHS = (
+    "agent.py",
+    "old_browser_vpn.py",
+    "cli_proxy.py",
+    "info.py",
+    "install.sh",
+    "requirements.txt",
+    "sync_ovpn.py",
+    "scripts/login-notify.sh",
+)
+
+
+def _resolve_repo_dir() -> str:
+    return (
+        os.environ.get("INDUK_REPO_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ).strip()
+
+
+def _pack_sftp_code_tar(repo_dir: str, rel_paths: tuple[str, ...]) -> str:
+    """Bundle local source files into a temp .tar.gz for SFTP deploy when GitHub is unavailable."""
+    base = os.path.abspath(repo_dir or "")
+    if not base or not os.path.isdir(base):
+        return ""
+    found = [rel for rel in rel_paths if os.path.isfile(os.path.join(base, *rel.split("/")))]
+    if not found:
+        return ""
+    fd, tmp_p = tempfile.mkstemp(prefix=".ufp_code_", suffix=".tar.gz")
+    os.close(fd)
+    try:
+        with tarfile.open(tmp_p, "w:gz") as tf:
+            for rel in found:
+                src = os.path.join(base, *rel.split("/"))
+                tf.add(src, arcname=rel.replace("\\", "/"))
+        if os.name != "nt":
+            os.chmod(tmp_p, 0o600)
+        return tmp_p
+    except Exception:
+        try:
+            os.unlink(tmp_p)
+        except OSError:
+            pass
+        return ""
 
 
 class UnsupportedOSError(RuntimeError):
@@ -160,15 +206,22 @@ else
   exit 1
 fi
 WORK_DIR="/opt/ufasproxy"
-if [ -d "$WORK_DIR" ] && [ ! -d "$WORK_DIR/.git" ]; then
-  $SUDO rm -rf "$WORK_DIR"
-fi
-if [ ! -d "$WORK_DIR/.git" ]; then
-  $SUDO git clone -- {shlex.quote(repo_url)} "$WORK_DIR"
+if [ -s /tmp/ufasproxy_code.tar.gz ]; then
+  $SUDO mkdir -p "$WORK_DIR"
+  $SUDO tar -xzf /tmp/ufasproxy_code.tar.gz -C "$WORK_DIR" --no-same-owner
+  rm -f /tmp/ufasproxy_code.tar.gz
   $SUDO chown -R "$(id -un):$(id -gn)" "$WORK_DIR"
 else
-  $SUDO chown -R "$(id -un):$(id -gn)" "$WORK_DIR" || true
-  git -c safe.directory="$WORK_DIR" -C "$WORK_DIR" pull --ff-only || true
+  if [ -d "$WORK_DIR" ] && [ ! -d "$WORK_DIR/.git" ]; then
+    $SUDO rm -rf "$WORK_DIR"
+  fi
+  if [ ! -d "$WORK_DIR/.git" ]; then
+    $SUDO git clone -- {shlex.quote(repo_url)} "$WORK_DIR"
+    $SUDO chown -R "$(id -un):$(id -gn)" "$WORK_DIR"
+  else
+    $SUDO chown -R "$(id -un):$(id -gn)" "$WORK_DIR" || true
+    git -c safe.directory="$WORK_DIR" -C "$WORK_DIR" pull --ff-only || true
+  fi
 fi
 cd "$WORK_DIR"
 ENV_TMP="$(mktemp /tmp/ufp_env.XXXXXX)"
@@ -464,19 +517,32 @@ async def provision_via_ssh(
         if on_ready is not None:
             await on_ready(os_tag, {})
 
-        script = _render_bootstrap_body(
-            induk_url, vps_id, token, repo_url, pointer_url, ufasproxy_url, ufasproxy_token,
-            tg_token=tg_token, tg_chat_id=tg_chat_id,
-        )
-        await _log(f"[{vps_id}] Installing ufasproxy client + agent...")
-        proc = await conn.create_process("sh -s", input=script, stderr=asyncssh.STDOUT)
-        async for line in proc.stdout:
-            await _log(f"[{vps_id}] {line.rstrip()}")
-        res = await proc.wait()
-        if res.exit_status != 0:
-            raise RuntimeError(f"Provision failed (exit {res.exit_status})")
-        await _log(f"[{vps_id}] Provision complete ✓")
-        return {"os_info": os_tag}
+        code_tar = _pack_sftp_code_tar(_resolve_repo_dir(), _SFTP_CLIENT_CODE_PATHS)
+        try:
+            if code_tar:
+                await _log(f"[{vps_id}] Uploading client code bundle via SFTP...")
+                async with conn.start_sftp_client() as sftp:
+                    await sftp.put(code_tar, "/tmp/ufasproxy_code.tar.gz")
+                    await sftp.chmod("/tmp/ufasproxy_code.tar.gz", 0o600)
+            script = _render_bootstrap_body(
+                induk_url, vps_id, token, repo_url, pointer_url, ufasproxy_url, ufasproxy_token,
+                tg_token=tg_token, tg_chat_id=tg_chat_id,
+            )
+            await _log(f"[{vps_id}] Installing ufasproxy client + agent...")
+            proc = await conn.create_process("sh -s", input=script, stderr=asyncssh.STDOUT)
+            async for line in proc.stdout:
+                await _log(f"[{vps_id}] {line.rstrip()}")
+            res = await proc.wait()
+            if res.exit_status != 0:
+                raise RuntimeError(f"Provision failed (exit {res.exit_status})")
+            await _log(f"[{vps_id}] Provision complete ✓")
+            return {"os_info": os_tag}
+        finally:
+            if code_tar and os.path.isfile(code_tar):
+                try:
+                    os.unlink(code_tar)
+                except OSError:
+                    pass
 
 
 _SAFE_HOST_PAT = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
@@ -534,7 +600,8 @@ def _render_gateway_setup_script(
         f"GW_TOK_OVR={q(gw_token)}",
         f"REPO_URL={q(repo_url)}",
         'TAR_PATH="/tmp/ufasvpn_gw_restore.tar.gz"',
-        'trap \'rm -f "$TAR_PATH"\' EXIT',
+        'CODE_TAR_PATH="/tmp/ufasproxy_code.tar.gz"',
+        'trap \'rm -f "$TAR_PATH" "$CODE_TAR_PATH"\' EXIT',
         'echo "[gw] Installing gateway packages (openvpn, microsocks, ufw, fail2ban)..."',
         "if command -v apt-get >/dev/null 2>&1; then",
         "  export DEBIAN_FRONTEND=noninteractive",
@@ -556,16 +623,24 @@ def _render_gateway_setup_script(
         "else",
         '  echo "[!] Unsupported package manager for gateway" >&2; exit 1',
         "fi",
-        'echo "[gw] Syncing /root/ufasproxy repo..."',
-        'if [ ! -d /root/ufasproxy/.git ]; then',
-        '  rm -rf /root/ufasproxy',
-        '  git clone --depth 1 -- "$REPO_URL" /root/ufasproxy',
-        "else",
-        '  git -C /root/ufasproxy fetch --depth 1 origin main && git -C /root/ufasproxy reset --hard FETCH_HEAD',
-        "fi",
-        'echo "[gw] Restoring /root/ufasvpn, token.env, and service from backup..."',
-        'tar -xzpf "$TAR_PATH" -C / --no-same-owner',
-        'mkdir -p /root/ufasvpn /root/ufasproxy',
+        'if [ -s "$CODE_TAR_PATH" ]; then',
+        '  echo "[gw] Syncing /root/ufasproxy + /root/ufasvpn from SFTP bundles..."',
+        '  tar -xzpf "$TAR_PATH" -C / --no-same-owner',
+        '  mkdir -p /root/ufasvpn /root/ufasproxy',
+        '  tar -xzf "$CODE_TAR_PATH" -C /root/ufasproxy --no-same-owner',
+        '  rm -f "$CODE_TAR_PATH"',
+        'else',
+        '  echo "[gw] Syncing /root/ufasproxy repo..."',
+        '  if [ ! -d /root/ufasproxy/.git ]; then',
+        '    rm -rf /root/ufasproxy',
+        '    git clone --depth 1 -- "$REPO_URL" /root/ufasproxy',
+        '  else',
+        '    git -C /root/ufasproxy fetch --depth 1 origin main && git -C /root/ufasproxy reset --hard FETCH_HEAD',
+        '  fi',
+        '  echo "[gw] Restoring /root/ufasvpn, token.env, and service from backup..."',
+        '  tar -xzpf "$TAR_PATH" -C / --no-same-owner',
+        '  mkdir -p /root/ufasvpn /root/ufasproxy',
+        'fi',
         'if [ -n "$GW_TOK_OVR" ]; then',
         '  printf "UFASPROXY_TOKEN=%s\\n" "$GW_TOK_OVR" > /root/ufasproxy/token.env',
         'elif [ ! -s /root/ufasproxy/token.env ] || ! grep -q "^UFASPROXY_TOKEN=." /root/ufasproxy/token.env; then',
@@ -688,10 +763,21 @@ async def provision_gateway_via_ssh(
     await _log(f"[vpn-gateway] Connecting SSH {username}@{clean_host}:{ssh_port}...")
     async with await _ssh_connect_with_retry(conn_kw, _log, "vpn-gateway") as conn:
         os_tag, _ = await _verify_ssh_host(conn, username, _log, "vpn-gateway")
-        await _log("[vpn-gateway] Uploading gateway backup tarball...")
-        async with conn.start_sftp_client() as sftp:
-            await sftp.put(backup_tar_path, "/tmp/ufasvpn_gw_restore.tar.gz")
-            await sftp.chmod("/tmp/ufasvpn_gw_restore.tar.gz", 0o600)
+        await _log("[vpn-gateway] Uploading gateway backup + code bundles via SFTP...")
+        code_tar = _pack_sftp_code_tar(_resolve_repo_dir(), _SFTP_GW_CODE_PATHS)
+        try:
+            async with conn.start_sftp_client() as sftp:
+                await sftp.put(backup_tar_path, "/tmp/ufasvpn_gw_restore.tar.gz")
+                await sftp.chmod("/tmp/ufasvpn_gw_restore.tar.gz", 0o600)
+                if code_tar:
+                    await sftp.put(code_tar, "/tmp/ufasproxy_code.tar.gz")
+                    await sftp.chmod("/tmp/ufasproxy_code.tar.gz", 0o600)
+        finally:
+            if code_tar and os.path.isfile(code_tar):
+                try:
+                    os.unlink(code_tar)
+                except OSError:
+                    pass
 
         script = _render_gateway_setup_script(
             clean_host, ssh_port, clean_induk, port_i, slots_i, gw_token, repo_url,

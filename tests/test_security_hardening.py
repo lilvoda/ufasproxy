@@ -372,6 +372,23 @@ def test_provision_gateway_owner_only_and_auto_switch(tmp_path: Path):
         assert "ufw allow from \"$INDUK_IP\" to any port \"$API_PORT\" proto tcp" in sc
         assert "ufasproxy-expire.timer" in sc
         assert "/root/ufasproxy/token.env" in sc
+        assert 'CODE_TAR_PATH="/tmp/ufasproxy_code.tar.gz"' in sc
+        assert sc.index('tar -xzpf "$TAR_PATH"') < sc.index('tar -xzf "$CODE_TAR_PATH"')
+
+        import os
+        import tarfile
+        from induk.provisioner import _SFTP_GW_CODE_PATHS, _pack_sftp_code_tar, _render_bootstrap_body, _resolve_repo_dir
+
+        bt = _pack_sftp_code_tar(_resolve_repo_dir(), _SFTP_GW_CODE_PATHS)
+        assert bt and os.path.isfile(bt)
+        try:
+            with tarfile.open(bt, "r:gz") as tf:
+                names = tf.getnames()
+            assert "server.py" in names and "scripts/login-notify.sh" in names
+            assert all("token.env" not in n and "induk_data" not in n for n in names)
+        finally:
+            os.unlink(bt)
+        assert "/tmp/ufasproxy_code.tar.gz" in _render_bootstrap_body("https://x.test", "vps-1", "tok1")
 
         static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
         html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
