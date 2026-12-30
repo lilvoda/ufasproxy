@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import glob
 import hashlib
 import io
 import json
@@ -264,6 +265,7 @@ class MuseAgent:
         self._stop_requested = False
         self._dead_crash_logs: list[str] = []
         self._pointer_fail_until: float = 0.0
+        self._win_deps_ok: bool = False
         self._start_linux_chrome_deps_bg()
 
     def _linux_chrome_deps_needed(self) -> bool:
@@ -320,9 +322,47 @@ class MuseAgent:
             if not is_x64 and not shutil.which("chromium") and not shutil.which("google-chrome"):
                 subprocess.run([vpy, "-m", "patchright", "install", "chromium"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300.0)
 
+    def _has_win_browser(self) -> bool:
+        for env_k in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"):
+            base_p = os.environ.get(env_k, "")
+            if not base_p:
+                continue
+            for rel in (
+                ("Google", "Chrome", "Application", "chrome.exe"),
+                ("BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                ("Microsoft", "Edge", "Application", "msedge.exe"),
+                ("Chromium", "Application", "chrome.exe"),
+            ):
+                if os.path.isfile(os.path.join(base_p, *rel)):
+                    return True
+        if any(shutil.which(n) for n in ("chrome", "brave", "msedge")):
+            return True
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        return bool(local_app and glob.glob(os.path.join(local_app, "ms-playwright", "chromium-*", "chrome-win*", "chrome.exe")))
+
+    def _ensure_win_chrome_deps(self) -> None:
+        if os.name != "nt" or self._win_deps_ok:
+            return
+        with self._deps_lock:
+            if self._win_deps_ok:
+                return
+            py_bin = self._resolve_checker_python()
+            has_pr = subprocess.run([py_bin, "-c", "import patchright"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15.0).returncode == 0
+            if not has_pr:
+                subprocess.run([py_bin, "-m", "pip", "install", "-q", "patchright>=1.50.0,<2.0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180.0)
+                has_pr = subprocess.run([py_bin, "-c", "import patchright"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15.0).returncode == 0
+            has_br = self._has_win_browser()
+            if not has_br and has_pr:
+                subprocess.run([py_bin, "-m", "patchright", "install", "chromium"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300.0)
+                has_br = self._has_win_browser()
+            self._win_deps_ok = bool(has_pr and has_br)
+
     def _start_linux_chrome_deps_bg(self) -> None:
         with contextlib.suppress(Exception):
-            if self._linux_chrome_deps_needed():
+            if os.name == "nt":
+                if "pytest" not in sys.modules:
+                    threading.Thread(target=self._ensure_win_chrome_deps, name="win-chrome-deps", daemon=True).start()
+            elif self._linux_chrome_deps_needed():
                 threading.Thread(target=self._ensure_linux_chrome_deps, name="chrome-deps", daemon=True).start()
 
     def _resolve_checker_python(self) -> str:
@@ -1269,7 +1309,10 @@ class MuseAgent:
 
     def _start_checker(self, payload: dict, upload_prev: bool = True, auto_resumes: int = 0) -> str:
         with contextlib.suppress(Exception):
-            self._ensure_linux_chrome_deps()
+            if os.name == "nt":
+                self._ensure_win_chrome_deps()
+            else:
+                self._ensure_linux_chrome_deps()
         self._dead_crash_logs = []
         raw_jid = str(payload.get("job_id") or f"job_{int(time.time())}").strip()
         if not _SAFE_ID_RE.match(raw_jid) or ".." in raw_jid:

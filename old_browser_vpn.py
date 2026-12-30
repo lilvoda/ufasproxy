@@ -159,8 +159,9 @@ def _find_system_chromium() -> str | None:
             if base_p:
                 cands.extend([
                     os.path.join(base_p, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-                    os.path.join(base_p, 'Chromium', 'Application', 'chrome.exe'),
+                    os.path.join(base_p, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
                     os.path.join(base_p, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+                    os.path.join(base_p, 'Chromium', 'Application', 'chrome.exe'),
                 ])
     else:
         cands.extend([
@@ -4733,6 +4734,7 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
 
     _USING_PATCHRIGHT = False
     _USING_PATCHRIGHT_LINUX = False
+    _last_cdp_err = ''
     chrome_bin = _find_google_chrome() if (not _PLAT['is_termux_native'] and _PATCHRIGHT_AVAILABLE and _pr_async_playwright is not None) else None
     if chrome_bin:
         pr_args = [
@@ -4888,6 +4890,7 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
                     if _cdp_try == 0 and (isinstance(pr_err, (TimeoutError, asyncio.TimeoutError)) or 'timeout' in str(pr_err).lower()):
                         dbg(f"Patchright Chrome CDP timeout ({pr_err}) → retrying once")
                         continue
+                    _last_cdp_err = str(pr_err)[:120]
                     dbg(f"Patchright Chrome launch failed ({pr_err}) → falling back")
                     break
 
@@ -4903,7 +4906,10 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
     if _PLAT['is_termux_native'] and not sys_bin:
         raise RuntimeError("Termux-Native requires chromium: run 'pkg update && pkg install chromium' (or use proot-distro ubuntu)")
     if PROXY_ENABLED and not _PLAT['is_termux_native'] and (not sys_bin or not using_pr_fallback):
-        raise RuntimeError("Proxy mode requires system Chrome/Brave/Edge via Patchright; refusing unstealthed Chromium fallback")
+        raise RuntimeError(
+            f"Proxy mode requires system Chrome/Brave/Edge via Patchright; refusing unstealthed Chromium fallback "
+            f"(patchright={using_pr_fallback}, sys_bin={bool(sys_bin)}, cdp_err={_last_cdp_err!r})"
+        )
     pw = await async_playwright().start()
     _pw_instance = pw
     _local_pw_pid = None

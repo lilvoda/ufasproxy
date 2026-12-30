@@ -1100,6 +1100,43 @@ def test_agent_bugfixes_token_env_pointer_cooldown_and_ufp_version(tmp_path, mon
     assert ag_mod._read_git_version(str(ver_dir))["commit"] == "abc1234"
 
 
+def test_ensure_win_chrome_deps_installs_missing_patchright_and_caches(tmp_path, monkeypatch):
+    import agent as ag_mod
+
+    ag = ag_mod.MuseAgent("win-test", "http://127.0.0.1:8000", "tok", work_dir=str(tmp_path))
+    monkeypatch.setattr(ag_mod.os, "name", "nt")
+    monkeypatch.setattr(ag, "_resolve_checker_python", lambda: "py312.exe")
+    browser_ok = {"v": False}
+    monkeypatch.setattr(ag, "_has_win_browser", lambda: browser_ok["v"])
+    has_pr = {"v": False}
+    cmds = []
+
+    class _Res:
+        def __init__(self, rc):
+            self.returncode = rc
+
+    def _fake_run(cmd, **kw):
+        cmds.append(cmd)
+        if cmd[:2] == ["py312.exe", "-c"]:
+            return _Res(0 if has_pr["v"] else 1)
+        if cmd[:4] == ["py312.exe", "-m", "pip", "install"]:
+            has_pr["v"] = True
+            return _Res(0)
+        if cmd[:4] == ["py312.exe", "-m", "patchright", "install"]:
+            browser_ok["v"] = True
+            return _Res(0)
+        return _Res(1)
+
+    monkeypatch.setattr(ag_mod.subprocess, "run", _fake_run)
+    ag._ensure_win_chrome_deps()
+    assert ag._win_deps_ok is True
+    assert any(c[:4] == ["py312.exe", "-m", "pip", "install"] for c in cmds)
+    assert any(c[:4] == ["py312.exe", "-m", "patchright", "install"] for c in cmds)
+    n_calls = len(cmds)
+    ag._ensure_win_chrome_deps()
+    assert len(cmds) == n_calls
+
+
 
 
 
