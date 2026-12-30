@@ -2936,11 +2936,11 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                     await _win_hr_sleep(R(0.005, 0.010))
                 await _win_hr_sleep(R(0.015, 0.030))
                 await page.mouse.down()
-                await _win_hr_sleep(R(0.025, 0.045) if _PLAT['is_win'] else R(0.06, 0.10))
-                dsteps = (random.randint(14, 18) if fast else random.randint(18, 22)) if _PLAT['is_win'] else random.randint(24, 30)
+                await _win_hr_sleep(R(0.025, 0.045) if _PLAT['is_win'] else R(0.030, 0.055))
+                dsteps = (random.randint(14, 18) if fast else random.randint(18, 22)) if _PLAT['is_win'] else (random.randint(18, 21) if fast else random.randint(20, 24))
                 arc_amp = R(-4.5, 4.5)
                 span_x = (sx + dist) - tx_end
-                total_target = (R(0.42, 0.56) if fast else R(0.52, 0.68)) if _PLAT['is_win'] else (R(0.66, 0.82) if fast else R(0.74, 0.90))
+                total_target = (R(0.42, 0.56) if fast else R(0.52, 0.68)) if _PLAT['is_win'] else (R(0.52, 0.64) if fast else R(0.62, 0.76))
                 t_drag0 = time.perf_counter()
                 for i in range(1, dsteps + 1):
                     t = i / dsteps
@@ -7728,10 +7728,8 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
             except Exception:
                 pass
         if _USING_PATCHRIGHT:
-            await _apply_cdp_asset_blocks(
-                p, ctx,
-                enabled=(None if (_PLAT['is_win'] or 'UFASPROXY_CDP_BLOCK_FONTS' in os.environ) else True),
-            )
+            # Keep web fonts enabled on Linux (blocking iconfont degrades Aliyun slider pass rate); opt in via UFASPROXY_CDP_BLOCK_FONTS=1
+            await _apply_cdp_asset_blocks(p, ctx)
         if (not _USING_PATCHRIGHT) and not getattr(ctx, '_route_installed', False):
             await p.route("**/*" if _METER_PROXY is not None else _ROUTE_RE, _route_filter)
         await _goto_login_and_prep(p)

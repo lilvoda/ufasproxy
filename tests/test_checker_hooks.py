@@ -3768,7 +3768,7 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
                 u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
                 drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
                 assert d_idx >= 5
-                assert (14 <= len(drag_pts) <= 18) if w_flag else (24 <= len(drag_pts) <= 30)
+                assert (14 <= len(drag_pts) <= 18) if w_flag else (18 <= len(drag_pts) <= 21)
                 assert max(drag_pts) <= 480.0 + 280.0 + 0.01
                 assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 0.01
         finally:
@@ -5581,7 +5581,7 @@ def test_linux_vps_optimizations_and_single_proxy_rotate(monkeypatch):
     monkeypatch.setitem(obv._PLAT, "is_win", True)
     assert obv._calc_browser_count(3, 4000.0) == 1
 
-    # 2. Linux _attach_page blocks fonts/sourcemaps by default when env unset, and boot time is excluded from 'proxy' stall
+    # 2. Linux _attach_page leaves fonts unblocked unless UFASPROXY_CDP_BLOCK_FONTS=1, and boot time is excluded from 'proxy' stall
     monkeypatch.setitem(obv._PLAT, "is_win", False)
     monkeypatch.delenv("UFASPROXY_CDP_BLOCK_FONTS", raising=False)
     monkeypatch.setattr(obv, "PROXY_ENABLED", False)
@@ -5640,7 +5640,7 @@ def test_linux_vps_optimizations_and_single_proxy_rotate(monkeypatch):
             await q.put(("u@m.com", "Pass1234!"))
             await obv.run_worker(0, [], q, None, None, tabs_per_ctx=1, shared_browser=False, cdp_non_incognito=True)
         _asyncio.run(_run_boot())
-        assert any(m == "Network.setBlockedURLs" and "*.woff2" in (p or {}).get("urls", []) for m, p in cdp_cmds)
+        assert not any(m == "Network.setBlockedURLs" for m, _p in cdp_cmds)
         assert obv._PERF.totals["proxy"] == 0.0
     finally:
         obv._PERF.reset()
