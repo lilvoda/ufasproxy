@@ -247,6 +247,10 @@ if [ -s /tmp/ufasproxy_code.tar.gz ]; then
   $SUDO mkdir -p "$WORK_DIR"
   $SUDO tar -xzf /tmp/ufasproxy_code.tar.gz -C "$WORK_DIR" --no-same-owner
   rm -f /tmp/ufasproxy_code.tar.gz
+  if [ ! -d "$WORK_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+    $SUDO git -C "$WORK_DIR" init -q || true
+    $SUDO git -c safe.directory="$WORK_DIR" -C "$WORK_DIR" remote add origin {shlex.quote(repo_url)} >/dev/null 2>&1 || true
+  fi
   $SUDO chown -R "$(id -un):$(id -gn)" "$WORK_DIR"
 else
   if [ -d "$WORK_DIR" ] && [ ! -d "$WORK_DIR/.git" ]; then

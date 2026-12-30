@@ -1137,6 +1137,37 @@ def test_ensure_win_chrome_deps_installs_missing_patchright_and_caches(tmp_path,
     assert len(cmds) == n_calls
 
 
+def test_update_code_bootstraps_git_when_sftp_deployed_without_git(tmp_path, monkeypatch):
+    import agent as ag_mod
+
+    src = tmp_path / "src_repo"
+    bare = tmp_path / "bare.git"
+    src.mkdir()
+    (src / "agent.py").write_text("# v2\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-b", "main", str(src)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(src), "config", "user.email", "t@t.local"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(src), "config", "user.name", "Tester"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(src), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(src), "commit", "-m", "v2"], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "--bare", str(src), str(bare)], check=True, capture_output=True)
+
+    sftp_ws = tmp_path / "sftp_ws"
+    sftp_ws.mkdir()
+    (sftp_ws / "agent.py").write_text("# old_sftp\n", encoding="utf-8")
+    (sftp_ws / "token.env").write_text("KEEP=1\n", encoding="utf-8")
+    (sftp_ws / ".ufp_version").write_text('{"commit":"be61271","ts":1,"subject":"old","track":"sftp"}', encoding="utf-8")
+
+    ag = ag_mod.MuseAgent("vps-sftp", "http://127.0.0.1:8000", "tok", work_dir=str(sftp_ws))
+    monkeypatch.setenv("UFASPROXY_REPO_URL", str(bare))
+    ok, msg = ag.execute_command({"type": "UPDATE_CODE", "payload": {}})
+    assert ok is True, msg
+    assert ag._reload_pending is True
+    assert (sftp_ws / ".git").is_dir()
+    assert (sftp_ws / "agent.py").read_text(encoding="utf-8") == "# v2\n"
+    assert (sftp_ws / "token.env").read_text(encoding="utf-8") == "KEEP=1\n"
+    assert not (sftp_ws / ".ufp_version").exists()
+
+
 
 
 

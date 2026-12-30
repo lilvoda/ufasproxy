@@ -1505,19 +1505,36 @@ class MuseAgent:
             if ctype == "UPDATE_CODE":
                 with self._lifecycle_lock:
                     git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+                    git_dir = os.path.join(self.work_dir, ".git")
+                    bootstrapped_git = False
+                    if not os.path.isdir(git_dir):
+                        repo_url = str(payload.get("repo_url") or os.environ.get("UFASPROXY_REPO_URL") or "https://github.com/lilvoda/ufasproxy.git").strip()
+                        init_rc = subprocess.run(
+                            ["git", "-C", self.work_dir, "init", "-q"],
+                            capture_output=True, text=True, env=git_env, timeout=10.0,
+                        )
+                        if init_rc.returncode == 0 and repo_url:
+                            subprocess.run(
+                                ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "remote", "add", "origin", repo_url],
+                                capture_output=True, text=True, env=git_env, timeout=10.0,
+                            )
+                            bootstrapped_git = True
                     head_before = subprocess.run(
                         ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "rev-parse", "HEAD"],
                         capture_output=True, text=True, env=git_env, timeout=10.0,
                     ).stdout.strip()
-                    rc = subprocess.run(
-                        ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "pull", "--ff-only"],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        env=git_env,
-                        timeout=30.0,
-                    )
+                    if bootstrapped_git:
+                        rc = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+                    else:
+                        rc = subprocess.run(
+                            ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "pull", "--ff-only"],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            env=git_env,
+                            timeout=30.0,
+                        )
                     if rc.returncode != 0:
                         rc_f = subprocess.run(
                             ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "fetch", "--prune", "origin"],
@@ -1535,16 +1552,38 @@ class MuseAgent:
                             ).stdout.strip()
                             if not up_ref or up_ref == "@{u}":
                                 up_ref = "origin/main"
-                            rc = subprocess.run(
-                                ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "reset", "--hard", up_ref],
-                                capture_output=True,
-                                text=True,
-                                encoding="utf-8",
-                                errors="replace",
-                                env=git_env,
-                                timeout=15.0,
-                            )
+                            if bootstrapped_git:
+                                rc = subprocess.run(
+                                    ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "checkout", "-f", "-B", "main", up_ref],
+                                    capture_output=True,
+                                    text=True,
+                                    encoding="utf-8",
+                                    errors="replace",
+                                    env=git_env,
+                                    timeout=15.0,
+                                )
+                                if rc.returncode == 0:
+                                    subprocess.run(
+                                        ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "branch", "--set-upstream-to", up_ref, "main"],
+                                        capture_output=True, text=True, env=git_env, timeout=10.0,
+                                    )
+                            else:
+                                rc = subprocess.run(
+                                    ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "reset", "--hard", up_ref],
+                                    capture_output=True,
+                                    text=True,
+                                    encoding="utf-8",
+                                    errors="replace",
+                                    env=git_env,
+                                    timeout=15.0,
+                                )
+                        elif bootstrapped_git:
+                            rc = rc_f
                     if rc.returncode == 0:
+                        ver_fp = os.path.join(self.work_dir, ".ufp_version")
+                        if os.path.isfile(ver_fp):
+                            with contextlib.suppress(OSError):
+                                os.remove(ver_fp)
                         head_after = subprocess.run(
                             ["git", "-c", f"safe.directory={self.work_dir}", "-C", self.work_dir, "rev-parse", "HEAD"],
                             capture_output=True, text=True, env=git_env, timeout=10.0,
