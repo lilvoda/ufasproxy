@@ -2936,11 +2936,11 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                     await _win_hr_sleep(R(0.005, 0.010))
                 await _win_hr_sleep(R(0.015, 0.030))
                 await page.mouse.down()
-                await _win_hr_sleep(R(0.025, 0.045))
-                dsteps = random.randint(14, 18) if fast else random.randint(18, 22)
+                await _win_hr_sleep(R(0.025, 0.045) if _PLAT['is_win'] else R(0.06, 0.10))
+                dsteps = (random.randint(14, 18) if fast else random.randint(18, 22)) if _PLAT['is_win'] else random.randint(24, 30)
                 arc_amp = R(-4.5, 4.5)
                 span_x = (sx + dist) - tx_end
-                total_target = R(0.42, 0.56) if fast else R(0.52, 0.68)
+                total_target = (R(0.42, 0.56) if fast else R(0.52, 0.68)) if _PLAT['is_win'] else (R(0.58, 0.74) if fast else R(0.68, 0.86))
                 t_drag0 = time.perf_counter()
                 for i in range(1, dsteps + 1):
                     t = i / dsteps
@@ -8209,7 +8209,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     finally:
                         if browser_state is not None:
                             browser_state['gate'].set()
-                elif cur_proxy_info and not isinstance(e, asyncio.TimeoutError):
+                elif cur_proxy_info:
                     pk = _proxy_key(cur_proxy_info)
                     _PROXY_FAILS[pk] = _PROXY_FAILS.get(pk, 0) + 1
                     if _PROXY_FAILS[pk] >= 4 and not _is_metered_slot_url(cur_proxy_info) and (_usable_gw_slot_count(pool) > 1 or not any(_is_rot(c) or _is_dead(c) for c in pool)):
@@ -9295,8 +9295,10 @@ async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_ta
     return best_n, two_t, headroom_max, summary
 
 
+_SMART_ROT_TS: dict[tuple[str, str], float] = {}
+
 def _smart_rotate_proxy_pool(live_pool, browser_slots, reason: str = '') -> bool:
-    """Rotate one worst non-metered idle proxy unless a rotation is already active; recycle only if <=1 slot."""
+    """Rotate one worst non-metered idle proxy (tie-break least-recently rotated); recycle only if <=1 slot."""
     pool_list = list(live_pool or ())
     rot_set = _VPNPOOL_CFG.get('rotating') or set()
     if any((_proxy_key(px)[0] in rot_set or _proxy_key(px) in rot_set) for px in pool_list):
@@ -9309,7 +9311,8 @@ def _smart_rotate_proxy_pool(live_pool, browser_slots, reason: str = '') -> bool
     ]
     if not cands:
         return False
-    worst = max(cands, key=lambda p: _PROXY_FAILS.get(_proxy_key(p), 0))
+    worst = max(cands, key=lambda p: (_PROXY_FAILS.get(_proxy_key(p), 0), -_SMART_ROT_TS.get(_proxy_key(p), 0.0)))
+    _SMART_ROT_TS[_proxy_key(worst)] = now_t
     _maybe_rotate_vpnpool_slot(worst, reason=reason)
     if len(pool_list) <= 1:
         for sl in (browser_slots or ()):

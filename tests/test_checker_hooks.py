@@ -3768,7 +3768,7 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
                 u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
                 drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
                 assert d_idx >= 5
-                assert 14 <= len(drag_pts) <= 18
+                assert (14 <= len(drag_pts) <= 18) if w_flag else (24 <= len(drag_pts) <= 30)
                 assert max(drag_pts) <= 480.0 + 280.0 + 0.01
                 assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 0.01
         finally:
@@ -5672,6 +5672,14 @@ def test_linux_vps_optimizations_and_single_proxy_rotate(monkeypatch):
     finally:
         obv._VPNPOOL_CFG["rotating"].discard(obv._proxy_key(p_ok))
     obv._PROXY_FAILS.clear()
+    obv._SMART_ROT_TS.clear()
+    obv._PROXY_FAILS[obv._proxy_key(p_ok)] = 0
+    obv._PROXY_FAILS[obv._proxy_key(p_bad)] = 0
+    assert obv._smart_rotate_proxy_pool([p_ok, p_bad], slots, reason="rr") is True
+    assert obv._smart_rotate_proxy_pool([p_ok, p_bad], slots, reason="rr") is True
+    assert rot_seen == [("socks5://10.200.1.2:1080", "rr"), ("socks5://10.200.2.2:1080", "rr")]
+    obv._PROXY_FAILS.clear()
+    obv._SMART_ROT_TS.clear()
 
     # 4. _solve_waf_impl dismisses .notice-mask before slider check when _USING_PATCHRIGHT is True
     evals = []
