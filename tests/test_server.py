@@ -3495,3 +3495,19 @@ def test_api_rotate_commits_streaks_and_ttl_under_single_lock(tmp_path):
         asyncio.run(_run())
     finally:
         _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+
+def test_udp_mssfix_clamps_to_low_wan_mtu(tmp_path):
+    cfg = tmp_path / "sg1.ovpn"
+    cfg.write_text("client\nproto udp\nremote 198.51.100.1 1194\n", encoding="utf-8")
+    mgr = _srv.OvpnSlotManager(str(tmp_path))
+    assert mgr._udp_mssfix() == 1360
+    mgr._wan_mtu = 1500
+    assert mgr._udp_mssfix() == 1360
+    mgr._wan_mtu = 1300
+    assert mgr._udp_mssfix() == 1140
+    cmd = mgr._build_ovpn_cmd(1, str(cfg), "")
+    idx = cmd.index("--mssfix")
+    assert cmd[idx + 1] == "1140"
+    mgr._wan_mtu = 600
+    assert mgr._udp_mssfix() == 576

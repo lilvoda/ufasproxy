@@ -531,6 +531,23 @@ class OvpnSlotManager:
         self._reap_tasks: set[asyncio.Task[None]] = set()
         self._setup_lock = asyncio.Lock()
         self._wan_iface = ""
+        self._wan_mtu: int = 0
+
+    @staticmethod
+    def _read_iface_mtu(iface: str) -> int:
+        if not iface:
+            return 0
+        try:
+            with open(f"/sys/class/net/{iface}/mtu", "r", encoding="utf-8") as fh:
+                val = int(fh.read().strip())
+                return val if val > 0 else 0
+        except (OSError, ValueError):
+            return 0
+
+    def _udp_mssfix(self) -> int:
+        """Clamp UDP --mssfix below encapsulated WAN MTU (e.g. 1300 on WARP/WSL -> 1140)."""
+        mtu = self._wan_mtu if self._wan_mtu > 0 else self._read_iface_mtu(self._wan_iface)
+        return max(576, min(1360, mtu - 160)) if 0 < mtu < 1500 else 1360
 
     def _schedule_reap(self, proc: asyncio.subprocess.Process | None) -> None:
         """Keep a reference to a killed/timed-out subprocess until PidfdChildWatcher reaps it."""
@@ -642,7 +659,7 @@ class OvpnSlotManager:
         if tcp_mode:
             cmd.extend(["--connect-timeout", "4"])
         else:
-            cmd.extend(["--mssfix", "1360", "--fast-io", "--explicit-exit-notify", "1"])
+            cmd.extend(["--mssfix", str(self._udp_mssfix()), "--fast-io", "--explicit-exit-notify", "1"])
         if abs_auth:
             cmd.extend(["--auth-user-pass", abs_auth])
         return cmd
