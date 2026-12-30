@@ -1311,7 +1311,7 @@ class SmartController:
         if can_rotate_vpn and (t - self.pause_until_t) >= 22.0 and (t - self.last_heal_t) >= 45.0:
             bad_stat = (n_out >= 12 and (waf_r + tmo_r) >= 0.60)
             heal_drop, _, _, _ = self.should_auto_heal(t)
-            if bad_stat or (heal_drop and tag != 'LOCK'):
+            if bad_stat or (heal_drop and tag != 'LOCK' and not (tag == 'WAF' and (waf_r + tmo_r) < 0.25)):
                 why = f"WAF/TMO {int((waf_r+tmo_r)*100)}%" if bad_stat else f"{cur_r:.2f}/{peak_r:.2f}/s ({tag})"
                 return 'ROTATE_VPN', {'tag': tag, 'cur_r': cur_r, 'peak_r': peak_r, 'reason': why}
 

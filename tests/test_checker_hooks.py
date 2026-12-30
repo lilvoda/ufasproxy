@@ -5875,6 +5875,19 @@ def test_smart_rotate_idle_first_and_late_slider_early_catch(monkeypatch):
     finally:
         obv._PLAT["is_win"], obv._PLAT["is_android"], obv._PLAT["is_termux_native"] = saved_plat
 
+    # SmartController must not trigger ROTATE_VPN on WAF stall when actual WAF/TMO failure rate is healthy (<25%)
+    sc_ok = obv.SmartController()
+    sc_ok.reset(now_t=100.0)
+    sc_ok.configure_workers(min_w=2, start_w=3, max_w=3, auto_scale=False, now_t=100.0)
+    for j in range(25):
+        sc_ok.mark_check(now_t=100.0 + j * 0.7)
+        sc_ok.on_outcome("OK", resp_dt=1.5, now_t=100.0 + j * 0.7)
+    sc_ok.evaluate(now_t=120.0)
+    sc_ok.record_stall("waf", 18.0, now_t=145.0)
+    sc_ok.evaluate(now_t=148.0)
+    assert sc_ok.should_auto_heal(now_t=162.0)[0] is True
+    assert sc_ok.decide_action(avail_mb=3000.0, can_rotate_vpn=True, ctx_age=50, is_recycling=False, now_t=162.0)[0] == "NONE"
+
 
 
 
