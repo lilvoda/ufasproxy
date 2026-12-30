@@ -284,7 +284,7 @@ class MuseAgent:
         )
         if not has_browser or not shutil.which("Xvfb"):
             return True
-        rc = subprocess.run([vpy, "-c", "import patchright"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0)
+        rc = subprocess.run([vpy, "-c", "import ctypes, patchright; ctypes.CDLL('libatomic.so.1')"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0)
         return rc.returncode != 0
 
     def _ensure_linux_chrome_deps(self) -> None:
@@ -299,7 +299,8 @@ class MuseAgent:
                 or shutil.which("chromium")
                 or shutil.which("chromium-browser")
             )
-            if not has_browser or not shutil.which("Xvfb"):
+            has_atomic = subprocess.run([vpy, "-c", "import ctypes; ctypes.CDLL('libatomic.so.1')"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0).returncode == 0
+            if not has_browser or not shutil.which("Xvfb") or not has_atomic:
                 deb_path = "/tmp/chrome_agent_setup.deb"
                 br_cmd = (
                     f"if ! command -v google-chrome >/dev/null 2>&1; then "
@@ -313,7 +314,7 @@ class MuseAgent:
                 cmd_sh = (
                     "export DEBIAN_FRONTEND=noninteractive; "
                     "apt-get -o DPkg::Lock::Timeout=120 update -qq && "
-                    "apt-get -o DPkg::Lock::Timeout=120 install -y -qq --no-install-recommends xvfb; "
+                    "apt-get -o DPkg::Lock::Timeout=120 install -y -qq --no-install-recommends xvfb libatomic1; "
                     + br_cmd
                 )
                 subprocess.run(["bash", "-c", cmd_sh], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300.0)

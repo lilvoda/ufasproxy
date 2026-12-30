@@ -776,7 +776,7 @@ EOF
       if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
         env DEBIAN_FRONTEND=noninteractive "$vpy" -m patchright install-deps chromium 2>/dev/null || \
           env DEBIAN_FRONTEND=noninteractive "$vpy" -m playwright install-deps chromium || true
-        env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends xvfb || true
+        env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends xvfb libatomic1 || true
         if [[ "$(uname -m)" = "x86_64" ]] && ! command -v google-chrome >/dev/null 2>&1; then
           curl -fsSL -o /tmp/chrome_setup.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && \
             env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends /tmp/chrome_setup.deb || true
@@ -788,7 +788,7 @@ EOF
       elif [[ -n "$SUDO" && "$SUDO" != "__NEED_ROOT__" ]]; then
         $SUDO env "PATH=$PATH" DEBIAN_FRONTEND=noninteractive "$vpy" -m patchright install-deps chromium 2>/dev/null || \
           $SUDO env "PATH=$PATH" DEBIAN_FRONTEND=noninteractive "$vpy" -m playwright install-deps chromium || true
-        $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends xvfb || true
+        $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends xvfb libatomic1 || true
         if [[ "$(uname -m)" = "x86_64" ]] && ! command -v google-chrome >/dev/null 2>&1; then
           curl -fsSL -o /tmp/chrome_setup.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && \
             $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends /tmp/chrome_setup.deb || true
