@@ -7347,7 +7347,6 @@ _CDP_BLOCKED_ASSET_URLS = (
 )
 
 _CDP_BLOCKED_BEACON_URLS = (
-    '*report-india.js*',
     '*/favicon.ico*',
     '*api.moba5v5.com*',
     '*akmweb.youngjoygame.com*',

@@ -6453,7 +6453,6 @@ def test_cdp_cache_lifetime_beacon_block_shared_xvfb_and_slider_trim(tmp_path, m
         blocked_cmds = [p["urls"] for m, p in cdp_log if m == "Network.setBlockedURLs"]
         assert blocked_cmds, "expected Network.setBlockedURLs in proxy CDP context"
         expected_beacons = [
-            "*report-india.js*",
             "*/favicon.ico*",
             "*api.moba5v5.com*",
             "*akmweb.youngjoygame.com*",
@@ -6462,6 +6461,7 @@ def test_cdp_cache_lifetime_beacon_block_shared_xvfb_and_slider_trim(tmp_path, m
         ]
         for pat in expected_beacons:
             assert pat in blocked_cmds[0]
+        assert "*report-india.js*" not in blocked_cmds[0]
         for critical_url in (
             "https://mtacc.mobilelegends.com/v3.0/inapp/login-new",
             "https://accountmtapi.mobilelegends.com/api",
