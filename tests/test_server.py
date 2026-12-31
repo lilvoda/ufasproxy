@@ -3703,15 +3703,16 @@ def test_nord_post_stop_grace_and_decoupled_clean_waf_cooldowns(tmp_path):
             assert 140.0 <= rem_self <= 155.0, rem_self
             assert 40.0 <= rem_sib <= 50.0, rem_sib
 
-            # waf_f011 cools down single exit IP for 480s without cooling sibling account
+            # waf_f011 cools down single exit IP for 600s and sibling account on same IP for 180s
             gw._cooldowns.clear()
             ent.cfg = p1_sg_s
             gw._reserved_cfgs[1] = p1_sg_s
             st_f011, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url, "reason": "waf_f011"})
             assert st_f011 == 200
             rem_f011 = gw._cooldowns[p1_sg_s] - time.monotonic()
-            assert 470.0 <= rem_f011 <= 485.0, rem_f011
-            assert gw._cooldowns.get(p2_sg_s, 0.0) == 0.0
+            rem_sib_f011 = gw._cooldowns[p2_sg_s] - time.monotonic()
+            assert 590.0 <= rem_f011 <= 605.0, rem_f011
+            assert 170.0 <= rem_sib_f011 <= 185.0, rem_sib_f011
 
             # Nord rotate sets post-stop grace cooldown and _handshake_gate enforces remaining grace
             gw._cooldowns.clear()

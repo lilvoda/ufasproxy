@@ -3962,8 +3962,8 @@ class GatewayServer:
                 else:
                     sib_cd: float | None = 0.0
                     if old_cfg and rot_reason == "waf_f011":
-                        rot_cd = 480.0
-                        sib_cd = 0.0
+                        rot_cd = 600.0
+                        sib_cd = 180.0
                     elif old_cfg and rot_reason in ("waf", "ban", "bad"):
                         meta = self._cfg_meta.get(old_cfg)
                         old_tier = meta[1] if meta is not None else _ovpn_region_tier(old_cfg)

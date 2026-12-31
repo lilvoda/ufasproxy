@@ -3770,8 +3770,8 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
                 u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
                 drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
                 assert d_idx >= 5
-                assert (15 <= len(drag_pts) <= 19) if w_flag else (25 <= len(drag_pts) <= 29)
-                assert max(drag_pts) <= 480.0 + 280.0 + 0.01
+                assert (33 <= len(drag_pts) <= 50) if w_flag else (25 <= len(drag_pts) <= 38)
+                assert max(drag_pts) <= 480.0 + 280.0 + 7.5
                 assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 0.01
         finally:
             obv._PLAT["is_win"] = saved_win_f
@@ -6226,7 +6226,7 @@ def test_f011_fast_abort_hotswap_cdp_clear_and_4vcpu_single_tab(monkeypatch):
         k_f11, r_f11 = _asyncio.run(obv.do_login_via_browser(_PreWafPage(), None, "u_f11", "pw_f11", wid=0))
         assert k_f11 == "WAF" and r_f11.get("waf_f011") is True and r_f11.get("message") == "waf_f011"
 
-        # 4. Hotswap clears CDP origin storage BEFORE about:blank, and F011 triggers rotate?reason=waf_f011 + respawn
+        # 4. Hotswap clears CDP origin storage BEFORE about:blank, and F011 triggers rotate?reason=waf_f011 via fast hotswap (no Chrome respawn)
         obv.PROXY_ENABLED = True
         obv._PROXY_BRIDGE = obv._OpenCdpProxyBridge() if hasattr(obv, "_OpenCdpProxyBridge") else obv._LocalMeteringProxy()
         _hs_events = []
@@ -6287,7 +6287,7 @@ def test_f011_fast_abort_hotswap_cdp_clear_and_4vcpu_single_tab(monkeypatch):
             ("ERR", {"message": "timeout_waiting_response"}),
             ("ERR", {"message": "timeout_waiting_response"}),
             ("ERR", {"message": "timeout_waiting_response"}),  # triggers hotswap rotate
-            ("WAF", {"message": "waf_f011", "waf_f011": True}),  # triggers immediate waf_f011 rotate + respawn
+            ("WAF", {"message": "waf_f011", "waf_f011": True}),  # triggers immediate waf_f011 rotate via hotswap
             ("INVALID", {"code": 1001}),
         ])
         async def _seq_hs_login(*a, **kw):
@@ -6311,7 +6311,8 @@ def test_f011_fast_abort_hotswap_cdp_clear_and_4vcpu_single_tab(monkeypatch):
         assert ("cdp", "Network.clearBrowserCookies", None) in _hs_events
         assert ("cdp", "Network.clearBrowserCache", None) in _hs_events
         assert "waf_f011" in rot_reasons
-        assert launch_n[0] == 2  # initial launch + respawn on waf_f011
+        assert launch_n[0] == 1  # single Chrome reused via CDP hotswap (origin cleared cleanly)
+        assert sum(1 for ev in _hs_events if ev[:2] == ("cdp", "Storage.clearDataForOrigin") and ev[2] == "all") >= 2
 
         # 5. _benchmark_vps_capacity forces two_t=False on <=4 vCPU Linux even when cdp_per_worker=False
         class _BPage:

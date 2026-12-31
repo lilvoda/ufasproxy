@@ -2922,39 +2922,50 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
         if not use_touch:
             R = lambda a, b: a + random.random() * (b - a)
             if _USING_PATCHRIGHT or _USING_STEALTH_PATCH:
-                # Off-knob Bezier approach + high-res wall-clock S-curve drag (~0.42-0.56s fast, avoids 15.6ms Windows tick quantization)
-                ax0 = max(10.0, sx + R(-140.0, 160.0))
-                ay0 = max(10.0, sy + R(-240.0, -80.0))
-                app_steps = random.randint(7, 10)
+                # Skewed minimum-jerk drag with jittered sample cadence, micro-overshoot pullback, and natural pre-release hold (avoids Aliyun F001)
+                ax0 = max(15.0, sx + R(-105.0, 135.0))
+                ay0 = max(15.0, sy + R(-170.0, -45.0))
+                app_steps = random.randint(8, 12) if _PLAT['is_win'] else random.randint(7, 10)
                 cx_off = R(-24.0, 24.0)
                 cy_off = R(-18.0, 18.0)
-                tx_end = sx + R(-1.0, 1.0)
-                ty_end = sy + R(-1.0, 1.0)
+                tx_end = sx + R(-2.0, 2.0)
+                ty_end = sy + R(-2.0, 2.0)
                 for i in range(app_steps + 1):
                     t = i / app_steps
                     mt = 1.0 - t
                     px = mt * mt * ax0 + 2 * mt * t * ((ax0 + tx_end) / 2 + cx_off) + t * t * tx_end
                     py = mt * mt * ay0 + 2 * mt * t * ((ay0 + ty_end) / 2 + cy_off) + t * t * ty_end
                     await page.mouse.move(px, py)
-                    await _win_hr_sleep(R(0.005, 0.010))
-                await _win_hr_sleep(R(0.015, 0.030))
+                    await _win_hr_sleep(R(0.005, 0.012))
+                await _win_hr_sleep(R(0.035, 0.085))
                 await page.mouse.down()
-                await _win_hr_sleep(R(0.025, 0.045) if _PLAT['is_win'] else R(0.030, 0.055))
-                dsteps = (random.randint(14, 18) if fast else random.randint(18, 22)) if _PLAT['is_win'] else (random.randint(24, 28) if fast else random.randint(26, 30))
+                await _win_hr_sleep(R(0.035, 0.085))
+                dsteps = (random.randint(32, 44) if fast else random.randint(38, 50)) if _PLAT['is_win'] else (random.randint(24, 32) if fast else random.randint(28, 36))
                 arc_amp = R(-4.5, 4.5)
-                span_x = (sx + dist) - tx_end
-                total_target = (R(0.42, 0.56) if fast else R(0.52, 0.68)) if _PLAT['is_win'] else (R(0.85, 1.05) if fast else R(0.95, 1.15))
+                overshoot = R(2.0, 6.5) if random.random() < 0.72 else R(0.0, 2.0)
+                end_x = sx + dist
+                peak_x = end_x + overshoot
+                total_target = (R(0.52, 0.78) if fast else R(0.68, 0.98)) if _PLAT['is_win'] else (R(0.58, 0.82) if fast else R(0.75, 1.05))
+                alpha = R(0.76, 0.94)
                 t_drag0 = time.perf_counter()
                 for i in range(1, dsteps + 1):
-                    t = i / dsteps
-                    e = t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
-                    dy = math.sin(t * math.pi) * arc_amp + (R(-0.25, 0.25) if i < dsteps else 0.0)
-                    await page.mouse.move(tx_end + span_x * e, ty_end + dy)
-                    rem = (t_drag0 + total_target * t) - time.perf_counter()
+                    raw_t = i / dsteps
+                    w = raw_t ** alpha
+                    e = w * w * w * (10.0 - 15.0 * w + 6.0 * w * w)
+                    jx = R(-0.6, 0.6) if (2 < i < dsteps - 2) else 0.0
+                    dy = math.sin(raw_t * math.pi) * arc_amp + R(-0.7, 0.7)
+                    await page.mouse.move(tx_end + (peak_x - tx_end) * e + jx, ty_end + dy)
+                    sched_t = raw_t + (R(-0.012, 0.012) if i < dsteps else 0.0)
+                    rem = (t_drag0 + total_target * max(0.0, sched_t)) - time.perf_counter()
                     if rem > 0.001:
                         await _win_hr_sleep(rem)
-                await page.mouse.move(tx_end + span_x, ty_end)
-                await _win_hr_sleep(R(0.020, 0.040))
+                if overshoot > 0.5:
+                    corr_n = random.randint(3, 5)
+                    for j in range(1, corr_n + 1):
+                        await page.mouse.move(peak_x - (peak_x - end_x) * (j / corr_n), ty_end + R(-0.5, 0.5))
+                        await _win_hr_sleep(R(0.010, 0.022))
+                await page.mouse.move(end_x, ty_end + R(-0.4, 0.4))
+                await _win_hr_sleep(R(0.055, 0.115))
                 await page.mouse.up()
                 return True
             await page.mouse.move(sx + R(-2.0, 2.0), sy + R(-2.0, 2.0))
@@ -8461,7 +8472,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
             seen_ep = vpn_coord.epoch if vpn_coord else 0
             try:
                 _eff_rot_r = (_last_ctx_err if (t > 0 and _last_ctx_err in ('waf_ip_blocked', 'waf_f011')) else (rotate_reason or ('bad' if t > 0 else '')))
-                _eff_respawn = bool((force_respawn and t == 0) or (t > 0 and _last_ctx_err in ('waf_ip_blocked', 'waf_f011')))
+                _eff_respawn = bool((force_respawn and t == 0) or (t > 0 and _last_ctx_err == 'waf_ip_blocked'))
                 if await asyncio.wait_for(open_context_and_page(rotate_ip=(rotate_ip or t > 0), force_respawn=_eff_respawn, rotate_reason=_eff_rot_r), timeout=90.0):
                     if await asyncio.wait_for(ensure_slider_cleared(), timeout=50.0):
                         return True
@@ -8962,7 +8973,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                 _is_waf_f011_ex = (err_msg == 'waf_f011') or bool(res_data.get('waf_f011'))
                                 _is_hard_ex = (err_msg == 'waf_challenge_unsolved') and (ctx_waf_hits >= 2 or (cur_proxy_info and _PROXY_WAF_STREAK.get(_proxy_key(cur_proxy_info), 0) >= 2))
                                 _rec_r = 'waf_blocked' if err_msg == 'waf_ip_blocked' else ('waf_f011' if _is_waf_f011_ex else ('waf' if kind in ('WAF', 'RATE') else 'bad'))
-                                await _recover_ctx(my_gen, 'rotate', rotate_reason=_rec_r, force_respawn=(err_msg == 'waf_ip_blocked' or _is_waf_f011_ex or _is_hard_ex))
+                                await _recover_ctx(my_gen, 'rotate', rotate_reason=_rec_r, force_respawn=(err_msg == 'waf_ip_blocked'))
                             except Exception:
                                 pass
                         break
@@ -9041,7 +9052,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             else:
                                 await asyncio.sleep(2.5)
                         _waf_rot_reason = 'waf_blocked' if _is_waf_blk else ('waf_f011' if _is_waf_f011 else 'waf')
-                        if not await _recover_ctx(my_gen, waf_mode, target_tab=tab_idx, rotate_reason=_waf_rot_reason, force_respawn=(_is_waf_blk or _hard_waf or _is_waf_f011)):
+                        if not await _recover_ctx(my_gen, waf_mode, target_tab=tab_idx, rotate_reason=_waf_rot_reason, force_respawn=_is_waf_blk):
                             raise RuntimeError(f"w{wid}_waf_rec:{_last_ctx_err}")
                         break
                     elif _should_req:
