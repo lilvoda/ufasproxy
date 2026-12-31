@@ -726,7 +726,7 @@ def test_auto_idle_generates_and_restarts_with_previous_config(tmp_path, monkeyp
             "idle_minutes": 5,
             "count": 50000,
             "default_workers": 3,
-            "default_tabs": 2,
+            "default_tabs": 1,
             "default_browsers": 3,
             "skip_windows": True,
         }
@@ -1392,16 +1392,16 @@ def test_replace_vps_normalizes_stale_args_and_lease_headroom_guard(tmp_path, mo
         assert len(r_rogue.json()["proxies"]) == 4
         assert lease_counts[-1] == 4
 
-        # Dispatch stale 8w/1t/8b job to vps-2, then replace_vps -> resumed START must normalize to auto_idle_cfg (3w/2t/3b)
+        # Dispatch stale 8w/2t/8b job to vps-2, then replace_vps -> resumed START must normalize to auto_idle_cfg (3w/1t/3b)
         d = client.post(
             "/api/v1/jobs/dispatch",
             json={
                 "vps_ids": ["vps-2"],
                 "mode": "per_vps",
                 "per_vps_combos": {"vps-2": "u1:p1\nu2:p2"},
-                "args": ["--workers", "8", "--tabs", "1", "--no-two-tab", "--browsers", "8", "--debug"],
+                "args": ["--workers", "8", "--tabs", "2", "--two-tab", "--browsers", "8", "--debug"],
                 "workers": "8",
-                "two_tab": False,
+                "two_tab": True,
             },
             headers=hdr,
         )
@@ -1421,5 +1421,5 @@ def test_replace_vps_normalizes_stale_args_and_lease_headroom_guard(tmp_path, mo
 
         cmds = client.get("/api/v1/agent/pending-commands", headers={"Authorization": f"Bearer {new_tok}"}).json()["commands"]
         start_cmd = next(c for c in cmds if c["type"] == "START")
-        assert start_cmd["payload"]["args"] == ["--tabs", "2", "--two-tab", "--browsers", "3", "--debug", "--workers", "3"]
+        assert start_cmd["payload"]["args"] == ["--tabs", "1", "--no-two-tab", "--browsers", "3", "--debug", "--workers", "3"]
 

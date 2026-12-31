@@ -286,7 +286,7 @@ class AutoIdleConfigBody(BaseModel):
     idle_minutes: int = Field(default=5, ge=1, le=120)
     count: int = Field(default=50000, ge=1000, le=200000)
     default_workers: int = Field(default=3, ge=1, le=30)
-    default_tabs: int = Field(default=2, ge=1, le=6)
+    default_tabs: int = Field(default=1, ge=1, le=6)
     default_browsers: int = Field(default=3, ge=0, le=8)
     skip_windows: bool = True
 
@@ -1722,7 +1722,7 @@ def create_app(
             "idle_minutes": 5,
             "count": 50000,
             "default_workers": 3,
-            "default_tabs": 2,
+            "default_tabs": 1,
             "default_browsers": 3,
             "skip_windows": True,
         }
@@ -6786,7 +6786,7 @@ def create_app(
         skip_win = bool(auto_idle_cfg.get("skip_windows", True))
         gen_cnt = max(1000, min(200000, int(auto_idle_cfg.get("count") or 50000)))
         def_workers = max(1, min(30, int(auto_idle_cfg.get("default_workers") or 3)))
-        def_tabs = max(1, min(6, int(auto_idle_cfg.get("default_tabs") or 2)))
+        def_tabs = max(1, min(6, int(auto_idle_cfg.get("default_tabs") or 1)))
         def_browsers = max(0, min(8, int(auto_idle_cfg.get("default_browsers") if auto_idle_cfg.get("default_browsers") is not None else 3)))
         base_wait = (
             max(0.0, (_auto_idle_last_trigger_ts[0] + stagger_s) - now)
@@ -9752,7 +9752,7 @@ def create_app(
                                 resume_payload["args"], _, _, _ = _normalize_checker_sizing_args(
                                     last_start.get("args"),
                                     workers=int(auto_idle_cfg.get("default_workers") or 3),
-                                    tabs=int(auto_idle_cfg.get("default_tabs") or 2),
+                                    tabs=int(auto_idle_cfg.get("default_tabs") or 1),
                                     browsers=int(
                                         auto_idle_cfg.get("default_browsers")
                                         if auto_idle_cfg.get("default_browsers") is not None

@@ -2552,7 +2552,7 @@ class GatewayServer:
         tier = meta[1] if meta else _ovpn_region_tier(cfg)
         if tier <= 2:
             t02_cnt = self._prov_t02_counts.get(prov, 0)
-            return min(90.0, max(45.0, t02_cnt * 0.75))
+            return max(90.0, min(150.0, t02_cnt * 1.0))
         return min(120.0, self.COOLDOWN_S)
 
     def _provider_low_ready(self, prov: str, now: float) -> bool:
@@ -3961,7 +3961,10 @@ class GatewayServer:
                     )
                 else:
                     sib_cd: float | None = 0.0
-                    if old_cfg and rot_reason in ("waf", "ban", "bad"):
+                    if old_cfg and rot_reason == "waf_f011":
+                        rot_cd = 480.0
+                        sib_cd = 0.0
+                    elif old_cfg and rot_reason in ("waf", "ban", "bad"):
                         meta = self._cfg_meta.get(old_cfg)
                         old_tier = meta[1] if meta is not None else _ovpn_region_tier(old_cfg)
                         rot_cd = 150.0 if old_tier <= 2 else 210.0

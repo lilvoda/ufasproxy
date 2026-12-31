@@ -557,7 +557,7 @@ def test_tier02_clean_rotation_cooldown_scaling_and_fail_escalation(tmp_path):
         d.mkdir()
         (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
 
-    # PureVPN: 60 Tier 0-2 unique IPs -> max(45, 60*0.75)=45s; Surfshark/Proton: 120/160 -> cap 90s; Tier >=3 -> 120s
+    # PureVPN: 60 Tier 0-2 unique IPs -> max(90, 60*1.0)=90s; Surfshark: 120 -> 120s; Proton: 160 -> cap 150s; Tier >=3 -> 120s
     for i in range(60):
         (pure_dir / f"pure_sg_{i:03d}.udp.ovpn").write_text(f"client\nproto udp\nremote 198.51.1.{i + 1} 1194\n", encoding="utf-8")
     (pure_dir / "pure_us_001.udp.ovpn").write_text("client\nproto udp\nremote 198.51.10.1 1194\n", encoding="utf-8")
@@ -605,9 +605,9 @@ def test_tier02_clean_rotation_cooldown_scaling_and_fail_escalation(tmp_path):
     ss_sg = str((ss_dir / "ss_sg_000.udp.ovpn").resolve())
     pr_sg = str((pr_dir / "sg-000.protonvpn.udp.ovpn").resolve())
 
-    assert gw._clean_cooldown_for(pure_sg) == 45.0
-    assert gw._clean_cooldown_for(ss_sg) == 90.0
-    assert gw._clean_cooldown_for(pr_sg) == 90.0
+    assert gw._clean_cooldown_for(pure_sg) == 90.0
+    assert gw._clean_cooldown_for(ss_sg) == 120.0
+    assert gw._clean_cooldown_for(pr_sg) == 150.0
     assert gw._clean_cooldown_for(pure_us) == 120.0
     assert gw._clean_cooldown_for(pure_br) == 120.0
 
@@ -616,9 +616,9 @@ def test_tier02_clean_rotation_cooldown_scaling_and_fail_escalation(tmp_path):
     try:
         async def _run_rot():
             for slot_i, cfg_path, exp_cd, reason in (
-                (1, pure_sg, 45.0, "clean"),
-                (2, pr_sg, 90.0, "scheduled"),
-                (3, pure_sg, 45.0, ""),
+                (1, pure_sg, 90.0, "clean"),
+                (2, pr_sg, 150.0, "scheduled"),
+                (3, pure_sg, 90.0, ""),
                 (4, ss_sg, 150.0, "waf"),
             ):
                 lid = f"L{slot_i}"
@@ -3702,6 +3702,16 @@ def test_nord_post_stop_grace_and_decoupled_clean_waf_cooldowns(tmp_path):
             rem_sib = gw._cooldowns[p2_sg_s] - time.monotonic()
             assert 140.0 <= rem_self <= 155.0, rem_self
             assert 40.0 <= rem_sib <= 50.0, rem_sib
+
+            # waf_f011 cools down single exit IP for 480s without cooling sibling account
+            gw._cooldowns.clear()
+            ent.cfg = p1_sg_s
+            gw._reserved_cfgs[1] = p1_sg_s
+            st_f011, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url, "reason": "waf_f011"})
+            assert st_f011 == 200
+            rem_f011 = gw._cooldowns[p1_sg_s] - time.monotonic()
+            assert 470.0 <= rem_f011 <= 485.0, rem_f011
+            assert gw._cooldowns.get(p2_sg_s, 0.0) == 0.0
 
             # Nord rotate sets post-stop grace cooldown and _handshake_gate enforces remaining grace
             gw._cooldowns.clear()

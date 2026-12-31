@@ -1015,11 +1015,11 @@ def test_parallel_cdp_drag_waf_streak_and_graceful_signal(monkeypatch):
     monkeypatch.setitem(obv._PLAT, "is_android", False)
     monkeypatch.setattr(obv, "HEADLESS", True)
 
-    # _should_rotate_waf_ctx rotates on VPN switch, hard/repeated WAF (>=4 hits or >=3 retries)
+    # _should_rotate_waf_ctx rotates on VPN switch, hard/repeated WAF (>=2 hits or >=3 retries)
     assert obv._should_rotate_waf_ctx(False, False, 1, 1, 4) is False
-    assert obv._should_rotate_waf_ctx(False, False, 3, 2, 1) is False
+    assert obv._should_rotate_waf_ctx(False, False, 1, 2, 1) is False
     assert obv._should_rotate_waf_ctx(False, True, 1, 1, 4) is True
-    assert obv._should_rotate_waf_ctx(False, False, 4, 1, 1) is True
+    assert obv._should_rotate_waf_ctx(False, False, 2, 1, 1) is True
     assert obv._should_rotate_waf_ctx(False, False, 1, 3, 1) is True
     assert obv._should_rotate_waf_ctx(True, False, 1, 1, 1) is True
 
@@ -1823,17 +1823,16 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         await obv.run_worker(0, [], q, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
 
         assert rot_calls == []
-        # First waf_post_405 and first 2 waf_challenge_unsolved stay warm via waf_refresh; 4th context WAF rotates context (3 new pages = 3 total)
-        assert len(pages_created) == 3 and len(pages_created[0].gotos) == 3
+        # First waf_post_405 stays warm via waf_refresh; 2nd+ WAF hits (>=2) rotate context cleanly
+        assert len(pages_created) == 4 and len(pages_created[0].gotos) == 2
 
-        # 3. With >=2 usable slots, transient 1-2 WAFs stay warm without rotating; 3rd consecutive slot WAF rotates with reason='waf'
+        # 3. With >=2 usable slots, 1 transient WAF stays warm without rotating; 2nd consecutive slot WAF rotates with reason='waf'
         obv._VPNPOOL_CFG["dead_proxies"].clear()
         obv._PROXY_FAILS.clear()
         obv._PROXY_WAF_STREAK.clear()
         rot_calls.clear()
         outcomes2 = iter([
             ("WAF", {"message": "waf_post_405"}),
-            ("WAF", {"message": "waf_challenge_unsolved"}),
             ("INVALID", {"code": 1001}),
         ])
 
@@ -1846,12 +1845,11 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         await obv.run_worker(0, [], q2, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
         assert rot_calls == []
 
-        # Repeat waf_post_405 / waf_challenge_unsolved (3 consecutive on same slot) escalates and rotates with reason='waf'
+        # Repeat waf_post_405 / waf_challenge_unsolved (2 consecutive on same slot) escalates and rotates with reason='waf'
         obv._PROXY_FAILS.clear()
         obv._PROXY_WAF_STREAK.clear()
         rot_calls.clear()
         outcomes_rep = iter([
-            ("WAF", {"message": "waf_post_405"}),
             ("WAF", {"message": "waf_post_405"}),
             ("WAF", {"message": "waf_post_405"}),
             ("INVALID", {"code": 1001}),
@@ -1866,13 +1864,12 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         await obv.run_worker(0, [], q_rep, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
         assert len(rot_calls) == 1 and rot_calls[0][2] == "waf"
 
-        # 3 consecutive waf_challenge_unsolved on same slot escalates and rotates VPN slot when >=2 usable slots exist
+        # 2 consecutive waf_challenge_unsolved on same slot escalates and rotates VPN slot when >=2 usable slots exist
         obv._VPNPOOL_CFG["rotating"].clear()
         obv._PROXY_FAILS.clear()
         obv._PROXY_WAF_STREAK.clear()
         rot_calls.clear()
         outcomes3 = iter([
-            ("WAF", {"message": "waf_challenge_unsolved"}),
             ("WAF", {"message": "waf_challenge_unsolved"}),
             ("WAF", {"message": "waf_challenge_unsolved"}),
             ("INVALID", {"code": 1001}),
@@ -3773,7 +3770,7 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
                 u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
                 drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
                 assert d_idx >= 5
-                assert (14 <= len(drag_pts) <= 18) if w_flag else (18 <= len(drag_pts) <= 21)
+                assert (15 <= len(drag_pts) <= 19) if w_flag else (25 <= len(drag_pts) <= 29)
                 assert max(drag_pts) <= 480.0 + 280.0 + 0.01
                 assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 0.01
         finally:
@@ -4409,7 +4406,7 @@ def test_efficiency_cache_prune_blocked_hosts_and_benchmark_scaling(tmp_path, mo
     hw_small = {"cpus": 2.0, "avail_mb": 2000, "no_swap": False, "hw_max": 4}
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw_small)
     bn_sm, t2_sm, hmax_sm, _ = asyncio.run(obv._benchmark_vps_capacity(_SwiftBrowser(), hw=hw_small))
-    assert bn_sm > 1 and t2_sm is True and hmax_sm >= bn_sm
+    assert bn_sm > 1 and t2_sm is False and hmax_sm >= bn_sm
     # 4c. WSLg D3D12 GPU lifts SwiftShader 1-ctx cap and honors UFASPROXY_WSL_MAX_CTX
     monkeypatch.setenv("UFASPROXY_WSL_GPU", "1")
     monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw)
@@ -6123,6 +6120,226 @@ def test_waf_hardening_born_chk_linux_cap_and_bridge_hotswap(monkeypatch):
         if obv._PROXY_BRIDGE is not None:
             _asyncio.run(obv._PROXY_BRIDGE.stop())
         obv._PROXY_BRIDGE = saved_pb
+
+
+def test_f011_fast_abort_hotswap_cdp_clear_and_4vcpu_single_tab(monkeypatch):
+    import asyncio as _asyncio
+    import types as _types
+    import old_browser_vpn as obv
+
+    saved_pr = obv._USING_PATCHRIGHT
+    saved_sp = obv._USING_STEALTH_PATCH
+    saved_px = obv.PROXY_ENABLED
+    saved_pb = obv._PROXY_BRIDGE
+    saved_waf_solved = obv.stats.get("waf_solved", 0)
+    saved_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
+    saved_fails = dict(obv._PROXY_FAILS)
+    saved_streak = dict(obv._PROXY_WAF_STREAK)
+
+    try:
+        obv._USING_PATCHRIGHT = True
+        obv._USING_STEALTH_PATCH = True
+        monkeypatch.setattr(obv, "print_progress", lambda: None)
+
+        # 1. _solve_waf_impl aborts 13s dead poll when knob lands >12px short of target with no ver_req_evt
+        class _ShortDragPage:
+            def __init__(self):
+                self.listeners = {}
+                self.drag_n = 0
+            def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+            def remove_listener(self, ev, fn):
+                if fn in self.listeners.get(ev, []):
+                    self.listeners[ev].remove(fn)
+            async def evaluate(self, js, *args):
+                if "rawMt" in js:
+                    # 732 is 28px short of tx+mt (480+280=760), yet x-tx=252 >= 15
+                    return {"x": 732.0, "y": 346.0, "w": 40.0, "h": 40.0, "mt": 280.0, "tx": 480.0}
+                if "vis" in js and "failed" in js:
+                    return {"vis": True, "failed": False}
+                return None
+
+        sp = _ShortDragPage()
+        async def _short_drag(*a, **kw):
+            sp.drag_n += 1
+            return True
+        monkeypatch.setattr(obv, "_human_drag", _short_drag)
+        _orig_sleep = _asyncio.sleep
+        async def _fast_sleep(_s):
+            await _orig_sleep(0)
+        monkeypatch.setattr(obv.asyncio, "sleep", _fast_sleep)
+        assert _asyncio.run(obv._solve_waf_impl(sp, None)) is False
+        assert sp.drag_n == 3 and getattr(sp, "_waf_f011", False) is False
+
+        # 2. _solve_waf_impl immediately aborts remaining retries on VerifyCode == 'F011'
+        class _F011Page:
+            def __init__(self):
+                self.listeners = {}
+                self.drag_n = 0
+            def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+            def remove_listener(self, ev, fn):
+                if fn in self.listeners.get(ev, []):
+                    self.listeners[ev].remove(fn)
+            async def emit(self, ev, arg):
+                for fn in list(self.listeners.get(ev, ())):
+                    r = fn(arg)
+                    if _asyncio.iscoroutine(r):
+                        await r
+            async def evaluate(self, js, *args):
+                if "rawMt" in js:
+                    return {"x": 480.0, "y": 346.0, "w": 40.0, "h": 40.0, "mt": 280.0, "tx": 480.0}
+                if "vis" in js and "failed" in js:
+                    return {"vis": True, "failed": False}
+                return None
+
+        fp = _F011Page()
+        async def _f011_text():
+            return '{"Result":{"VerifyCode":"F011","VerifyResult":false}}'
+        async def _f011_drag(*a, **kw):
+            fp.drag_n += 1
+            await fp.emit("request", _types.SimpleNamespace(url="https://sg-captcha.alicdn.com/verify.captcha"))
+            await fp.emit("response", _types.SimpleNamespace(
+                url="https://sg-captcha.alicdn.com/verify.captcha",
+                headers={"content-type": "application/json"},
+                text=_f011_text,
+            ))
+            return True
+        monkeypatch.setattr(obv, "_human_drag", _f011_drag)
+        assert _asyncio.run(obv._solve_waf_impl(fp, None)) is False
+        assert fp.drag_n == 1 and fp._waf_f011 is True
+
+        # 3. do_login_via_browser propagates waf_f011 when solve_waf hits F011
+        class _PreWafPage:
+            url = obv.LOGIN_PAGE
+            _waf_f011 = False
+            async def wait_for_selector(self, *a, **kw):
+                raise TimeoutError("slider blocking form")
+            async def evaluate(self, *a, **kw):
+                return False
+            async def goto(self, *a, **kw):
+                return None
+            def on(self, *a, **kw): pass
+            def remove_listener(self, *a, **kw): pass
+        async def _fake_solve_f011(p, *a, **kw):
+            p._waf_f011 = True
+            return False
+        monkeypatch.setattr(obv, "solve_waf", _fake_solve_f011)
+        k_f11, r_f11 = _asyncio.run(obv.do_login_via_browser(_PreWafPage(), None, "u_f11", "pw_f11", wid=0))
+        assert k_f11 == "WAF" and r_f11.get("waf_f011") is True and r_f11.get("message") == "waf_f011"
+
+        # 4. Hotswap clears CDP origin storage BEFORE about:blank, and F011 triggers rotate?reason=waf_f011 + respawn
+        obv.PROXY_ENABLED = True
+        obv._PROXY_BRIDGE = obv._OpenCdpProxyBridge() if hasattr(obv, "_OpenCdpProxyBridge") else obv._LocalMeteringProxy()
+        _hs_events = []
+        class _HSPage:
+            def __init__(self):
+                self.url = obv.LOGIN_PAGE
+            def set_default_timeout(self, ms): pass
+            async def goto(self, url, **kw):
+                _hs_events.append(("goto", url))
+            async def evaluate(self, js, *a):
+                if "localStorage.clear" in js:
+                    _hs_events.append(("broken_ls_clear", self.url))
+                return 'input[type="password"]' in js
+            async def unroute_all(self, **kw): pass
+            async def close(self): pass
+            def is_closed(self): return False
+        class _HSCdp:
+            async def send(self, m, params=None):
+                _hs_events.append(("cdp", m, (params or {}).get("storageTypes")))
+            async def detach(self):
+                _hs_events.append(("cdp_detach",))
+        class _HSCtx:
+            def __init__(self):
+                self.pages = [_HSPage()]
+            async def new_page(self): return self.pages[0]
+            async def new_cdp_session(self, p): return _HSCdp()
+            async def clear_cookies(self): _hs_events.append(("clear_cookies",))
+            async def unroute_all(self, **kw): pass
+            async def close(self): pass
+        class _HSBrowser:
+            def __init__(self):
+                self.contexts = [_HSCtx()]
+            def is_connected(self): return True
+            async def close(self): pass
+        launch_n = [0]
+        async def _hs_launch(**kw):
+            launch_n[0] += 1
+            return _HSBrowser()
+        class _StubBridge:
+            def open_zero_auth_port(self, px): return 19999, "slot1"
+            def update_slot(self, s, u): return True
+            def close_zero_auth_port(self, p, remove_slot_user=""): pass
+        async def _fake_open_bridge(px):
+            return ("http://127.0.0.1:19999", (_StubBridge(), 19999, "slot1"))
+        async def _noop_async(*a, **kw):
+            return None
+        monkeypatch.setattr(obv, "_open_cdp_proxy_bridge", _fake_open_bridge)
+        monkeypatch.setattr(obv, "launch_browser_smart", _hs_launch)
+        monkeypatch.setattr(obv, "_close_cdp_browser", _noop_async)
+        rot_reasons = []
+        monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda px, force=False, reason="": rot_reasons.append(reason))
+        monkeypatch.setattr(obv, "handle_result", _noop_async)
+        obv._VPNPOOL_CFG.update({"api_url": "http://10.0.0.1:8080", "api_token": "t", "api_lease_id": "l", "api_lease_dead": False, "dead_proxies": set(), "rotating": set(), "cooldown": {}})
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_WAF_STREAK.clear()
+
+        seq_hs = iter([
+            ("ERR", {"message": "timeout_waiting_response"}),
+            ("ERR", {"message": "timeout_waiting_response"}),
+            ("ERR", {"message": "timeout_waiting_response"}),  # triggers hotswap rotate
+            ("WAF", {"message": "waf_f011", "waf_f011": True}),  # triggers immediate waf_f011 rotate + respawn
+            ("INVALID", {"code": 1001}),
+        ])
+        async def _seq_hs_login(*a, **kw):
+            return next(seq_hs)
+        monkeypatch.setattr(obv, "do_login_via_browser", _seq_hs_login)
+        class _HQ(_asyncio.Queue):
+            pending = 2
+            def task_done(self):
+                super().task_done()
+                self.pending = max(0, self.pending - 1)
+        hq = _HQ()
+        hq.put_nowait(("u_hs1", "pw1"))
+        hq.put_nowait(("u_hs2", "pw2"))
+        obv._PERF.configure_workers(min_w=1, start_w=1, max_w=1, auto_scale=False)
+        _asyncio.run(obv.run_worker(0, [], hq, None, None, base_proxy_info={"server": "http://10.0.0.1:20001"}, proxy_pool=[{"server": "http://10.0.0.1:20001"}, {"server": "http://10.0.0.1:20002"}], tabs_per_ctx=1, shared_browser=False, cdp_non_incognito=True))
+
+        assert not any(ev[0] == "broken_ls_clear" for ev in _hs_events)
+        idx_clear = next(i for i, ev in enumerate(_hs_events) if ev[:2] == ("cdp", "Storage.clearDataForOrigin") and ev[2] == "all")
+        idx_blank = next(i for i, ev in enumerate(_hs_events) if ev == ("goto", "about:blank"))
+        assert idx_clear < idx_blank
+        assert ("cdp", "Network.clearBrowserCookies", None) in _hs_events
+        assert ("cdp", "Network.clearBrowserCache", None) in _hs_events
+        assert "waf_f011" in rot_reasons
+        assert launch_n[0] == 2  # initial launch + respawn on waf_f011
+
+        # 5. _benchmark_vps_capacity forces two_t=False on <=4 vCPU Linux even when cdp_per_worker=False
+        class _BPage:
+            async def evaluate(self, _js): return 90.0
+        class _BCtx:
+            async def new_page(self): return _BPage()
+            async def close(self): pass
+        class _BBrowser:
+            async def new_context(self): return _BCtx()
+        monkeypatch.setitem(obv._PLAT, "is_win", False)
+        monkeypatch.setattr(obv, "_read_linux_cpu_ticks", lambda: None)
+        hw4 = {"cpus": 4.0, "avail_mb": 4800, "no_swap": False, "hw_max": 4}
+        monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw4)
+        _, two_t4, _, _ = _asyncio.run(obv._benchmark_vps_capacity(_BBrowser(), hw=hw4, choose_two_tab=True, cdp_per_worker=False))
+        assert two_t4 is False
+    finally:
+        obv.stats["waf_solved"] = saved_waf_solved
+        obv._USING_PATCHRIGHT = saved_pr
+        obv._USING_STEALTH_PATCH = saved_sp
+        obv.PROXY_ENABLED = saved_px
+        obv._PROXY_BRIDGE = saved_pb
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(saved_cfg)
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_FAILS.update(saved_fails)
+        obv._PROXY_WAF_STREAK.clear()
+        obv._PROXY_WAF_STREAK.update(saved_streak)
+
 
 
 
