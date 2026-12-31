@@ -5888,6 +5888,66 @@ def test_smart_rotate_idle_first_and_late_slider_early_catch(monkeypatch):
     assert sc_ok.should_auto_heal(now_t=162.0)[0] is True
     assert sc_ok.decide_action(avail_mb=3000.0, can_rotate_vpn=True, ctx_age=50, is_recycling=False, now_t=162.0)[0] == "NONE"
 
+    # _LocalMeteringProxy.refresh_upstream redirects matching bridge slots + closes stale writers; _DISMISS_NOTICE_JS removes mask
+    assert "m.remove()" in obv._DISMISS_NOTICE_JS and "else m.remove()" not in obv._DISMISS_NOTICE_JS
+    pb = obv._LocalMeteringProxy(enforce_allowlist=False, allow_cdn_direct=False, track_stats=False)
+    pb.register_slot("http://uold:pw@10.0.0.9:20002")
+    su = next(iter(pb._slots))
+    closed_w = []
+    class _W:
+        def close(self): closed_w.append(True)
+    pb._slot_writers[su].add(_W())
+    assert pb.refresh_upstream("http://10.0.0.9:20002", "uold", "http://unew:pw@10.0.0.9:20002") == 1
+    assert closed_w == [True] and pb._slots[su]["user"] == "unew"
+
+    # Consecutive timeout_waiting_response across distinct combos (FIFO queue) escalates to proxy rotation via ctx_err_streak >= 2
+    sw_cnt = [0]
+    async def _err_two_accts(p, ctx, u, pw, wid, **kw):
+        return "ERR", {"message": "timeout_waiting_response"}
+    class _ELaunchCtx:
+        pages = [_CPg()]
+        async def new_page(self): return _CPg()
+        async def new_cdp_session(self, p):
+            class _S:
+                async def send(self, *a, **kw): return None
+            return _S()
+        async def clear_cookies(self): pass
+        async def unroute_all(self, **kw): pass
+        async def close(self): pass
+    class _EB:
+        contexts = [_ELaunchCtx()]
+        def is_connected(self): return True
+    async def _e_launch(**kw):
+        sw_cnt[0] += 1
+        return _EB()
+    monkeypatch.setattr(obv, "launch_browser_smart", _e_launch)
+    monkeypatch.setattr(obv, "do_login_via_browser", _err_two_accts)
+    monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda *a, **kw: None)
+    monkeypatch.setattr(obv, "PROXY_ENABLED", True)
+    class _EQ(_asyncio.Queue):
+        pending = 3
+        def task_done(self):
+            super().task_done()
+            self.pending = max(0, self.pending - 1)
+    eq = _EQ()
+    for _i in range(3):
+        eq.put_nowait((f"euser{_i}", "epw1"))
+    # Stop after 2 distinct accounts fail to verify launch_browser_smart escalated before full FIFO cycle
+    async def _stop_after_swap(p, ctx, u, pw, wid, **kw):
+        if sw_cnt[0] >= 2:
+            while not eq.empty():
+                try:
+                    eq.get_nowait()
+                    eq.task_done()
+                except Exception:
+                    break
+            return "INVALID", {"code": 1001, "message": "Error_PasswdError"}
+        return "ERR", {"message": "timeout_waiting_response"}
+    monkeypatch.setattr(obv, "do_login_via_browser", _stop_after_swap)
+    obv._PROXY_FAILS.clear()
+    _asyncio.run(obv.run_worker(0, [], eq, None, None, base_proxy_info=p_busy, proxy_pool=[p_busy, p_idle], tabs_per_ctx=1, shared_browser=False, cdp_non_incognito=True))
+    assert sw_cnt[0] >= 2
+
 
 
 

@@ -3080,7 +3080,7 @@ _SLIDER_STATE_JS = """() => {
     return { vis, failed: txt.includes('Verification failed') };
 }"""
 
-_DISMISS_NOTICE_JS = "() => { const m = document.querySelector('.notice-mask'); if (!m) return false; const b = m.querySelector('button'); if (b) b.click(); else m.remove(); return true; }"
+_DISMISS_NOTICE_JS = "() => { const m = document.querySelector('.notice-mask'); if (!m) return false; const b = m.querySelector('button'); if (b) b.click(); m.remove(); return true; }"
 
 async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, bring_front: bool = False) -> bool:
     if _USING_PATCHRIGHT:
@@ -6314,6 +6314,8 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None, force: bool = False, reason: 
                                     _PROXY_FAILS[new_pk] = 0
                                     _PROXY_WAF_STREAK.pop(new_pk, None)
                                 _VPNPOOL_CFG['proxy_urls'][new_pk] = new_raw
+                                if _PROXY_BRIDGE is not None:
+                                    _PROXY_BRIDGE.refresh_upstream(pk[0], pk[1], new_raw)
                                 if isinstance(proxy, dict):
                                     proxy['server'] = new_p['server']
                                     if new_p.get('username'):
@@ -6409,8 +6411,10 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None, force: bool = False, reason: 
                     if rot_reason == 'waf_blocked':
                         _blk_n = (_VPNPOOL_CFG.get('rot_waf_blk') or {}).get(done_cd_key, 1)
                         base_cd = min(30.0, 15.0 * (1.0 + 0.5 * max(0, _blk_n - 1)))
-                    elif rot_reason in ('waf', 'bad', 'error'):
+                    elif rot_reason == 'waf':
                         base_cd = 10.0
+                    elif rot_reason in ('bad', 'error'):
+                        base_cd = 28.0
                     else:
                         base_cd = 45.0
                 elif n502_fail >= 2:
@@ -6756,6 +6760,18 @@ class _LocalMeteringProxy:
             except Exception:
                 pass
         return True
+
+    def refresh_upstream(self, old_srv: str, old_user: str, new_raw_url: str) -> int:
+        """Update all local bridge slots still pointing at a rotated gateway upstream and close stale tunnels."""
+        target = self._parse_upstream(old_srv)
+        if not target:
+            return 0
+        updated = 0
+        for su, cur in list(self._slots.items()):
+            if cur.get('scheme') == target.get('scheme') and cur.get('host') == target.get('host') and cur.get('port') == target.get('port') and (not old_user or cur.get('user') == old_user):
+                if self.update_slot(su, new_raw_url):
+                    updated += 1
+        return updated
 
     def get_upstream_raw(self, local_user: str) -> str:
         rec = self._slots.get(local_user)
@@ -7896,7 +7912,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         if (not _is_dead(cand)) and (not _is_rot(cand)):
                             if _PROXY_FAILS.get(pk, 0) < 3 or u_now <= 1:
                                 out.append((_ci, cand, pk))
-                            elif not _is_metered_slot_url(cand):
+                            elif not _is_metered_slot_url(cand) and not any(_is_rot(c) for c in pool):
                                 _maybe_rotate_vpnpool_slot(cand, reason='bad')
                                 u_now = _usable_gw_slot_count(pool)
                                 if not _is_rot(cand):
@@ -8370,13 +8386,14 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
     ctx_accts = 0
     ctx_waf_hits = 0
     ctx_ok_streak = 0
+    ctx_err_streak = 0
     inflight_tabs = 0
     recovering = False
     tab0_done = False
     ACCOUNTS_PER_CTX = 400 if is_metered_slot else 250
 
     async def _recover_ctx(local_gen: int, reason: str, target_tab: int = 0, rotate_reason: str = ''):
-        nonlocal ctx_gen, ctx_accts, ctx_waf_hits, ctx_ok_streak, slider_cleared, recovering
+        nonlocal ctx_gen, ctx_accts, ctx_waf_hits, ctx_ok_streak, ctx_err_streak, slider_cleared, recovering
         t_rec = time.monotonic()
         async with ctx_cond:
             _w_start = time.monotonic()
@@ -8405,6 +8422,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 ctx_accts = 0
                 ctx_waf_hits = 0
                 ctx_ok_streak = 0
+                ctx_err_streak = 0
             if reason == 'waf_refresh' and not still_busy:
                 p_tgt = pages[target_tab] if (0 <= target_tab < len(pages) and pages[target_tab] is not None) else pages[0]
                 if p_tgt is not None:
@@ -8442,7 +8460,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 ctx_cond.notify_all()
 
     async def _tab_loop(tab_idx: int):
-        nonlocal ctx_accts, ctx_waf_hits, ctx_ok_streak, inflight_tabs, tab0_done, cur_browser, ctx_gen, recovering
+        nonlocal ctx_accts, ctx_waf_hits, ctx_ok_streak, ctx_err_streak, inflight_tabs, tab0_done, cur_browser, ctx_gen, recovering
         p2_miss = 0
         consec_405 = 0
         try:
@@ -8647,6 +8665,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         _acct_retries.pop(f"__px:{_fin_k}", None)
                         if my_gen == ctx_gen:
                             ctx_accts += 1
+                            ctx_err_streak = 0
                             ctx_waf_hits, ctx_ok_streak = _decay_ctx_waf_hits(ctx_waf_hits, ctx_ok_streak)
                         waf_proxy_burned = False
                         if cur_proxy_info:
@@ -8931,7 +8950,9 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         requeued = True
                         combo_q.task_done()
                         done_item = True
-                        _req_mode = 'rotate' if (_is_hang_tmo or _is_px_req or kind == 'RATE' or _acct_retries[retry_key] >= 2) else 'waf_refresh'
+                        if my_gen == ctx_gen:
+                            ctx_err_streak += 1
+                        _req_mode = 'rotate' if (_is_hang_tmo or _is_px_req or kind == 'RATE' or _acct_retries[retry_key] >= 2 or ctx_err_streak >= 2) else 'waf_refresh'
                         if not await _recover_ctx(my_gen, _req_mode, target_tab=tab_idx, rotate_reason=('' if _is_hang_tmo else ('waf' if kind == 'RATE' else 'bad'))):
                             raise RuntimeError(f"w{wid}_rate_rec:{_last_ctx_err}")
                         break
@@ -8947,7 +8968,9 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                 _maybe_rotate_vpnpool_slot(cur_proxy_info, reason='bad')
                         if vpn_coord and _is_net_err:
                             await vpn_coord.on_waf_or_rate(seen_vpn_ep, err_msg[:20] or 'net_err', browser_state, stats)
-                        err_mode = 'rotate' if (_is_hang_tmo or _acct_retries[retry_key] >= 2) else 'waf_refresh'
+                        if my_gen == ctx_gen:
+                            ctx_err_streak += 1
+                        err_mode = 'rotate' if (_is_hang_tmo or _acct_retries[retry_key] >= 2 or ctx_err_streak >= 2) else 'waf_refresh'
                         if not await _recover_ctx(my_gen, err_mode, target_tab=tab_idx, rotate_reason=('bad' if _is_net_err else '')):
                             raise RuntimeError(f"w{wid}_err_rec:{_last_ctx_err}")
             except BaseException:
