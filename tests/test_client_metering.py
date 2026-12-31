@@ -50,6 +50,11 @@ def test_hybrid_slot_modes_selective_metering_and_slot_count(monkeypatch):
     assert obv._calc_multi_vpn_slots(10) == 10
     assert obv._calc_multi_vpn_slots(29) == 29
     assert obv._calc_multi_vpn_slots(60) == 48
+    assert obv._calc_gw_lease_slots(1) == 1
+    assert obv._calc_gw_lease_slots(3) == 4
+    assert obv._calc_gw_lease_slots(4) == 4
+    assert obv._calc_gw_lease_slots(5) == 5
+    assert obv._calc_gw_lease_slots(60) == 48
 
     saved_mp = obv._METER_PROXY
     saved_mode = obv.stats.get("proxy_mode")

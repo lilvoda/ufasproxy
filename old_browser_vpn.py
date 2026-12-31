@@ -5854,6 +5854,11 @@ _PROXY_LOAD: dict[str, int] = {}
 def _calc_multi_vpn_slots(workers: int) -> int:
     w = max(1, int(workers))
     return min(48, w)
+
+def _calc_gw_lease_slots(workers: int) -> int:
+    """Request +1 spare GW tunnel only for 2-3 workers; 4+ workers run 1:1 so 30+ node fleets fit capacity."""
+    base = _calc_multi_vpn_slots(workers)
+    return min(48, base + (1 if 2 <= base <= 3 else 0))
 _LEASED_PROXIES_MEM: list[str] = []
 _GW_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _VPNPOOL_CFG: dict = {
@@ -10572,8 +10577,7 @@ async def async_main():
                 p_out(f"{c(RED)}[!] Multi-VPN failed to start -> check nesting=1 / auth.txt / .ovpn.{W}")
                 return
         if vpn_api_url:
-            _base_slots = _calc_multi_vpn_slots(spawn_w)
-            need_slots = min(48, _base_slots + (1 if spawn_w >= 2 else 0))
+            need_slots = _calc_gw_lease_slots(spawn_w)
             lease_timeout = max(195.0, need_slots * 8.0)
             _lease_client = (os.environ.get('INDUK_VPS_ID') or socket.gethostname())[:32]
             _replace_client = bool(os.environ.get('INDUK_VPS_ID'))
