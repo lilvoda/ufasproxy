@@ -410,8 +410,12 @@ async def probe_socks_mt_api(
     async def _do_probe() -> tuple[bool, int, str]:
         writer: asyncio.StreamWriter | None = None
         try:
+            # Resolve host-side via shared IPv4 cache (matching HttpToSocksBridge) so microsocks UDP-53 glitches don't cause false rep=0x09 kills.
+            target_host = (
+                await HttpToSocksBridge._resolve_ipv4(MT_API_HOST, timeout_s=min(timeout_s * 0.4, 1.5))
+            ) or MT_API_HOST
             reader, writer = await _socks5_connect(
-                socks_host, socks_port, MT_API_HOST, MT_API_PORT, min(timeout_s, 5.0)
+                socks_host, socks_port, target_host, MT_API_PORT, min(timeout_s, 5.0)
             )
             await _upgrade_tls(writer, _get_mt_ssl_ctx(), MT_API_HOST)
             req = (

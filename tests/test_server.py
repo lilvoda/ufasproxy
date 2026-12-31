@@ -3783,3 +3783,51 @@ def test_sweep_dead_slots_recovers_silent_failures(tmp_path) -> None:
 
     asyncio.run(_run())
 
+
+def test_probe_socks_mt_api_prefers_resolved_ipv4(monkeypatch) -> None:
+    seen_targets: list[str] = []
+    seen_sni: list[str] = []
+
+    async def _fake_resolve(host: str, timeout_s: float = 2.0):
+        return "203.0.113.42" if host == _srv.MT_API_HOST else None
+
+    class _FakeReader:
+        async def readline(self) -> bytes:
+            return b"HTTP/1.1 200 OK\r\n"
+
+    class _FakeWriter:
+        def is_closing(self) -> bool:
+            return False
+
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            pass
+
+    async def _fake_connect(_sh: str, _sp: int, th: str, _tp: int, timeout_s: float = 5.0):
+        seen_targets.append(th)
+        return _FakeReader(), _FakeWriter()
+
+    async def _fake_tls(_w, _ctx, server_hostname: str) -> None:
+        seen_sni.append(server_hostname)
+
+    async def _fake_send(_w, _data: bytes) -> None:
+        pass
+
+    monkeypatch.setattr(_srv.HttpToSocksBridge, "_resolve_ipv4", staticmethod(_fake_resolve))
+    monkeypatch.setattr(_srv, "_socks5_connect", _fake_connect)
+    monkeypatch.setattr(_srv, "_upgrade_tls", _fake_tls)
+    monkeypatch.setattr(_srv, "_send_resp", _fake_send)
+
+    ok, _rtt, detail = asyncio.run(_srv.probe_socks_mt_api("198.18.1.2", 1080, timeout_s=2.0))
+    assert ok is True and detail == "HTTP 200"
+    assert seen_targets == ["203.0.113.42"] and seen_sni == [_srv.MT_API_HOST]
+
+    async def _none_resolve(host: str, timeout_s: float = 2.0):
+        return None
+
+    monkeypatch.setattr(_srv.HttpToSocksBridge, "_resolve_ipv4", staticmethod(_none_resolve))
+    ok2, _rtt2, _d2 = asyncio.run(_srv.probe_socks_mt_api("198.18.1.2", 1080, timeout_s=2.0))
+    assert ok2 is True and seen_targets[-1] == _srv.MT_API_HOST
+
