@@ -3735,3 +3735,51 @@ def test_nord_post_stop_grace_and_decoupled_clean_waf_cooldowns(tmp_path):
         asyncio.run(_run())
     finally:
         _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]
+
+
+def test_sweep_dead_slots_recovers_silent_failures(tmp_path) -> None:
+    d = tmp_path / "vpns"
+    d.mkdir()
+    (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    cfg1 = str((d / "sg1.ovpn").resolve())
+    cfg2 = str((d / "sg2.ovpn").resolve())
+    for c in (cfg1, cfg2):
+        with open(c, "w", encoding="utf-8") as fh:
+            fh.write("client\ndev tun\nremote 1.2.3.4 1194 udp\n")
+    class _SweepMgr:
+        _last_fail_kind: dict[str, str] = {}
+        _auth_failed_events: dict[str, float] = {}
+        async def stop_slot(self, _s: int) -> None: pass
+        async def stop_all(self) -> None: pass
+
+    gw = _srv.GatewayServer(ovpn_dir=str(d), host="127.0.0.1", port=19987, token="t", base_proxy_port=29901, max_slots=4, slot_manager=_SweepMgr(), auth_check_interval_s=0.0)
+    e1 = _srv._SlotEntry(1, 29901, "u1", "p1", "http://u1:p1@127.0.0.1:29901", cfg1, alive=True)
+    e2 = _srv._SlotEntry(2, 29902, "u2", "p2", "http://u2:p2@127.0.0.1:29902", cfg2, alive=True)
+    gw._leases["L1"] = _srv._Lease("L1", "c", 300.0, time.time() + 300.0, time.monotonic() + 300.0, {1: e1, 2: e2})
+    gw._slot_owners[1] = "L1"
+    gw._slot_owners[2] = "L1"
+    exits: list[tuple[int, str]] = []
+
+    async def _fake_exit(slot: int, cfg: str) -> None:
+        exits.append((slot, cfg))
+
+    gw._handle_unexpected_exit = _fake_exit  # type: ignore[method-assign]
+
+    async def _probe_round1(host: str, _port: int, **_kw):
+        if host == "198.18.1.2":
+            return True, 120, "HTTP 200"
+        return False, 4500, "TimeoutError"
+
+    async def _probe_round2(host: str, _port: int, **_kw):
+        if host == "198.18.1.2":
+            return False, 20, "OSError: SOCKS5 connect failed ver=5 rep=0x09"
+        return False, 4500, "TimeoutError"
+
+    async def _run() -> None:
+        r1 = await gw._sweep_dead_slots(probe_fn=_probe_round1)
+        assert r1 == 0 and exits == [] and gw._dead_probe_strikes.get(2) == 1
+        r2 = await gw._sweep_dead_slots(probe_fn=_probe_round2)
+        assert r2 == 2 and (1, cfg1) in exits and (2, cfg2) in exits
+
+    asyncio.run(_run())
+

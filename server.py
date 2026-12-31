@@ -2094,6 +2094,7 @@ class GatewayServer:
         tg_sender: Callable[[str, dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]] | None = None,
         auth_check_interval_s: float = 900.0,
         auth_probe_fn: Callable[[str, str], Awaitable[str]] | None = None,
+        slot_sweep_interval_s: float = 0.0,
     ) -> None:
         validate_gateway_config(port, base_proxy_port, max_slots, ttl_s, tg_interval_s=tg_interval_s)
         auth_iv = float(auth_check_interval_s)
@@ -2185,6 +2186,9 @@ class GatewayServer:
         self._rr_idx = 0
         self._server: asyncio.AbstractServer | None = None
         self._reaper_task: asyncio.Task[None] | None = None
+        self._slot_sweep_interval_s = max(0.0, float(slot_sweep_interval_s))
+        self._last_slot_sweep_mono = time.monotonic()
+        self._dead_probe_strikes: dict[int, int] = {}
         self._auth_check_task: asyncio.Task[None] | None = None
         self.auth_check_interval_s = auth_iv
         self._auth_probe_fn = auth_probe_fn
@@ -4241,6 +4245,48 @@ class GatewayServer:
         res = await asyncio.gather(*(self._release_lease(lid) for lid in expired_ids), return_exceptions=True)
         return sum(1 for r in res if isinstance(r, int))
 
+    async def _sweep_dead_slots(self, probe_fn: Callable[..., Awaitable[tuple[bool, int, str]]] | None = None) -> int:
+        """Probe leased live tunnels periodically and recover silently-dead SOCKS5 slots."""
+        pfn = probe_fn or probe_socks_mt_api
+        async with self._lock:
+            targets = [
+                (ent.slot, ent.cfg)
+                for ls in self._leases.values()
+                if not ls.released
+                for ent in ls.slots.values()
+                if ent.alive and ent.cfg and ent.slot not in self._recovering_slots
+            ]
+        if not targets:
+            return 0
+        sem = asyncio.Semaphore(16)
+
+        async def _check(slot: int, cfg: str) -> tuple[int, str, bool, int, str]:
+            async with sem:
+                try:
+                    ok, rtt_ms, detail = await pfn(f"198.18.{slot}.2", 1080, timeout_s=4.5, max_rtt_ms=5500)
+                except Exception as exc:
+                    return slot, cfg, False, 0, str(exc)[:60]
+                return slot, cfg, ok, rtt_ms, detail
+
+        results = await asyncio.gather(*(_check(s, c) for s, c in targets), return_exceptions=True)
+        recovered = 0
+        for item in results:
+            if not isinstance(item, tuple):
+                continue
+            slot, cfg, ok, rtt_ms, detail = item
+            if ok:
+                self._dead_probe_strikes.pop(slot, None)
+                continue
+            strikes = self._dead_probe_strikes.get(slot, 0) + 1
+            if strikes >= 2 or "SOCKS5 connect failed" in detail or "HTTP 405" in detail:
+                self._dead_probe_strikes.pop(slot, None)
+                LOG.warning("slot %d silent-dead sweep (%s, %dms) -> recovering %s", slot, detail[:48], rtt_ms, os.path.basename(cfg))
+                await self._handle_unexpected_exit(slot, cfg)
+                recovered += 1
+            else:
+                self._dead_probe_strikes[slot] = strikes
+        return recovered
+
     async def _reaper_loop(self) -> None:
         try:
             while not self._stopping:
@@ -4252,6 +4298,14 @@ class GatewayServer:
                         raise
                     except Exception as exc:
                         LOG.warning("reap_expired error: %s", exc)
+                    if self._slot_sweep_interval_s > 0.0 and (time.monotonic() - self._last_slot_sweep_mono) >= self._slot_sweep_interval_s:
+                        self._last_slot_sweep_mono = time.monotonic()
+                        try:
+                            await self._sweep_dead_slots()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            LOG.warning("slot_sweep error: %s", exc)
         except asyncio.CancelledError:
             pass
 
@@ -6517,6 +6571,7 @@ def main(argv: list[str] | None = None) -> int:
             tg_chat_id=tg_chat_id,
             tg_interval_s=tg_interval_s,
             tg_state_file=tg_state_file,
+            slot_sweep_interval_s=60.0,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
