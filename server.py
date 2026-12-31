@@ -2071,8 +2071,6 @@ class GatewayServer:
     AUTH_FAIL_MAX_IPS = 2048
     NORD_MAX_CONCURRENT_HANDSHAKES = 4
     NORD_HANDSHAKE_SPACING_S = 0.5
-    NORD_AUTH_FAIL_TRIP = 5
-    NORD_CIRCUIT_BREAKER_S = 600.0
 
     def __init__(
         self,
@@ -2182,8 +2180,6 @@ class GatewayServer:
         self._nord_handshake_sem = asyncio.Semaphore(self.NORD_MAX_CONCURRENT_HANDSHAKES)
         self._nord_pace_lock = asyncio.Lock()
         self._nord_last_handshake_mono: float | None = None
-        self._nord_auth_fail_streak = 0
-        self._nord_circuit_until = 0.0
         self._rr_idx = 0
         self._server: asyncio.AbstractServer | None = None
         self._reaper_task: asyncio.Task[None] | None = None
@@ -2683,18 +2679,6 @@ class GatewayServer:
         if not is_auth_fail:
             # Non-auth handshake/timeout failures are per-server, never an account-wide credential ban.
             return
-        if prov == "nord":
-            self._nord_auth_fail_streak += 1
-            if self._nord_auth_fail_streak >= self.NORD_AUTH_FAIL_TRIP:
-                self._nord_circuit_until = max(
-                    self._nord_circuit_until, time.monotonic() + self.NORD_CIRCUIT_BREAKER_S
-                )
-                LOG.warning(
-                    "nord circuit breaker tripped for %ds after %d consecutive AUTH_FAILED events",
-                    int(self.NORD_CIRCUIT_BREAKER_S),
-                    self._nord_auth_fail_streak,
-                )
-                self._nord_auth_fail_streak = 0
         has_active_on_auth = any(
             (self._cfg_meta[rc][2] if rc in self._cfg_meta else (self._cfg_auth.get(rc, self._auth_file) or os.path.dirname(os.path.abspath(rc)))) == ak
             for rc in self._reserved_cfgs.values()
@@ -2720,9 +2704,6 @@ class GatewayServer:
             self._fail_streaks.pop(sib, None)
             self._hard_bad_cfgs.pop(sib, None)
         self._record_provider_outcome(cfg, ok=True)
-        if prov == "nord":
-            self._nord_auth_fail_streak = 0
-            self._nord_circuit_until = 0.0
 
     @contextlib.asynccontextmanager
     async def _handshake_gate(self, cfg: str):
@@ -2743,7 +2724,7 @@ class GatewayServer:
         ("proton_free", 1),
         ("proton", 9),
         ("surfshark", 25),
-        ("nord", 1),
+        ("nord", 2),
         ("purevpn", 9),
         ("pia", 5),
         ("express", 10),
@@ -2757,7 +2738,7 @@ class GatewayServer:
 
     @staticmethod
     def _auth_cap_for(auth_path: str, cfg_path: str = "") -> int:
-        """Concurrent tunnel caps per auth account/provider (surfshark=25, express=10, proton=9, purevpn=9, cyberghost=6, pia=5, hma=2, nord=1, free=1)."""
+        """Concurrent tunnel caps per auth account/provider (surfshark=25, express=10, proton=9, purevpn=9, cyberghost=6, pia=5, hma=2, nord=2, free=1)."""
         local_parts: list[str] = []
         for p in (auth_path, cfg_path):
             if not p:
@@ -2837,15 +2818,12 @@ class GatewayServer:
 
         has_auth_cd = any(auth_cd_get(ak, 0.0) > now for ak in self._ak_list)
         skip_modes = (True, False) if has_auth_cd else (True,)
-        nord_tripped = self._nord_circuit_until > now
 
         for skip_bad_auth in skip_modes:
             elig_buckets: list[
                 tuple[int, int, int, int, int, int, bool, tuple[int, ...], tuple[tuple[int, str, str, int, str, int, str, str], ...]]
             ] = []
             for ak, pr, tier, rb, pord, min_cap, max_cap, idxs, items in self._cfg_buckets:
-                if pr == "nord" and nord_tripped:
-                    continue
                 if skip_bad_auth and auth_cd_get(ak, 0.0) > now:
                     continue
                 a_cnt = active_by_auth.get(ak, 0)
@@ -6118,7 +6096,7 @@ async def _selftest_gateway_async() -> None:
                             assert gw_c2._auth_cap_for("/vpns-surfshark/auth.txt") == 25
                             assert gw_c2._auth_cap_for("/vpns-proton/auth.txt") == 9
                             assert gw_c2._auth_cap_for("/vpns-proton-free/auth.txt") == 1
-                            assert gw_c2._auth_cap_for("/vpns-nord/auth.txt") == 1
+                            assert gw_c2._auth_cap_for("/vpns-nord/auth.txt") == 2
                             assert gw_c2._auth_cap_for("/vpns-purevpn/auth.txt") == 9
                             assert gw_c2._auth_cap_for("/vpns-pia/auth.txt") == 5
                             assert gw_c2._auth_cap_for("/vpns-express/auth.txt") == 10
