@@ -3657,8 +3657,17 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
         kind2, res2 = await obv.do_login_via_browser(wp2, None, "user1", "TestPass123", wid=0)
         assert kind2 == "INVALID" and res2.get("message") == "Error_PasswdError"
 
-        # 2c. _get_win_fill_lock returns shared asyncio.Lock per event loop
+        # 2c. _get_win_fill_lock returns shared asyncio.Lock per event loop, and _resolve_drag_lock serializes <=6-vCPU Linux drags VM-wide
         assert obv._get_win_fill_lock() is obv._get_win_fill_lock()
+        local_l = _asyncio.Lock()
+        saved_win_p = obv._PLAT.get("is_win")
+        try:
+            obv._PLAT["is_win"] = False
+            assert obv._resolve_drag_lock(local_l, True, False, cpu_count=4) is obv._get_win_fill_lock()
+            assert obv._resolve_drag_lock(local_l, True, False, cpu_count=12) is local_l
+            assert obv._resolve_drag_lock(local_l, False, False, cpu_count=4) is None
+        finally:
+            obv._PLAT["is_win"] = saved_win_p
 
         # 2d. fill() retry recovers if initial focus loss drops password characters
         fill_counts = {"n": 0}
