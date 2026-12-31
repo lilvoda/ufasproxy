@@ -7614,16 +7614,6 @@ def _needs_browser_drag_lock(shared_browser: bool, n_tabs: int, cdp_per_worker: 
     return True, bool(shared_browser or n_tabs > 1)
 
 
-def _resolve_drag_lock(local_lock, use_lock: bool, bring_front: bool, cpu_count: int | None = None):
-    """Serialize slider drags VM-wide on Windows desktop and <=6-vCPU Linux to prevent SwiftShader drag jitter."""
-    if not use_lock:
-        return None
-    cpus = (os.cpu_count() or 4) if cpu_count is None else int(cpu_count)
-    if (_PLAT.get('is_win') and bring_front) or ((not _PLAT.get('is_win')) and cpus <= 6):
-        return _get_win_fill_lock()
-    return local_lock
-
-
 # ── Worker Task Loop with Proxy & WAF Isolation ─────────────────────────────
 WAVE_REFRESH_EVERY = 1000
 _CTX_WAF_DECAY_OK_STREAK = 5
@@ -8397,7 +8387,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 return False
         if not has_pwd:
             _use_lk, _use_bf = _needs_browser_drag_lock(shared_browser, n_tabs, cdp_per_worker=_use_cdp_def)
-            _eff_dlk = _resolve_drag_lock(_mlk, _use_lk, _use_bf)
+            _eff_dlk = (_get_win_fill_lock() if (_PLAT.get('is_win') and _use_bf) else _mlk) if _use_lk else None
             with contextlib.suppress(Exception):
                 p0._waf_f011 = False
             if not await solve_waf(p0, ctx, drag_lock=_eff_dlk, bring_front=_use_bf):
@@ -8427,7 +8417,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 return v(s) || v(b);
             }""")
             _use_lk2, _use_bf2 = _needs_browser_drag_lock(shared_browser, n_tabs, cdp_per_worker=_use_cdp_def)
-            _eff_dlk2 = _resolve_drag_lock(_mlk, _use_lk2, _use_bf2)
+            _eff_dlk2 = (_get_win_fill_lock() if (_PLAT.get('is_win') and _use_bf2) else _mlk) if _use_lk2 else None
             with contextlib.suppress(Exception):
                 p0._waf_f011 = False
             if has_slider and not await solve_waf(p0, ctx, drag_lock=_eff_dlk2, bring_front=_use_bf2):
@@ -8749,12 +8739,13 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         if _VPNPOOL_CFG.get('api_lease_dead'):
                             raise RuntimeError("ufasproxy lease expired/closed - stopping worker")
                         _use_lk_t, _use_bf_t = _needs_browser_drag_lock(shared_browser, n_tabs, cdp_per_worker=_use_cdp_def)
-                        _local_mlk = _get_browser_mouse_lock(cur_browser) if _use_lk_t else None
-                        _mlk = _resolve_drag_lock(_local_mlk, _use_lk_t, _use_bf_t)
                         if _use_lk_t and _PLAT.get('is_win') and _use_bf_t:
-                            _wflk = _local_mlk if cur_browser is not None else _mlk
+                            _win_fg_lk = _get_win_fill_lock()
+                            _mlk = _win_fg_lk
+                            _wflk = _get_browser_mouse_lock(cur_browser) if cur_browser is not None else _win_fg_lk
                         else:
-                            _wflk = (_local_mlk if _use_lk_t else contextlib.nullcontext()) if _use_cdp_def else (_get_win_fill_lock() if _PLAT.get('is_win') else _local_mlk)
+                            _mlk = _get_browser_mouse_lock(cur_browser) if _use_lk_t else None
+                            _wflk = (_mlk if _use_lk_t else contextlib.nullcontext()) if _use_cdp_def else (_get_win_fill_lock() if _PLAT.get('is_win') else _mlk)
                         kind, res_data = await asyncio.wait_for(
                             do_login_via_browser(
                                 p_tab, ctx, u, pw, wid, waf_lock=(waf_lock if _use_lk_t else None),
