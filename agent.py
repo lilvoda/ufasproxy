@@ -433,6 +433,8 @@ class MuseAgent:
         ram_cap = max(1, int((ram_mb - 600) // 350))
         cpu_mult = 1.5 if os.name == "nt" else 1.0
         cpu_cap = max(1, int(round(cpu_cores * speed_factor * cpu_mult)))
+        if os.name != "nt" and cpu_cores <= 4:
+            cpu_cap = min(cpu_cap, max(1, (cpu_cores * 3) // 4))
         rec_workers = max(1, min(20, ram_cap, cpu_cap))
         res = {
             "cpu_cores": cpu_cores,

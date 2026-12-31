@@ -149,13 +149,18 @@ def validate_supported_os_release(os_release_text: str) -> tuple[str, str]:
     return os_tag, pkg_mgr
 
 
-def compute_recommended_workers(cpu_cores: int, ram_mb: int, cpu_ops_per_ms: float) -> dict:
+def compute_recommended_workers(
+    cpu_cores: int, ram_mb: int, cpu_ops_per_ms: float, *, is_windows: bool = False
+) -> dict:
     cores = max(1, int(cpu_cores))
     mem = max(256, int(ram_mb))
     ops = float(cpu_ops_per_ms)
     speed_factor = max(0.6, min(1.5, ops / 180.0))
     ram_cap = max(1, int((mem - 600) // 350))
-    cpu_cap = max(1, int(round(cores * speed_factor * 1.5)))
+    cpu_mult = 1.5 if is_windows else 1.0
+    cpu_cap = max(1, int(round(cores * speed_factor * cpu_mult)))
+    if not is_windows and cores <= 4:
+        cpu_cap = min(cpu_cap, max(1, (cores * 3) // 4))
     rec = max(1, min(20, ram_cap, cpu_cap))
     return {
         "cpu_cores": cores,

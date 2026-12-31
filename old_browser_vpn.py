@@ -1308,8 +1308,8 @@ class SmartController:
                 return 'RECYCLE_BROWSER', {'cur_r': cur_r, 'peak_r': peak_r, 'reason': why_rec}
 
         # Severe VPN/Proxy WAF degradation after enough samples -> rotate IP
-        if can_rotate_vpn and (t - self.pause_until_t) >= 22.0 and (t - self.last_heal_t) >= 45.0:
-            bad_stat = (n_out >= 12 and (waf_r + tmo_r) >= 0.60)
+        if can_rotate_vpn and cur_r < 0.30 and (t - self.pause_until_t) >= 22.0 and (self.last_heal_t <= 0.0 or (t - self.last_heal_t) >= 75.0):
+            bad_stat = (n_out >= 16 and (waf_r + tmo_r) >= 0.70)
             heal_drop, _, _, _ = self.should_auto_heal(t)
             if bad_stat or (heal_drop and tag != 'LOCK' and not (tag == 'WAF' and (waf_r + tmo_r) < 0.25)):
                 why = f"WAF/TMO {int((waf_r+tmo_r)*100)}%" if bad_stat else f"{cur_r:.2f}/{peak_r:.2f}/s ({tag})"
@@ -2918,7 +2918,6 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
         use_touch = (
             _PLAT['is_termux_native']
             or (_PLAT['is_android'] and not _USING_PATCHRIGHT and not _USING_STEALTH_PATCH)
-            or (not _PLAT['is_win'] and not _PLAT['is_android'] and ctx is not None and hasattr(ctx, 'new_cdp_session'))
         )
         if not use_touch:
             R = lambda a, b: a + random.random() * (b - a)
@@ -3082,6 +3081,40 @@ _SLIDER_STATE_JS = """() => {
 
 _DISMISS_NOTICE_JS = "() => { const m = document.querySelector('.notice-mask'); if (!m) return false; const b = m.querySelector('button'); if (b) b.click(); m.remove(); return true; }"
 
+_REFRESH_SLIDER_SELECTORS = (
+    '#aliyunCaptcha-sliding-refresh',
+    '#aliyunCaptcha-sliding-fail-text',
+    '#aliyunCaptcha-btn-refresh',
+)
+
+async def _try_refresh_slider(page, stuck_right: bool = False) -> dict | None:
+    """Click Aliyun captcha refresh when failed/stuck and poll briefly for a fresh slider box."""
+    clicked_trusted = False
+    if hasattr(page, 'locator'):
+        for sel in _REFRESH_SLIDER_SELECTORS:
+            try:
+                loc = page.locator(sel).first
+                if await loc.count() > 0:
+                    await loc.click(timeout=1200)
+                    clicked_trusted = True
+                    break
+            except Exception:
+                pass
+    if not clicked_trusted:
+        await page.evaluate("""(stuckRight) => {
+            const rf = document.querySelector('#aliyunCaptcha-sliding-refresh, #aliyunCaptcha-btn-refresh, #aliyunCaptcha-sliding-fail-text, [id*="refresh"], [class*="refresh"], .aliyunCaptcha-refresh, .nc_iconfont, #aliyunCaptcha-sliding-body');
+            if (rf && (stuckRight || (document.body.innerText || '').includes('Verification failed'))) rf.click();
+        }""", bool(stuck_right))
+    refreshed_box = None
+    for _ in range(18):
+        await asyncio.sleep(0.25)
+        refreshed_box = await page.evaluate(_SLIDER_BOX_JS)
+        if refreshed_box and (refreshed_box.get('tx') is None or abs(refreshed_box['x'] - refreshed_box['tx']) <= 3):
+            break
+    if refreshed_box and _USING_PATCHRIGHT:
+        await asyncio.sleep(0.18)
+    return refreshed_box
+
 async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, bring_front: bool = False) -> bool:
     if _USING_PATCHRIGHT:
         with contextlib.suppress(Exception):
@@ -3095,16 +3128,36 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
         return True
 
     box = None
-    _mount_waits = (0.05, 0.05, 0.07, 0.09, 0.12, 0.15)
-    _mount_cap = 65 if _USING_PATCHRIGHT else 28
-    for _mi in range(_mount_cap):  # wait for cold Aliyun slider to mount (extend over high-RTT proxies like TrueProxies)
+    if st0.get('failed'):
         try:
-            box = await page.evaluate(_SLIDER_BOX_JS)
+            box = await _try_refresh_slider(page, stuck_right=True)
         except Exception:
             box = None
-        if box:
-            break
-        await asyncio.sleep(_mount_waits[_mi] if _mi < len(_mount_waits) else 0.18)
+    if not box:
+        _mount_waits = (0.05, 0.05, 0.07, 0.09, 0.12, 0.15)
+        _mount_cap = 35 if _USING_PATCHRIGHT else 28
+        for _mi in range(_mount_cap):  # wait for cold Aliyun slider to mount
+            try:
+                box = await page.evaluate(_SLIDER_BOX_JS)
+            except Exception:
+                box = None
+            if box:
+                break
+            if _mi == 2 and hasattr(page, 'locator'):
+                # If a failed/refresh prompt is already rendered without a slider knob, refresh immediately.
+                try:
+                    _has_rf = False
+                    for _rsel0 in _REFRESH_SLIDER_SELECTORS:
+                        if await page.locator(_rsel0).first.count() > 0:
+                            _has_rf = True
+                            break
+                    if _has_rf:
+                        box = await _try_refresh_slider(page, stuck_right=True)
+                        if box:
+                            break
+                except Exception:
+                    pass
+            await asyncio.sleep(_mount_waits[_mi] if _mi < len(_mount_waits) else 0.18)
     if not box:
         return False
 
@@ -3173,31 +3226,8 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                     cur_box = await page.evaluate(_SLIDER_BOX_JS)
                     stuck_right = bool(cur_box and cur_box.get('tx') is not None and (cur_box['x'] - cur_box['tx']) > 25)
                     if cur_box is None or stuck_right or _USING_PATCHRIGHT:
-                        _clicked_trusted = False
-                        if hasattr(page, 'locator'):
-                            for _rsel in ('#aliyunCaptcha-sliding-refresh', '#aliyunCaptcha-sliding-fail-text', '#aliyunCaptcha-btn-refresh'):
-                                try:
-                                    _rloc = page.locator(_rsel).first
-                                    if await _rloc.count() > 0:
-                                        await _rloc.click(timeout=1200)
-                                        _clicked_trusted = True
-                                        break
-                                except Exception:
-                                    pass
-                        if not _clicked_trusted:
-                            await page.evaluate("""(stuckRight) => {
-                                const rf = document.querySelector('#aliyunCaptcha-sliding-refresh, #aliyunCaptcha-btn-refresh, #aliyunCaptcha-sliding-fail-text, [id*="refresh"], [class*="refresh"], .aliyunCaptcha-refresh, .nc_iconfont, #aliyunCaptcha-sliding-body');
-                                if (rf && (stuckRight || (document.body.innerText || '').includes('Verification failed'))) rf.click();
-                            }""", bool(cur_box is None or stuck_right))
-                        refreshed_box = None
-                        for _ in range(18):
-                            await asyncio.sleep(0.25)
-                            refreshed_box = await page.evaluate(_SLIDER_BOX_JS)
-                            if refreshed_box and (refreshed_box.get('tx') is None or abs(refreshed_box['x'] - refreshed_box['tx']) <= 3):
-                                break
+                        refreshed_box = await _try_refresh_slider(page, stuck_right=bool(cur_box is None or stuck_right))
                         if refreshed_box:
-                            if _USING_PATCHRIGHT:
-                                await asyncio.sleep(0.18)
                             box = refreshed_box
                         elif cur_box:
                             box = cur_box
@@ -3304,7 +3334,8 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                             break
                     still = True
                     break
-                if _USING_PATCHRIGHT and not ver_req_evt.is_set() and not verdict_q and not t001_seen and (time.monotonic() - _drag_done_t) >= 2.2:
+                _ver_req_grace = 4.0 if PROXY_ENABLED else 2.2
+                if _USING_PATCHRIGHT and not ver_req_evt.is_set() and not verdict_q and not t001_seen and (time.monotonic() - _drag_done_t) >= _ver_req_grace:
                     still = True
                     mult = _next_mult(mult)
                     break
@@ -7493,12 +7524,12 @@ def _proxy_key(proxy: dict | None) -> tuple[str, str]:
 
 
 def _should_rotate_waf_ctx(did_vpn: bool, hard_waf: bool, ctx_waf_hits: int, acct_retries: int, pool_len: int) -> bool:
-    """Rotate context on VPN rotation, unsolved WAF, or repeated WAFs."""
+    """Rotate context on VPN rotation, consecutive/hard WAF failures, or repeated retries."""
     return bool(
         did_vpn
         or hard_waf
-        or ctx_waf_hits >= 2
-        or acct_retries >= 2
+        or ctx_waf_hits >= 4
+        or acct_retries >= 3
     )
 
 
@@ -7671,8 +7702,8 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     browser_state['zero_evt'].set()
 
     def _can_hotswap_cdp(force_respawn: bool = False) -> bool:
-        # Never reuse a CDP browser across IP rotations: Chrome keeps H2 proxy sockets and Aliyun state bound to the old IP.
-        if PROXY_ENABLED or (not _use_cdp_def) or force_respawn:
+        # Allow warm CDP reuse when local proxy bridge is owned so update_slot closes stale tunnels cleanly.
+        if (not _use_cdp_def) or force_respawn:
             return False
         if browser_state is not None and browser_state.get('force_recycle'):
             return False
@@ -8076,6 +8107,8 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     if PROXY_ENABLED:
                         _pb_obj, _pb_port, _pb_slot = owned_bridge_ref
                         _px_conf_hs = ctx_opts['proxy']
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(pages[0].goto('about:blank', wait_until='commit', timeout=2000), timeout=2.5)
                         if _pb_slot:
                             if _is_metered_slot_url(_px_conf_hs):
                                 _hs_ok = False
@@ -8083,7 +8116,8 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                 _hs_ok = bool(_pb_obj.update_slot(_pb_slot, _build_raw_proxy_url(_px_conf_hs)))
                         else:
                             _su_hs = _px_conf_hs.get('username') or ''
-                            if (not _is_metered_slot_url(_px_conf_hs)) or _pb_obj is not _METER_PROXY or _su_hs not in _pb_obj._slots:
+                            _same_m_slot = (prev_pk is None) or (_su_hs == prev_pk[1])
+                            if (not _is_metered_slot_url(_px_conf_hs)) or _pb_obj is not _METER_PROXY or _su_hs not in _pb_obj._slots or not _same_m_slot:
                                 _hs_ok = False
                     if _hs_ok:
                         if hasattr(ctx, 'clear_cookies'):
@@ -8129,8 +8163,10 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     t_ctx0 = time.monotonic()
                     owned_cdp_b = cdp_b
                     b = cur_browser = cdp_b
-                    if browser_state is not None and browser_state.get('force_recycle'):
+                    if browser_state is not None:
                         browser_state['force_recycle'] = False
+                        browser_state['born_ctx'] = stats['proxy_ctx']
+                        browser_state['born_chk'] = stats['checked']
                     if not cdp_b.contexts:
                         raise RuntimeError("Chrome CDP default context unavailable")
                     ctx = cdp_b.contexts[0]
@@ -8351,7 +8387,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
         except Exception:
             pass
 
-    async def _open_ready_ctx(max_tries: int = 0, rotate_ip: bool = False, rotate_reason: str = '') -> bool:
+    async def _open_ready_ctx(max_tries: int = 0, rotate_ip: bool = False, rotate_reason: str = '', force_respawn: bool = False) -> bool:
         nonlocal _last_ctx_err
         tries = int(max_tries) if max_tries > 0 else (2 if is_metered_slot else 3)
         if is_metered_slot:
@@ -8363,7 +8399,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 return False
             seen_ep = vpn_coord.epoch if vpn_coord else 0
             try:
-                if await asyncio.wait_for(open_context_and_page(rotate_ip=(rotate_ip or t > 0), rotate_reason=(rotate_reason or ('bad' if t > 0 else ''))), timeout=90.0):
+                if await asyncio.wait_for(open_context_and_page(rotate_ip=(rotate_ip or t > 0), force_respawn=(force_respawn and t == 0), rotate_reason=(rotate_reason or ('bad' if t > 0 else ''))), timeout=90.0):
                     if await asyncio.wait_for(ensure_slider_cleared(), timeout=50.0):
                         return True
                     if vpn_coord and t >= (tries - 1):
@@ -8392,7 +8428,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
     tab0_done = False
     ACCOUNTS_PER_CTX = 400 if is_metered_slot else 250
 
-    async def _recover_ctx(local_gen: int, reason: str, target_tab: int = 0, rotate_reason: str = ''):
+    async def _recover_ctx(local_gen: int, reason: str, target_tab: int = 0, rotate_reason: str = '', force_respawn: bool = False):
         nonlocal ctx_gen, ctx_accts, ctx_waf_hits, ctx_ok_streak, ctx_err_streak, slider_cleared, recovering
         t_rec = time.monotonic()
         async with ctx_cond:
@@ -8435,7 +8471,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             return True
                     except Exception:
                         pass
-            if await _open_ready_ctx(max_tries=(2 if is_metered_slot else 3), rotate_ip=True, rotate_reason=rotate_reason):
+            if await _open_ready_ctx(max_tries=(2 if is_metered_slot else 3), rotate_ip=True, rotate_reason=rotate_reason, force_respawn=force_respawn):
                 return True
             if is_metered_slot:
                 return False
@@ -8666,7 +8702,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         if my_gen == ctx_gen:
                             ctx_accts += 1
                             ctx_err_streak = 0
-                            ctx_waf_hits, ctx_ok_streak = _decay_ctx_waf_hits(ctx_waf_hits, ctx_ok_streak)
+                            ctx_waf_hits, ctx_ok_streak = _decay_ctx_waf_hits(ctx_waf_hits, ctx_ok_streak, threshold=(5 if is_metered_slot else 3))
                         waf_proxy_burned = False
                         if cur_proxy_info:
                             pk = _proxy_key(cur_proxy_info)
@@ -8846,7 +8882,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                 stats['waf_blocked'] += 1
                                 _PERF.on_outcome('WAF_BLK', 0.0)
                                 _PERF.record_stall('waf_blk', 2.0)
-                            _is_hard_waf = (err_msg == 'waf_challenge_unsolved') and (ctx_waf_hits >= 2 or _PROXY_WAF_STREAK.get(pk, 0) >= 2)
+                            _is_hard_waf = (err_msg == 'waf_challenge_unsolved') and (ctx_waf_hits >= 4 or _PROXY_WAF_STREAK.get(pk, 0) >= 3)
                             _is_px_tr = _is_px_exh or (_ret_pfx == '__px:')
                             _bump = 5 if _is_waf_blk else (3 if (_is_px_exh or _is_hard_waf) else 1)
                             _PROXY_FAILS[pk] = _PROXY_FAILS.get(pk, 0) + _bump
@@ -8871,8 +8907,9 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             ctx_waf_hits += 1
                             ctx_ok_streak = 0
                         _is_waf_blk = (err_msg == 'waf_ip_blocked')
-                        _hard_waf = (err_msg == 'waf_challenge_unsolved') and not (
-                            _use_cdp_def and _acct_retries[retry_key] < 2 and ctx_waf_hits < 2
+                        _slot_waf_streak = (_PROXY_WAF_STREAK.get(_proxy_key(cur_proxy_info), 0) + 1) if cur_proxy_info else 0
+                        _hard_waf = (err_msg == 'waf_challenge_unsolved') and (
+                            ctx_waf_hits >= 4 or _acct_retries[retry_key] >= 3 or _slot_waf_streak >= 3
                         )
                         _is_post_405 = (err_msg == 'waf_post_405')
                         _repeat_405 = False
@@ -8905,15 +8942,15 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                     _PROXY_WAF_STREAK[pk] = 0
                                     _maybe_rotate_vpnpool_slot(cur_proxy_info, reason='waf')
                             elif _is_post_405:
-                                _repeat_405 = (ctx_waf_hits >= 2 or _acct_retries[retry_key] >= 2)
+                                _repeat_405 = (ctx_waf_hits >= 4 or _acct_retries[retry_key] >= 3 or _PROXY_WAF_STREAK[pk] >= 3)
                                 if _repeat_405:
                                     _PROXY_FAILS[pk] = _PROXY_FAILS.get(pk, 0) + 3
                                     if _PROXY_FAILS[pk] >= 3 and not _is_metered_slot_url(cur_proxy_info) and _usable_gw_slot_count(pool) > 1:
                                         _PROXY_WAF_STREAK[pk] = 0
                                         _maybe_rotate_vpnpool_slot(cur_proxy_info, reason='waf')
-                            elif ctx_waf_hits >= 2 or _acct_retries[retry_key] >= 2 or _PROXY_WAF_STREAK[pk] >= 3:
+                            elif ctx_waf_hits >= 4 or _acct_retries[retry_key] >= 3 or _PROXY_WAF_STREAK[pk] >= 4:
                                 _PROXY_FAILS[pk] = _PROXY_FAILS.get(pk, 0) + 1
-                                if (_PROXY_FAILS[pk] >= 3 or _PROXY_WAF_STREAK[pk] >= 4) and not _is_metered_slot_url(cur_proxy_info) and _usable_gw_slot_count(pool) > 1:
+                                if (_PROXY_FAILS[pk] >= 4 or _PROXY_WAF_STREAK[pk] >= 4) and not _is_metered_slot_url(cur_proxy_info) and _usable_gw_slot_count(pool) > 1:
                                     _PROXY_WAF_STREAK[pk] = 0
                                     _maybe_rotate_vpnpool_slot(cur_proxy_info, reason='waf')
                         did_vpn = (await vpn_coord.on_waf_or_rate(seen_vpn_ep, 'WAF', browser_state, stats)) if (vpn_coord and _acct_retries[retry_key] in (1, 3)) else False
@@ -8931,7 +8968,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                     await asyncio.sleep(0.25)
                             else:
                                 await asyncio.sleep(2.5)
-                        if not await _recover_ctx(my_gen, waf_mode, target_tab=tab_idx, rotate_reason=('waf_blocked' if _is_waf_blk else 'waf')):
+                        if not await _recover_ctx(my_gen, waf_mode, target_tab=tab_idx, rotate_reason=('waf_blocked' if _is_waf_blk else 'waf'), force_respawn=_is_waf_blk):
                             raise RuntimeError(f"w{wid}_waf_rec:{_last_ctx_err}")
                         break
                     elif _should_req:
@@ -8952,8 +8989,8 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         done_item = True
                         if my_gen == ctx_gen:
                             ctx_err_streak += 1
-                        _req_mode = 'rotate' if (_is_hang_tmo or _is_px_req or kind == 'RATE' or _acct_retries[retry_key] >= 2 or ctx_err_streak >= 2) else 'waf_refresh'
-                        if not await _recover_ctx(my_gen, _req_mode, target_tab=tab_idx, rotate_reason=('' if _is_hang_tmo else ('waf' if kind == 'RATE' else 'bad'))):
+                        _req_mode = 'rotate' if (_is_hang_tmo or _is_px_req or kind == 'RATE' or _acct_retries[retry_key] >= 2 or ctx_err_streak >= 3) else 'waf_refresh'
+                        if not await _recover_ctx(my_gen, _req_mode, target_tab=tab_idx, rotate_reason=('' if _is_hang_tmo else ('waf' if kind == 'RATE' else 'bad')), force_respawn=_is_hang_tmo):
                             raise RuntimeError(f"w{wid}_rate_rec:{_last_ctx_err}")
                         break
                     else:
@@ -8970,8 +9007,8 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             await vpn_coord.on_waf_or_rate(seen_vpn_ep, err_msg[:20] or 'net_err', browser_state, stats)
                         if my_gen == ctx_gen:
                             ctx_err_streak += 1
-                        err_mode = 'rotate' if (_is_hang_tmo or _acct_retries[retry_key] >= 2 or ctx_err_streak >= 2) else 'waf_refresh'
-                        if not await _recover_ctx(my_gen, err_mode, target_tab=tab_idx, rotate_reason=('bad' if _is_net_err else '')):
+                        err_mode = 'rotate' if (_is_hang_tmo or _acct_retries[retry_key] >= 2 or ctx_err_streak >= 3) else 'waf_refresh'
+                        if not await _recover_ctx(my_gen, err_mode, target_tab=tab_idx, rotate_reason=('bad' if _is_net_err else ''), force_respawn=_is_hang_tmo):
                             raise RuntimeError(f"w{wid}_err_rec:{_last_ctx_err}")
             except BaseException:
                 if not done_item and not requeued:
@@ -9234,6 +9271,8 @@ def _calc_auto_safe_cap(cpus: float, avail_mb: float, t1_js_ms: float, steal_pct
     cap = max(2, int(round(cpus * mult)))
     if _PLAT['is_android']:
         cap = min(cap, 6)
+    elif (not _PLAT.get('is_win')) and cpus <= 4.0:
+        cap = min(cap, 3)
     return max(1, min(24, ram_cap, cap))
 
 async def _benchmark_vps_capacity(browser, hw: dict | None = None, choose_two_tab: bool = True, cdp_per_worker: bool = False) -> tuple[int, bool, int, str]:
@@ -10723,6 +10762,9 @@ async def async_main():
         _PROXY_WAF_STREAK.clear()
         stats['total'] = len(queue)
         stats['start'] = time.time()
+        for _sl in browser_slots:
+            _sl['state']['born_ctx'] = stats['proxy_ctx']
+            _sl['state']['born_chk'] = stats['checked']
         _PERF.reset()
         _PERF.configure_workers(min_w=min(2, start_w, spawn_w), start_w=start_w, max_w=spawn_w, auto_scale=bool(auto_workers))
         stats['workers_total'] = spawn_w

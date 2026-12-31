@@ -2051,7 +2051,7 @@ class GatewayServer:
     QUARANTINE_COOLDOWN_S = 21600.0
     HANDSHAKE_DEAD_COOLDOWN_S = 14400.0
     MIN_REST_COOLDOWN_S = 60.0
-    SLOW_RTT_MS = 2500
+    SLOW_RTT_MS = 1200
     MAX_BODY_BYTES = 65536
     MAX_AUTH_ADD_BODY_BYTES = 16 * 1024 * 1024
     AUTH_CHECK_TTL_S = 600.0
@@ -2071,6 +2071,7 @@ class GatewayServer:
     AUTH_FAIL_MAX_IPS = 2048
     NORD_MAX_CONCURRENT_HANDSHAKES = 4
     NORD_HANDSHAKE_SPACING_S = 0.5
+    NORD_POST_STOP_GRACE_S = 6.0
 
     def __init__(
         self,
@@ -2180,6 +2181,7 @@ class GatewayServer:
         self._nord_handshake_sem = asyncio.Semaphore(self.NORD_MAX_CONCURRENT_HANDSHAKES)
         self._nord_pace_lock = asyncio.Lock()
         self._nord_last_handshake_mono: float | None = None
+        self._nord_auth_grace_until: dict[str, float] = {}
         self._rr_idx = 0
         self._server: asyncio.AbstractServer | None = None
         self._reaper_task: asyncio.Task[None] | None = None
@@ -2244,7 +2246,7 @@ class GatewayServer:
         cfg_buckets: list[tuple[str, str, int, int, int, int, int, tuple[int, ...], tuple[tuple[int, str, str, int, str, int, str, str], ...]]] = []
         ak_seen: set[str] = set()
         for (ak, prov, tier), items in buckets_map.items():
-            rb = 0 if tier <= 2 else (1 if tier == 3 else 2)
+            rb = 0 if tier <= 1 else (1 if tier == 2 else (2 if tier == 3 else 3))
             pord = self._PROVIDER_ORDER.get(prov, 99)
             caps = [it[5] for it in items]
             min_cap = min(caps)
@@ -2550,8 +2552,8 @@ class GatewayServer:
         tier = meta[1] if meta else _ovpn_region_tier(cfg)
         if tier <= 2:
             t02_cnt = self._prov_t02_counts.get(prov, 0)
-            return min(self.COOLDOWN_S, max(120.0, min(300.0, t02_cnt * 2.5)))
-        return self.COOLDOWN_S
+            return min(90.0, max(45.0, t02_cnt * 0.75))
+        return min(120.0, self.COOLDOWN_S)
 
     def _provider_low_ready(self, prov: str, now: float) -> bool:
         bmap = self._prov_unique_cfgs.get(prov)
@@ -2575,13 +2577,44 @@ class GatewayServer:
             targets.update(self._prov_by_ip.get((meta[0], meta[5]), ()))
         return targets
 
-    def _mark_cooldown(self, cfg: str, duration_s: float | None = None) -> None:
+    def _cfg_auth_key(self, cfg: str) -> str:
+        meta = self._cfg_meta.get(cfg)
+        if meta is not None:
+            return meta[2]
+        return self._cfg_auth.get(cfg, self._auth_file) or os.path.dirname(os.path.abspath(cfg))
+
+    def _record_nord_grace(self, cfg: str) -> None:
+        if not cfg:
+            return
+        meta = self._cfg_meta.get(cfg)
+        prov = meta[0] if meta else _provider_label(cfg)
+        if prov != "nord":
+            return
+        ak = self._cfg_auth_key(cfg)
+        if not ak:
+            return
+        until = time.monotonic() + self.NORD_POST_STOP_GRACE_S
+        self._nord_auth_grace_until[ak] = max(self._nord_auth_grace_until.get(ak, 0.0), until)
+        self._auth_cooldowns[ak] = max(self._auth_cooldowns.get(ak, 0.0), until)
+
+    def _mark_cooldown(
+        self,
+        cfg: str,
+        duration_s: float | None = None,
+        sibling_duration_s: float | None = None,
+    ) -> None:
         if cfg:
             now = time.monotonic()
             dur = self.COOLDOWN_S if duration_s is None else duration_s
-            exp = max(self._cooldowns.get(cfg, 0.0), now + dur)
+            sib_dur = dur if sibling_duration_s is None else sibling_duration_s
+            cfg_ak = self._cfg_auth_key(cfg)
             for sib in self._cooldown_targets(cfg):
-                if exp > self._cooldowns.get(sib, 0.0):
+                same_auth = sib == cfg or self._cfg_auth_key(sib) == cfg_ak
+                eff_dur = dur if same_auth else sib_dur
+                if eff_dur <= 0.0 and sib != cfg:
+                    continue
+                exp = max(self._cooldowns.get(sib, 0.0), now + eff_dur)
+                if exp > self._cooldowns.get(sib, 0.0) or sib not in self._cooldowns:
                     self._cooldowns[sib] = exp
                     self._cooldown_started[sib] = (now, exp)
 
@@ -2646,7 +2679,7 @@ class GatewayServer:
                 self._fail_streaks[sib] = max(self._fail_streaks.get(sib, 0), streak)
         meta = self._cfg_meta.get(cfg)
         prov = meta[0] if meta else _provider_label(cfg)
-        ak = meta[2] if meta else (self._cfg_auth.get(cfg, self._auth_file) or os.path.dirname(os.path.abspath(cfg)))
+        ak = self._cfg_auth_key(cfg)
         fail_kinds = getattr(self.slot_manager, "_last_fail_kind", None)
         fail_kind = fail_kinds.pop(os.path.abspath(cfg), "") if isinstance(fail_kinds, dict) else ""
         auth_ev = getattr(self.slot_manager, "_auth_failed_events", {})
@@ -2654,8 +2687,18 @@ class GatewayServer:
         is_auth_fail = (fail_kind == "auth") or (
             fail_kind == "" and ev_ts is not None and (now - ev_ts) < 15.0
         )
+        has_active_on_auth = any(
+            self._cfg_auth_key(rc) == ak
+            for rc in self._reserved_cfgs.values()
+            if rc and rc != cfg
+        )
 
-        if fail_kind in ("dns", "auth") or is_auth_fail:
+        sib_dur: float | None = None
+        if is_auth_fail and prov == "nord":
+            # Nord session-cap / grace collisions are per-account: never 21,600s-quarantine across sibling Nord accounts.
+            dur = min(self.MAX_FAIL_COOLDOWN_S, max(self.COOLDOWN_S, self.COOLDOWN_S * min(3, streak)))
+            sib_dur = 0.0
+        elif fail_kind in ("dns", "auth") or is_auth_fail:
             dur = max(self.COOLDOWN_S, self.QUARANTINE_COOLDOWN_S)
             for sib in targets:
                 self._fail_streaks[sib] = max(self._fail_streaks.get(sib, 0), 5)
@@ -2670,7 +2713,9 @@ class GatewayServer:
             steps = (base, base * 2.0, base * 3.0)
             dur = min(self.MAX_FAIL_COOLDOWN_S, steps[min(len(steps) - 1, streak - 1)])
         dur = max(self.COOLDOWN_S, dur)
-        self._mark_cooldown(cfg, dur)
+        self._mark_cooldown(cfg, dur, sibling_duration_s=sib_dur)
+        if prov == "nord" and fail_kind not in ("probe", "probe_ban", "dns"):
+            self._record_nord_grace(cfg)
         if fail_kind != "probe_ban":
             self._record_provider_outcome(cfg, ok=False)
         if fail_kind in ("probe", "probe_ban", "dns"):
@@ -2679,13 +2724,12 @@ class GatewayServer:
         if not is_auth_fail:
             # Non-auth handshake/timeout failures are per-server, never an account-wide credential ban.
             return
-        has_active_on_auth = any(
-            (self._cfg_meta[rc][2] if rc in self._cfg_meta else (self._cfg_auth.get(rc, self._auth_file) or os.path.dirname(os.path.abspath(rc)))) == ak
-            for rc in self._reserved_cfgs.values()
-            if rc and rc != cfg
-        )
         if has_active_on_auth:
-            # Account is alive; transient session-cap collision after rotation only needs a brief pause.
+            # Account is alive; transient session-cap collision after rotation only needs a brief pause
+            # and must not poison _auth_failed_events used by _probe_auth_dir.
+            if isinstance(auth_ev, dict):
+                auth_ev.pop(ak, None)
+                auth_ev.pop(os.path.dirname(os.path.abspath(cfg)), None)
             self._auth_cooldowns[ak] = max(self._auth_cooldowns.get(ak, 0.0), time.monotonic() + 18.0)
         else:
             a_streak = self._auth_fail_streaks.get(ak, 0) + 3
@@ -2710,6 +2754,11 @@ class GatewayServer:
         if _provider_label(cfg) != "nord":
             yield
             return
+        ak = self._cfg_auth_key(cfg)
+        grace_until = self._nord_auth_grace_until.get(ak, 0.0) if ak else 0.0
+        grace_wait = grace_until - time.monotonic()
+        if grace_wait > 0:
+            await asyncio.sleep(min(self.NORD_POST_STOP_GRACE_S, grace_wait))
         async with self._nord_handshake_sem:
             async with self._nord_pace_lock:
                 if self._nord_last_handshake_mono is not None:
@@ -2732,8 +2781,8 @@ class GatewayServer:
         ("hma", 2),
     )
     _PROVIDER_ORDER = {
-        "proton": 0, "surfshark": 1, "nord": 2, "purevpn": 3,
-        "pia": 4, "express": 5, "cyberghost": 6, "hma": 7,
+        "cyberghost": 0, "nord": 1, "surfshark": 2, "purevpn": 3,
+        "pia": 4, "express": 5, "proton": 6, "hma": 7,
     }
 
     @staticmethod
@@ -2819,6 +2868,82 @@ class GatewayServer:
         has_auth_cd = any(auth_cd_get(ak, 0.0) > now for ak in self._ak_list)
         skip_modes = (True, False) if has_auth_cd else (True,)
 
+        def _scan_cooldown_buckets(
+            max_rb: int | None = None,
+            require_healthy_rested: bool = False,
+        ) -> tuple[int, str, str, int, str, int, str, str] | None:
+            best_cd_key: tuple[int, ...] | None = None
+            best_cd_item: tuple[int, str, str, int, str, int, str, str] | None = None
+            for is_avoid, rb, p_score, a_cnt, tier, pord, var_cap, idxs, items in elig_buckets:
+                if max_rb is not None and rb > max_rb:
+                    break
+                if best_cd_key is not None and (0, 0, is_avoid, 0, 0, 0, 0, 0, 0, rb, p_score) > best_cd_key[:11]:
+                    break
+                blen = len(items)
+                start = bisect.bisect_left(idxs, rr_idx)
+                if start >= blen:
+                    start = 0
+                step = 1 if (blen <= 96 or require_healthy_rested) else max(1, blen // 48)
+                for off in range(0, blen, step):
+                    it = items[(start + off) % blen]
+                    if var_cap and it[5] > 0 and a_cnt >= it[5]:
+                        continue
+                    c = it[1]
+                    if c in used:
+                        continue
+                    ip_used = 1 if (it[7] and it[7] in used_ips) else 0
+                    bname_used = 1 if it[6] in used_bnames else 0
+                    if require_healthy_rested and (ip_used or bname_used):
+                        continue
+                    exp = cd_get(c, 0.0)
+                    rec = cd_started_get(c)
+                    if rec is not None and rec[1] == exp:
+                        rested_s = max(0.0, now - rec[0])
+                    else:
+                        rested_s = max(0.0, clean_cd_fn(c) - max(0.0, exp - now))
+                    rest_lt = 1 if rested_s < min_rest_s else 0
+                    f_s = fs_get(c, 0)
+                    w_s = ws_get(c, 0)
+                    hard_bad = 1 if hb_get(c, 0.0) > now else 0
+                    rv = rtt_get(c)
+                    if rv is None:
+                        rbk, is_slow = 1, 0
+                    else:
+                        rvi = int(rv)
+                        is_slow = 1 if rvi >= slow_rtt_ms else 0
+                        rbk = 0 if rvi < 450 else (1 if rvi < 800 else (2 if rvi < 1200 else 3))
+                    if require_healthy_rested and (rest_lt or f_s > 0 or w_s > 0 or hard_bad or is_slow):
+                        continue
+                    rem15 = int(max(0.0, exp - now) // 15)
+                    rem120 = int(max(0.0, exp - now) // 120)
+                    k = (
+                        ip_used,
+                        bname_used,
+                        is_avoid,
+                        hard_bad,
+                        1 if f_s >= 3 else 0,
+                        1 if (f_s > 0 or w_s > 0) else 0,
+                        1 if w_s > 0 else 0,
+                        is_slow,
+                        rest_lt,
+                        rb,
+                        p_score,
+                        rem120,
+                        a_cnt,
+                        tier,
+                        rbk,
+                        f_s + w_s,
+                        rem15,
+                        pord,
+                        (it[0] - rr_idx) % n,
+                    )
+                    if best_cd_key is None or k < best_cd_key:
+                        best_cd_key = k
+                        best_cd_item = it
+                        if k[:9] == (0, 0, is_avoid, 0, 0, 0, 0, 0, 0) and (rbk == 0 or not fast_cfgs) and rem15 == 0:
+                            break
+            return best_cd_item
+
         for skip_bad_auth in skip_modes:
             elig_buckets: list[
                 tuple[int, int, int, int, int, int, bool, tuple[int, ...], tuple[tuple[int, str, str, int, str, int, str, str], ...]]
@@ -2879,7 +3004,13 @@ class GatewayServer:
                         if k[0] == 0 and k[1] == 0 and is_slow == 0 and (rbk == 0 or not fast_cfgs):
                             break
 
-            if best_fresh_item is not None:
+            if best_fresh_item is not None and best_fresh_key is not None:
+                # Prefer rested healthy Tier 0..2 configs before spilling into >1200ms / Tier 3-4 servers.
+                if allow_cooldown_fallback and (best_fresh_key[4] >= 2 or best_fresh_key[3] == 1):
+                    rested_t02 = _scan_cooldown_buckets(max_rb=1, require_healthy_rested=True)
+                    if rested_t02 is not None:
+                        self._rr_idx = (rested_t02[0] + 1) % n
+                        return rested_t02[1]
                 chosen_i, chosen_c = best_fresh_item[0], best_fresh_item[1]
                 prev_exp = cd_get(chosen_c, 0.0)
                 if prev_exp > 0.0 and (now - prev_exp) >= self.COOLDOWN_S:
@@ -2894,69 +3025,7 @@ class GatewayServer:
                 continue
 
             # Pass 2: cooldown fallback with bucket lower-bound pruning and bounded sampling on large buckets.
-            best_cd_key: tuple[int, ...] | None = None
-            best_cd_item: tuple[int, str, str, int, str, int, str, str] | None = None
-            for is_avoid, rb, p_score, a_cnt, tier, pord, var_cap, idxs, items in elig_buckets:
-                if best_cd_key is not None and (0, 0, is_avoid, 0, 0, 0, 0, 0, 0, rb, p_score) > best_cd_key[:11]:
-                    break
-                blen = len(items)
-                start = bisect.bisect_left(idxs, rr_idx)
-                if start >= blen:
-                    start = 0
-                step = 1 if blen <= 96 else max(1, blen // 48)
-                for off in range(0, blen, step):
-                    it = items[(start + off) % blen]
-                    if var_cap and it[5] > 0 and a_cnt >= it[5]:
-                        continue
-                    c = it[1]
-                    if c in used:
-                        continue
-                    exp = cd_get(c, 0.0)
-                    rec = cd_started_get(c)
-                    if rec is not None and rec[1] == exp:
-                        rested_s = max(0.0, now - rec[0])
-                    else:
-                        rested_s = max(0.0, clean_cd_fn(c) - max(0.0, exp - now))
-                    rest_lt = 1 if rested_s < min_rest_s else 0
-                    f_s = fs_get(c, 0)
-                    w_s = ws_get(c, 0)
-                    hard_bad = 1 if hb_get(c, 0.0) > now else 0
-                    rv = rtt_get(c)
-                    if rv is None:
-                        rbk, is_slow = 1, 0
-                    else:
-                        rvi = int(rv)
-                        is_slow = 1 if rvi >= slow_rtt_ms else 0
-                        rbk = 0 if rvi < 450 else (1 if rvi < 800 else (2 if rvi < 1200 else 3))
-                    rem15 = int(max(0.0, exp - now) // 15)
-                    rem120 = int(max(0.0, exp - now) // 120)
-                    k = (
-                        1 if (it[7] and it[7] in used_ips) else 0,
-                        1 if it[6] in used_bnames else 0,
-                        is_avoid,
-                        hard_bad,
-                        1 if f_s >= 3 else 0,
-                        1 if (f_s > 0 or w_s > 0) else 0,
-                        1 if w_s > 0 else 0,
-                        is_slow,
-                        rest_lt,
-                        rb,
-                        p_score,
-                        rem120,
-                        a_cnt,
-                        tier,
-                        rbk,
-                        f_s + w_s,
-                        rem15,
-                        pord,
-                        (it[0] - rr_idx) % n,
-                    )
-                    if best_cd_key is None or k < best_cd_key:
-                        best_cd_key = k
-                        best_cd_item = it
-                        if k[:9] == (0, 0, is_avoid, 0, 0, 0, 0, 0, 0) and (rbk == 0 or not fast_cfgs) and rem15 == 0:
-                            break
-
+            best_cd_item = _scan_cooldown_buckets(max_rb=None, require_healthy_rested=False)
             if best_cd_item is not None:
                 self._rr_idx = (best_cd_item[0] + 1) % n
                 return best_cd_item[1]
@@ -3158,7 +3227,8 @@ class GatewayServer:
                 if active_crash:
                     self._mark_failed(cfg)
                 else:
-                    self._mark_cooldown(cfg, self._clean_cooldown_for(cfg))
+                    self._mark_cooldown(cfg, self._clean_cooldown_for(cfg), sibling_duration_s=0.0)
+                    self._record_nord_grace(cfg)
                 if active_crash and entry is not None:
                     bridge = entry.bridge
                     entry.bridge = None
@@ -3890,8 +3960,12 @@ class GatewayServer:
                         os.path.basename(old_cfg),
                     )
                 else:
+                    sib_cd: float | None = 0.0
                     if old_cfg and rot_reason in ("waf", "ban", "bad"):
-                        rot_cd = min(self.MAX_FAIL_COOLDOWN_S, max(600.0, self.COOLDOWN_S * 2.0))
+                        meta = self._cfg_meta.get(old_cfg)
+                        old_tier = meta[1] if meta is not None else _ovpn_region_tier(old_cfg)
+                        rot_cd = 150.0 if old_tier <= 2 else 210.0
+                        sib_cd = 45.0
                         if rot_reason == "waf":
                             self._record_provider_outcome(old_cfg, ok=False)
                     else:
@@ -3903,8 +3977,9 @@ class GatewayServer:
                             meta = self._cfg_meta.get(old_cfg)
                             prov = meta[0] if meta is not None else _provider_label(old_cfg)
                             if self._provider_low_ready(prov, time.monotonic()):
-                                rot_cd = min(rot_cd, 120.0)
-                    self._mark_cooldown(old_cfg, rot_cd)
+                                rot_cd = min(rot_cd, 45.0)
+                    self._mark_cooldown(old_cfg, rot_cd, sibling_duration_s=sib_cd)
+                    self._record_nord_grace(old_cfg)
                 if not old_cfg or self._reserved_cfgs.get(entry.slot) == old_cfg:
                     self._reserved_cfgs.pop(entry.slot, None)
 
@@ -4091,7 +4166,8 @@ class GatewayServer:
             async with self._lock:
                 self._leases.pop(lease_id, None)
                 for cfg in rel_cfgs:
-                    self._mark_cooldown(cfg, min(120.0, self.COOLDOWN_S))
+                    self._mark_cooldown(cfg, min(90.0, self.COOLDOWN_S), sibling_duration_s=0.0)
+                    self._record_nord_grace(cfg)
                 for s in slots:
                     self._slot_owners.pop(s, None)
                     self._reserved_cfgs.pop(s, None)
@@ -4392,8 +4468,9 @@ class GatewayServer:
         checked_prev = float((self._auth_status_cache.get(abs_d) or {}).get("checked_at") or 0)
         has_recent_auth_fail = ev_ts is not None and (time.monotonic() - ev_ts) < self.AUTH_CHECK_TTL_S and ev_ts > 0
         cap = self._auth_cap_for(auth_file, ovpns[0])
-        at_cap_live = has_live_slot and not has_recent_auth_fail and cap > 0 and active_counts.get(abs_d, 0) >= cap
-        if (not force or at_cap_live) and has_live_slot and not has_recent_auth_fail:
+        active_dir_cnt = active_counts.get(abs_d, 0)
+        at_cap_live = has_live_slot and cap > 0 and active_dir_cnt >= cap
+        if at_cap_live or (not force and has_live_slot):
             self._auth_status_cache[abs_d] = {"status": "OK", "checked_at": int(now_wall)}
             return "OK"
 
@@ -4408,7 +4485,8 @@ class GatewayServer:
             return "OK"
 
         probe_fn = self._auth_probe_fn or self._default_auth_probe
-        target_cfgs = ovpns[:2]
+        probe_limit = max(1, min(2, cap - active_dir_cnt)) if (has_live_slot and cap > 0) else 2
+        target_cfgs = ovpns[:probe_limit]
         need_fails = len(target_cfgs)
         auth_fails = 0
         for cfg in target_cfgs:
@@ -4427,9 +4505,9 @@ class GatewayServer:
             if st == "AUTH_FAILED":
                 auth_fails += 1
 
-        if auth_fails >= need_fails and need_fails > 0 and not at_cap_live:
+        if auth_fails >= need_fails and need_fails > 0 and not at_cap_live and (force or not has_live_slot):
             final_st = "AUTH_FAILED"
-        elif has_live_slot and not has_recent_auth_fail:
+        elif has_live_slot:
             # Alive tunnel already passing traffic; extra probe may hit per-account connection cap.
             final_st = "OK"
         else:

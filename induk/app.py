@@ -214,7 +214,7 @@ def _validate_safe_id(val: str, label: str = "id") -> str:
 class RegisterNodeBody(BaseModel):
     vps_id: str = Field(min_length=1, max_length=64, pattern=_VPS_ID_RE)
     name: str = ""
-    default_workers: int = Field(default=4, ge=1, le=30)
+    default_workers: int = Field(default=3, ge=1, le=30)
     os_info: str = ""
     owner_user: str = ""
 
@@ -285,9 +285,9 @@ class AutoIdleConfigBody(BaseModel):
     enabled: bool = True
     idle_minutes: int = Field(default=5, ge=1, le=120)
     count: int = Field(default=50000, ge=1000, le=200000)
-    default_workers: int = Field(default=4, ge=1, le=30)
+    default_workers: int = Field(default=3, ge=1, le=30)
     default_tabs: int = Field(default=2, ge=1, le=6)
-    default_browsers: int = Field(default=4, ge=0, le=8)
+    default_browsers: int = Field(default=3, ge=0, le=8)
     skip_windows: bool = True
 
 
@@ -528,7 +528,7 @@ class JobDispatchBody(BaseModel):
 class VipBootstrapBody(BaseModel):
     vps_id: str = Field(min_length=1, max_length=64, pattern=_VPS_ID_RE)
     name: str = ""
-    default_workers: int = Field(default=4, ge=1, le=30)
+    default_workers: int = Field(default=3, ge=1, le=30)
     owner_user: str = ""
 
 
@@ -686,6 +686,35 @@ def _validate_checker_args(raw_args: list[str]) -> list[str]:
     if pending_flag:
         raise HTTPException(status_code=400, detail=f"{pending_flag} requires a value")
     return clean
+
+
+def _normalize_checker_sizing_args(
+    raw_args: list[str] | None, *, workers: int, tabs: int, browsers: int
+) -> tuple[list[str], int, int, int]:
+    """Strip stale worker/tab/browser flags and prepend normalized fleet sizing."""
+    eff_workers = max(1, min(30, int(workers)))
+    eff_tabs = max(1, min(6, int(tabs)))
+    eff_browsers = max(0, min(8, int(browsers)))
+    filtered_args: list[str] = []
+    skip_next = False
+    for tok in (str(x) for x in (raw_args or [])):
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("--workers", "-w", "--tabs", "--browsers"):
+            skip_next = True
+            continue
+        if tok.startswith(("--workers=", "-w=", "--tabs=", "--browsers=")):
+            continue
+        if tok in ("--two-tab", "--no-two-tab"):
+            continue
+        filtered_args.append(tok)
+    eff_args = ["--tabs", str(eff_tabs), "--two-tab" if eff_tabs >= 2 else "--no-two-tab"]
+    if eff_browsers > 0:
+        eff_args.extend(["--browsers", str(eff_browsers)])
+    eff_args.extend(filtered_args)
+    eff_args.extend(["--workers", str(eff_workers)])
+    return eff_args, eff_workers, eff_tabs, eff_browsers
 
 
 class MigrateIndukBody(BaseModel):
@@ -1692,9 +1721,9 @@ def create_app(
             "enabled": True,
             "idle_minutes": 5,
             "count": 50000,
-            "default_workers": 4,
+            "default_workers": 3,
             "default_tabs": 2,
-            "default_browsers": 4,
+            "default_browsers": 3,
             "skip_windows": True,
         }
         if not os.path.isfile(_auto_idle_path):
@@ -6004,7 +6033,7 @@ def create_app(
             if not lines:
                 raise HTTPException(status_code=400, detail="Combo list is empty")
             weights = {
-                vid: (1 if body.split_strategy == "even" else int((by_id.get(vid) or {}).get("default_workers") or 4))
+                vid: (1 if body.split_strategy == "even" else int((by_id.get(vid) or {}).get("default_workers") or 3))
                 for vid in dedup_ids
             }
             assignments = split_combos(lines, weights)
@@ -6654,29 +6683,12 @@ def create_app(
                     return
                 dispatch_count = int(cur_job.get("generated") or count)
 
-            eff_workers = max(1, min(30, int(default_workers)))
-            eff_tabs = max(1, min(6, int(default_tabs)))
-            eff_browsers = max(0, min(8, int(default_browsers)))
-            raw_args = [str(x) for x in ((last_start or {}).get("args") or [])]
-            filtered_args: list[str] = []
-            skip_next = False
-            for tok in raw_args:
-                if skip_next:
-                    skip_next = False
-                    continue
-                if tok in ("--workers", "-w", "--tabs", "--browsers"):
-                    skip_next = True
-                    continue
-                if tok.startswith(("--workers=", "-w=", "--tabs=", "--browsers=")):
-                    continue
-                if tok in ("--two-tab", "--no-two-tab"):
-                    continue
-                filtered_args.append(tok)
-            eff_args = ["--tabs", str(eff_tabs), "--two-tab" if eff_tabs >= 2 else "--no-two-tab"]
-            if eff_browsers > 0:
-                eff_args.extend(["--browsers", str(eff_browsers)])
-            eff_args.extend(filtered_args)
-            eff_args.extend(["--workers", str(eff_workers)])
+            eff_args, eff_workers, eff_tabs, eff_browsers = _normalize_checker_sizing_args(
+                (last_start or {}).get("args"),
+                workers=default_workers,
+                tabs=default_tabs,
+                browsers=default_browsers,
+            )
             disp = await _dispatch_job_internal(
                 JobDispatchBody(
                     vps_ids=[vid],
@@ -6773,9 +6785,9 @@ def create_app(
         stagger_s = float(stagger_override) if stagger_override is not None else (12.0 if auto_idle_poll_s > 0 else 0.0)
         skip_win = bool(auto_idle_cfg.get("skip_windows", True))
         gen_cnt = max(1000, min(200000, int(auto_idle_cfg.get("count") or 50000)))
-        def_workers = max(1, min(30, int(auto_idle_cfg.get("default_workers") or 4)))
+        def_workers = max(1, min(30, int(auto_idle_cfg.get("default_workers") or 3)))
         def_tabs = max(1, min(6, int(auto_idle_cfg.get("default_tabs") or 2)))
-        def_browsers = max(0, min(8, int(auto_idle_cfg.get("default_browsers") if auto_idle_cfg.get("default_browsers") is not None else 4)))
+        def_browsers = max(0, min(8, int(auto_idle_cfg.get("default_browsers") if auto_idle_cfg.get("default_browsers") is not None else 3)))
         base_wait = (
             max(0.0, (_auto_idle_last_trigger_ts[0] + stagger_s) - now)
             if (stagger_s > 0.0 and _auto_idle_last_trigger_ts[0] > 0.0)
@@ -7950,7 +7962,7 @@ def create_app(
         if not lines:
             raise HTTPException(status_code=400, detail="Server file has no valid combos")
         weights = {
-            vid: (1 if body.split_strategy == "even" else int((by_id.get(vid) or {}).get("default_workers") or 4))
+            vid: (1 if body.split_strategy == "even" else int((by_id.get(vid) or {}).get("default_workers") or 3))
             for vid in dedup_ids
         }
         assignments = split_combos(lines, weights)
@@ -8443,6 +8455,7 @@ def create_app(
                 )
         reserved_pending = False
         reserved_vpn = 0
+        owner_node_count = await db.count_nodes(eff_owner) if is_own else 0
         try:
             async with broker_lock:
                 _prune_expired_broker_leases_locked(time.time())
@@ -8478,7 +8491,7 @@ def create_app(
             chosen_gw_url = pool[0]["url"] if pool else ""
             chosen_gw_tok = pool[0]["token"] if pool else ""
 
-            if hyb_enabled_pre and hyb_max_vpn_pre == 0 and pool and cap_stale:
+            if ((hyb_enabled_pre and hyb_max_vpn_pre == 0) or (is_own and owner_node_count >= 10)) and pool and cap_stale:
                 await _refresh_gw_cap(pool, timeout_s=3.0)
 
             async with broker_lock:
@@ -8505,6 +8518,12 @@ def create_app(
                     and not (replace_flag and v.get("owner") == eff_owner and v.get("vps_id") == vps_id)
                 ) + pending_vpn_slots[0]
                 gw_max_known = int(_gw_cap_cache.get("max_slots") or 0)
+                per_node_vpn_cap: int | None = None
+                if is_own and owner_node_count >= 10 and gw_max_known >= 20:
+                    gw_usable_k = max(1, gw_max_known - 1)
+                    def_w_cap = max(1, min(30, int(auto_idle_cfg.get("default_workers") or 3)))
+                    fair_share = max(2, gw_usable_k // max(1, owner_node_count))
+                    per_node_vpn_cap = max(3, min(def_w_cap + 1, fair_share))
                 if hyb_max_vpn < 0:
                     vpn_budget: int | None = 0
                 elif hyb_max_vpn > 0:
@@ -8518,15 +8537,23 @@ def create_app(
                         vpn_req = 0
                     else:
                         node_vpn_cap = _per_node_vpn_target_locked(count, vps_id=vps_id)
+                        if per_node_vpn_cap is not None:
+                            node_vpn_cap = min(node_vpn_cap, per_node_vpn_cap)
                         vpn_req = min(node_vpn_cap, max(0, vpn_budget - vpn_used_now)) if vpn_budget is not None else node_vpn_cap
                 else:
-                    if gw_max_known > 1 and (vpn_used_now + count) > (gw_max_known - 1):
+                    req_target = min(count, per_node_vpn_cap) if per_node_vpn_cap is not None else count
+                    if req_target < count:
+                        LOG.warning(
+                            "Capped VPN lease for %s from %d -> %d slots (fleet=%d, gw_usable=%d)",
+                            vps_id, count, req_target, owner_node_count, max(0, gw_max_known - 1),
+                        )
+                    if gw_max_known > 1 and (vpn_used_now + req_target) > (gw_max_known - 1):
                         if body.get("allow_partial"):
                             vpn_req = max(0, (gw_max_known - 1) - vpn_used_now)
                         else:
                             vpn_req = 0
                     else:
-                        vpn_req = count
+                        vpn_req = req_target
                 if vpn_req > 0:
                     reserved_vpn = vpn_req
                     pending_vpn_slots[0] += reserved_vpn
@@ -9607,7 +9634,7 @@ def create_app(
                 raise HTTPException(status_code=400, detail=str(ve))
             try:
                 await db.register_node(
-                    vid, eff_name, 4, raw_token, owner_user=target_owner, max_vps=eff_max_vps
+                    vid, eff_name, 3, raw_token, owner_user=target_owner, max_vps=eff_max_vps
                 )
             except ValueError as ve:
                 msg = str(ve)
@@ -9646,7 +9673,7 @@ def create_app(
                 await hub.broadcast_ui({"type": "provision_log", "vps_id": vid, "line": line}, owner_user=resolved_user, include_owner=True)
 
             async def _pre_register(os_tag: str, bench: dict) -> None:
-                def_w = 4 if is_vip_target else int((bench or {}).get("recommended_workers") or 4)
+                def_w = 4 if is_vip_target else int((bench or {}).get("recommended_workers") or 3)
                 await db.register_node(
                     vid,
                     eff_name,
@@ -9720,7 +9747,19 @@ def create_app(
                             or (_VPS_ID_PAT.match(jid_r) and ".." not in jid_r and os.path.isfile(os.path.join(_tenant_subdir(n_owner, "jobs"), jid_r, f"{vid}.txt")))
                         )
                         if has_combo:
-                            await _push_command_to_node(vid, "START", last_start)
+                            resume_payload = dict(last_start)
+                            if not is_vip_target:
+                                resume_payload["args"], _, _, _ = _normalize_checker_sizing_args(
+                                    last_start.get("args"),
+                                    workers=int(auto_idle_cfg.get("default_workers") or 3),
+                                    tabs=int(auto_idle_cfg.get("default_tabs") or 2),
+                                    browsers=int(
+                                        auto_idle_cfg.get("default_browsers")
+                                        if auto_idle_cfg.get("default_browsers") is not None
+                                        else 3
+                                    ),
+                                )
+                            await _push_command_to_node(vid, "START", resume_payload)
                             await _emit(f"[{vid}] Auto-resuming job {jid_r}...")
                 succeeded[0] = True
                 await _broadcast_snapshot()

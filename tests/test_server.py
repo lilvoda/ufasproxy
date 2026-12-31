@@ -557,7 +557,7 @@ def test_tier02_clean_rotation_cooldown_scaling_and_fail_escalation(tmp_path):
         d.mkdir()
         (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
 
-    # PureVPN: 60 Tier 0-2 unique IPs -> 150s; Surfshark: 120 -> 300s; Proton: 160 -> 300s
+    # PureVPN: 60 Tier 0-2 unique IPs -> max(45, 60*0.75)=45s; Surfshark/Proton: 120/160 -> cap 90s; Tier >=3 -> 120s
     for i in range(60):
         (pure_dir / f"pure_sg_{i:03d}.udp.ovpn").write_text(f"client\nproto udp\nremote 198.51.1.{i + 1} 1194\n", encoding="utf-8")
     (pure_dir / "pure_us_001.udp.ovpn").write_text("client\nproto udp\nremote 198.51.10.1 1194\n", encoding="utf-8")
@@ -605,21 +605,21 @@ def test_tier02_clean_rotation_cooldown_scaling_and_fail_escalation(tmp_path):
     ss_sg = str((ss_dir / "ss_sg_000.udp.ovpn").resolve())
     pr_sg = str((pr_dir / "sg-000.protonvpn.udp.ovpn").resolve())
 
-    assert gw._clean_cooldown_for(pure_sg) == 150.0
-    assert gw._clean_cooldown_for(ss_sg) == 300.0
-    assert gw._clean_cooldown_for(pr_sg) == 300.0
-    assert gw._clean_cooldown_for(pure_us) == 300.0
-    assert gw._clean_cooldown_for(pure_br) == 300.0
+    assert gw._clean_cooldown_for(pure_sg) == 45.0
+    assert gw._clean_cooldown_for(ss_sg) == 90.0
+    assert gw._clean_cooldown_for(pr_sg) == 90.0
+    assert gw._clean_cooldown_for(pure_us) == 120.0
+    assert gw._clean_cooldown_for(pure_br) == 120.0
 
     orig_br = _srv.HttpToSocksBridge
     _srv.HttpToSocksBridge = _NoopBridge  # type: ignore[misc]
     try:
         async def _run_rot():
             for slot_i, cfg_path, exp_cd, reason in (
-                (1, pure_sg, 150.0, "clean"),
-                (2, pr_sg, 300.0, "scheduled"),
-                (3, pure_sg, 150.0, ""),
-                (4, ss_sg, 600.0, "waf"),
+                (1, pure_sg, 45.0, "clean"),
+                (2, pr_sg, 90.0, "scheduled"),
+                (3, pure_sg, 45.0, ""),
+                (4, ss_sg, 150.0, "waf"),
             ):
                 lid = f"L{slot_i}"
                 ent = _srv._SlotEntry(
@@ -698,15 +698,15 @@ def test_pick_next_config_region_first_strict_cap_and_rested_tier02(tmp_path):
     picked_cap = gw._pick_next_config(set(), allow_cooldown_fallback=False)
     assert picked_cap == str(pure_us.resolve())
 
-    # Fresh Tier 4 always beats cooled-down Tier 0-2 (no premature hot-IP recycling)
+    # When allow_cooldown_fallback=False, fresh Tier 4 wins; when True, rested healthy Tier 0-2 beats Tier 4
     gw._reserved_cfgs.clear()
     now = time.monotonic()
     gw._cooldowns[str(pure_us.resolve())] = now + 1800.0
     for c in p_sgs:
         gw._cooldowns[c] = now + 280.0
         gw._cooldown_started[c] = (now - 320.0, now + 280.0)
-    assert gw._pick_next_config(set(), allow_cooldown_fallback=True) == str(pure_br.resolve())
     assert gw._pick_next_config(set(), allow_cooldown_fallback=False) == str(pure_br.resolve())
+    assert gw._pick_next_config(set(), allow_cooldown_fallback=True) in p_sgs
 
     # When ALL configs are on cooldown, rested Tier 0-2 beats Tier 4, and MIN_REST_COOLDOWN_S blocks <60s hot-IP reuse
     gw._cooldowns[str(pure_br.resolve())] = now + 60.0
@@ -2327,22 +2327,22 @@ def test_rotate_waf_blocked_quarantine_escalation_and_bridge_stop_timeout(tmp_pa
             assert 3590.0 <= rem0_2 <= 3605.0, rem0_2
             assert gw._waf_blocked_streaks[cfgs[0]] == 2
 
-            # 2c. Soft "waf" -> max(600, COOLDOWN_S*2) = 600s even when low-ready
+            # 2c. Soft "waf" -> 150s for tier<=2 even when low-ready
             ent.cfg = cfgs[1]
             gw._reserved_cfgs[1] = cfgs[1]
             st3, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url, "reason": "waf"})
             assert st3 == 200
             rem1 = gw._cooldowns[cfgs[1]] - time.monotonic()
-            assert 595.0 <= rem1 <= 605.0, rem1
+            assert 145.0 <= rem1 <= 155.0, rem1
 
-            # 2d. Clean rotation (no reason) -> scaled to 120s when low-ready & clears waf_blocked streak
+            # 2d. Clean rotation (no reason) -> scaled to 45s when low-ready & clears waf_blocked streak
             ent.cfg = cfgs[2]
             gw._reserved_cfgs[1] = cfgs[2]
             gw._waf_blocked_streaks[cfgs[2]] = 2
             st4, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url})
             assert st4 == 200
             rem2 = gw._cooldowns[cfgs[2]] - time.monotonic()
-            assert 115.0 <= rem2 <= 125.0, rem2
+            assert 40.0 <= rem2 <= 50.0, rem2
             assert cfgs[2] not in gw._waf_blocked_streaks
 
             # 2e. Fallback selection prefers clean/soft-WAF config over waf_blocked config
@@ -3535,3 +3535,192 @@ def test_discover_multi_skips_missing_dir_and_cleanup_preserves_certs(tmp_path):
         assert (bak / fn).read_text(encoding="utf-8") == f"data:{fn}"
     for fn in ("auth.txt", "expire.txt", "extra.auth"):
         assert not (bak / fn).exists()
+
+
+def test_nord_session_collision_no_sibling_quarantine_and_live_probe_safety(tmp_path):
+    n1 = tmp_path / "vpns-nord"
+    n2 = tmp_path / "vpns-nord-2"
+    n3 = tmp_path / "vpns-nord-3"
+    n_dead = tmp_path / "vpns-nord-4"
+    for d, up in ((n1, "u1\np1\n"), (n2, "u2\np2\n"), (n3, "u3\np3\n"), (n_dead, "dead\nbad\n")):
+        d.mkdir()
+        (d / "auth.txt").write_text(up, encoding="utf-8")
+        (d / "sg702.nordvpn.com.udp.ovpn").write_text("client\nproto udp\nremote 198.51.200.1 1194\n", encoding="utf-8")
+        (d / "tw246.nordvpn.com.udp.ovpn").write_text("client\nproto udp\nremote 198.51.200.2 1194\n", encoding="utf-8")
+
+    probe_calls: list[str] = []
+
+    class _Mgr:
+        def __init__(self):
+            self._last_fail_kind: dict[str, str] = {}
+            self._auth_failed_events: dict[str, float] = {}
+
+        async def stop_slots_batch(self, _slots):
+            pass
+
+        async def stop_all(self):
+            pass
+
+    async def _probe(_cfg_path: str, auth_path: str) -> str:
+        name = Path(auth_path).parent.name
+        probe_calls.append(name)
+        return "AUTH_FAILED" if name in ("vpns-nord", "vpns-nord-3", "vpns-nord-4") else "OK"
+
+    mgr = _Mgr()
+    gw = _srv.GatewayServer(
+        ovpn_dir=[str(n1), str(n2), str(n3), str(n_dead)],
+        max_slots=12,
+        public_ip="127.0.0.1",
+        slot_manager=mgr,
+        auth_check_interval_s=0.0,
+        auth_probe_fn=_probe,
+    )
+    c1_sg = str((n1 / "sg702.nordvpn.com.udp.ovpn").resolve())
+    c1_tw = str((n1 / "tw246.nordvpn.com.udp.ovpn").resolve())
+    c2_sg = str((n2 / "sg702.nordvpn.com.udp.ovpn").resolve())
+    c3_sg = str((n3 / "sg702.nordvpn.com.udp.ovpn").resolve())
+
+    # 1. Nord AUTH_FAILED on n1 must NOT 21,600s-quarantine sg702 on sibling n2
+    e1 = _srv._SlotEntry(1, 20001, "u", "p", "http://u:p@127.0.0.1:20001", c1_tw, alive=True)
+    e2 = _srv._SlotEntry(2, 20002, "u", "p", "http://u:p@127.0.0.1:20002", c1_sg, alive=True)
+    e3 = _srv._SlotEntry(3, 20003, "u", "p", "http://u:p@127.0.0.1:20003", c3_sg, alive=True)
+    gw._leases["L1"] = _srv._Lease("L1", "c", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: e1, 2: e2, 3: e3})
+    gw._slot_owners = {1: "L1", 2: "L1", 3: "L1"}
+    gw._reserved_cfgs = {1: c1_tw, 3: c3_sg}
+
+    ak1 = str((n1 / "auth.txt").resolve())
+    mgr._last_fail_kind[c1_sg] = "auth"
+    mgr._auth_failed_events[ak1] = time.monotonic()
+    gw._mark_failed(c1_sg)
+    assert gw._cooldowns.get(c2_sg, 0.0) == 0.0
+    assert c1_sg not in gw._hard_bad_cfgs and c2_sg not in gw._hard_bad_cfgs
+    assert ak1 not in mgr._auth_failed_events
+
+    # 2. Periodic auth check (force=False) skips probing live n1 (even with a synthetic recent fail) and n3,
+    # while truly dead n_dead (0 active slots) IS probed and auto-removed.
+    gw._reserved_cfgs = {1: c1_tw, 2: c1_sg, 3: c3_sg}
+    mgr._auth_failed_events[ak1] = time.monotonic()
+    mgr._auth_failed_events[str((n3 / "auth.txt").resolve())] = time.monotonic()
+
+    async def _run():
+        res = await gw._check_and_prune_auths(force=False)
+        assert res["removed"] == ["vpns-nord-4"], res
+        st_map = {c["name"]: c["status"] for c in res["checked"]}
+        assert st_map["vpns-nord"] == "OK" and st_map["vpns-nord-3"] == "OK"
+        assert "vpns-nord" not in probe_calls and "vpns-nord-3" not in probe_calls
+        # Forced check at_cap_live on vpns-nord (2/2) STILL skips probe even with recent fail event,
+        # while 1/2 live vpns-nord-3 with recent fail probes at most cap-active=1 config (never exceeding cap).
+        probe_calls.clear()
+        st_f, res_f = await gw._api_auths_check({"force": True})
+        assert st_f == 200 and res_f["removed"] == ["vpns-nord-3"]
+        assert "vpns-nord" not in probe_calls
+        assert probe_calls.count("vpns-nord-3") == 1
+        await gw.stop()
+
+    asyncio.run(_run())
+
+
+def test_nord_post_stop_grace_and_decoupled_clean_waf_cooldowns(tmp_path):
+    p1 = tmp_path / "vpns-proton"
+    p2 = tmp_path / "vpns-proton-2"
+    cg = tmp_path / "vpns-cyberghost"
+    n1 = tmp_path / "vpns-nord"
+    for d in (p1, p2, cg, n1):
+        d.mkdir()
+        (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
+
+    p1_sg = p1 / "sg-01.protonvpn.udp.ovpn"
+    p2_sg = p2 / "sg-01.protonvpn.udp.ovpn"
+    p1_us = p1 / "us-01.protonvpn.udp.ovpn"
+    cg_sg = cg / "sg_01.udp.ovpn"
+    n1_sg = n1 / "sg1.nordvpn.com.udp.ovpn"
+    n1_my = n1 / "my1.nordvpn.com.udp.ovpn"
+    for idx, f in enumerate((p1_sg, p2_sg, p1_us, cg_sg, n1_sg, n1_my), 1):
+        ip_tail = 1 if f in (p1_sg, p2_sg) else idx
+        f.write_text(f"client\nproto udp\nremote 198.51.210.{ip_tail} 1194\n", encoding="utf-8")
+
+    class _NoopBridge:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def start(self, *a, **kw):
+            pass
+
+        async def stop(self):
+            pass
+
+    class _OkMgr:
+        def __init__(self):
+            self._last_fail_kind: dict[str, str] = {}
+            self._auth_failed_events: dict[str, float] = {}
+
+        async def rotate_slot(self, _slot: int, _cfg: str) -> bool:
+            return True
+
+        async def stop_slot(self, _slot: int) -> None:
+            pass
+
+        async def stop_all(self) -> None:
+            pass
+
+    assert _srv.GatewayServer.SLOW_RTT_MS == 1200
+    assert _srv.GatewayServer._PROVIDER_ORDER["cyberghost"] < _srv.GatewayServer._PROVIDER_ORDER["proton"]
+
+    orig_br = _srv.HttpToSocksBridge
+    _srv.HttpToSocksBridge = _NoopBridge  # type: ignore[misc]
+    try:
+        async def _run():
+            gw = _srv.GatewayServer(
+                ovpn_dir=[str(p1), str(p2), str(cg), str(n1)],
+                max_slots=10,
+                public_ip="127.0.0.1",
+                slot_manager=_OkMgr(),
+                auth_check_interval_s=0.0,
+            )
+            p1_sg_s = str(p1_sg.resolve())
+            p2_sg_s = str(p2_sg.resolve())
+            n1_sg_s = str(n1_sg.resolve())
+            n1_my_s = str(n1_my.resolve())
+
+            # Clean rotate on vpns-proton does NOT cool down vpns-proton-2 sibling copy
+            ent = _srv._SlotEntry(1, 20001, "u", "p", "http://u:p@127.0.0.1:20001", p1_sg_s, bridge=_NoopBridge(), alive=True)  # type: ignore[arg-type]
+            gw._leases["L1"] = _srv._Lease("L1", "c", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: ent})
+            gw._slot_owners[1] = "L1"
+            gw._reserved_cfgs[1] = p1_sg_s
+            st1, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url})
+            assert st1 == 200
+            assert gw._cooldowns.get(p1_sg_s, 0.0) > time.monotonic()
+            assert gw._cooldowns.get(p2_sg_s, 0.0) == 0.0
+
+            # Soft "waf" cools down same-account 150s and sibling account only ~45s
+            gw._cooldowns.clear()
+            ent.cfg = p1_sg_s
+            gw._reserved_cfgs[1] = p1_sg_s
+            st2, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url, "reason": "waf"})
+            assert st2 == 200
+            rem_self = gw._cooldowns[p1_sg_s] - time.monotonic()
+            rem_sib = gw._cooldowns[p2_sg_s] - time.monotonic()
+            assert 140.0 <= rem_self <= 155.0, rem_self
+            assert 40.0 <= rem_sib <= 50.0, rem_sib
+
+            # Nord rotate sets post-stop grace cooldown and _handshake_gate enforces remaining grace
+            gw._cooldowns.clear()
+            gw._auth_cooldowns.clear()
+            gw._nord_auth_grace_until.clear()
+            gw.NORD_POST_STOP_GRACE_S = 0.08
+            gw.NORD_HANDSHAKE_SPACING_S = 0.0
+            ent.cfg = n1_sg_s
+            gw._reserved_cfgs[1] = n1_sg_s
+            st3, _ = await gw._api_rotate({"lease_id": "L1", "proxy": ent.proxy_url})
+            assert st3 == 200
+            n1_ak = str((n1 / "auth.txt").resolve())
+            assert gw._nord_auth_grace_until.get(n1_ak, 0.0) > time.monotonic()
+            t0 = time.monotonic()
+            async with gw._handshake_gate(n1_my_s):
+                pass
+            assert time.monotonic() - t0 >= 0.03
+            await gw.stop()
+
+        asyncio.run(_run())
+    finally:
+        _srv.HttpToSocksBridge = orig_br  # type: ignore[misc]

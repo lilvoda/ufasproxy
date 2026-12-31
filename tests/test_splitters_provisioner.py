@@ -75,9 +75,13 @@ def test_multidistro_os_validation_and_auto_benchmark():
             validate_supported_os_release(bad)
 
     low = compute_recommended_workers(cpu_cores=2, ram_mb=1024, cpu_ops_per_ms=150.0)
+    lin4 = compute_recommended_workers(cpu_cores=4, ram_mb=7937, cpu_ops_per_ms=1100.0)
     high = compute_recommended_workers(cpu_cores=8, ram_mb=16384, cpu_ops_per_ms=220.0)
+    win6 = compute_recommended_workers(cpu_cores=6, ram_mb=16313, cpu_ops_per_ms=1200.0, is_windows=True)
     assert low["recommended_workers"] == 1
+    assert lin4["recommended_workers"] == 3
     assert high["recommended_workers"] >= 8
+    assert win6["recommended_workers"] == 14
 
     import base64
     script = render_bootstrap_script(

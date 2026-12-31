@@ -1015,10 +1015,12 @@ def test_parallel_cdp_drag_waf_streak_and_graceful_signal(monkeypatch):
     monkeypatch.setitem(obv._PLAT, "is_android", False)
     monkeypatch.setattr(obv, "HEADLESS", True)
 
-    # _should_rotate_waf_ctx rotates on VPN switch, unsolved WAF w/ pool, or >=2 hits/retries
+    # _should_rotate_waf_ctx rotates on VPN switch, hard/repeated WAF (>=4 hits or >=3 retries)
     assert obv._should_rotate_waf_ctx(False, False, 1, 1, 4) is False
+    assert obv._should_rotate_waf_ctx(False, False, 3, 2, 1) is False
     assert obv._should_rotate_waf_ctx(False, True, 1, 1, 4) is True
-    assert obv._should_rotate_waf_ctx(False, False, 2, 1, 1) is True
+    assert obv._should_rotate_waf_ctx(False, False, 4, 1, 1) is True
+    assert obv._should_rotate_waf_ctx(False, False, 1, 3, 1) is True
     assert obv._should_rotate_waf_ctx(True, False, 1, 1, 1) is True
 
     # Preserve swapless OOM budget guard in _calc_browser_count
@@ -1821,10 +1823,10 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         await obv.run_worker(0, [], q, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
 
         assert rot_calls == []
-        # First waf_post_405 stays warm via waf_refresh (reloads p0 in place instead of spawning a new context; the 3 waf_challenge_unsolved later create 3 more pages = 4 total)
-        assert len(pages_created) == 4 and len(pages_created[0].gotos) == 2
+        # First waf_post_405 and first 2 waf_challenge_unsolved stay warm via waf_refresh; 4th context WAF rotates context (3 new pages = 3 total)
+        assert len(pages_created) == 3 and len(pages_created[0].gotos) == 3
 
-        # 3. With >=2 usable slots, first waf_post_405 stays warm; waf_challenge_unsolved rotates immediately with reason='waf'
+        # 3. With >=2 usable slots, transient 1-2 WAFs stay warm without rotating; 3rd consecutive slot WAF rotates with reason='waf'
         obv._VPNPOOL_CFG["dead_proxies"].clear()
         obv._PROXY_FAILS.clear()
         obv._PROXY_WAF_STREAK.clear()
@@ -1842,13 +1844,14 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         q2 = _Q()
         q2.put_nowait(("acct3", "pw3"))
         await obv.run_worker(0, [], q2, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
-        assert len(rot_calls) == 1 and rot_calls[0][2] == "waf"
+        assert rot_calls == []
 
-        # Repeat waf_post_405 escalates and rotates with reason='waf'
+        # Repeat waf_post_405 / waf_challenge_unsolved (3 consecutive on same slot) escalates and rotates with reason='waf'
         obv._PROXY_FAILS.clear()
         obv._PROXY_WAF_STREAK.clear()
         rot_calls.clear()
         outcomes_rep = iter([
+            ("WAF", {"message": "waf_post_405"}),
             ("WAF", {"message": "waf_post_405"}),
             ("WAF", {"message": "waf_post_405"}),
             ("INVALID", {"code": 1001}),
@@ -1863,12 +1866,14 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         await obv.run_worker(0, [], q_rep, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
         assert len(rot_calls) == 1 and rot_calls[0][2] == "waf"
 
-        # Single waf_challenge_unsolved immediately adds +3 and rotates VPN slot when >=2 usable slots exist
+        # 3 consecutive waf_challenge_unsolved on same slot escalates and rotates VPN slot when >=2 usable slots exist
         obv._VPNPOOL_CFG["rotating"].clear()
         obv._PROXY_FAILS.clear()
         obv._PROXY_WAF_STREAK.clear()
         rot_calls.clear()
         outcomes3 = iter([
+            ("WAF", {"message": "waf_challenge_unsolved"}),
+            ("WAF", {"message": "waf_challenge_unsolved"}),
             ("WAF", {"message": "waf_challenge_unsolved"}),
             ("INVALID", {"code": 1001}),
         ])
@@ -5855,24 +5860,37 @@ def test_smart_rotate_idle_first_and_late_slider_early_catch(monkeypatch):
     _asyncio.run(obv.run_worker(0, [], cq, None, None, base_proxy_info=p_busy, proxy_pool=[p_busy, p_idle], tabs_per_ctx=1, shared_browser=False, cdp_non_incognito=True))
     assert launch_cnt[0] == 1 and rot_cdp == []
 
-    # Linux CDP _human_drag uses Input.dispatchTouchEvent when ctx exposes new_cdp_session (keeps Win untouched)
+    # Desktop Linux CDP _human_drag uses page.mouse Bezier (not Input.dispatchTouchEvent); Android non-Patchright keeps touch
     touch_evs = []
+    mouse_evs = []
     class _TCdp:
         async def send(self, m, params=None):
             if m == "Input.dispatchTouchEvent":
                 touch_evs.append(params.get("type"))
     class _TCtx:
         async def new_cdp_session(self, pg): return _TCdp()
+    class _TMouse:
+        async def move(self, x, y): mouse_evs.append("move")
+        async def down(self): mouse_evs.append("down")
+        async def up(self): mouse_evs.append("up")
     class _TPg:
-        pass
+        mouse = _TMouse()
     saved_plat = (obv._PLAT.get("is_win"), obv._PLAT.get("is_android"), obv._PLAT.get("is_termux_native"))
+    saved_pr_m = obv._USING_PATCHRIGHT
     try:
         obv._PLAT["is_win"] = False
         obv._PLAT["is_android"] = False
         obv._PLAT["is_termux_native"] = False
+        obv._USING_PATCHRIGHT = True
         assert _asyncio.run(obv._human_drag(_TPg(), _TCtx(), 120.0, 260.0, 240.0)) is True
-        assert touch_evs[0] == "touchStart" and touch_evs[-1] == "touchEnd" and "touchMove" in touch_evs
+        assert touch_evs == [] and mouse_evs[0] == "move" and "down" in mouse_evs and mouse_evs[-1] == "up"
+        obv._PLAT["is_android"] = True
+        obv._USING_PATCHRIGHT = False
+        monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", False)
+        assert _asyncio.run(obv._human_drag(_TPg(), _TCtx(), 120.0, 260.0, 240.0)) is True
+        assert touch_evs[0] == "touchStart" and touch_evs[-1] == "touchEnd"
     finally:
+        obv._USING_PATCHRIGHT = saved_pr_m
         obv._PLAT["is_win"], obv._PLAT["is_android"], obv._PLAT["is_termux_native"] = saved_plat
 
     # SmartController must not trigger ROTATE_VPN on WAF stall when actual WAF/TMO failure rate is healthy (<25%)
@@ -5900,10 +5918,9 @@ def test_smart_rotate_idle_first_and_late_slider_early_catch(monkeypatch):
     assert pb.refresh_upstream("http://10.0.0.9:20002", "uold", "http://unew:pw@10.0.0.9:20002") == 1
     assert closed_w == [True] and pb._slots[su]["user"] == "unew"
 
-    # Consecutive timeout_waiting_response across distinct combos (FIFO queue) escalates to proxy rotation via ctx_err_streak >= 2
+    # Consecutive timeout_waiting_response across distinct combos (FIFO queue) escalates to proxy rotation via ctx_err_streak >= 3
     sw_cnt = [0]
-    async def _err_two_accts(p, ctx, u, pw, wid, **kw):
-        return "ERR", {"message": "timeout_waiting_response"}
+    clear_cnt = [0]
     class _ELaunchCtx:
         pages = [_CPg()]
         async def new_page(self): return _CPg()
@@ -5911,7 +5928,8 @@ def test_smart_rotate_idle_first_and_late_slider_early_catch(monkeypatch):
             class _S:
                 async def send(self, *a, **kw): return None
             return _S()
-        async def clear_cookies(self): pass
+        async def clear_cookies(self):
+            clear_cnt[0] += 1
         async def unroute_all(self, **kw): pass
         async def close(self): pass
     class _EB:
@@ -5921,20 +5939,19 @@ def test_smart_rotate_idle_first_and_late_slider_early_catch(monkeypatch):
         sw_cnt[0] += 1
         return _EB()
     monkeypatch.setattr(obv, "launch_browser_smart", _e_launch)
-    monkeypatch.setattr(obv, "do_login_via_browser", _err_two_accts)
     monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda *a, **kw: None)
     monkeypatch.setattr(obv, "PROXY_ENABLED", True)
     class _EQ(_asyncio.Queue):
-        pending = 3
+        pending = 4
         def task_done(self):
             super().task_done()
             self.pending = max(0, self.pending - 1)
     eq = _EQ()
-    for _i in range(3):
+    for _i in range(4):
         eq.put_nowait((f"euser{_i}", "epw1"))
-    # Stop after 2 distinct accounts fail to verify launch_browser_smart escalated before full FIFO cycle
+    # Stop once ctx_err_streak >= 3 triggers proxy rotation (via hotswap clear_cookies or browser relaunch)
     async def _stop_after_swap(p, ctx, u, pw, wid, **kw):
-        if sw_cnt[0] >= 2:
+        if sw_cnt[0] >= 2 or clear_cnt[0] >= 1:
             while not eq.empty():
                 try:
                     eq.get_nowait()
@@ -5945,8 +5962,167 @@ def test_smart_rotate_idle_first_and_late_slider_early_catch(monkeypatch):
         return "ERR", {"message": "timeout_waiting_response"}
     monkeypatch.setattr(obv, "do_login_via_browser", _stop_after_swap)
     obv._PROXY_FAILS.clear()
-    _asyncio.run(obv.run_worker(0, [], eq, None, None, base_proxy_info=p_busy, proxy_pool=[p_busy, p_idle], tabs_per_ctx=1, shared_browser=False, cdp_non_incognito=True))
-    assert sw_cnt[0] >= 2
+    try:
+        _asyncio.run(obv.run_worker(0, [], eq, None, None, base_proxy_info=p_busy, proxy_pool=[p_busy, p_idle], tabs_per_ctx=1, shared_browser=False, cdp_non_incognito=True))
+        assert clear_cnt[0] >= 1 and sw_cnt[0] == 1
+    finally:
+        if obv._PROXY_BRIDGE is not None:
+            _asyncio.run(obv._PROXY_BRIDGE.stop())
+            obv._PROXY_BRIDGE = None
+
+
+def test_waf_hardening_born_chk_linux_cap_and_bridge_hotswap(monkeypatch):
+    import asyncio as _asyncio
+    import old_browser_vpn as obv
+
+    # 1. _calc_auto_safe_cap caps non-Win <=4 vCPU Linux to 3 workers while keeping >=8 vCPU and Win uncapped
+    saved_plat = (obv._PLAT.get("is_win"), obv._PLAT.get("is_android"))
+    try:
+        obv._PLAT["is_win"] = False
+        obv._PLAT["is_android"] = False
+        assert obv._calc_auto_safe_cap(4.0, 7000.0, 80.0, steal_pct=0.0, no_swap=True) == 3
+        assert obv._calc_auto_safe_cap(8.0, 14000.0, 80.0, steal_pct=0.0, no_swap=True) > 3
+        obv._PLAT["is_win"] = True
+        assert obv._calc_auto_safe_cap(4.0, 7000.0, 80.0, steal_pct=0.0, no_swap=False) > 3
+    finally:
+        obv._PLAT["is_win"], obv._PLAT["is_android"] = saved_plat
+
+    # 2. _solve_waf_impl refreshes immediately when st0['failed'] is True without spinning 35 mount waits
+    class _FailRefPage:
+        def __init__(self):
+            self.listeners = {}
+            self.refreshed = False
+            self.box_calls = 0
+            self.mouse = None
+        def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+        def remove_listener(self, ev, fn):
+            if fn in self.listeners.get(ev, []):
+                self.listeners[ev].remove(fn)
+        async def evaluate(self, js, *a):
+            if "vis" in js and "failed" in js:
+                return {"vis": True, "failed": not self.refreshed}
+            if "aliyunCaptcha-sliding-refresh" in js:
+                self.refreshed = True
+                return None
+            if "rawMt" in js:
+                self.box_calls += 1
+                return {"x": 480.0, "y": 346.0, "w": 40.0, "h": 40.0, "mt": 280.0, "tx": 480.0} if self.refreshed else None
+            return None
+
+    async def _fast_sleep(_s): return None
+    monkeypatch.setattr(obv.asyncio, "sleep", _fast_sleep)
+    monkeypatch.setattr(obv, "_USING_PATCHRIGHT", False)
+    monkeypatch.setattr(obv, "print_progress", lambda: None)
+    saved_ws = obv.stats["waf_solved"]
+    try:
+        fp = _FailRefPage()
+        async def _ok_d(*a, **kw):
+            fp.refreshed = True
+            return True
+        monkeypatch.setattr(obv, "_human_drag", _ok_d)
+        # On 1st box check inside _try_refresh_slider, refreshed_box returns box and solve succeeds
+        async def _eval_after(js, *a):
+            if "vis" in js and "failed" in js:
+                return {"vis": False, "failed": False} if fp.box_calls >= 2 else {"vis": True, "failed": not fp.refreshed}
+            if "aliyunCaptcha-sliding-refresh" in js:
+                fp.refreshed = True
+                return None
+            if "rawMt" in js:
+                fp.box_calls += 1
+                return {"x": 480.0, "y": 346.0, "w": 40.0, "h": 40.0, "mt": 280.0, "tx": 480.0} if fp.refreshed else None
+            return None
+        fp.evaluate = _eval_after
+        assert _asyncio.run(obv._solve_waf_impl(fp, None)) is True
+        assert fp.refreshed is True and fp.box_calls <= 3
+    finally:
+        obv.stats["waf_solved"] = saved_ws
+
+    # 3. SmartController ROTATE_VPN uses 75s cooldown (after first heal), >=16 outcomes / >=70% WAF, and suppresses >=0.30/s
+    sc = obv.SmartController()
+    sc.reset(now_t=10.0)
+    sc.configure_workers(min_w=2, start_w=3, max_w=3, auto_scale=False, now_t=10.0)
+    sc.last_heal_t = 40.0
+    for j in range(16):
+        sc.on_outcome("WAF" if j < 12 else "OK", resp_dt=1.5, now_t=80.0 + j * 0.5)
+    assert sc.decide_action(avail_mb=3000.0, can_rotate_vpn=True, ctx_age=50, is_recycling=False, now_t=95.0)[0] == "NONE"  # <75s since last_heal_t
+    assert sc.decide_action(avail_mb=3000.0, can_rotate_vpn=True, ctx_age=50, is_recycling=False, now_t=116.0)[0] == "ROTATE_VPN"
+
+    # 4. cdp_per_worker updates browser_state['born_chk'] on launch so ctx_age does not loop RECYCLE_BROWSER after 900 checks
+    saved_pb = obv._PROXY_BRIDGE
+    obv._PROXY_BRIDGE = None
+    saved_px = obv.PROXY_ENABLED
+    saved_pr = obv._USING_PATCHRIGHT
+    saved_sp = obv._USING_STEALTH_PATCH
+    saved_checked = obv.stats["checked"]
+    try:
+        obv.PROXY_ENABLED = True
+        obv._USING_PATCHRIGHT = True
+        obv._USING_STEALTH_PATCH = True
+        obv.stats["checked"] = 950
+        class _BPg:
+            url = obv.LOGIN_PAGE
+            def set_default_timeout(self, ms): pass
+            async def goto(self, *a, **kw): return None
+            async def evaluate(self, js, *a):
+                if "vis" in js and "failed" in js: return {"vis": False, "failed": False}
+                return 'input[type="password"]' in js
+            async def unroute_all(self, **kw): pass
+            async def close(self): pass
+            def is_closed(self): return False
+        class _BCtx:
+            pages = [_BPg()]
+            async def new_cdp_session(self, p):
+                class _S:
+                    async def send(self, *a, **kw): return None
+                return _S()
+            async def clear_cookies(self): pass
+            async def unroute_all(self, **kw): pass
+            async def close(self): pass
+        class _BB:
+            contexts = [_BCtx()]
+            def is_connected(self): return True
+        launch_n = [0]
+        async def _b_launch(**kw):
+            launch_n[0] += 1
+            return _BB()
+        monkeypatch.setattr(obv, "launch_browser_smart", _b_launch)
+        monkeypatch.setattr(obv, "_close_cdp_browser", lambda *a, **kw: _asyncio.sleep(0, result=None))
+        monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda *a, **kw: None)
+        monkeypatch.setattr(obv, "handle_result", lambda *a, **kw: _asyncio.sleep(0, result=None))
+        monkeypatch.setattr(obv, "print_progress", lambda: None)
+        # 2 consecutive waf_ip_blocked? No: periodic_rotate at 250 or ctx_err_streak=3 hotswaps via _PROXY_BRIDGE without relaunching
+        calls_b = [0]
+        async def _b_login(*a, **kw):
+            calls_b[0] += 1
+            if calls_b[0] <= 3:
+                return ("ERR", {"message": "timeout_waiting_response"})
+            return ("INVALID", {"code": 1001, "message": "Error_PasswdError"})
+        monkeypatch.setattr(obv, "do_login_via_browser", _b_login)
+        b_state = {"born_ctx": 0, "born_chk": 0, "force_recycle": False, "active": 0, "recycling": False, "gate": _asyncio.Event(), "zero_evt": _asyncio.Event()}
+        b_state["gate"].set()
+        b_state["zero_evt"].set()
+        class _BQ(_asyncio.Queue):
+            pending = 4
+            def task_done(self):
+                super().task_done()
+                self.pending = max(0, self.pending - 1)
+        bq = _BQ()
+        for bi in range(4):
+            bq.put_nowait((f"bu{bi}", "bp1"))
+        p_b1 = {"server": "http://10.0.0.1:20001"}
+        p_b2 = {"server": "http://10.0.0.1:20002"}
+        obv._PROXY_FAILS.clear()
+        _asyncio.run(obv.run_worker(0, [], bq, None, None, base_proxy_info=p_b1, proxy_pool=[p_b1, p_b2], browser_state=b_state, tabs_per_ctx=1, shared_browser=False, cdp_non_incognito=True))
+        assert b_state["born_chk"] >= 950
+        assert launch_n[0] == 1  # ctx_err_streak=3 rotated proxy slot via _PROXY_BRIDGE hotswap without killing Chrome
+    finally:
+        obv.stats["checked"] = saved_checked
+        obv.PROXY_ENABLED = saved_px
+        obv._USING_PATCHRIGHT = saved_pr
+        obv._USING_STEALTH_PATCH = saved_sp
+        if obv._PROXY_BRIDGE is not None:
+            _asyncio.run(obv._PROXY_BRIDGE.stop())
+        obv._PROXY_BRIDGE = saved_pb
 
 
 

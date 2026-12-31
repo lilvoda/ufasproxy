@@ -725,9 +725,9 @@ def test_auto_idle_generates_and_restarts_with_previous_config(tmp_path, monkeyp
             "enabled": True,
             "idle_minutes": 5,
             "count": 50000,
-            "default_workers": 4,
+            "default_workers": 3,
             "default_tabs": 2,
-            "default_browsers": 4,
+            "default_browsers": 3,
             "skip_windows": True,
         }
         assert isinstance(st0.json()["seen_total"], int)
@@ -1344,3 +1344,82 @@ def test_live_telemetry_does_not_rewind_after_ping(tmp_path):
             node = client.get("/api/v1/vps", headers=hdr).json()["nodes"][0]
             assert node["telemetry"]["progress"]["checked"] == 15
             assert node["telemetry"]["log_tail"] == [" 14 x cur1", " 15 x cur2"]
+
+
+def test_replace_vps_normalizes_stale_args_and_lease_headroom_guard(tmp_path, monkeypatch):
+    import time
+    import induk.app as _app
+
+    for _k in ("INDUK_GATEWAY_URL", "INDUK_GATEWAY_TOKEN", "UFASPROXY_URL", "UFASPROXY_TOKEN", "INDUK_REPO_DIR"):
+        monkeypatch.delenv(_k, raising=False)
+
+    lease_counts: list[int] = []
+
+    async def fake_gw(method: str, path: str, payload: dict | None = None, *, timeout_s: float = 120.0):
+        if method == "GET" and path.endswith("/status"):
+            return 200, {"ok": True, "max_slots": 138, "active_slots": 0, "leases": []}
+        if method == "POST" and path.endswith("/lease"):
+            cnt = int((payload or {}).get("count") or 1)
+            lease_counts.append(cnt)
+            return 200, {
+                "lease_id": f"gw-{len(lease_counts)}",
+                "proxies": [f"http://u:p@10.0.0.1:{20001 + i}" for i in range(cnt)],
+                "expires_at": time.time() + 300.0,
+            }
+        return 200, {"ok": True}
+
+    data_dir = tmp_path / "fleet_guard_data"
+    app = create_app(db_path=str(data_dir / "induk.db"), api_key="k", data_dir=str(data_dir))
+    app.state.gw_http_call = fake_gw
+
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "k"}
+        assert client.post("/api/v1/vpn/gateway/switch", json={"gateway_url": "http://127.0.0.1:8080", "gateway_token": "gt", "verify": True}, headers=hdr).status_code == 200
+
+        # Register 12 owner nodes (>= 10 fleet threshold)
+        toks = {}
+        for idx in range(1, 13):
+            vid = f"vps-{idx}"
+            toks[vid] = client.post("/api/v1/vps", json={"vps_id": vid}, headers=hdr).json()["agent_token"]
+
+        # Rogue node requesting 9 slots on 138-slot gateway with auto_idle default_workers=3 is capped to 4 slots
+        r_rogue = client.post(
+            "/api/v1/agent/vpn/lease",
+            json={"count": 9, "ttl_s": 300},
+            headers={"Authorization": f"Bearer {toks['vps-1']}"},
+        )
+        assert r_rogue.status_code == 200
+        assert len(r_rogue.json()["proxies"]) == 4
+        assert lease_counts[-1] == 4
+
+        # Dispatch stale 8w/1t/8b job to vps-2, then replace_vps -> resumed START must normalize to auto_idle_cfg (3w/2t/3b)
+        d = client.post(
+            "/api/v1/jobs/dispatch",
+            json={
+                "vps_ids": ["vps-2"],
+                "mode": "per_vps",
+                "per_vps_combos": {"vps-2": "u1:p1\nu2:p2"},
+                "args": ["--workers", "8", "--tabs", "1", "--no-two-tab", "--browsers", "8", "--debug"],
+                "workers": "8",
+                "two_tab": False,
+            },
+            headers=hdr,
+        )
+        assert d.status_code == 200
+
+        async def _ok_prov(**kw):
+            await kw["on_ready"]("ubuntu-22.04", {"recommended_workers": 3})
+
+        monkeypatch.setattr(_app, "provision_via_ssh", _ok_prov)
+        r_rep = client.post("/api/v1/vps/vps-2/replace", json={"host": "10.20.30.40", "password": "pw"}, headers=hdr)
+        assert r_rep.status_code == 200
+        new_tok = r_rep.json()["agent_token"]
+        for _ in range(30):
+            if client.get("/api/v1/vps/provision/vps-2/logs", headers=hdr).json()["status"] != "running":
+                break
+            time.sleep(0.02)
+
+        cmds = client.get("/api/v1/agent/pending-commands", headers={"Authorization": f"Bearer {new_tok}"}).json()["commands"]
+        start_cmd = next(c for c in cmds if c["type"] == "START")
+        assert start_cmd["payload"]["args"] == ["--tabs", "2", "--two-tab", "--browsers", "3", "--debug", "--workers", "3"]
+

@@ -1218,8 +1218,20 @@ def test_provisioner_skips_sftp_code_tar_by_default(monkeypatch):
     assert sftp_puts == []
 
 
+def test_run_benchmark_caps_linux_4c_to_3_workers(tmp_path, monkeypatch):
+    import agent as _agent
 
+    ag = MuseAgent("vps-1", "http://127.0.0.1:8000", "tok", work_dir=str(tmp_path))
+    monkeypatch.setattr(_agent.os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(_agent, "_read_mem_mb", lambda: (7937, 15.0))
+    monkeypatch.setattr(_agent.os, "name", "posix")
+    res_lin = ag.run_benchmark(duration_s=0.03)
+    assert res_lin["recommended_workers"] == 3
 
-
+    monkeypatch.setattr(_agent.os, "name", "nt")
+    monkeypatch.setattr(_agent.os, "cpu_count", lambda: 6)
+    monkeypatch.setattr(_agent, "_read_mem_mb", lambda: (16313, 30.0))
+    res_win = ag.run_benchmark(duration_s=0.03)
+    assert res_win["recommended_workers"] >= 6
 
 
