@@ -3233,6 +3233,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
             # Aliyun Captcha needs a brief beat after DOM mount for pointer/sensor init before mousedown.
             await asyncio.sleep(0.18 if _PLAT['is_win'] else 0.28)
         mult = 1.0
+        last_fail_why = ''
         for _try_idx in range(3):
             if _try_idx > 0:
                 try:
@@ -3250,6 +3251,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                 except Exception:
                     pass
             attempt_gen[0] = _try_idx
+            last_fail_why = ''
             verdict_q.clear()
             verdict_evt.clear()
             ver_req_evt.clear()
@@ -3286,6 +3288,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                 except asyncio.TimeoutError:
                     drag_ok = False
             if not drag_ok:
+                last_fail_why = 'drag_timeout'
                 mult = _next_mult(mult)
                 continue
             _drag_done_t = time.monotonic()
@@ -3305,6 +3308,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                         if _short_x:
                             await asyncio.sleep(0.15 if _PLAT['is_win'] else 0.25)
                             if not verdict_q and not ver_req_evt.is_set():
+                                last_fail_why = 'short_x'
                                 mult = _next_mult(mult)
                                 continue
                     except Exception:
@@ -3320,6 +3324,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                     verdict_evt.clear()
                 if vcode and (vcode.startswith('F') or vcode == 'FAIL'):
                     still = True
+                    last_fail_why = vcode
                     mult = _next_mult(mult, vcode)
                     if vcode == 'F011':
                         with contextlib.suppress(Exception):
@@ -3336,6 +3341,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                     if st_now and st_now.get('failed'):
                         t001_seen = False
                         still = True
+                        last_fail_why = last_fail_why or 'dom_failed'
                         mult = _next_mult(mult)
                         break
                 except Exception as ex:
@@ -3354,10 +3360,12 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                             still = False
                             break
                     still = True
+                    last_fail_why = 'eval_err'
                     break
                 _ver_req_grace = 4.0 if PROXY_ENABLED else 2.2
                 if _USING_PATCHRIGHT and not ver_req_evt.is_set() and not verdict_q and not t001_seen and (time.monotonic() - _drag_done_t) >= _ver_req_grace:
                     still = True
+                    last_fail_why = 'no_verify_req'
                     mult = _next_mult(mult)
                     break
             if (not still) or t001_seen:
@@ -3370,6 +3378,8 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
             if getattr(page, '_waf_f011', False):
                 break
             if not verdict_q:
+                if not last_fail_why:
+                    last_fail_why = 'poll_timeout' if ver_req_evt.is_set() else 'still_visible'
                 mult = _next_mult(mult)
     finally:
         for _ev_w, _fn_w in (("request", _on_waf_req), ("response", _on_waf_resp)):
@@ -3380,7 +3390,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
 
     if not _TUI_ACTIVE:
         clear_line()
-        p_out(f"  {c(GOLD)}→ slider failed (still visible){W}")
+        p_out(f"  {c(GOLD)}→ slider failed ({last_fail_why or 'still visible'}){W}")
     print_progress()
     return False
 
