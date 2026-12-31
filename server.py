@@ -1136,7 +1136,7 @@ class OvpnSlotManager:
             self._last_fail_kind[abs_cfg] = "probe"
             return False
 
-        ok, rtt_ms, detail = await probe_socks_mt_api(f"198.18.{slot}.2", 1080)
+        ok, rtt_ms, detail = await probe_socks_mt_api(f"198.18.{slot}.2", 1080, timeout_s=4.5, max_rtt_ms=1800)
         if (
             not ok
             and ovpn_proc.returncode is None
@@ -1144,7 +1144,7 @@ class OvpnSlotManager:
             and not detail.startswith(("HTTP ", "RTT ", "TimeoutError"))
         ):
             await asyncio.sleep(0.35)
-            ok, rtt_ms, detail = await probe_socks_mt_api(f"198.18.{slot}.2", 1080)
+            ok, rtt_ms, detail = await probe_socks_mt_api(f"198.18.{slot}.2", 1080, timeout_s=4.5, max_rtt_ms=1800)
         if not ok:
             self._last_rtt_ms[abs_cfg] = max(7500, rtt_ms)
             self._last_fail_kind[abs_cfg] = "probe_ban" if detail in ("HTTP 403", "HTTP 405", "HTTP 429") else "probe"

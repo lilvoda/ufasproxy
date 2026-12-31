@@ -4852,7 +4852,7 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
             if _has_wsl_d3d12_gpu():
                 pr_args.extend(['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=gl', '--disable-gpu-vsync'])
             else:
-                pr_args.extend(['--disable-gpu', '--window-size=1280,720'])
+                pr_args.extend(['--disable-gpu', '--window-size=1280,720', '--num-raster-threads=1'])
         if proxy_server:
             pr_args.append(f'--proxy-server={proxy_server}')
             pr_args.append('--proxy-bypass-list=<-loopback>')
