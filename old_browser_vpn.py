@@ -78,6 +78,7 @@ _BROWSER_META: "weakref.WeakKeyDictionary[object, tuple]" = weakref.WeakKeyDicti
 _LAUNCHED_BROWSERS: "weakref.WeakSet[object]" = weakref.WeakSet()
 _CDP_PROCS: dict[int, tuple] = {}
 _CDP_XVFBS: dict[int, tuple] = {}
+_CDP_XVFB_DISPS: dict[int, str] = {}
 _LAUNCH_LOCK: asyncio.Lock | None = None
 _ACTIVE_TABS = 1
 
@@ -259,7 +260,10 @@ def _ensure_xvfb_display(force_new: bool = False) -> str | None:
         if not os.path.exists(f'/tmp/.X11-unix/X{cur_disp[1:]}'):
             os.environ.pop('DISPLAY', None)
             cur_disp = ''
-    if cur_disp and not (force_new and _XVFB_PROCS):
+    _live_xvfbs = [p for p in _XVFB_PROCS if p is not None and p.poll() is None]
+    if cur_disp and cur_disp in _XVFB_OWNED_DISPS and not _live_xvfbs:
+        cur_disp = ''
+    if cur_disp and not (force_new and (_live_xvfbs or _XVFB_PROCS)):
         return cur_disp
     xvfb_bin = shutil.which('Xvfb')
     if not xvfb_bin:
@@ -284,7 +288,7 @@ def _ensure_xvfb_display(force_new: bool = False) -> str | None:
                     disp_str = f':{disp_num}'
                     _XVFB_OWNED_DISPS.add(disp_str)
                     _LAST_XVFB = (proc, disp_str)
-                    if not cur_disp:
+                    if not cur_disp or cur_disp in _XVFB_OWNED_DISPS:
                         os.environ['DISPLAY'] = disp_str
                     return disp_str
                 time.sleep(0.08)
@@ -454,12 +458,28 @@ def _terminate_cdp_proc_entry(entry: tuple | None):
     if ud_dir:
         shutil.rmtree(ud_dir, ignore_errors=True)
 
+def _release_cdp_xvfb(pid: int | None) -> tuple | None:
+    """Pop pid's Xvfb ownership; transfer it to a live sibling on the same display or return it to stop."""
+    if not pid:
+        return None
+    _CDP_XVFB_DISPS.pop(pid, None)
+    xv_entry = _CDP_XVFBS.pop(pid, None)
+    if not xv_entry:
+        return None
+    disp_s = xv_entry[1] if len(xv_entry) > 1 else ''
+    if disp_s:
+        for sib_pid, sib_disp in _CDP_XVFB_DISPS.items():
+            if sib_disp == disp_s:
+                _CDP_XVFBS.setdefault(sib_pid, xv_entry)
+                return None
+    return xv_entry
+
 def _cleanup_cdp_proc(pid: int | None):
     """Terminate a clean-Chrome CDP subprocess, its owned Xvfb display, and its temp profile directory."""
     if not pid:
         return
     entry = _CDP_PROCS.pop(pid, None)
-    xv_entry = _CDP_XVFBS.pop(pid, None)
+    xv_entry = _release_cdp_xvfb(pid)
     _terminate_cdp_proc_entry(entry)
     _stop_xvfb_entry(xv_entry)
 
@@ -497,7 +517,7 @@ async def _close_cdp_browser(b_obj) -> None:
     _clean_coros = []
     if meta_pid:
         entry = _CDP_PROCS.pop(meta_pid, None)
-        xv_entry = _CDP_XVFBS.pop(meta_pid, None)
+        xv_entry = _release_cdp_xvfb(meta_pid)
         def _proc_clean():
             _terminate_cdp_proc_entry(entry)
             _kill_pid_tree(meta_pid)
@@ -621,7 +641,7 @@ async def _prewarm_http_cache_seed(px_conf: dict | None = None, timeout_s: float
         if warm_b and getattr(warm_b, 'contexts', None):
             w_ctx = warm_b.contexts[0]
             w_page = w_ctx.pages[0] if w_ctx.pages else await asyncio.wait_for(w_ctx.new_page(), timeout=6.0)
-            await _apply_cdp_asset_blocks(w_page, w_ctx)
+            await _apply_cdp_asset_blocks(w_page, w_ctx, block_beacons=bool(PROXY_ENABLED or px_conf))
             await w_page.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=int(timeout_s * 1000))
             with contextlib.suppress(Exception):
                 await w_page.wait_for_load_state("networkidle", timeout=3500)
@@ -676,6 +696,7 @@ def _kill_driver_tree():
         ud_dirs = []
         for pid in pids:
             entry = _CDP_PROCS.pop(pid, None)
+            _CDP_XVFB_DISPS.pop(pid, None)
             xv_entry = _CDP_XVFBS.pop(pid, None)
             if entry:
                 proc, ud_dir = entry
@@ -2940,7 +2961,7 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                 await _win_hr_sleep(R(0.035, 0.085))
                 await page.mouse.down()
                 await _win_hr_sleep(R(0.035, 0.085))
-                dsteps = (random.randint(32, 44) if fast else random.randint(38, 50)) if _PLAT['is_win'] else (random.randint(24, 32) if fast else random.randint(28, 36))
+                dsteps = (random.randint(32, 44) if fast else random.randint(38, 50)) if _PLAT['is_win'] else (random.randint(32, 42) if fast else random.randint(36, 46))
                 arc_amp = R(-4.5, 4.5)
                 overshoot = R(2.0, 6.5) if random.random() < 0.72 else R(0.0, 2.0)
                 end_x = sx + dist
@@ -3118,13 +3139,13 @@ async def _try_refresh_slider(page, stuck_right: bool = False) -> dict | None:
             if (rf && (stuckRight || (document.body.innerText || '').includes('Verification failed'))) rf.click();
         }""", bool(stuck_right))
     refreshed_box = None
-    for _ in range(18):
-        await asyncio.sleep(0.25)
+    for _ in range(35):
+        await asyncio.sleep(0.10)
         refreshed_box = await page.evaluate(_SLIDER_BOX_JS)
         if refreshed_box and (refreshed_box.get('tx') is None or abs(refreshed_box['x'] - refreshed_box['tx']) <= 3):
             break
     if refreshed_box and _USING_PATCHRIGHT:
-        await asyncio.sleep(0.18)
+        await asyncio.sleep(0.05)
     return refreshed_box
 
 async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, bring_front: bool = False) -> bool:
@@ -3229,7 +3250,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                 return 1.04
             return 1.04 if cur_m < 1.0 else 0.96
 
-        if _USING_PATCHRIGHT and (not getattr(page, '_obv_warmed', False) or not _PLAT['is_win']):
+        if _USING_PATCHRIGHT and not getattr(page, '_obv_warmed', False):
             # Aliyun Captcha needs a brief beat after DOM mount for pointer/sensor init before mousedown.
             await asyncio.sleep(0.18 if _PLAT['is_win'] else 0.28)
         mult = 1.0
@@ -3237,7 +3258,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
         for _try_idx in range(3):
             if _try_idx > 0:
                 try:
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.20)
                     cur_box = await page.evaluate(_SLIDER_BOX_JS)
                     stuck_right = bool(cur_box and cur_box.get('tx') is not None and (cur_box['x'] - cur_box['tx']) > 25)
                     if cur_box is None or stuck_right or _USING_PATCHRIGHT:
@@ -3262,10 +3283,10 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                         await page.bring_to_front()
                     except Exception:
                         pass
-                    try:
-                        box = await page.evaluate(_SLIDER_BOX_JS) or box
-                    except Exception:
-                        pass
+                try:
+                    box = await page.evaluate(_SLIDER_BOX_JS) or box
+                except Exception:
+                    pass
                 sx = box["x"] + box["w"] / 2
                 sy = box["y"] + box["h"] / 2
                 variant_dist = int(box.get("mt", 185) * mult)
@@ -4870,7 +4891,7 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
                 pr_args.append('--window-size=1280,720')
             eff_headless = False
         else:
-            disp = _ensure_xvfb_display(force_new=True)
+            disp = _ensure_xvfb_display(force_new=False)
             _xvfb_owned = _LAST_XVFB
             if disp:
                 eff_headless = False
@@ -4905,6 +4926,8 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
                         _driver_pid = pr_pid
                         _driver_pids.add(pr_pid)
                         _CDP_PROCS[pr_pid] = (cdp_proc, cdp_dir)
+                        if _disp_lbl == 'Xvfb' and disp:
+                            _CDP_XVFB_DISPS[pr_pid] = disp
                         if _xvfb_owned:
                             _CDP_XVFBS[pr_pid] = _xvfb_owned
                             _xvfb_owned = None
@@ -4955,14 +4978,19 @@ async def _launch_browser_smart_locked(headless=True, humanize=True, proxy_serve
                         _driver_pids.discard(pr_pid)
                     elif cdp_dir:
                         shutil.rmtree(cdp_dir, ignore_errors=True)
-                    _stop_xvfb_entry(_xvfb_owned)
+                    if _xvfb_owned and (_xvfb_owned[1] not in _CDP_XVFB_DISPS.values()):
+                        _stop_xvfb_entry(_xvfb_owned)
                     _xvfb_owned = None
                     if _driver_pid == pr_pid:
                         _driver_pid = None
                     _pw_instance = None
                     if isinstance(pr_err, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
                         raise
-                    if _cdp_try == 0 and (isinstance(pr_err, (TimeoutError, asyncio.TimeoutError)) or 'timeout' in str(pr_err).lower()):
+                    if _cdp_try == 0 and (
+                        isinstance(pr_err, (TimeoutError, asyncio.TimeoutError))
+                        or 'timeout' in str(pr_err).lower()
+                        or (not _PLAT['is_win'] and _disp_lbl == 'Xvfb' and _xvfb_owned is None and 'exited early' in str(pr_err).lower())
+                    ):
                         dbg(f"Patchright Chrome CDP timeout ({pr_err}) → retrying once")
                         continue
                     _last_cdp_err = str(pr_err)[:120]
@@ -5703,7 +5731,8 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                     if req_sent.is_set():
                         # Captcha callback already auto-dispatched the login POST; wait for its response without double-submitting
                         did_resubmit_ok = True
-                        await _wait_resp_or_slider(10.0, time.monotonic(), post_s=10.0)
+                        _post_wait_s = _PERF.adaptive_wait_s(True)
+                        await _wait_resp_or_slider(_post_wait_s, time.monotonic(), post_s=_post_wait_s)
                     else:
                         req_sent.clear()
                         did_resubmit = False
@@ -5750,7 +5779,8 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                                     return 'INVALID', {'message': 'Client_InvalidPasswordRule'}
                             except Exception:
                                 pass
-                        await _wait_resp_or_slider(10.0, time.monotonic(), post_s=10.0)
+                        _post_wait_s2 = _PERF.adaptive_wait_s(True)
+                        await _wait_resp_or_slider(_post_wait_s2, time.monotonic(), post_s=_post_wait_s2)
                 if api_result["proxy_407"] and not api_result["json"]:
                     return 'ERR', {'message': '407_TRAFFIC_EXHAUSTED', 'proxy_407': True}
                 if api_result["proxy_err"] and not api_result["had_waf"] and not api_result["json"]:
@@ -7316,11 +7346,25 @@ _CDP_BLOCKED_ASSET_URLS = (
     '*.map', '*.map?*',
 )
 
-async def _apply_cdp_asset_blocks(page, ctx, enabled: bool | None = None) -> bool:
-    """Block non-essential webfont/sourcemap URLs via CDP Network.setBlockedURLs (no Fetch interception)."""
+_CDP_BLOCKED_BEACON_URLS = (
+    '*report-india.js*',
+    '*/favicon.ico*',
+    '*api.moba5v5.com*',
+    '*akmweb.youngjoygame.com*',
+    '*but@3x.png*',
+    '*bg@3x.png*',
+)
+
+async def _apply_cdp_asset_blocks(page, ctx, enabled: bool | None = None, *, block_beacons: bool = False) -> bool:
+    """Block non-essential webfont/sourcemap and/or proxy/VPN beacon/asset URLs via CDP Network.setBlockedURLs (no Fetch interception)."""
     if enabled is None:
         enabled = os.environ.get('UFASPROXY_CDP_BLOCK_FONTS', '0').strip().lower() in ('1', 'true', 'yes', 'on')
-    if not enabled or ctx is None or not hasattr(ctx, 'new_cdp_session'):
+    urls: list[str] = []
+    if enabled:
+        urls.extend(_CDP_BLOCKED_ASSET_URLS)
+    if block_beacons:
+        urls.extend(_CDP_BLOCKED_BEACON_URLS)
+    if not urls or ctx is None or not hasattr(ctx, 'new_cdp_session'):
         return False
     try:
         cdp_s = getattr(page, '_net_cdp', None) or getattr(page, '_doc_cdp', None)
@@ -7329,7 +7373,7 @@ async def _apply_cdp_asset_blocks(page, ctx, enabled: bool | None = None) -> boo
             page._doc_cdp = cdp_s
         if getattr(page, '_net_cdp', None) is None:
             await cdp_s.send("Network.enable")
-        await cdp_s.send("Network.setBlockedURLs", {"urls": list(_CDP_BLOCKED_ASSET_URLS)})
+        await cdp_s.send("Network.setBlockedURLs", {"urls": urls})
         return True
     except Exception:
         return False
@@ -7752,7 +7796,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
         # Allow warm CDP reuse when local proxy bridge is owned so update_slot closes stale tunnels cleanly.
         if (not _use_cdp_def) or force_respawn:
             return False
-        if ctx_count >= 25:
+        if ctx_count >= 60:
             return False
         if browser_state is not None and browser_state.get('force_recycle'):
             return False
@@ -7840,7 +7884,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 pass
         if _USING_PATCHRIGHT:
             # Keep web fonts enabled on Linux (blocking iconfont degrades Aliyun slider pass rate); opt in via UFASPROXY_CDP_BLOCK_FONTS=1
-            await _apply_cdp_asset_blocks(p, ctx)
+            await _apply_cdp_asset_blocks(p, ctx, block_beacons=bool(PROXY_ENABLED or vpn_coord is not None or cur_proxy_info is not None))
         if (not _USING_PATCHRIGHT) and not getattr(ctx, '_route_installed', False):
             await p.route("**/*" if _METER_PROXY is not None else _ROUTE_RE, _route_filter)
         await _goto_login_and_prep(p)
@@ -7872,6 +7916,18 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                     _PROXY_LOAD[held_proxy_srv[0]] = max(0, _PROXY_LOAD.get(held_proxy_srv[0], 0) - 1)
                 held_proxy_srv = ''
         else:
+            if force_respawn and _use_cdp_def and ctx is not None and pages[0] is not None and hasattr(ctx, 'new_cdp_session'):
+                with contextlib.suppress(Exception):
+                    _fr_cdp = getattr(pages[0], '_net_cdp', None) or getattr(pages[0], '_doc_cdp', None)
+                    _fr_cdp_owned = _fr_cdp is None
+                    if _fr_cdp_owned:
+                        _fr_cdp = await asyncio.wait_for(ctx.new_cdp_session(pages[0]), timeout=3.0)
+                    try:
+                        await asyncio.wait_for(_fr_cdp.send('Network.clearBrowserCache'), timeout=3.0)
+                    finally:
+                        if _fr_cdp_owned:
+                            with contextlib.suppress(Exception):
+                                await _fr_cdp.detach()
             await _close_ctx()
         if rotate_ip and cur_proxy_info and _is_metered_slot_url(cur_proxy_info):
             _rot_ok_init = await _call_rotate_metered_slot(cur_proxy_info, reason=rotate_reason)
@@ -8153,7 +8209,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                 _did_hotswap = False
                 if _hotswap_mode and _can_hotswap_cdp():
                     _hs_ok = True
-                    # Clear origin storage/cookies/cache via CDP BEFORE leaving origin for about:blank.
+                    # Clear origin storage/cookies via CDP BEFORE leaving origin for about:blank; preserve HTTP cache unless force_respawn.
                     if hasattr(ctx, 'new_cdp_session'):
                         with contextlib.suppress(Exception):
                             _hs_cdp = getattr(pages[0], '_net_cdp', None) or getattr(pages[0], '_doc_cdp', None)
@@ -8164,7 +8220,8 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                 _origin = '/'.join(LOGIN_PAGE.split('/', 3)[:3])
                                 await asyncio.wait_for(_hs_cdp.send('Storage.clearDataForOrigin', {'origin': _origin, 'storageTypes': 'all'}), timeout=3.0)
                                 await asyncio.wait_for(_hs_cdp.send('Network.clearBrowserCookies'), timeout=3.0)
-                                await asyncio.wait_for(_hs_cdp.send('Network.clearBrowserCache'), timeout=3.0)
+                                if force_respawn:
+                                    await asyncio.wait_for(_hs_cdp.send('Network.clearBrowserCache'), timeout=3.0)
                             finally:
                                 if _hs_cdp_owned:
                                     with contextlib.suppress(Exception):

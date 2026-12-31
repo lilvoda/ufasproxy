@@ -217,15 +217,15 @@ def test_stop_openvpn_only_restores_default_route_and_falls_back(tmp_path):
             return self.returncode
 
     mgr = _srv.OvpnSlotManager(ovpn_dir=str(tmp_path), auth_file="", state_dir=str(tmp_path / "st"))
-    cmds: list[tuple[str, ...]] = []
+    cmds: list[tuple[tuple[str, ...], bytes | None]] = []
     replace_rc = {"val": 0}
 
     async def _fake_tun_up(_slot: int) -> bool:
         return False
 
-    async def _fake_run(*args: str, timeout_s: float = 15.0) -> tuple[int, str, str]:
-        cmds.append(args)
-        if args[-1] == "ovw5" and "replace" in args:
+    async def _fake_run(*args: str, timeout_s: float = 15.0, input_data: bytes | None = None) -> tuple[int, str, str]:
+        cmds.append((args, input_data))
+        if input_data and b"route replace default via 198.18.5.1 dev ovw5" in input_data:
             return replace_rc["val"], "", ""
         return 0, "", ""
 
@@ -239,8 +239,9 @@ def test_stop_openvpn_only_restores_default_route_and_falls_back(tmp_path):
 
     got = asyncio.run(mgr._stop_openvpn_only(5))
     assert got is ms_proc
-    assert ("ip", "-n", "ovns5", "route", "flush", "proto", "boot") in cmds
-    assert ("ip", "-n", "ovns5", "route", "replace", "default", "via", "198.18.5.1", "dev", "ovw5") in cmds
+    assert len(cmds) == 1
+    assert cmds[0][0] == ("ip", "-n", "ovns5", "-batch", "-")
+    assert cmds[0][1] == b"route flush proto boot\nroute replace default via 198.18.5.1 dev ovw5\n"
 
     # Failure path: route replace failure forces rotate_slot to rebuild the namespace
     cmds.clear()
@@ -478,7 +479,24 @@ def test_ovpn_region_tier_handles_surfshark_purevpn_and_pia():
     assert _srv._ovpn_region_tier("ss_unitedarabemirates_1-2-3-4.udp.ovpn") == 4
     assert _srv._ovpn_region_tier("us_california.ovpn") == 3
     assert _srv._ovpn_region_tier("uk_london.ovpn") == 3
-    assert _srv._ovpn_region_tier("ss_bhutan_1-2-3-4.udp.ovpn") == 4
+    assert _srv._ovpn_region_tier("ss_brazil_1-2-3-4.udp.ovpn") == 4
+    for fn in (
+        "bd-01.protonvpn.udp.ovpn",
+        "ss_bangla_1-2-3-4.udp.ovpn",
+        "pure_bangladesh_1-2-3-4.udp.ovpn",
+        "pk-01.protonvpn.udp.ovpn",
+        "ss_pakist_1-2-3-4.udp.ovpn",
+        "lk-01.protonvpn.udp.ovpn",
+        "ss_srilan_1-2-3-4.udp.ovpn",
+        "pure_sri_lanka_1-2-3-4.udp.ovpn",
+        "np-01.protonvpn.udp.ovpn",
+        "ss_nepal_1-2-3-4.udp.ovpn",
+        "bt-01.protonvpn.udp.ovpn",
+        "ss_bhutan_1-2-3-4.udp.ovpn",
+        "mn-01.protonvpn.udp.ovpn",
+        "ss_mongol_1-2-3-4.udp.ovpn",
+    ):
+        assert _srv._ovpn_region_tier(fn) == 2, fn
 
 
 def test_probe_failure_does_not_ban_auth(tmp_path):
@@ -3830,4 +3848,178 @@ def test_probe_socks_mt_api_prefers_resolved_ipv4(monkeypatch) -> None:
     monkeypatch.setattr(_srv.HttpToSocksBridge, "_resolve_ipv4", staticmethod(_none_resolve))
     ok2, _rtt2, _d2 = asyncio.run(_srv.probe_socks_mt_api("198.18.1.2", 1080, timeout_s=2.0))
     assert ok2 is True and seen_targets[-1] == _srv.MT_API_HOST
+
+
+def test_subprocess_close_fds_and_cloexec_helper(tmp_path, monkeypatch) -> None:
+    import os
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "name", "posix")
+        assert _srv._subprocess_close_fds() is False
+        seen_close_fds: list[bool | None] = []
+
+        class _Proc:
+            pid = 101
+            returncode = 0
+
+            async def communicate(self, _inp=None):
+                return b"", b""
+
+            async def wait(self):
+                return 0
+
+        async def _fake_exec(*_a, **kw):
+            seen_close_fds.append(kw.get("close_fds"))
+            return _Proc()
+
+        m.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+        mgr = _srv.OvpnSlotManager(ovpn_dir=str(tmp_path), state_dir=str(tmp_path / "st"))
+        asyncio.run(mgr._run("ip", "netns", "list"))
+        asyncio.run(mgr._spawn_microsocks(1))
+        assert seen_close_fds == [False, False]
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "name", "nt")
+        assert _srv._subprocess_close_fds() is True
+
+
+def test_pipe_single_timer_and_close_writer_abort_on_buffered_error() -> None:
+    async def _run() -> None:
+        # 1. _pipe enforces idle timeout without per-chunk wait_for and aborts buffered writer on error
+        class _HangingReader:
+            async def read(self, _n: int) -> bytes:
+                await asyncio.sleep(5.0)
+                return b""
+
+        class _BufTransport:
+            def __init__(self, buf_sz: int = 128):
+                self._buf_sz = buf_sz
+                self.aborted = False
+                self._closing = False
+
+            def get_write_buffer_size(self) -> int:
+                return self._buf_sz
+
+            def is_closing(self) -> bool:
+                return self._closing
+
+            def get_extra_info(self, _k: str, default=None):
+                return default
+
+            def abort(self) -> None:
+                self.aborted = True
+
+        class _BufWriter:
+            def __init__(self, buf_sz: int = 128):
+                self.transport = _BufTransport(buf_sz)
+                self.closed = False
+
+            def write(self, _d: bytes) -> None:
+                pass
+
+            async def drain(self) -> None:
+                pass
+
+            def can_write_eof(self) -> bool:
+                return True
+
+            def write_eof(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+            async def wait_closed(self) -> None:
+                pass
+
+        bw = _BufWriter(256)
+        ok = await _srv._pipe(_HangingReader(), bw, idle_timeout_s=0.05)  # type: ignore[arg-type]
+        assert ok is False and bw.transport.aborted is True
+
+        # 2. _close_writer aborts buffered transport when abort_on_buffered=True or SO_ERROR != 0
+        bw2 = _BufWriter(64)
+        await _srv._close_writer(bw2, abort_on_buffered=True)  # type: ignore[arg-type]
+        assert bw2.transport.aborted is True and bw2.closed is False
+
+        bw3 = _BufWriter(64)
+        bw3.transport.get_extra_info = lambda k, d=None: type("_S", (), {"getsockopt": lambda *_a: 104})() if k == "socket" else d  # type: ignore[method-assign]
+        await _srv._close_writer(bw3)  # type: ignore[arg-type]
+        assert bw3.transport.aborted is True and bw3.closed is False
+
+        # 3. Clean _pipe relay transfers chunks and calls write_eof
+        sr = asyncio.StreamReader()
+        sr.feed_data(b"hello ")
+        sr.feed_data(b"world")
+        sr.feed_eof()
+        sent = bytearray()
+
+        class _RecWriter(_BufWriter):
+            def __init__(self):
+                super().__init__(0)
+                self.eof_written = False
+
+            def write(self, d: bytes) -> None:
+                sent.extend(d)
+
+            def write_eof(self) -> None:
+                self.eof_written = True
+
+        rw = _RecWriter()
+        ok2 = await _srv._pipe(sr, rw, idle_timeout_s=1.0)  # type: ignore[arg-type]
+        assert ok2 is True and bytes(sent) == b"hello world" and rw.eof_written is True
+
+    asyncio.run(_run())
+
+
+def test_pick_next_config_rb_before_is_slow_and_rested_t02_with_avoid_auth(tmp_path) -> None:
+    exp1 = tmp_path / "vpns-express"
+    exp2 = tmp_path / "vpns-express-2"
+    for d in (exp1, exp2):
+        d.mkdir()
+        (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
+
+    e1_sg = exp1 / "sg-01.ovpn"
+    e1_us = exp1 / "us-01.ovpn"
+    e1_co = exp1 / "co-01.ovpn"
+    e2_us = exp2 / "us-02.ovpn"
+    for idx, f in enumerate((e1_sg, e1_us, e1_co, e2_us), 1):
+        f.write_text(f"client\nproto udp\nremote 198.51.180.{idx} 1194\n", encoding="utf-8")
+
+    mgr = _srv.OvpnSlotManager(ovpn_dir=str(exp1), auth_file=str(exp1 / "auth.txt"), state_dir=str(tmp_path / "st"))
+    gw = _srv.GatewayServer(ovpn_dir=[str(exp1), str(exp2)], max_slots=6, public_ip="127.0.0.1", slot_manager=mgr)
+
+    # 1. Tier 3 measured >=1200ms (is_slow=1) still beats untried Tier 4 (is_slow=0) because rb ranks ahead of is_slow
+    e1_sg_s = str(e1_sg.resolve())
+    e1_us_s = str(e1_us.resolve())
+    e1_co_s = str(e1_co.resolve())
+    e2_us_s = str(e2_us.resolve())
+    gw._cooldowns[e1_sg_s] = time.monotonic() + 300.0
+    mgr._last_rtt_ms[e1_us_s] = 1500
+    mgr._last_rtt_ms[e2_us_s] = 1500
+    picked = gw._pick_next_config(set(), allow_cooldown_fallback=False)
+    assert picked in (e1_us_s, e2_us_s), picked
+    assert picked != e1_co_s
+
+    # 2. rested_t02 finds rested Tier 0-2 under avoid_auth even when another auth bucket already reached rb=2
+    now = time.monotonic()
+    gw._cooldowns[e1_sg_s] = now + 10.0
+    gw._cooldown_started[e1_sg_s] = (now - 35.0, now + 10.0)  # 45s low-ready cooldown, rested 35s >= 30s
+    picked_avoid = gw._pick_next_config(set(), allow_cooldown_fallback=True, avoid_auth=str(exp1 / "auth.txt"))
+    assert picked_avoid == e1_sg_s, picked_avoid
+
+
+def test_main_installs_uvloop_when_available(monkeypatch) -> None:
+    import sys
+    import types
+
+    calls = []
+    fake_uvloop = types.SimpleNamespace(install=lambda: calls.append("installed"))
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "uvloop", fake_uvloop)
+        m.setattr(_srv, "detect_public_ip", lambda: "127.0.0.1")
+        m.setattr(_srv, "GatewayServer", lambda **_kw: type("_GW", (), {"slot_manager": type("_M", (), {"state_dir": "."})(), "_configs": ["a"], "tg_enabled": False})())
+        m.setattr(asyncio, "run", lambda coro: coro.close())
+        rc = _srv.main(["--ovpn-dir", ".", "--token", "tok"])
+        assert rc == 0 and calls == ["installed"]
+
 

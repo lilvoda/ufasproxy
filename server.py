@@ -72,7 +72,7 @@ PROXY_407_RESPONSE = (
 _REGION_TIERS: tuple[tuple[str, ...], ...] = (
     ("sg",),
     ("my", "id", "th", "vn", "hk", "tw", "ph", "mo", "kh", "bn", "la", "mm"),
-    ("jp", "kr", "in", "au", "nz"),
+    ("jp", "kr", "in", "au", "nz", "bd", "pk", "lk", "np", "bt", "mn"),
     ("us", "ca", "nl", "de", "uk", "gb", "fr", "ch"),
 )
 
@@ -80,7 +80,7 @@ _REGION_TIERS: tuple[tuple[str, ...], ...] = (
 _REGION_NAME_TIERS: tuple[tuple[str, ...], ...] = (
     ("singap", "sgp"),
     ("malays", "indone", "thaila", "vietna", "hongko", "hong_k", "taiwan", "philip", "macau", "macao", "cambod", "brunei", "laos", "myanma"),
-    ("japan", "korea", "southk", "south_k", "republicofkorea", "republic_of_korea", "india", "austra", "newzea", "new_ze"),
+    ("japan", "korea", "southk", "south_k", "republicofkorea", "republic_of_korea", "india", "austra", "newzea", "new_ze", "bangla", "pakist", "sri_la", "srilan", "sri-la", "nepal", "bhutan", "mongol"),
     ("unitedstates", "unitedkingdom", "united_states", "united_kingdom", "united_", "usa", "canada", "nether", "german", "france", "switze"),
 )
 
@@ -259,19 +259,48 @@ def make_basic_auth_fn(expected_user: str, expected_pass: str) -> Callable[[str,
     return _verify
 
 
-async def _close_writer(writer: asyncio.StreamWriter | None) -> None:
+def _transport_has_socket_error(tr: Any) -> bool:
+    sock = tr.get_extra_info("socket") if hasattr(tr, "get_extra_info") else None
+    if sock is None:
+        return False
+    try:
+        return bool(sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
+    except OSError:
+        return True
+
+
+def _abort_or_close_writer(writer: asyncio.StreamWriter, *, close_dst: bool) -> None:
+    tr = getattr(writer, "transport", None)
+    if tr is not None:
+        with contextlib.suppress(Exception):
+            if tr.get_write_buffer_size() > 0 or _transport_has_socket_error(tr):
+                tr.abort()
+                return
+    if close_dst:
+        with contextlib.suppress(Exception):
+            writer.close()
+
+
+async def _close_writer(writer: asyncio.StreamWriter | None, *, abort_on_buffered: bool = False) -> None:
     if writer is None:
         return
+    tr = getattr(writer, "transport", None)
     try:
+        if tr is not None and tr.get_write_buffer_size() > 0:
+            if abort_on_buffered or tr.is_closing() or _transport_has_socket_error(tr):
+                with contextlib.suppress(Exception):
+                    tr.abort()
+                return
         writer.close()
         await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
     except asyncio.TimeoutError:
-        tr = getattr(writer, "transport", None)
         if tr is not None:
             with contextlib.suppress(Exception):
                 tr.abort()
     except Exception:
-        pass
+        if tr is not None:
+            with contextlib.suppress(Exception):
+                tr.abort()
 
 
 def _set_tcp_nodelay(writer: asyncio.StreamWriter | None) -> None:
@@ -294,27 +323,64 @@ async def _pipe(
     idle_timeout_s: float = 180.0,
     close_dst: bool = False,
 ) -> bool:
-    """Relay src -> dst; return True on clean EOF, False on timeout or error."""
-    drain_to = min(30.0, max(5.0, idle_timeout_s))
+    """Relay src -> dst with a single reusable idle deadline timer; return True on clean EOF."""
+    loop = asyncio.get_running_loop()
+    pipe_task = asyncio.current_task()
+    idle_s = max(0.001, float(idle_timeout_s))
+    drain_to = min(30.0, max(5.0, idle_s))
+    deadline = loop.time() + idle_s
+    timed_out = False
+    done = False
+    timer: asyncio.TimerHandle | None = None
+
+    def _on_timeout() -> None:
+        nonlocal timed_out, timer
+        timer = None
+        if done:
+            return
+        cur = loop.time()
+        if cur < deadline:
+            timer = loop.call_at(deadline, _on_timeout)
+            return
+        timed_out = True
+        if pipe_task is not None and not pipe_task.done():
+            pipe_task.cancel()
+
+    timer = loop.call_at(deadline, _on_timeout)
     try:
         while True:
-            chunk = await asyncio.wait_for(src.read(65536), timeout=idle_timeout_s)
+            chunk = await src.read(65536)
             if not chunk:
                 break
+            deadline = loop.time() + idle_s
             dst.write(chunk)
             tr = getattr(dst, "transport", None)
             if tr is None or tr.get_write_buffer_size() >= 65536:
-                await asyncio.wait_for(dst.drain(), timeout=drain_to)
+                drain_dl = loop.time() + drain_to
+                if drain_dl < deadline:
+                    deadline = drain_dl
+                    if timer is not None:
+                        timer.cancel()
+                    timer = loop.call_at(deadline, _on_timeout)
+                await dst.drain()
+                deadline = loop.time() + idle_s
         if close_dst:
             dst.close()
         elif dst.can_write_eof():
             dst.write_eof()
         return True
-    except Exception:
-        if close_dst:
-            with contextlib.suppress(Exception):
-                dst.close()
+    except asyncio.CancelledError:
+        if not timed_out:
+            raise
+        _abort_or_close_writer(dst, close_dst=close_dst)
         return False
+    except Exception:
+        _abort_or_close_writer(dst, close_dst=close_dst)
+        return False
+    finally:
+        done = True
+        if timer is not None:
+            timer.cancel()
 
 
 async def _socks5_connect(
@@ -503,6 +569,39 @@ def _sanitize_ovpn_content(text: str) -> tuple[str, bool]:
     return ("\n".join(kept) + "\n") if kept else "", is_tcp
 
 
+def _ensure_cloexec_fds() -> int:
+    """Ensure open FDs > 2 on POSIX have FD_CLOEXEC so close_fds=False cannot leak descriptors."""
+    if os.name != "posix":
+        return 0
+    fixed = 0
+    for fd_dir in ("/proc/self/fd", "/dev/fd"):
+        if not os.path.isdir(fd_dir):
+            continue
+        try:
+            names = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for name in names:
+            if not name.isdigit():
+                continue
+            fd = int(name)
+            if fd <= 2:
+                continue
+            try:
+                if os.get_inheritable(fd):
+                    os.set_inheritable(fd, False)
+                    fixed += 1
+            except OSError:
+                pass
+        break
+    return fixed
+
+
+def _subprocess_close_fds() -> bool:
+    """Skip slow /proc/self/fd close loop on POSIX when no pass_fds are needed (PEP 446 O_CLOEXEC)."""
+    return os.name != "posix"
+
+
 class OvpnSlotManager:
     """Manage isolated ip netns OpenVPN slots with microsocks and kill-switch."""
 
@@ -539,6 +638,7 @@ class OvpnSlotManager:
         self._setup_lock = asyncio.Lock()
         self._wan_iface = ""
         self._wan_mtu: int = 0
+        _ensure_cloexec_fds()
 
     @staticmethod
     def _read_iface_mtu(iface: str) -> int:
@@ -682,6 +782,7 @@ class OvpnSlotManager:
             stdin=asyncio.subprocess.PIPE if input_data is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            close_fds=_subprocess_close_fds(),
         )
         try:
             out_b, err_b = await asyncio.wait_for(proc.communicate(input_data), timeout=timeout_s)
@@ -873,6 +974,7 @@ class OvpnSlotManager:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
+            close_fds=_subprocess_close_fds(),
         )
 
     async def _wait_tcp_ready(
@@ -900,7 +1002,34 @@ class OvpnSlotManager:
             return []
         return [int(tok) for tok in out.split() if tok.isdigit()]
 
+    @staticmethod
+    def _netns_inode(slot: int) -> int:
+        for base in ("/run/netns", "/var/run/netns"):
+            try:
+                return os.stat(f"{base}/ovns{slot}").st_ino
+            except OSError:
+                continue
+        return 0
+
     async def _tun_is_up(self, slot: int) -> bool:
+        if os.name == "posix":
+            entry = self._slots.get(slot)
+            if entry is not None:
+                ns_ino = self._netns_inode(slot)
+                if ns_ino:
+                    for proc in entry[1]:
+                        pid = getattr(proc, "pid", None)
+                        if not pid or getattr(proc, "returncode", None) is not None:
+                            continue
+                        try:
+                            if os.stat(f"/proc/{pid}/ns/net").st_ino == ns_ino:
+                                with open(f"/proc/{pid}/net/dev", "r", encoding="ascii", errors="ignore") as fh:
+                                    net_dev = fh.read()
+                                if not re.search(r"^\s*tun\S*:", net_dev, re.MULTILINE):
+                                    return False
+                                break
+                        except OSError:
+                            continue
         rc, out, _ = await self._run("ip", "-n", f"ovns{slot}", "-o", "link", "show")
         return rc == 0 and bool(re.search(r"^\d+:\s+tun\S*[:@].*<[^>]*\bUP\b", out, re.MULTILINE))
 
@@ -948,11 +1077,11 @@ class OvpnSlotManager:
     async def _reset_slot_routes(self, slot: int) -> bool:
         """Flush stale OpenVPN routes and restore default via ovw{slot} before netns reuse."""
         ns = f"ovns{slot}"
-        await self._run("ip", "-n", ns, "route", "flush", "proto", "boot")
-        rc, _, _ = await self._run(
-            "ip", "-n", ns, "route", "replace",
-            "default", "via", f"198.18.{slot}.1", "dev", f"ovw{slot}",
-        )
+        batch = (
+            f"route flush proto boot\n"
+            f"route replace default via 198.18.{slot}.1 dev ovw{slot}\n"
+        ).encode("ascii")
+        rc, _, _ = await self._run("ip", "-n", ns, "-batch", "-", input_data=batch)
         return rc == 0
 
     async def _stop_openvpn_only(self, slot: int) -> asyncio.subprocess.Process | None:
@@ -1011,12 +1140,17 @@ class OvpnSlotManager:
             raise
 
         # Wait briefly for old tun interface removal so the next OpenVPN binds cleanly.
-        tun_deadline = time.monotonic() + 0.5
-        while time.monotonic() < tun_deadline:
-            if not await self._tun_is_up(slot):
-                break
-            await asyncio.sleep(0.05)
-        if await self._tun_is_up(slot) or ms_proc.returncode is not None:
+        if ms_proc.returncode is not None:
+            return None
+        tun_up = await self._tun_is_up(slot)
+        if tun_up:
+            tun_deadline = time.monotonic() + 0.5
+            while time.monotonic() < tun_deadline:
+                await asyncio.sleep(0.05)
+                tun_up = await self._tun_is_up(slot)
+                if not tun_up:
+                    break
+        if tun_up or ms_proc.returncode is not None:
             return None
 
         with contextlib.suppress(FileNotFoundError):
@@ -1052,6 +1186,7 @@ class OvpnSlotManager:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=log_fh,
                 stderr=asyncio.subprocess.STDOUT,
+                close_fds=_subprocess_close_fds(),
             )
         finally:
             log_fh.close()
@@ -1707,14 +1842,18 @@ class HttpToSocksBridge:
             done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
             first = next(iter(done))
             clean_eof = not first.cancelled() and first.exception() is None and bool(first.result())
+            clean_both = clean_eof
             for p in pending:
                 if clean_eof:
-                    with contextlib.suppress(asyncio.TimeoutError, Exception):
-                        await asyncio.wait_for(p, timeout=2.0)
+                    try:
+                        if not await asyncio.wait_for(p, timeout=2.0):
+                            clean_both = False
+                    except (asyncio.TimeoutError, Exception):
+                        clean_both = False
                 else:
                     p.cancel()
         except Exception:
-            pass
+            clean_both = False
         finally:
             for t in (t1, t2):
                 if t is not None:
@@ -1722,7 +1861,12 @@ class HttpToSocksBridge:
                         t.cancel()
                     with contextlib.suppress(BaseException):
                         await t
-            await asyncio.gather(_close_writer(writer), _close_writer(socks_writer), return_exceptions=True)
+            abort_buf = not locals().get("clean_both", False)
+            await asyncio.gather(
+                _close_writer(writer, abort_on_buffered=abort_buf),
+                _close_writer(socks_writer, abort_on_buffered=abort_buf),
+                return_exceptions=True,
+            )
             self._active_writers.discard(writer)
             if socks_writer is not None:
                 self._active_writers.discard(socks_writer)
@@ -2884,8 +3028,8 @@ class GatewayServer:
             best_cd_item: tuple[int, str, str, int, str, int, str, str] | None = None
             for is_avoid, rb, p_score, a_cnt, tier, pord, var_cap, idxs, items in elig_buckets:
                 if max_rb is not None and rb > max_rb:
-                    break
-                if best_cd_key is not None and (0, 0, is_avoid, 0, 0, 0, 0, 0, 0, rb, p_score) > best_cd_key[:11]:
+                    continue
+                if best_cd_key is not None and (0, 0, is_avoid, 0, 0, 0, 0, 0, rb, 0, p_score) > best_cd_key[:11]:
                     break
                 blen = len(items)
                 start = bisect.bisect_left(idxs, rr_idx)
@@ -2907,9 +3051,10 @@ class GatewayServer:
                     rec = cd_started_get(c)
                     if rec is not None and rec[1] == exp:
                         rested_s = max(0.0, now - rec[0])
+                        cd_total_s = max(0.0, rec[1] - rec[0])
                     else:
-                        rested_s = max(0.0, clean_cd_fn(c) - max(0.0, exp - now))
-                    rest_lt = 1 if rested_s < min_rest_s else 0
+                        cd_total_s = clean_cd_fn(c)
+                        rested_s = max(0.0, cd_total_s - max(0.0, exp - now))
                     f_s = fs_get(c, 0)
                     w_s = ws_get(c, 0)
                     hard_bad = 1 if hb_get(c, 0.0) > now else 0
@@ -2920,8 +3065,20 @@ class GatewayServer:
                         rvi = int(rv)
                         is_slow = 1 if rvi >= slow_rtt_ms else 0
                         rbk = 0 if rvi < 450 else (1 if rvi < 800 else (2 if rvi < 1200 else 3))
-                    if require_healthy_rested and (rest_lt or f_s > 0 or w_s > 0 or hard_bad or is_slow):
-                        continue
+                    if require_healthy_rested:
+                        if f_s >= 2 or w_s > 0 or hard_bad or is_slow:
+                            continue
+                        if f_s == 1:
+                            req_rest_s = max(min_rest_s, 120.0)
+                        elif cd_total_s > 300.0:
+                            req_rest_s = min(cd_total_s * 0.5, 300.0)
+                        else:
+                            req_rest_s = min(min_rest_s, max(30.0, cd_total_s * 0.5))
+                        if rested_s < req_rest_s:
+                            continue
+                        rest_lt = 0
+                    else:
+                        rest_lt = 1 if rested_s < min_rest_s else 0
                     rem15 = int(max(0.0, exp - now) // 15)
                     rem120 = int(max(0.0, exp - now) // 120)
                     k = (
@@ -2932,9 +3089,9 @@ class GatewayServer:
                         1 if f_s >= 3 else 0,
                         1 if (f_s > 0 or w_s > 0) else 0,
                         1 if w_s > 0 else 0,
-                        is_slow,
                         rest_lt,
                         rb,
+                        is_slow,
                         p_score,
                         rem120,
                         a_cnt,
@@ -2948,7 +3105,7 @@ class GatewayServer:
                     if best_cd_key is None or k < best_cd_key:
                         best_cd_key = k
                         best_cd_item = it
-                        if k[:9] == (0, 0, is_avoid, 0, 0, 0, 0, 0, 0) and (rbk == 0 or not fast_cfgs) and rem15 == 0:
+                        if k[:8] == (0, 0, is_avoid, 0, 0, 0, 0, 0) and is_slow == 0 and (rbk == 0 or not fast_cfgs) and rem15 == 0:
                             break
             return best_cd_item
 
@@ -2973,7 +3130,7 @@ class GatewayServer:
             best_fresh_key: tuple[int, ...] | None = None
             best_fresh_item: tuple[int, str, str, int, str, int, str, str] | None = None
             for is_avoid, rb, p_score, a_cnt, tier, pord, var_cap, idxs, items in elig_buckets:
-                if best_fresh_key is not None and (0, 0, is_avoid, 0, rb, p_score, a_cnt, tier, 0, pord) > best_fresh_key[:10]:
+                if best_fresh_key is not None and (0, 0, is_avoid, rb, 0, p_score, a_cnt, tier, 0, pord) > best_fresh_key[:10]:
                     break
                 blen = len(items)
                 start = bisect.bisect_left(idxs, rr_idx)
@@ -2997,8 +3154,8 @@ class GatewayServer:
                         1 if (it[7] and it[7] in used_ips) else 0,
                         1 if it[6] in used_bnames else 0,
                         is_avoid,
-                        is_slow,
                         rb,
+                        is_slow,
                         p_score,
                         a_cnt,
                         tier,
@@ -3014,7 +3171,7 @@ class GatewayServer:
 
             if best_fresh_item is not None and best_fresh_key is not None:
                 # Prefer rested healthy Tier 0..2 configs before spilling into >1200ms / Tier 3-4 servers.
-                if allow_cooldown_fallback and (best_fresh_key[4] >= 2 or best_fresh_key[3] == 1):
+                if allow_cooldown_fallback and (best_fresh_key[3] >= 2 or best_fresh_key[4] == 1):
                     rested_t02 = _scan_cooldown_buckets(max_rb=1, require_healthy_rested=True)
                     if rested_t02 is not None:
                         self._rr_idx = (rested_t02[0] + 1) % n
@@ -4439,6 +4596,7 @@ class GatewayServer:
                         stdin=asyncio.subprocess.DEVNULL,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.STDOUT,
+                        close_fds=_subprocess_close_fds(),
                     )
                 except Exception as exc:
                     LOG.warning("auth probe launch error for %s: %s", abs_cfg, exc)
@@ -6594,7 +6752,17 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("[ufasproxy] Using configured Bearer token")
 
-    _install_pidfd_child_watcher()
+    _ensure_cloexec_fds()
+    using_uvloop = False
+    try:
+        import uvloop  # type: ignore[import-not-found]
+        uvloop.install()
+        using_uvloop = True
+        LOG.info("Using uvloop event loop")
+    except ImportError:
+        pass
+    if not using_uvloop:
+        _install_pidfd_child_watcher()
     try:
         asyncio.run(_serve_forever(gw))
     except KeyboardInterrupt:

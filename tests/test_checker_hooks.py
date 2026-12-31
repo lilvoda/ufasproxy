@@ -3770,7 +3770,7 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
                 u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
                 drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
                 assert d_idx >= 5
-                assert (33 <= len(drag_pts) <= 50) if w_flag else (25 <= len(drag_pts) <= 38)
+                assert (33 <= len(drag_pts) <= 50) if w_flag else (33 <= len(drag_pts) <= 48)
                 assert max(drag_pts) <= 480.0 + 280.0 + 7.5
                 assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 0.01
         finally:
@@ -5176,7 +5176,7 @@ def test_client_bugfixes_bridge_chrome_xvfb_and_t001_nav_race(tmp_path, monkeypa
             self.eval_calls += 1
             if self.eval_calls == 1:
                 return {"vis": True, "failed": False}
-            if self.eval_calls == 2:
+            if self.eval_calls in (2, 3):
                 return {"x": 50, "y": 50, "w": 40, "h": 40, "mt": 180, "tx": 50}
             class _Resp:
                 url = "https://example.com/verify"
@@ -5192,7 +5192,7 @@ def test_client_bugfixes_bridge_chrome_xvfb_and_t001_nav_race(tmp_path, monkeypa
     monkeypatch.setattr(obv, "_USING_PATCHRIGHT", False)
     nav_page = _NavPage()
     assert _asyncio.run(obv._solve_waf_impl(nav_page, None)) is True
-    assert nav_page.eval_calls == 4
+    assert nav_page.eval_calls == 5
 
 
 def test_proxy_bridge_concurrent_startup_cdp_fallback_guard_and_bring_front_retry(tmp_path, monkeypatch):
@@ -6309,10 +6309,28 @@ def test_f011_fast_abort_hotswap_cdp_clear_and_4vcpu_single_tab(monkeypatch):
         idx_blank = next(i for i, ev in enumerate(_hs_events) if ev == ("goto", "about:blank"))
         assert idx_clear < idx_blank
         assert ("cdp", "Network.clearBrowserCookies", None) in _hs_events
-        assert ("cdp", "Network.clearBrowserCache", None) in _hs_events
+        assert ("cdp", "Network.clearBrowserCache", None) not in _hs_events
         assert "waf_f011" in rot_reasons
         assert launch_n[0] == 1  # single Chrome reused via CDP hotswap (origin cleared cleanly)
         assert sum(1 for ev in _hs_events if ev[:2] == ("cdp", "Storage.clearDataForOrigin") and ev[2] == "all") >= 2
+
+        # 4b. force_respawn (e.g. waf_ip_blocked) clears HTTP cache via Network.clearBrowserCache and respawns Chrome
+        _hs_events.clear()
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_WAF_STREAK.clear()
+        seq_fr = iter([
+            ("WAF", {"message": "waf_ip_blocked"}),
+            ("INVALID", {"code": 1001}),
+        ])
+        async def _seq_fr_login(*a, **kw):
+            return next(seq_fr)
+        monkeypatch.setattr(obv, "do_login_via_browser", _seq_fr_login)
+        hq_fr = _HQ()
+        hq_fr.pending = 1
+        hq_fr.put_nowait(("u_fr1", "pw1"))
+        _asyncio.run(obv.run_worker(0, [], hq_fr, None, None, base_proxy_info={"server": "http://10.0.0.1:20001"}, proxy_pool=[{"server": "http://10.0.0.1:20001"}, {"server": "http://10.0.0.1:20002"}], tabs_per_ctx=1, shared_browser=False, cdp_non_incognito=True))
+        assert ("cdp", "Network.clearBrowserCache", None) in _hs_events
+        assert launch_n[0] == 3
 
         # 5. _benchmark_vps_capacity forces two_t=False on <=4 vCPU Linux even when cdp_per_worker=False
         class _BPage:
@@ -6328,6 +6346,339 @@ def test_f011_fast_abort_hotswap_cdp_clear_and_4vcpu_single_tab(monkeypatch):
         monkeypatch.setattr(obv, "_detect_vps_hw", lambda: hw4)
         _, two_t4, _, _ = _asyncio.run(obv._benchmark_vps_capacity(_BBrowser(), hw=hw4, choose_two_tab=True, cdp_per_worker=False))
         assert two_t4 is False
+    finally:
+        obv.stats["waf_solved"] = saved_waf_solved
+        obv._USING_PATCHRIGHT = saved_pr
+        obv._USING_STEALTH_PATCH = saved_sp
+        obv.PROXY_ENABLED = saved_px
+        obv._PROXY_BRIDGE = saved_pb
+        obv._VPNPOOL_CFG.clear()
+        obv._VPNPOOL_CFG.update(saved_cfg)
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_FAILS.update(saved_fails)
+        obv._PROXY_WAF_STREAK.clear()
+        obv._PROXY_WAF_STREAK.update(saved_streak)
+
+
+def test_cdp_cache_lifetime_beacon_block_shared_xvfb_and_slider_trim(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+    import fnmatch as _fnmatch
+    import old_browser_vpn as obv
+
+    saved_pr = obv._USING_PATCHRIGHT
+    saved_sp = obv._USING_STEALTH_PATCH
+    saved_px = obv.PROXY_ENABLED
+    saved_pb = obv._PROXY_BRIDGE
+    saved_cfg = dict(obv._VPNPOOL_CFG)
+    saved_fails = dict(obv._PROXY_FAILS)
+    saved_streak = dict(obv._PROXY_WAF_STREAK)
+    saved_waf_solved = obv.stats["waf_solved"]
+    real_close_cdp = obv._close_cdp_browser
+    real_do_login = obv.do_login_via_browser
+    try:
+        # 1. ctx_count >= 60 hotswap lifetime (reuses 1 Chrome across >=26 rotations before respawning at 60)
+        obv.PROXY_ENABLED = True
+        obv._USING_PATCHRIGHT = True
+        obv._USING_STEALTH_PATCH = True
+        monkeypatch.setattr(obv, "print_progress", lambda: None)
+        monkeypatch.setattr(obv, "TRACK_BYTES", False)
+        monkeypatch.setattr(obv, "_METER_PROXY", None)
+        monkeypatch.delenv("UFASPROXY_CDP_BLOCK_FONTS", raising=False)
+
+        cdp_log = []
+        class _LifePage:
+            url = obv.LOGIN_PAGE
+            def set_default_timeout(self, ms): pass
+            async def goto(self, url, **kw): pass
+            async def evaluate(self, js, *a): return 'input[type="password"]' in js
+            async def unroute_all(self, **kw): pass
+            async def close(self): pass
+            def is_closed(self): return False
+        class _LifeCdp:
+            async def send(self, m, params=None):
+                cdp_log.append((m, params))
+            async def detach(self): pass
+        class _LifeCtx:
+            def __init__(self): self.pages = [_LifePage()]
+            async def new_page(self): return self.pages[0]
+            async def new_cdp_session(self, p): return _LifeCdp()
+            async def clear_cookies(self): pass
+            async def unroute_all(self, **kw): pass
+            async def close(self): pass
+        class _LifeBrowser:
+            def __init__(self): self.contexts = [_LifeCtx()]
+            def is_connected(self): return True
+            async def close(self): pass
+        life_launches = [0]
+        async def _life_launch(**kw):
+            life_launches[0] += 1
+            return _LifeBrowser()
+        class _LifeBridge:
+            def update_slot(self, s, u): return True
+            def close_zero_auth_port(self, p, remove_slot_user=""): pass
+        async def _life_open_bridge(px):
+            return ("http://127.0.0.1:19998", (_LifeBridge(), 19998, "slot_life"))
+        async def _noop_async(*a, **kw): return None
+        monkeypatch.setattr(obv, "_open_cdp_proxy_bridge", _life_open_bridge)
+        monkeypatch.setattr(obv, "launch_browser_smart", _life_launch)
+        monkeypatch.setattr(obv, "_close_cdp_browser", _noop_async)
+        monkeypatch.setattr(obv, "_maybe_rotate_vpnpool_slot", lambda *a, **kw: None)
+        monkeypatch.setattr(obv, "handle_result", _noop_async)
+        obv._VPNPOOL_CFG.update({"api_url": "http://10.0.0.1:8080", "api_token": "t", "api_lease_id": "l", "api_lease_dead": False, "dead_proxies": set(), "rotating": set(), "cooldown": {}})
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_WAF_STREAK.clear()
+
+        # 60 consecutive waf_f011 rotations across 10 accounts: ctx_count reaches 60 on the 59th rotation, so 60th rotation respawns (2 launches total)
+        life_calls = [0]
+        async def _life_login(*a, **kw):
+            life_calls[0] += 1
+            if life_calls[0] <= 60:
+                return ("WAF", {"message": "waf_f011", "waf_f011": True})
+            return ("INVALID", {"code": 1001})
+        monkeypatch.setattr(obv, "do_login_via_browser", _life_login)
+        class _LQ(_asyncio.Queue):
+            pending = 10
+            def task_done(self):
+                super().task_done()
+                self.pending = max(0, self.pending - 1)
+        lq = _LQ()
+        for _li in range(10):
+            lq.put_nowait((f"u_life_{_li}", "pw1"))
+        obv._PERF.configure_workers(min_w=1, start_w=1, max_w=1, auto_scale=False)
+        _asyncio.run(obv.run_worker(0, [], lq, None, None, base_proxy_info={"server": "http://10.0.0.1:20001"}, proxy_pool=[{"server": "http://10.0.0.1:20001"}, {"server": "http://10.0.0.1:20002"}], tabs_per_ctx=1, shared_browser=False, cdp_non_incognito=True))
+        assert life_launches[0] == 2  # stayed on 1st Chrome through ctx_count 59, respawned at ctx_count >= 60
+        assert not any(m == "Network.clearBrowserCache" for m, _p in cdp_log)
+
+        # 2. CDP beacon/heavy-asset blocking on proxy/VPN contexts leaves auth/Moonton/Aliyun endpoints untouched
+        blocked_cmds = [p["urls"] for m, p in cdp_log if m == "Network.setBlockedURLs"]
+        assert blocked_cmds, "expected Network.setBlockedURLs in proxy CDP context"
+        expected_beacons = [
+            "*report-india.js*",
+            "*/favicon.ico*",
+            "*api.moba5v5.com*",
+            "*akmweb.youngjoygame.com*",
+            "*but@3x.png*",
+            "*bg@3x.png*",
+        ]
+        for pat in expected_beacons:
+            assert pat in blocked_cmds[0]
+        for critical_url in (
+            "https://mtacc.mobilelegends.com/v3.0/inapp/login-new",
+            "https://accountmtapi.mobilelegends.com/api",
+            "https://mpass.mobilelegends.com/login",
+            "https://sg-captcha.alicdn.com/verify.captcha",
+            "https://cf.aliyun.com/nocaptcha/initialize.jsonp",
+        ):
+            assert not any(_fnmatch.fnmatch(critical_url, pat) for pat in blocked_cmds[0])
+        assert cdp_log[0][0] == "Network.enable" and cdp_log[1][0] == "Network.setBlockedURLs"
+
+        # 3. Linux CDP launches share 1 Xvfb (force_new=False), preserve shared Xvfb until last Chrome closes, and retry with force_new=True if Xvfb died
+        monkeypatch.setattr(obv, "_close_cdp_browser", real_close_cdp)
+        monkeypatch.setitem(obv._PLAT, "is_win", False)
+        monkeypatch.setitem(obv._PLAT, "is_android", False)
+        monkeypatch.setitem(obv._PLAT, "is_termux_native", False)
+        monkeypatch.setitem(obv._PLAT, "is_proot", False)
+        fake_ch = tmp_path / "google-chrome"
+        fake_ch.write_text("", encoding="utf-8")
+        monkeypatch.setattr(obv, "_find_google_chrome", lambda: str(fake_ch))
+        monkeypatch.setattr(obv, "_PATCHRIGHT_AVAILABLE", True)
+        monkeypatch.setattr(obv, "_alloc_free_port", lambda: 44555)
+        monkeypatch.setattr(obv, "_kill_pid_tree", lambda _p: None)
+        monkeypatch.setattr(obv.tempfile, "mkdtemp", lambda prefix="obv_cdp_": str(tmp_path / f"{prefix}{len(xvfb_force_calls)}"))
+        for _d_idx in range(5):
+            (tmp_path / f"obv_cdp_{_d_idx}").mkdir(exist_ok=True)
+        xvfb_force_calls = []
+        xv_proc_1 = type("_Xv", (), {"poll": lambda self: None, "terminate": lambda self: None, "kill": lambda self: None, "wait": lambda self, timeout=None: 0})()
+        xv_proc_2 = type("_Xv", (), {"poll": lambda self: None, "terminate": lambda self: None, "kill": lambda self: None, "wait": lambda self, timeout=None: 0})()
+        stopped_xvs = []
+        monkeypatch.setattr(obv, "_stop_xvfb_entry", lambda x: stopped_xvs.append(x) if x else None)
+        def _fake_ensure_xvfb(force_new=False):
+            xvfb_force_calls.append(force_new)
+            if not force_new and len(xvfb_force_calls) == 1:
+                obv._LAST_XVFB = (xv_proc_1, ":95")
+                return ":95"
+            if not force_new:
+                obv._LAST_XVFB = None
+                return ":95"
+            obv._LAST_XVFB = (xv_proc_2, ":96")
+            return ":96"
+        monkeypatch.setattr(obv, "_ensure_xvfb_display", _fake_ensure_xvfb)
+
+        next_pid = [88000]
+        class _XvCdpProc:
+            def __init__(self, exit_code=None):
+                next_pid[0] += 1
+                self.pid = next_pid[0]
+                self._exit = exit_code
+                self.returncode = exit_code
+            def poll(self): return self._exit
+            def terminate(self): pass
+            def wait(self, timeout=None): return 0
+            def kill(self): pass
+        exit_codes = iter([None, None, 1, None])
+        monkeypatch.setattr(obv.subprocess, "Popen", lambda cmd, **kw: _XvCdpProc(next(exit_codes)))
+        class _OkResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        monkeypatch.setattr(obv.urllib.request, "build_opener", lambda *a: type("_Op", (), {"open": lambda self, u, timeout=1.0: _OkResp()})())
+        class _XvB:
+            async def close(self): pass
+        class _XvPW:
+            class _C:
+                async def connect_over_cdp(self, u): return _XvB()
+            chromium = _C()
+            async def start(self): return self
+            async def stop(self): pass
+        monkeypatch.setattr(obv, "_pr_async_playwright", lambda: _XvPW())
+
+        saved_meta = (dict(obv._CDP_PROCS), dict(obv._CDP_XVFBS), dict(obv._CDP_XVFB_DISPS))
+        obv._CDP_PROCS.clear(); obv._CDP_XVFBS.clear(); obv._CDP_XVFB_DISPS.clear()
+        try:
+            b1 = _asyncio.run(obv._launch_browser_smart_locked(headless=True))
+            b2 = _asyncio.run(obv._launch_browser_smart_locked(headless=True))
+            assert xvfb_force_calls == [False, False]
+            assert len(obv._CDP_XVFBS) == 1
+            _asyncio.run(obv._close_cdp_browser(b1))
+            assert stopped_xvs == []  # Xvfb kept alive while b2 still shares :95
+            _asyncio.run(obv._close_cdp_browser(b2))
+            assert stopped_xvs == [(xv_proc_1, ":95")]
+            # Retry fallback when shared Xvfb died (Chrome exited early on _cdp_try == 0)
+            b3 = _asyncio.run(obv._launch_browser_smart_locked(headless=True))
+            assert xvfb_force_calls[2:] == [False, True]
+            _asyncio.run(obv._close_cdp_browser(b3))
+            assert stopped_xvs[-1] == (xv_proc_2, ":96")
+        finally:
+            obv._CDP_PROCS.clear(); obv._CDP_PROCS.update(saved_meta[0])
+            obv._CDP_XVFBS.clear(); obv._CDP_XVFBS.update(saved_meta[1])
+            obv._CDP_XVFB_DISPS.clear(); obv._CDP_XVFB_DISPS.update(saved_meta[2])
+            obv._pw_instances.clear()
+            obv._pw_instance = None
+
+        # 4. Trimmed WAF sleeps, warmed skip, fresh _SLIDER_BOX_JS when bring_front=False, 60Hz Linux dsteps, & adaptive_wait_s wiring
+        real_human_drag = obv._human_drag
+        sleeps = []
+        _orig_asleep = _asyncio.sleep
+        async def _rec_sleep(s):
+            sleeps.append(round(float(s), 4))
+            await _orig_asleep(0)
+        monkeypatch.setattr(obv.asyncio, "sleep", _rec_sleep)
+
+        drag_calls = []
+        class _TrimPage:
+            _obv_warmed = True
+            def __init__(self):
+                self.listeners = {}
+                self.box_n = 0
+            def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+            def remove_listener(self, ev, fn):
+                if fn in self.listeners.get(ev, []):
+                    self.listeners[ev].remove(fn)
+            async def evaluate(self, js, *a):
+                if "vis" in js and "failed" in js:
+                    return {"vis": len(drag_calls) == 0, "failed": False}
+                if "rawMt" in js:
+                    self.box_n += 1
+                    # Return shifted box on the fresh pre-drag refresh even with bring_front=False
+                    x_val = 480.0 if self.box_n == 1 else 512.0
+                    return {"x": x_val, "y": 346.0, "w": 40.0, "h": 40.0, "mt": 280.0, "tx": x_val}
+                return None
+        async def _cap_drag(p, c, sx, sy, dist, fast=True):
+            drag_calls.append((sx, sy, dist, fast))
+            return True
+        monkeypatch.setattr(obv, "_human_drag", _cap_drag)
+        tp = _TrimPage()
+        assert _asyncio.run(obv._solve_waf_impl(tp, None, bring_front=False)) is True
+        assert drag_calls and drag_calls[0][0] == 512.0 + 20.0  # refreshed _SLIDER_BOX_JS used
+        assert 0.28 not in sleeps and 0.18 not in sleeps  # _obv_warmed=True skipped 280ms/180ms sleep
+
+        # _try_refresh_slider uses 0.10s + 0.05s sleeps and retry uses 0.20s
+        sleeps.clear()
+        class _RfPage:
+            def __init__(self):
+                self.polls = 0
+            async def evaluate(self, js, *a):
+                if "rawMt" in js:
+                    self.polls += 1
+                    if self.polls >= 2:
+                        return {"x": 480.0, "y": 346.0, "w": 40.0, "h": 40.0, "mt": 280.0, "tx": 480.0}
+                    return {"x": 760.0, "y": 346.0, "w": 40.0, "h": 40.0, "mt": 280.0, "tx": 480.0}
+                return None
+        rf_b = _asyncio.run(obv._try_refresh_slider(_RfPage(), stuck_right=True))
+        assert rf_b and sleeps == [0.1, 0.1, 0.05]
+
+        # Linux _human_drag(fast=False) uses 36-46 dsteps (37..52 total moves)
+        monkeypatch.setattr(obv, "_human_drag", real_human_drag)
+        monkeypatch.setattr(obv.asyncio, "sleep", _orig_asleep)
+        monkeypatch.setitem(obv._PLAT, "is_win", False)
+        monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+        monkeypatch.setattr(obv, "_USING_STEALTH_PATCH", False)
+        async def _fast_hr(_s): return None
+        monkeypatch.setattr(obv, "_win_hr_sleep", _fast_hr)
+        ev_tr = []
+        class _M2:
+            async def move(self, x, y): ev_tr.append(("M", x, y))
+            async def down(self): ev_tr.append(("D",))
+            async def up(self): ev_tr.append(("U",))
+        assert _asyncio.run(obv._human_drag(type("_DP", (), {"mouse": _M2()})(), None, 480.0, 346.0, 280.0, fast=False)) is True
+        d_i = next(i for i, e in enumerate(ev_tr) if e[0] == "D")
+        u_i = next(i for i, e in enumerate(ev_tr) if e[0] == "U")
+        assert 37 <= (u_i - d_i - 1) <= 52
+
+        # Post-submit adaptive_wait_s(True) wiring at L5706 & L5753
+        monkeypatch.setattr(obv, "do_login_via_browser", real_do_login)
+        monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)
+        seen_adaptive = []
+        monkeypatch.setattr(obv._PERF, "adaptive_wait_s", lambda req_d: (seen_adaptive.append(req_d) or 0.15))
+        class _PostInp:
+            async def evaluate(self, *a): return None
+            async def fill(self, v): pass
+            async def input_value(self): return "u_aw@m.com"
+        class _PostPwd:
+            async def evaluate(self, *a): return None
+            async def fill(self, v): pass
+            async def input_value(self): return "Pass1234!"
+        class _PostKb:
+            async def insert_text(self, t): pass
+        class _PostPage:
+            url = obv.LOGIN_PAGE
+            _obv_warmed = True
+            keyboard = _PostKb()
+            def __init__(self, emit_req_on_solve=False):
+                self.listeners = {}
+                self.vis_n = 0
+                self.emit_req_on_solve = emit_req_on_solve
+            def on(self, ev, fn): self.listeners.setdefault(ev, []).append(fn)
+            def remove_listener(self, ev, fn):
+                if fn in self.listeners.get(ev, []):
+                    self.listeners[ev].remove(fn)
+            async def wait_for_selector(self, *a, **kw): return None
+            async def query_selector_all(self, s): return [_PostInp(), _PostPwd()]
+            async def query_selector(self, s):
+                if ".content-but" in s:
+                    return type("_B", (), {"get_attribute": lambda self, k: _asyncio.sleep(0, result="content-but"), "click": lambda self, **kw: _asyncio.sleep(0, result=None)})()
+                return _PostPwd() if "password" in s else _PostInp()
+            async def evaluate(self, js, *a):
+                if "vis" in js and "failed" in js:
+                    self.vis_n += 1
+                    return {"vis": self.vis_n in (2, 3), "failed": False}
+                return False
+        async def _solve_emit(p, *a, **kw):
+            if getattr(p, "emit_req_on_solve", False):
+                req_obj = type("_Req", (), {"method": "POST", "url": "https://accountmtapi.mobilelegends.com/", "post_data": '{"op":"new_login_pwd"}'})()
+                for fn in list(p.listeners.get("request", [])):
+                    fn(req_obj)
+            return True
+        monkeypatch.setattr(obv, "solve_waf", _solve_emit)
+        # Path 1: L5706 (req_sent already set by captcha callback)
+        k_aw1, r_aw1 = _asyncio.run(obv.do_login_via_browser(_PostPage(emit_req_on_solve=True), None, "u_aw@m.com", "Pass1234!", wid=0))
+        assert k_aw1 == "ERR" and r_aw1.get("message") == "timeout_waiting_response"
+        assert seen_adaptive.count(True) >= 1
+        # Path 2: L5753 (fallback btn.click resubmit)
+        seen_adaptive.clear()
+        k_aw2, r_aw2 = _asyncio.run(obv.do_login_via_browser(_PostPage(emit_req_on_solve=False), None, "u_aw@m.com", "Pass1234!", wid=0))
+        assert k_aw2 == "ERR" and r_aw2.get("message") == "timeout_waiting_response"
+        assert seen_adaptive.count(True) >= 1
     finally:
         obv.stats["waf_solved"] = saved_waf_solved
         obv._USING_PATCHRIGHT = saved_pr
