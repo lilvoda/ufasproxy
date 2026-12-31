@@ -2940,12 +2940,12 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                 await _win_hr_sleep(R(0.035, 0.085))
                 await page.mouse.down()
                 await _win_hr_sleep(R(0.035, 0.085))
-                dsteps = (random.randint(32, 44) if fast else random.randint(38, 50)) if _PLAT['is_win'] else (random.randint(24, 28) if fast else random.randint(26, 30))
+                dsteps = (random.randint(32, 44) if fast else random.randint(38, 50)) if _PLAT['is_win'] else (random.randint(24, 32) if fast else random.randint(28, 36))
                 arc_amp = R(-4.5, 4.5)
                 overshoot = R(2.0, 6.5) if random.random() < 0.72 else R(0.0, 2.0)
                 end_x = sx + dist
                 peak_x = end_x + overshoot
-                total_target = (R(0.52, 0.78) if fast else R(0.68, 0.98)) if _PLAT['is_win'] else (R(0.88, 1.12) if fast else R(0.98, 1.22))
+                total_target = (R(0.52, 0.78) if fast else R(0.68, 0.98)) if _PLAT['is_win'] else (R(0.58, 0.82) if fast else R(0.75, 1.05))
                 alpha = R(0.76, 0.94)
                 t_drag0 = time.perf_counter()
                 for i in range(1, dsteps + 1):
