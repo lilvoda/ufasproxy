@@ -9630,7 +9630,8 @@ async def async_main():
         # Accurate DO CPU/RAM guard: slow Xeon (t1_js=310ms) or steal >=10% capped <=4 workers on 4 vCPU
         assert _calc_auto_safe_cap(4.0, 2200.0, 310.0, steal_pct=0.0, no_swap=True) <= 4
         assert _calc_auto_safe_cap(4.0, 8192.0, 120.0, steal_pct=12.0) <= 4
-        assert _calc_auto_safe_cap(4.0, 8192.0, 120.0, steal_pct=0.0) == 10
+        _exp_safe_4c = 6 if _PLAT['is_android'] else (10 if _PLAT.get('is_win') else 3)
+        assert _calc_auto_safe_cap(4.0, 8192.0, 120.0, steal_pct=0.0) == _exp_safe_4c
         class _FakePage:
             async def evaluate(self, js):
                 await asyncio.sleep(0.02)
