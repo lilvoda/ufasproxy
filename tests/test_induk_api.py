@@ -1298,3 +1298,49 @@ def test_gen_cli_pull_allows_over_20_ok_requests_without_false_rate_limit(tmp_pa
         # Invalid pull requests still trip the 20-fail error rate limiter (429)
         bad_statuses = [client.post("/api/v1/gen/cli/pull", json={"count": 9999}, headers=ghdr).status_code for _ in range(21)]
         assert bad_statuses[:20] == [400] * 20 and bad_statuses[20] == 429
+
+
+def test_live_telemetry_does_not_rewind_after_ping(tmp_path):
+    import time
+
+    app = create_app(
+        db_path=str(tmp_path / "tel_rewind.db"),
+        data_dir=str(tmp_path / "data"),
+        api_key="admin-key",
+        password="OwnerPass123!",
+    )
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "admin-key"}
+        created = client.post("/api/v1/vps", json={"vps_id": "vps-1", "name": "VPS 1", "default_workers": 3}, headers=hdr)
+        assert created.status_code == 201
+        agent_tok = created.json()["agent_token"]
+
+        with client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {agent_tok}"}) as ws:
+            # Frame 1 flushes immediately to DB (checked=10)
+            ws.send_json(
+                {
+                    "type": "telemetry",
+                    "agent_state": "RUNNING",
+                    "job_id": "job-1",
+                    "progress": {"checked": 10, "total": 100},
+                    "log_tail": ["  9 x old1", " 10 x old2"],
+                }
+            )
+            # Frame 2 within the 20s DB flush interval updates live_nodes only (checked=15)
+            ws.send_json(
+                {
+                    "type": "telemetry",
+                    "agent_state": "RUNNING",
+                    "job_id": "job-1",
+                    "progress": {"checked": 15, "total": 100},
+                    "log_tail": [" 14 x cur1", " 15 x cur2"],
+                }
+            )
+            time.sleep(0.2)
+            # Ping advances last_seen > last_tel_recv + 0.1s; /api/v1/vps must stay at checked=15
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json()["type"] == "pong"
+
+            node = client.get("/api/v1/vps", headers=hdr).json()["nodes"][0]
+            assert node["telemetry"]["progress"]["checked"] == 15
+            assert node["telemetry"]["log_tail"] == [" 14 x cur1", " 15 x cur2"]

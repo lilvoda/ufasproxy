@@ -2946,17 +2946,19 @@ def create_app(
             vid = n["vps_id"]
             ln = live_nodes.get(vid)
             if ln:
-                if float(ln.get("last_seen") or 0.0) > float(n.get("last_seen") or 0.0):
-                    n["last_seen"] = float(ln["last_seen"])
-                    n["last_seen_ago_s"] = round(max(0.0, now - n["last_seen"]), 1)
-                if ln.get("telemetry") is not None and float(ln.get("last_tel_recv") or 0.0) >= float(n.get("last_seen") or 0.0) - 0.1:
+                db_seen = float(n.get("last_seen") or 0.0)
+                ln_seen = float(ln.get("last_seen") or 0.0)
+                if ln_seen > db_seen:
+                    n["last_seen"] = ln_seen
+                    n["last_seen_ago_s"] = round(max(0.0, now - ln_seen), 1)
+                if ln.get("telemetry") is not None:
+                    # live_nodes always holds fresher telemetry than DB's 20s flush; ping/hits only advance last_seen.
                     n["telemetry"] = ln["telemetry"]
-                    n["state"] = str(ln.get("state") or n["state"]).upper()
                     if ln.get("os_info"):
                         n["os_info"] = ln["os_info"]
-                    last_tel = float(ln.get("last_telemetry_at") or 0.0)
-                else:
-                    last_tel = float((ln or {}).get("last_telemetry_at") or 0.0)
+                if ln.get("state") and ln_seen >= db_seen - 0.05:
+                    n["state"] = str(ln["state"]).upper()
+                last_tel = float(ln.get("last_telemetry_at") or 0.0)
                 last_seen = float(n.get("last_seen") or 0.0)
                 raw_st = str(n.get("state") or "OFFLINE").upper()
                 if last_seen <= 0 or (now - last_seen) > offline_s:

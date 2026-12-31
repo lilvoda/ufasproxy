@@ -36,6 +36,7 @@ const state = {
   ws: null,
   wsReconnectTimer: null,
   wsPingTimer: null,
+  lastWsSnapAt: 0,
   provTarget: "",
   provQueue: [],
   provQueueAutoResume: true,
@@ -451,15 +452,23 @@ function _readRunOpts() {
 const _HIDE_LOG_RE = /\b(?:rotat(?:e|ed|ing|i|asi)|openvpn|ovpn|(?:ganti|switch)\s+vpn|vpn\b|api\s*slot|lease\b.*ufasproxy|ufasproxy\s+lease|smart\b|(?:sistem\s+pintar|smart\s+controller)|aimd|bottleneck|node\s*score)\b|\b(?:DROP\s+-?\d+%|Scale\s+[+-]\d+)/i;
 const _ANSI_RE = /\x1b\[[0-9;]*m/g;
 
-function _diffTail(prev, cur) {
-  const maxK = Math.min(prev.length, cur.length);
+function _tailOverlap(a, b) {
+  const maxK = Math.min(a.length, b.length);
   for (let k = maxK; k > 0; k -= 1) {
     let ok = true;
     for (let i = 0; i < k; i += 1) {
-      if (prev[prev.length - k + i] !== cur[i]) { ok = false; break; }
+      if (a[a.length - k + i] !== b[i]) { ok = false; break; }
     }
-    if (ok) return cur.slice(k);
+    if (ok) return k;
   }
+  return 0;
+}
+
+function _diffTail(prev, cur) {
+  const k = _tailOverlap(prev, cur);
+  if (k > 0) return cur.slice(k);
+  const revK = _tailOverlap(cur, prev);
+  if (revK >= Math.min(2, prev.length) || (prev.length === 1 && revK === 1)) return null;
   return cur;
 }
 
@@ -489,15 +498,18 @@ function syncLogStream() {
     const prev = state.logSeen.get(n.vps_id);
     if (!prev) {
       seedQueue.push({ vid: n.vps_id, lines: clean });
+      state.logSeen.set(n.vps_id, clean);
     } else {
-      for (const ln of _diffTail(prev, clean)) {
+      const delta = _diffTail(prev, clean);
+      if (delta === null) continue;
+      for (const ln of delta) {
         const last = state.logStream[state.logStream.length - 1];
         if (!last || last.vid !== n.vps_id || last.text !== ln) {
           state.logStream.push({ vid: n.vps_id, text: ln });
         }
       }
+      state.logSeen.set(n.vps_id, clean);
     }
-    state.logSeen.set(n.vps_id, clean);
   }
   if (seedQueue.length) {
     const maxLen = Math.max(...seedQueue.map((q) => q.lines.length));
@@ -2141,13 +2153,19 @@ async function loadJobs() {
 }
 
 async function loadVps() {
+  const reqStart = performance.now();
   const data = await api("/api/v1/vps");
-  state.nodes = data.nodes || [];
-  state.summary = data.summary || {};
-  state.latestVersion = data.latest_version || null;
-  state.latestClientVersion = data.latest_client_version || null;
-  _syncBatchFromSnapshot();
-  renderAll();
+  if (state.lastWsSnapAt > reqStart && (state.nodes || []).length) {
+    if (data.latest_version !== undefined) state.latestVersion = data.latest_version || null;
+    if (data.latest_client_version !== undefined) state.latestClientVersion = data.latest_client_version || null;
+  } else {
+    state.nodes = data.nodes || [];
+    state.summary = data.summary || {};
+    state.latestVersion = data.latest_version || null;
+    state.latestClientVersion = data.latest_client_version || null;
+    _syncBatchFromSnapshot();
+    renderAll();
+  }
   await Promise.all([loadJobs(), loadGateway(), loadUsers(), loadVipProxy(), loadFileManager(true), loadDoJobs(), loadAutoIdle(true)]);
 }
 
@@ -2212,6 +2230,7 @@ async function connectWs() {
     let msg;
     try { msg = JSON.parse(ev.data); } catch (_) { return; }
     if (msg.type === "snapshot") {
+      state.lastWsSnapAt = performance.now();
       const prevMap = new Map((state.nodes || []).map((n) => [n.vps_id, n]));
       state.nodes = (msg.nodes || []).map((n) => {
         const prev = prevMap.get(n.vps_id);
