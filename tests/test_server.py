@@ -297,7 +297,7 @@ def test_nord_auth_cap_and_no_global_circuit_breaker(tmp_path):
         public_ip="127.0.0.1",
         slot_manager=mgr,
     )
-    assert gw._auth_cap_for("/vpns-nord/auth.txt") == 3
+    assert gw._auth_cap_for("/vpns-nord/auth.txt") == 2
     assert gw._auth_cap_for("/vpns-surfshark/auth.txt") == 25
     assert gw.NORD_MAX_CONCURRENT_HANDSHAKES == 4
     assert gw.NORD_HANDSHAKE_SPACING_S == 0.5
@@ -1600,8 +1600,8 @@ def test_provider_hma_and_gateway_auth_list_add_check_remove(tmp_path):
             a0 = res["auths"][0]
             assert a0["name"] == "vpns-nord" and a0["provider"] == "nord"
             assert a0["user_masked"] == "mys***" and "mysecret" not in json.dumps(res)
-            assert a0["ovpn_count"] == 1 and a0["cap"] == 3 and a0["expire_at"] is None
-            assert gw.max_slots == 3
+            assert a0["ovpn_count"] == 1 and a0["cap"] == 2 and a0["expire_at"] is None
+            assert gw.max_slots == 2
 
             # 2. POST /auths/add copies sibling configs; AUTH_FAILED rejects 400 cleanly without leaking dir
             probe_outcomes["vpns-nord-2"] = "AUTH_FAILED"
@@ -1611,7 +1611,7 @@ def test_provider_hma_and_gateway_auth_list_add_check_remove(tmp_path):
             )
             assert st == 400 and res["ok"] is False and "AUTH_FAILED" in res["error"]
             assert not (tmp_path / "vpns-nord-2").exists()
-            assert gw.max_slots == 3
+            assert gw.max_slots == 2
 
             # 3. POST /auths/add with valid auth activates, writes expire.txt, updates unit & hot-reloads max_slots
             probe_outcomes["vpns-nord-2"] = "OK"
@@ -1625,11 +1625,11 @@ def test_provider_hma_and_gateway_auth_list_add_check_remove(tmp_path):
                 "provider": "nord",
                 "ovpn_count": 1,
                 "probe": "OK",
-                "max_slots": 6,
+                "max_slots": 4,
             }
             assert (tmp_path / "vpns-nord-2" / "auth.txt").is_file()
             assert (tmp_path / "vpns-nord-2" / "expire.txt").is_file()
-            assert gw.max_slots == 6
+            assert gw.max_slots == 4
             assert "vpns-nord-2" in unit_file.read_text(encoding="utf-8")
 
             # 4. POST /auths/add via zip upload for hma (cap=2) + zip-slip check
@@ -1663,7 +1663,7 @@ def test_provider_hma_and_gateway_auth_list_add_check_remove(tmp_path):
                 },
             )
             assert st == 200 and res["dir"] == "vpns-hma" and res["provider"] == "hma"
-            assert res["ovpn_count"] == 2 and res["max_slots"] == 8
+            assert res["ovpn_count"] == 2 and res["max_slots"] == 6
 
             # 4b. Body > 64KB rejected on /lease (413) but allowed on /auths/add (ovpn_files)
             st, res = await _http_req(
@@ -1682,7 +1682,7 @@ def test_provider_hma_and_gateway_auth_list_add_check_remove(tmp_path):
                     "ovpn_files": [{"name": "uk2.ovpn", "content": pad_comment + "client\nproto udp\nremote 198.51.100.52 1194\n"}],
                 },
             )
-            assert st == 200 and res["dir"] == "vpns-hma-2" and res["max_slots"] == 10
+            assert st == 200 and res["dir"] == "vpns-hma-2" and res["max_slots"] == 8
 
             # 5. Active slot skips probe, TTL cache skips repeat probe when force=False
             probe_calls.clear()
@@ -1696,12 +1696,12 @@ def test_provider_hma_and_gateway_auth_list_add_check_remove(tmp_path):
 
             # 6. POST /auths/remove removes vpns-nord-2 and vpns-hma-2, backs up .ovpn, updates unit & max_slots
             st, res = await _http_req(api_port, "POST", "/auths/remove", "tok-test", {"name": "vpns-nord-2"})
-            assert st == 200 and res == {"ok": True, "removed": "vpns-nord-2", "max_slots": 7, "active_slots": 0}
+            assert st == 200 and res == {"ok": True, "removed": "vpns-nord-2", "max_slots": 6, "active_slots": 0}
             assert not (tmp_path / "vpns-nord-2").exists()
             assert (tmp_path / "_ovpn_backup" / "nord" / "sg1.nordvpn.com.udp.ovpn").is_file()
             assert "vpns-nord-2" not in unit_file.read_text(encoding="utf-8")
             st, res = await _http_req(api_port, "POST", "/auths/remove", "tok-test", {"name": "vpns-hma-2"})
-            assert st == 200 and res["max_slots"] == 5
+            assert st == 200 and res["max_slots"] == 4
         finally:
             await gw.stop()
         assert gw._auth_check_task is None
@@ -2571,21 +2571,21 @@ def test_strict_per_auth_cap_overcapacity_lease_headroom_and_reload_order(tmp_pa
                 auth_check_interval_s=0.0,
                 auth_probe_fn=lambda _c, _a: asyncio.sleep(0, result="OK"),
             )
-            assert gw.max_slots == 17  # 6 + 5 + 3 + 3
+            assert gw.max_slots == 15  # 6 + 5 + 2 + 2
             for s in range(1, 7):
                 gw._reserved_cfgs[s] = cg_cfgs[s - 1]
             for s in range(7, 12):
                 gw._reserved_cfgs[s] = pia_cfgs[s - 7]
             # Even with 6 unused fresh cyberghost configs and pia full, only nord (under cap) can be picked; once full, None!
             picked_nord = []
-            for s in range(12, 18):
+            for s in range(12, 16):
                 pn = gw._pick_next_config(set(), allow_cooldown_fallback=True)
                 assert pn is not None and "vpns-nord" in pn, pn
                 gw._reserved_cfgs[s] = pn
                 picked_nord.append(pn)
             assert gw._pick_next_config(set(), allow_cooldown_fallback=True) is None
 
-            # Even if cyberghost was already over-cap (8/6), nord is full (6/6), and pia (4/5) is completely in cooldown, pick pia (not cyberghost!)
+            # Even if cyberghost was already over-cap (8/6), nord is full (4/4), and pia (4/5) is completely in cooldown, pick pia (not cyberghost!)
             gw._reserved_cfgs.clear()
             for s in range(1, 9):
                 gw._reserved_cfgs[s] = cg_cfgs[s - 1]
@@ -3133,7 +3133,7 @@ def test_auth_remove_and_forced_check_evict_active_slots(tmp_path):
             # while healthy vpns-nord-2 stays OK!
             st, res = await gw._api_auths_check({"force": True})
             assert st == 200 and res["removed"] == ["vpns-nord"]
-            assert res["max_slots"] == 12 and res["active_slots"] == 3
+            assert res["max_slots"] == 11 and res["active_slots"] == 3
             assert 1 in bridge_stops and [1] in stopped_batches
             assert 1 not in gw._slot_owners and 1 not in gw._leases["L1"].slots
             assert {c["name"]: c["status"] for c in res["checked"]}["vpns-nord-2"] == "OK"
@@ -3281,10 +3281,9 @@ def test_forced_auths_check_skips_prune_when_at_cap_healthy_without_recent_fail(
             c1 = str(c_nord.resolve())
             e1 = _srv._SlotEntry(1, 20001, "u", "p", "http://u:p@127.0.0.1:20001", c1, alive=True)
             e2 = _srv._SlotEntry(2, 20002, "u", "p", "http://u:p@127.0.0.1:20002", c1, alive=True)
-            e3 = _srv._SlotEntry(3, 20003, "u", "p", "http://u:p@127.0.0.1:20003", c1, alive=True)
-            gw._leases["L1"] = _srv._Lease("L1", "c", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: e1, 2: e2, 3: e3})
-            gw._slot_owners = {1: "L1", 2: "L1", 3: "L1"}
-            gw._reserved_cfgs = {1: c1, 2: c1, 3: c1}
+            gw._leases["L1"] = _srv._Lease("L1", "c", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: e1, 2: e2})
+            gw._slot_owners = {1: "L1", 2: "L1"}
+            gw._reserved_cfgs = {1: c1, 2: c1}
 
             st, res = await gw._api_auths_check({"force": True})
             assert st == 200 and res["removed"] == []
@@ -3603,9 +3602,8 @@ def test_nord_session_collision_no_sibling_quarantine_and_live_probe_safety(tmp_
     e1 = _srv._SlotEntry(1, 20001, "u", "p", "http://u:p@127.0.0.1:20001", c1_tw, alive=True)
     e2 = _srv._SlotEntry(2, 20002, "u", "p", "http://u:p@127.0.0.1:20002", c1_sg, alive=True)
     e3 = _srv._SlotEntry(3, 20003, "u", "p", "http://u:p@127.0.0.1:20003", c3_sg, alive=True)
-    e4 = _srv._SlotEntry(4, 20004, "u", "p", "http://u:p@127.0.0.1:20004", c1_tw, alive=True)
-    gw._leases["L1"] = _srv._Lease("L1", "c", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: e1, 2: e2, 3: e3, 4: e4})
-    gw._slot_owners = {1: "L1", 2: "L1", 3: "L1", 4: "L1"}
+    gw._leases["L1"] = _srv._Lease("L1", "c", 180.0, time.time() + 180.0, time.monotonic() + 180.0, {1: e1, 2: e2, 3: e3})
+    gw._slot_owners = {1: "L1", 2: "L1", 3: "L1"}
     gw._reserved_cfgs = {1: c1_tw, 3: c3_sg}
 
     ak1 = str((n1 / "auth.txt").resolve())
@@ -3618,7 +3616,7 @@ def test_nord_session_collision_no_sibling_quarantine_and_live_probe_safety(tmp_
 
     # 2. Periodic auth check (force=False) skips probing live n1 (even with a synthetic recent fail) and n3,
     # while truly dead n_dead (0 active slots) IS probed and auto-removed.
-    gw._reserved_cfgs = {1: c1_tw, 2: c1_sg, 3: c3_sg, 4: c1_tw}
+    gw._reserved_cfgs = {1: c1_tw, 2: c1_sg, 3: c3_sg}
     mgr._auth_failed_events[ak1] = time.monotonic()
     mgr._auth_failed_events[str((n3 / "auth.txt").resolve())] = time.monotonic()
 
@@ -3628,13 +3626,13 @@ def test_nord_session_collision_no_sibling_quarantine_and_live_probe_safety(tmp_
         st_map = {c["name"]: c["status"] for c in res["checked"]}
         assert st_map["vpns-nord"] == "OK" and st_map["vpns-nord-3"] == "OK"
         assert "vpns-nord" not in probe_calls and "vpns-nord-3" not in probe_calls
-        # Forced check at_cap_live on vpns-nord (3/3) STILL skips probe even with recent fail event,
-        # while 1/3 live vpns-nord-3 with recent fail probes at most min(2, cap-active)=2 configs (never exceeding cap).
+        # Forced check at_cap_live on vpns-nord (2/2) STILL skips probe even with recent fail event,
+        # while 1/2 live vpns-nord-3 with recent fail probes at most cap-active=1 config (never exceeding cap).
         probe_calls.clear()
         st_f, res_f = await gw._api_auths_check({"force": True})
         assert st_f == 200 and res_f["removed"] == ["vpns-nord-3"]
         assert "vpns-nord" not in probe_calls
-        assert probe_calls.count("vpns-nord-3") == 2
+        assert probe_calls.count("vpns-nord-3") == 1
         await gw.stop()
 
     asyncio.run(_run())
@@ -3684,7 +3682,9 @@ def test_nord_post_stop_grace_and_decoupled_clean_waf_cooldowns(tmp_path):
             pass
 
     assert _srv.GatewayServer.SLOW_RTT_MS == 1200
-    assert _srv.GatewayServer._PROVIDER_ORDER["cyberghost"] < _srv.GatewayServer._PROVIDER_ORDER["proton"]
+    assert _srv.GatewayServer._PROVIDER_ORDER["cyberghost"] < _srv.GatewayServer._PROVIDER_ORDER["nord"] < _srv.GatewayServer._PROVIDER_ORDER["proton"]
+    assert _srv.GatewayServer._PROVIDER_ORDER["surfshark"] < _srv.GatewayServer._PROVIDER_ORDER["nord"]
+    assert _srv.GatewayServer._PROVIDER_ORDER["purevpn"] < _srv.GatewayServer._PROVIDER_ORDER["nord"]
 
     orig_br = _srv.HttpToSocksBridge
     _srv.HttpToSocksBridge = _NoopBridge  # type: ignore[misc]

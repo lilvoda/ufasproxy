@@ -1884,6 +1884,23 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         await obv.run_worker(0, [], q3, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
         assert len(rot_calls) == 1 and rot_calls[0][2] == "waf"
 
+        # waf_slider_f001 (kinematics fail) keeps warm slot without rotating on 2 consecutive hits
+        assert obv._should_rotate_waf_ctx(False, False, 2, 1, 4, is_f001=True) is False
+        assert obv._should_rotate_waf_ctx(False, False, 4, 1, 4, is_f001=True) is True
+        obv._PROXY_FAILS.clear()
+        obv._PROXY_WAF_STREAK.clear()
+        rot_calls.clear()
+        outcomes_f001 = iter([
+            ("WAF", {"message": "waf_slider_f001", "waf_f001": True}),
+            ("WAF", {"message": "waf_slider_f001", "waf_f001": True}),
+            ("INVALID", {"code": 1001}),
+        ])
+        monkeypatch.setattr(obv, "do_login_via_browser", lambda p, ctx, u, pw, wid, **kw: _asyncio.sleep(0, result=next(outcomes_f001)))
+        qf = _Q()
+        qf.put_nowait(("acct_f1", "pw_f1"))
+        await obv.run_worker(0, [], qf, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
+        assert rot_calls == []
+
     prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
     prev_fails = dict(obv._PROXY_FAILS)
     prev_streak = dict(obv._PROXY_WAF_STREAK)
@@ -3770,7 +3787,7 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
                 u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
                 drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
                 assert d_idx >= 5
-                assert (33 <= len(drag_pts) <= 50) if w_flag else (33 <= len(drag_pts) <= 48)
+                assert (33 <= len(drag_pts) <= 50) if w_flag else (18 <= len(drag_pts) <= 27)
                 assert max(drag_pts) <= 480.0 + 280.0 + 7.5
                 assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 0.01
         finally:
@@ -6607,7 +6624,7 @@ def test_cdp_cache_lifetime_beacon_block_shared_xvfb_and_slider_trim(tmp_path, m
         rf_b = _asyncio.run(obv._try_refresh_slider(_RfPage(), stuck_right=True))
         assert rf_b and sleeps == [0.1, 0.1, 0.05]
 
-        # Linux _human_drag(fast=False) uses 36-46 dsteps (37..52 total moves)
+        # Linux _human_drag(fast=False) uses 19-23 dsteps (20..29 total moves) to stay inside Aliyun's ~0.75-0.85s window
         monkeypatch.setattr(obv, "_human_drag", real_human_drag)
         monkeypatch.setattr(obv.asyncio, "sleep", _orig_asleep)
         monkeypatch.setitem(obv._PLAT, "is_win", False)
@@ -6623,7 +6640,7 @@ def test_cdp_cache_lifetime_beacon_block_shared_xvfb_and_slider_trim(tmp_path, m
         assert _asyncio.run(obv._human_drag(type("_DP", (), {"mouse": _M2()})(), None, 480.0, 346.0, 280.0, fast=False)) is True
         d_i = next(i for i, e in enumerate(ev_tr) if e[0] == "D")
         u_i = next(i for i, e in enumerate(ev_tr) if e[0] == "U")
-        assert 37 <= (u_i - d_i - 1) <= 52
+        assert 20 <= (u_i - d_i - 1) <= 29
 
         # Post-submit adaptive_wait_s(True) wiring at L5706 & L5753
         monkeypatch.setattr(obv, "do_login_via_browser", real_do_login)
