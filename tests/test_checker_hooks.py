@@ -6642,6 +6642,40 @@ def test_cdp_cache_lifetime_beacon_block_shared_xvfb_and_slider_trim(tmp_path, m
         u_i = next(i for i, e in enumerate(ev_tr) if e[0] == "U")
         assert 14 <= (u_i - d_i - 1) <= 23
 
+        # Linux _human_drag(fast=False, retry_slow=True) uses 18-22 dsteps (19..29 total moves) on 3rd attempt after F001
+        ev_tr.clear()
+        assert _asyncio.run(obv._human_drag(type("_DP", (), {"mouse": _M2()})(), None, 480.0, 346.0, 280.0, fast=False, retry_slow=True)) is True
+        d_i2 = next(i for i, e in enumerate(ev_tr) if e[0] == "D")
+        u_i2 = next(i for i, e in enumerate(ev_tr) if e[0] == "U")
+        assert 19 <= (u_i2 - d_i2 - 1) <= 29
+
+        # _solve_waf_impl passes retry_slow=True only on 3rd attempt (_try_idx == 2) after F001
+        seen_retry_flags = []
+        class _R3Page(_TrimPage):
+            def __init__(self):
+                super().__init__()
+                self.reqs = 0
+            async def evaluate(self, js, *a):
+                if "vis" in js and "failed" in js:
+                    return {"vis": len(seen_retry_flags) < 3, "failed": False}
+                return await super().evaluate(js, *a)
+        r3p = _R3Page()
+        async def _cap_retry_drag(p, c, sx, sy, dist, fast=True, retry_slow=False):
+            seen_retry_flags.append((fast, retry_slow))
+            vc = "T001" if len(seen_retry_flags) == 3 else "F001"
+            for fn in list(p.listeners.get("response", [])):
+                await fn(_FakeResp("https://sg-captcha.alicdn.com/verify", f'{{"Result":{{"VerifyCode":"{vc}"}}}}'))
+            return True
+        class _FakeResp:
+            def __init__(self, url, body):
+                self.url, self._body, self.headers = url, body, {"content-type": "application/json"}
+            async def text(self): return self._body
+        monkeypatch.setattr(obv, "_human_drag", _cap_retry_drag)
+        monkeypatch.setattr(obv.asyncio, "sleep", _rec_sleep)
+        assert _asyncio.run(obv._solve_waf_impl(r3p, None, bring_front=False)) is True
+        assert seen_retry_flags == [(True, False), (False, False), (False, True)]
+        monkeypatch.setattr(obv.asyncio, "sleep", _orig_asleep)
+
         # Post-submit adaptive_wait_s(True) wiring at L5706 & L5753
         monkeypatch.setattr(obv, "do_login_via_browser", real_do_login)
         monkeypatch.setattr(obv, "_USING_PATCHRIGHT", True)

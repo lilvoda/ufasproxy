@@ -2934,7 +2934,7 @@ async def _win_hr_sleep(sec: float):
             return
     await asyncio.sleep(sec)
 
-async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
+async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True, retry_slow: bool = False):
     try:
         use_touch = (
             _PLAT['is_termux_native']
@@ -2961,12 +2961,20 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                 await _win_hr_sleep(R(0.035, 0.085))
                 await page.mouse.down()
                 await _win_hr_sleep(R(0.035, 0.085))
-                dsteps = (random.randint(32, 44) if fast else random.randint(38, 50)) if _PLAT['is_win'] else (random.randint(11, 14) if fast else random.randint(13, 16))
+                if _PLAT['is_win']:
+                    dsteps = random.randint(32, 44) if fast else random.randint(38, 50)
+                    total_target = R(0.52, 0.78) if fast else R(0.68, 0.98)
+                elif retry_slow:
+                    # Distinct denser 3rd-attempt Linux trajectory after consecutive F001 while staying <0.85s
+                    dsteps = random.randint(18, 22)
+                    total_target = R(0.62, 0.80)
+                else:
+                    dsteps = random.randint(11, 14) if fast else random.randint(13, 16)
+                    total_target = (R(0.40, 0.52) if fast else R(0.46, 0.58))
                 arc_amp = R(-4.5, 4.5)
                 overshoot = R(2.0, 6.5) if random.random() < 0.72 else R(0.0, 2.0)
                 end_x = sx + dist
                 peak_x = end_x + overshoot
-                total_target = (R(0.52, 0.78) if fast else R(0.68, 0.98)) if _PLAT['is_win'] else (R(0.40, 0.52) if fast else R(0.46, 0.58))
                 alpha = R(0.76, 0.94)
                 t_drag0 = time.perf_counter()
                 for i in range(1, dsteps + 1):
@@ -3273,6 +3281,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                 except Exception:
                     pass
             attempt_gen[0] = _try_idx
+            prev_fail_why = last_fail_why
             last_fail_why = ''
             verdict_q.clear()
             verdict_evt.clear()
@@ -3293,10 +3302,14 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                 variant_dist = int(box.get("mt", 185) * mult)
                 if _try_idx == 0:
                     return await _human_drag(page, ctx, sx, sy, variant_dist)
+                use_slow_retry = bool(_try_idx >= 2 and prev_fail_why in ('F001', 'short_x', 'dom_failed'))
                 try:
-                    return await _human_drag(page, ctx, sx, sy, variant_dist, fast=False)
+                    return await _human_drag(page, ctx, sx, sy, variant_dist, fast=False, retry_slow=use_slow_retry)
                 except TypeError:
-                    return await _human_drag(page, ctx, sx, sy, variant_dist)
+                    try:
+                        return await _human_drag(page, ctx, sx, sy, variant_dist, fast=False)
+                    except TypeError:
+                        return await _human_drag(page, ctx, sx, sy, variant_dist)
 
             if drag_lock is not None:
                 async with drag_lock:
