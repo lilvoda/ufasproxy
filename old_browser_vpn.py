@@ -2946,7 +2946,7 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                 # Skewed minimum-jerk drag with jittered sample cadence, micro-overshoot pullback, and natural pre-release hold (avoids Aliyun F001)
                 ax0 = max(15.0, sx + R(-105.0, 135.0))
                 ay0 = max(15.0, sy + R(-170.0, -45.0))
-                app_steps = random.randint(8, 12) if _PLAT['is_win'] else random.randint(7, 10)
+                app_steps = random.randint(8, 12) if _PLAT['is_win'] else random.randint(4, 6)
                 cx_off = R(-24.0, 24.0)
                 cy_off = R(-18.0, 18.0)
                 tx_end = sx + R(-2.0, 2.0)
@@ -2961,12 +2961,12 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True):
                 await _win_hr_sleep(R(0.035, 0.085))
                 await page.mouse.down()
                 await _win_hr_sleep(R(0.035, 0.085))
-                dsteps = (random.randint(32, 44) if fast else random.randint(38, 50)) if _PLAT['is_win'] else (random.randint(17, 21) if fast else random.randint(19, 23))
+                dsteps = (random.randint(32, 44) if fast else random.randint(38, 50)) if _PLAT['is_win'] else (random.randint(11, 14) if fast else random.randint(13, 16))
                 arc_amp = R(-4.5, 4.5)
                 overshoot = R(2.0, 6.5) if random.random() < 0.72 else R(0.0, 2.0)
                 end_x = sx + dist
                 peak_x = end_x + overshoot
-                total_target = (R(0.52, 0.78) if fast else R(0.68, 0.98)) if _PLAT['is_win'] else (R(0.46, 0.58) if fast else R(0.52, 0.66))
+                total_target = (R(0.52, 0.78) if fast else R(0.68, 0.98)) if _PLAT['is_win'] else (R(0.40, 0.52) if fast else R(0.46, 0.58))
                 alpha = R(0.76, 0.94)
                 t_drag0 = time.perf_counter()
                 for i in range(1, dsteps + 1):
@@ -8634,7 +8634,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                             return True
                     except Exception:
                         pass
-            if await _open_ready_ctx(max_tries=(2 if is_metered_slot else 3), rotate_ip=True, rotate_reason=rotate_reason, force_respawn=force_respawn):
+            if await _open_ready_ctx(max_tries=(2 if is_metered_slot else 3), rotate_ip=(_last_ctx_err != 'waf_f001'), rotate_reason=rotate_reason, force_respawn=force_respawn):
                 return True
             if is_metered_slot:
                 return False

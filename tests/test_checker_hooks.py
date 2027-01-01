@@ -3787,7 +3787,7 @@ def test_patchright_non_incognito_warm_and_waf_req_guard(monkeypatch):
                 u_idx = next(i for i, e in enumerate(ev_trace) if e[0] == "U")
                 drag_pts = [e[1] for e in ev_trace[d_idx + 1:u_idx]]
                 assert d_idx >= 5
-                assert (33 <= len(drag_pts) <= 50) if w_flag else (18 <= len(drag_pts) <= 27)
+                assert (33 <= len(drag_pts) <= 50) if w_flag else (12 <= len(drag_pts) <= 21)
                 assert max(drag_pts) <= 480.0 + 280.0 + 7.5
                 assert abs(drag_pts[-1] - (480.0 + 280.0)) <= 0.01
         finally:
@@ -4052,7 +4052,7 @@ def test_cross_os_xvfb_arm64_proot_and_termux_paths(tmp_path, monkeypatch):
         ok_p = _asyncio.run(obv._human_drag(_P(), None, 300.0, 200.0, 260.0))
         assert ok_p is True
         down_i = moves.index(("d",))
-        assert down_i >= 8 and moves[-1] == ("u",)
+        assert down_i >= 5 and moves[-1] == ("u",)
     finally:
         obv._USING_PATCHRIGHT = saved_pr
 
@@ -6624,7 +6624,7 @@ def test_cdp_cache_lifetime_beacon_block_shared_xvfb_and_slider_trim(tmp_path, m
         rf_b = _asyncio.run(obv._try_refresh_slider(_RfPage(), stuck_right=True))
         assert rf_b and sleeps == [0.1, 0.1, 0.05]
 
-        # Linux _human_drag(fast=False) uses 19-23 dsteps (20..29 total moves) to stay inside Aliyun's ~0.75-0.85s window
+        # Linux _human_drag(fast=False) uses 13-16 dsteps (14..23 total moves) to stay inside Aliyun's ~0.70-0.85s window under 4-vCPU load
         monkeypatch.setattr(obv, "_human_drag", real_human_drag)
         monkeypatch.setattr(obv.asyncio, "sleep", _orig_asleep)
         monkeypatch.setitem(obv._PLAT, "is_win", False)
@@ -6640,7 +6640,7 @@ def test_cdp_cache_lifetime_beacon_block_shared_xvfb_and_slider_trim(tmp_path, m
         assert _asyncio.run(obv._human_drag(type("_DP", (), {"mouse": _M2()})(), None, 480.0, 346.0, 280.0, fast=False)) is True
         d_i = next(i for i, e in enumerate(ev_tr) if e[0] == "D")
         u_i = next(i for i, e in enumerate(ev_tr) if e[0] == "U")
-        assert 20 <= (u_i - d_i - 1) <= 29
+        assert 14 <= (u_i - d_i - 1) <= 23
 
         # Post-submit adaptive_wait_s(True) wiring at L5706 & L5753
         monkeypatch.setattr(obv, "do_login_via_browser", real_do_login)
