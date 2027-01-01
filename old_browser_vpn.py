@@ -2965,7 +2965,7 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True, retry_slow: bo
                     dsteps = random.randint(32, 44) if fast else random.randint(38, 50)
                     total_target = R(0.52, 0.78) if fast else R(0.68, 0.98)
                 elif retry_slow:
-                    # Distinct denser 3rd-attempt Linux trajectory after consecutive F001 while staying <0.85s
+                    # Distinct denser 3rd-attempt Linux trajectory after consecutive F001/F010 while staying <0.85s
                     dsteps = random.randint(18, 22)
                     total_target = R(0.62, 0.80)
                 else:
@@ -3254,7 +3254,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
     try:
         def _next_mult(cur_m: float, vc: str = '') -> float:
             if _USING_PATCHRIGHT:
-                return 1.0 if (vc == 'F001' or cur_m > 1.0) else 1.04
+                return 1.0 if (vc in ('F001', 'F010') or cur_m > 1.0) else 1.04
             if vc == 'F015':
                 return 1.04
             return 1.04 if cur_m < 1.0 else 0.96
@@ -3302,7 +3302,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
                 variant_dist = int(box.get("mt", 185) * mult)
                 if _try_idx == 0:
                     return await _human_drag(page, ctx, sx, sy, variant_dist)
-                use_slow_retry = bool(_try_idx >= 2 and prev_fail_why in ('F001', 'short_x', 'dom_failed'))
+                use_slow_retry = bool(_try_idx >= 2 and prev_fail_why in ('F001', 'F010', 'short_x', 'dom_failed'))
                 try:
                     return await _human_drag(page, ctx, sx, sy, variant_dist, fast=False, retry_slow=use_slow_retry)
                 except TypeError:
@@ -3423,7 +3423,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
             except Exception:
                 pass
 
-    if last_fail_why in ('F001', 'short_x') and not getattr(page, '_waf_f011', False):
+    if last_fail_why in ('F001', 'F010', 'short_x') and not getattr(page, '_waf_f011', False):
         with contextlib.suppress(Exception):
             page._waf_f001 = True
     if not _TUI_ACTIVE:

@@ -6674,6 +6674,24 @@ def test_cdp_cache_lifetime_beacon_block_shared_xvfb_and_slider_trim(tmp_path, m
         monkeypatch.setattr(obv.asyncio, "sleep", _rec_sleep)
         assert _asyncio.run(obv._solve_waf_impl(r3p, None, bring_front=False)) is True
         assert seen_retry_flags == [(True, False), (False, False), (False, True)]
+
+        # F010 keeps exact mult=1.0, triggers retry_slow=True on 3rd attempt, and flags _waf_f001 on 3x F010
+        seen_f010 = []
+        class _R3F010Page(_TrimPage):
+            async def evaluate(self, js, *a):
+                if "vis" in js and "failed" in js:
+                    return {"vis": True, "failed": False}
+                return await super().evaluate(js, *a)
+        f10p = _R3F010Page()
+        async def _cap_f010_drag(p, c, sx, sy, dist, fast=True, retry_slow=False):
+            seen_f010.append((dist, fast, retry_slow))
+            for fn in list(p.listeners.get("response", [])):
+                await fn(_FakeResp("https://sg-captcha.alicdn.com/verify", '{"Result":{"VerifyCode":"F010"}}'))
+            return True
+        monkeypatch.setattr(obv, "_human_drag", _cap_f010_drag)
+        assert _asyncio.run(obv._solve_waf_impl(f10p, None, bring_front=False)) is False
+        assert seen_f010 == [(280, True, False), (280, False, False), (280, False, True)]
+        assert getattr(f10p, "_waf_f001", False) is True
         monkeypatch.setattr(obv.asyncio, "sleep", _orig_asleep)
 
         # Post-submit adaptive_wait_s(True) wiring at L5706 & L5753
