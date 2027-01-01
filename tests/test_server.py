@@ -622,9 +622,11 @@ def test_region_tiers_include_missing_sea_and_republic_of_korea():
         "mm-01.protonvpn.udp.ovpn",
         "pure_myanmar_1-2-3-4.udp.ovpn",
         "ss_myanma_1-2-3-4.udp.ovpn",
+        "cg_malaysia_1-2-3-4.udp.ovpn",
+        "cg_laopeoplesdemocraticrepu_1-2-3-4.udp.ovpn",
     ):
         assert _srv._ovpn_region_tier(fn) == 1, fn
-    for fn in ("pure_republicofkorea_1-2-3-4.udp.ovpn", "republic_of_korea.ovpn"):
+    for fn in ("pure_republicofkorea_1-2-3-4.udp.ovpn", "republic_of_korea.ovpn", "cg_korea_1-2-3-4.udp.ovpn"):
         assert _srv._ovpn_region_tier(fn) == 2, fn
 
 

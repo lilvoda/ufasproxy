@@ -79,7 +79,7 @@ _REGION_TIERS: tuple[tuple[str, ...], ...] = (
 
 _REGION_NAME_TIERS: tuple[tuple[str, ...], ...] = (
     ("singap", "sgp"),
-    ("malays", "indone", "thaila", "vietna", "hongko", "hong_k", "taiwan", "philip", "macau", "macao", "cambod", "brunei", "laos", "myanma"),
+    ("malays", "indone", "thaila", "vietna", "hongko", "hong_k", "taiwan", "philip", "macau", "macao", "cambod", "brunei", "laos", "laopeo", "myanma"),
     ("japan", "korea", "southk", "south_k", "republicofkorea", "republic_of_korea", "india", "austra", "newzea", "new_ze", "bangla", "pakist", "sri_la", "srilan", "sri-la", "nepal", "bhutan", "mongol"),
     ("unitedstates", "unitedkingdom", "united_states", "united_kingdom", "united_", "usa", "canada", "nether", "german", "france", "switze"),
 )
@@ -88,7 +88,7 @@ _REGION_NAME_TIERS: tuple[tuple[str, ...], ...] = (
 def _ovpn_region_tier(path: str) -> int:
     """Rank config by proximity to SEA/Singapore targets (0=SG .. 4=distant)."""
     bn = os.path.basename(path).lower()
-    stripped = re.sub(r"^(?:ss|pure)_", "", bn)
+    stripped = re.sub(r"^(?:ss|pure|cg)_", "", bn)
     for tier, names in enumerate(_REGION_NAME_TIERS):
         if any(stripped.startswith(k) for k in names):
             return tier
