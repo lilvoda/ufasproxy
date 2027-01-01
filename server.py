@@ -605,7 +605,7 @@ def _subprocess_close_fds() -> bool:
 class OvpnSlotManager:
     """Manage isolated ip netns OpenVPN slots with microsocks and kill-switch."""
 
-    MAX_SLOTS = 200
+    MAX_SLOTS = 250  # Safe ceiling within 198.18.{slot}.x IPv4 octet (<= 254)
     HANDSHAKE_TIMEOUT_S = 6.0
     STOP_WAIT_S = 1.2
 
@@ -5469,7 +5469,7 @@ async def _selftest_async() -> None:
         abs_cfg = os.path.abspath(rel_cfg)
         abs_auth = os.path.abspath(auth2)
         mgr = OvpnSlotManager(state_dir=tmp)
-        for bad_slot in (0, 201):
+        for bad_slot in (0, OvpnSlotManager.MAX_SLOTS + 1):
             try:
                 mgr._build_ovpn_cmd(bad_slot, rel_cfg)
                 raise AssertionError(f"slot {bad_slot} should have been rejected")
@@ -5775,7 +5775,7 @@ async def _selftest_gateway_async() -> None:
         (20001, 20001, 10),
         (20010, 20001, 10),
         (8080, 20001, 0),
-        (8080, 20001, 201),
+        (8080, 20001, OvpnSlotManager.MAX_SLOTS + 1),
         (8080, 65530, 10),
     ):
         try:
@@ -5866,7 +5866,7 @@ async def _selftest_gateway_async() -> None:
 
     # 8. GatewayServer full lifecycle with mocked OvpnSlotManager over real TCP HTTP
     class FakeSlotManager:
-        MAX_SLOTS = 200
+        MAX_SLOTS = 250
 
         def __init__(self, fail_cfgs: set[str] | None = None, delay_s: float = 0.0) -> None:
             self.fail_cfgs = set(fail_cfgs or set())
@@ -6669,7 +6669,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8080, help="HTTP API port (default: 8080, must be > 1024)")
     parser.add_argument("--token", default="", help="Bearer auth token (env: UFASPROXY_TOKEN; auto-generated if empty)")
     parser.add_argument("--base-proxy-port", type=int, default=20001, help="First slot proxy port (default: 20001)")
-    parser.add_argument("--max-slots", type=int, default=45, help="Max concurrent VPN slots 1..200 (default: 45)")
+    parser.add_argument(
+        "--max-slots",
+        type=int,
+        default=45,
+        help=f"Max concurrent VPN slots 1..{OvpnSlotManager.MAX_SLOTS} (default: 45)",
+    )
     parser.add_argument("--public-ip", default="", help="Public IP returned in proxy URLs (auto-detected if omitted)")
     parser.add_argument("--ttl-s", type=float, default=180.0, help="Default lease TTL in seconds (default: 180)")
     parser.add_argument("--tg-token", default="", help="Telegram bot token for live status (env: UFASPROXY_TG_TOKEN)")
