@@ -50,6 +50,60 @@ def _check_auth(dirs: list[str]) -> bool:
     return True
 
 
+def _sorted_provider_dirs(base_dir: str, folder: str, *, exclude_free: bool = False) -> list[str]:
+    dirs = [
+        d for d in glob.glob(os.path.join(base_dir, f"{folder}*"))
+        if os.path.isdir(d) and (
+            os.path.basename(d) == folder
+            or os.path.basename(d).startswith((f"{folder}-", f"{folder}_"))
+        ) and not (exclude_free and "free" in os.path.basename(d).lower())
+    ]
+    return sorted(
+        dirs,
+        key=lambda p: (
+            0 if os.path.basename(p) == folder
+            else (1 if os.path.basename(p).split("-")[-1].isdigit() else 2),
+            int(os.path.basename(p).split("-")[-1]) if os.path.basename(p).split("-")[-1].isdigit() else 0,
+            os.path.basename(p),
+        ),
+    )
+
+
+def _sync_dir_files(dpath: str, desired_ovpns: dict[str, bytes], extra_files: dict[str, bytes] | None = None) -> int:
+    """Write new/changed files first, then prune stale .ovpn files to avoid empty-dir races."""
+    changes = 0
+    for mapping in (desired_ovpns, extra_files or {}):
+        for fn, raw in mapping.items():
+            dst = os.path.join(dpath, fn)
+            if os.path.isfile(dst):
+                try:
+                    if open(dst, "rb").read() == raw:
+                        continue
+                except OSError:
+                    pass
+            tmp = f"{dst}.tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(raw)
+            os.replace(tmp, dst)
+            changes += 1
+    for fp in glob.glob(os.path.join(dpath, "*.ovpn")):
+        if os.path.basename(fp) not in desired_ovpns:
+            os.remove(fp)
+            changes += 1
+    return changes
+
+
+def _ovpn_tree_sig(base_dir: str) -> dict[str, tuple[int, int]]:
+    sig: dict[str, tuple[int, int]] = {}
+    for fp in glob.glob(os.path.join(base_dir, "vpns-*", "*.ovpn")):
+        try:
+            st = os.stat(fp)
+            sig[fp] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            pass
+    return sig
+
+
 def _fetch_nord_standard_hosts(min_hosts: int = 3000) -> set[str]:
     servers = json.loads(_fetch(NORD_API_URL, timeout=45).decode("utf-8"))
     if not isinstance(servers, list):
@@ -107,23 +161,16 @@ def update_nord(base_dir: str, min_ips: int = 3000) -> str:
     if len(by_ip) < min_ips:
         raise RuntimeError(f"Nord pool too small ({len(by_ip)} < {min_ips})")
     items = sorted(by_ip.values(), key=lambda x: x[0])
-    for d in dirs:
-        for fp in glob.glob(os.path.join(d, "*.ovpn")):
-            os.remove(fp)
+    buckets: list[dict[str, bytes]] = [{} for _ in dirs]
     for i, (bn, data) in enumerate(items):
-        with open(os.path.join(dirs[i % len(dirs)], bn), "wb") as fh:
-            fh.write(data)
+        buckets[i % len(dirs)][bn] = data
+    for d, desired in zip(dirs, buckets):
+        _sync_dir_files(d, desired)
     return f"nord: {len(items)} standard IPv4 across {len(dirs)} dirs (api={len(valid_hosts)})"
 
 
 def update_proton(base_dir: str) -> str:
-    dirs = sorted(
-        (
-            d for d in glob.glob(os.path.join(base_dir, "vpns-proton*"))
-            if os.path.isdir(d) and "free" not in os.path.basename(d).lower()
-        ),
-        key=lambda p: (0 if os.path.basename(p) == "vpns-proton" else int(os.path.basename(p).split("-")[-1])),
-    )
+    dirs = _sorted_provider_dirs(base_dir, "vpns-proton", exclude_free=True)
     if not dirs or not _check_auth(dirs):
         return "proton: skipped (no dirs or missing auth.txt)"
     p_main = dirs[0]
@@ -176,24 +223,16 @@ def update_proton(base_dir: str) -> str:
 
 
 def update_gluetun_template(
-    base_dir: str, folder: str, json_name: str, prefix: str, min_ips: int, sync_multi: bool = False
+    base_dir: str,
+    folder: str,
+    json_name: str,
+    prefix: str,
+    min_ips: int,
+    sync_multi: bool = False,
+    remote_port: int = 1194,
 ) -> str:
     if sync_multi or folder == "vpns-purevpn":
-        dirs = sorted(
-            (
-                d for d in glob.glob(os.path.join(base_dir, f"{folder}*"))
-                if os.path.isdir(d) and (
-                    os.path.basename(d) == folder
-                    or os.path.basename(d).startswith((f"{folder}-", f"{folder}_"))
-                )
-            ),
-            key=lambda p: (
-                0 if os.path.basename(p) == folder
-                else (1 if os.path.basename(p).split("-")[-1].isdigit() else 2),
-                int(os.path.basename(p).split("-")[-1]) if os.path.basename(p).split("-")[-1].isdigit() else 0,
-                os.path.basename(p),
-            ),
-        )
+        dirs = _sorted_provider_dirs(base_dir, folder)
     else:
         dp = os.path.join(base_dir, folder)
         dirs = [dp] if os.path.isdir(dp) else []
@@ -225,33 +264,28 @@ def update_gluetun_template(
                 by_ip[ip] = cc
     if len(by_ip) < min_ips:
         raise RuntimeError(f"{prefix} pool too small ({len(by_ip)} < {min_ips})")
-    for fp in old_files:
-        os.remove(fp)
+    desired: dict[str, bytes] = {}
     for ip, cc in sorted(by_ip.items()):
-        body = re.sub(r"(?m)^\s*remote\s+\S+.*$", f"remote {ip} 1194", tmpl, count=1)
+        body = re.sub(r"(?m)^\s*remote\s+\S+.*$", f"remote {ip} {remote_port}", tmpl, count=1)
         body = "\n".join(
             ln for i, ln in enumerate(body.splitlines())
-            if not (i > 0 and re.match(r"^\s*remote\s+", ln) and f"remote {ip} 1194" not in ln)
+            if not (i > 0 and re.match(r"^\s*remote\s+", ln) and f"remote {ip} {remote_port}" not in ln)
         ) + "\n"
-        with open(os.path.join(dpath, f"{prefix}_{cc}_{ip.replace('.', '-')}.udp.ovpn"), "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(body)
+        desired[f"{prefix}_{cc}_{ip.replace('.', '-')}.udp.ovpn"] = body.encode("utf-8")
+    for pd in dirs:
+        _sync_dir_files(pd, desired)
     if len(dirs) > 1:
-        main_files = sorted(glob.glob(os.path.join(dpath, "*.ovpn")))
-        for pd in dirs[1:]:
-            for fp in glob.glob(os.path.join(pd, "*.ovpn")):
-                os.remove(fp)
-            for src in main_files:
-                shutil.copy2(src, os.path.join(pd, os.path.basename(src)))
         return f"{prefix}: {len(by_ip)} unique IPv4 synced to {len(dirs)} dirs"
     return f"{prefix}: {len(by_ip)} unique IPv4"
 
 
 def update_pia(base_dir: str) -> str:
-    dpath = os.path.join(base_dir, "vpns-pia")
-    if not os.path.isdir(dpath) or not _check_auth([dpath]):
+    dirs = _sorted_provider_dirs(base_dir, "vpns-pia")
+    if not dirs or not _check_auth(dirs):
         return "pia: skipped (no dir or missing auth.txt)"
     zf = zipfile.ZipFile(io.BytesIO(_fetch(PIA_ZIP_URL, timeout=45)))
-    staged: dict[str, bytes] = {}
+    staged_ovpn: dict[str, bytes] = {}
+    staged_extra: dict[str, bytes] = {}
     ovpn_cnt = 0
     for info in zf.infolist():
         if info.is_dir():
@@ -262,17 +296,16 @@ def update_pia(base_dir: str) -> str:
             clean = re.sub(r"[^a-zA-Z0-9._-]+", "_", bn).strip("_").lower()
             if not clean.endswith(".ovpn"):
                 clean += ".ovpn"
-            staged[clean] = zf.read(info.filename)
+            staged_ovpn[clean] = zf.read(info.filename)
             ovpn_cnt += 1
         elif low.endswith((".crt", ".pem")):
-            staged[bn] = zf.read(info.filename)
+            staged_extra[bn] = zf.read(info.filename)
     if ovpn_cnt < 80:
         raise RuntimeError(f"PIA pool too small ({ovpn_cnt} < 80)")
-    for fp in glob.glob(os.path.join(dpath, "*.ovpn")):
-        os.remove(fp)
-    for fn, raw in staged.items():
-        with open(os.path.join(dpath, fn), "wb") as fh:
-            fh.write(raw)
+    for dpath in dirs:
+        _sync_dir_files(dpath, staged_ovpn, staged_extra)
+    if len(dirs) > 1:
+        return f"pia: {ovpn_cnt} configs synced to {len(dirs)} dirs"
     return f"pia: {ovpn_cnt} configs"
 
 
@@ -321,10 +354,12 @@ def main() -> int:
     tasks = (
         ("nord", lambda: update_nord(args.base_dir)),
         ("proton", lambda: update_proton(args.base_dir)),
-        ("surfshark", lambda: update_gluetun_template(args.base_dir, "vpns-surfshark", "surfshark.json", "ss", 300)),
+        ("surfshark", lambda: update_gluetun_template(args.base_dir, "vpns-surfshark", "surfshark.json", "ss", 300, sync_multi=True)),
         ("purevpn", lambda: update_gluetun_template(args.base_dir, "vpns-purevpn", "purevpn.json", "pure", 150, sync_multi=True)),
+        ("cyberghost", lambda: update_gluetun_template(args.base_dir, "vpns-cyberghost", "cyberghost.json", "cg", 500, sync_multi=True, remote_port=443)),
         ("pia", lambda: update_pia(args.base_dir)),
     )
+    before_sig = _ovpn_tree_sig(args.base_dir)
     ok_any = False
     for name, fn in tasks:
         try:
@@ -332,8 +367,12 @@ def main() -> int:
             ok_any = True
         except Exception as exc:
             print(f"{name}: ERROR {exc}", file=sys.stderr)
+    changed_any = _ovpn_tree_sig(args.base_dir) != before_sig
     if ok_any and not args.no_reload:
-        _trigger_reload(args.gateway_url, args.token_env)
+        if changed_any:
+            _trigger_reload(args.gateway_url, args.token_env)
+        else:
+            print("reload: skipped (no config changes)")
     return 0 if ok_any else 1
 
 

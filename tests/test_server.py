@@ -401,6 +401,67 @@ def test_update_purevpn_syncs_all_directories(tmp_path, monkeypatch):
     assert sorted(p.name for p in other.glob("*.ovpn")) == ["keep.udp.ovpn"]
 
 
+def test_update_pia_and_cyberghost_multi_and_reload_skip_unchanged(tmp_path, monkeypatch):
+    import io
+    import json
+    import sys
+    import zipfile
+    from scripts import update_ovpn_daily as upd
+
+    for dn in ("vpns-pia", "vpns-pia-2", "vpns-cyberghost", "vpns-cyberghost-2"):
+        d = tmp_path / dn
+        d.mkdir()
+        (d / "auth.txt").write_text("u\np\n", encoding="utf-8")
+    (tmp_path / "vpns-cyberghost" / "ad_1-2-3-4.udp.ovpn").write_text(
+        "remote 1.2.3.4 443\nclient\ndev tun\nproto udp\n", encoding="utf-8"
+    )
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        for i in range(85):
+            zf.writestr(f"server_{i:02d}.ovpn", f"client\nproto udp\nremote 198.51.100.{i + 1} 1198\n")
+        zf.writestr("ca.rsa.2048.crt", "CERT")
+    pia_zip = zip_buf.getvalue()
+    cg_payload = json.dumps({
+        "servers": [
+            {"vpn": "openvpn", "udp": True, "country": "Singapore", "ips": ["198.51.100.10"]},
+            {"vpn": "openvpn", "udp": True, "country": "Japan", "ips": ["198.51.100.11"]},
+        ]
+    }).encode("utf-8")
+
+    monkeypatch.setattr(upd, "_fetch", lambda url, timeout=45: pia_zip if "privateinternetaccess" in url else cg_payload)
+    msg_pia = upd.update_pia(str(tmp_path))
+    assert "85 configs synced to 2 dirs" in msg_pia
+    assert (tmp_path / "vpns-pia-2" / "server_00.ovpn").is_file()
+    assert (tmp_path / "vpns-pia-2" / "ca.rsa.2048.crt").is_file()
+
+    msg_cg = upd.update_gluetun_template(
+        str(tmp_path), "vpns-cyberghost", "cyberghost.json", "cg", 2, sync_multi=True, remote_port=443
+    )
+    assert "2 unique IPv4 synced to 2 dirs" in msg_cg
+    cg2_text = (tmp_path / "vpns-cyberghost-2" / "cg_singapore_198-51-100-10.udp.ovpn").read_text(encoding="utf-8")
+    assert "remote 198.51.100.10 443" in cg2_text
+
+    # Re-running main with only pia & cyberghost unchanged skips _trigger_reload.
+    reloads = []
+    monkeypatch.setattr(upd, "_trigger_reload", lambda *a, **kw: reloads.append(True))
+    monkeypatch.setattr(upd, "update_nord", lambda *a, **kw: "nord: skipped")
+    monkeypatch.setattr(upd, "update_proton", lambda *a, **kw: "proton: skipped")
+    monkeypatch.setattr(upd, "GLUETUN_BASE", "https://example.invalid")
+    monkeypatch.setattr(
+        upd,
+        "update_gluetun_template",
+        lambda base, folder, json_name, prefix, min_ips, **kw: (
+            f"{prefix}: skipped" if folder != "vpns-cyberghost" else (
+                "cg: unchanged" if (tmp_path / "vpns-cyberghost-2" / "cg_singapore_198-51-100-10.udp.ovpn").is_file() else ""
+            )
+        ),
+    )
+    monkeypatch.setattr(sys, "argv", ["update_ovpn_daily.py", "--base-dir", str(tmp_path)])
+    assert upd.main() == 0
+    assert reloads == []
+
+
 def test_extract_ovpn_remote_ip_keeps_proton_b_exit_distinct(tmp_path):
     p_dir = tmp_path / "vpns-proton"
     p_dir.mkdir()
