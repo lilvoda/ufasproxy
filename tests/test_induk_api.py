@@ -1346,6 +1346,44 @@ def test_live_telemetry_does_not_rewind_after_ping(tmp_path):
             assert node["telemetry"]["log_tail"] == [" 14 x cur1", " 15 x cur2"]
 
 
+def test_summary_rate_prefers_realtime_smart_cur_rate(tmp_path):
+    app = create_app(
+        db_path=str(tmp_path / "tel_rate.db"),
+        data_dir=str(tmp_path / "data"),
+        api_key="admin-key",
+        password="OwnerPass123!",
+    )
+    with TestClient(app) as client:
+        hdr = {"X-API-Key": "admin-key"}
+        t1 = client.post("/api/v1/vps", json={"vps_id": "vps-rt", "name": "VPS RT", "default_workers": 4}, headers=hdr).json()["agent_token"]
+        t2 = client.post("/api/v1/vps", json={"vps_id": "vps-fb", "name": "VPS FB", "default_workers": 4}, headers=hdr).json()["agent_token"]
+
+        with (
+            client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t1}"}) as ws1,
+            client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {t2}"}) as ws2,
+        ):
+            ws1.send_json(
+                {
+                    "type": "telemetry",
+                    "agent_state": "RUNNING",
+                    "job_id": "job-rt",
+                    "progress": {"checked": 100, "total": 1000, "rate_per_sec": 0.25},
+                    "smart": {"cur_rate": 1.60},
+                }
+            )
+            ws2.send_json(
+                {
+                    "type": "telemetry",
+                    "agent_state": "RUNNING",
+                    "job_id": "job-rt",
+                    "progress": {"checked": 50, "total": 1000, "rate_per_sec": 0.40},
+                }
+            )
+            snap = client.get("/api/v1/vps", headers=hdr).json()
+            assert snap["summary"]["rate_per_sec"] == 2.0
+            assert snap["summary"]["cpm"] == 120
+
+
 def test_replace_vps_normalizes_stale_args_and_lease_headroom_guard(tmp_path, monkeypatch):
     import time
     import induk.app as _app

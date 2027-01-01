@@ -65,7 +65,7 @@ from induk.combo_split import (
     filter_remaining_combos,
     split_combos,
 )
-from induk.db import IndukDB, _norm_key
+from induk.db import IndukDB, _norm_key, effective_telemetry_rate
 from induk.gen_service import GenQueueLimitError, GenQueueManager, count_seen_db, generate_combos
 from induk.provisioner import (
     UnsupportedOSError,
@@ -3003,7 +3003,7 @@ def create_app(
                 for k in agg:
                     agg[k] += int(prog.get(k) or 0)
                 if eff_st in ("RUNNING", "ROTATING"):
-                    rate_sum += float(prog.get("rate_per_sec") or 0.0)
+                    rate_sum += effective_telemetry_rate(n.get("telemetry"))
             if eff_st in ("RUNNING", "ROTATING", "STARTING"):
                 running += 1
             tel_jid = str((n.get("telemetry") or {}).get("job_id") or n.get("job_id") or "")
@@ -3021,6 +3021,7 @@ def create_app(
             "running_nodes": running,
             **agg,
             "rate_per_sec": round(rate_sum, 2),
+            "cpm": round(rate_sum * 60),
         }
         return nodes, summary
 

@@ -88,6 +88,25 @@ async def test_update_telemetry_zero_checked_and_offline_kpi(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_db_summary_rate_prefers_smart_cur_rate_with_fallback(tmp_path):
+    db = IndukDB(str(tmp_path / "rt.db"))
+    await db.init()
+    await db.register_node("vps-rt", "VPS RT", 4, "tok-rt")
+    await db.register_node("vps-fb", "VPS FB", 4, "tok-fb")
+    await db.update_telemetry(
+        "vps-rt",
+        {"agent_state": "RUNNING", "job_id": "j1", "progress": {"checked": 10, "total": 100, "rate_per_sec": 0.2}, "smart": {"cur_rate": 1.5}},
+    )
+    await db.update_telemetry(
+        "vps-fb",
+        {"agent_state": "RUNNING", "job_id": "j1", "progress": {"checked": 10, "total": 100, "rate_per_sec": 0.35}},
+    )
+    _, summary = await db.list_nodes(offline_after_s=60.0, stall_after_s=180.0)
+    assert summary["rate_per_sec"] == 1.85
+    assert summary["cpm"] == 111
+
+
+@pytest.mark.asyncio
 async def test_db_cache_size_filter_withdrawn_and_debounced_telemetry_flush(tmp_path):
     db = IndukDB(str(tmp_path / "opt.db"))
     await db.init()

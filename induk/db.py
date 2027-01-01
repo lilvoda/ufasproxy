@@ -27,6 +27,25 @@ TIER_PRESETS: dict[str, dict[str, object]] = {
     "vip40": {"role": "vip", "max_vpn_slots": 40, "max_vps": 8},
     "custom": {"role": "vip", "max_vpn_slots": 5, "max_vps": 1},
 }
+
+
+def effective_telemetry_rate(telemetry: dict | None) -> float:
+    """Return real-time rolling rate (smart.cur_rate) when present, falling back to progress.rate_per_sec."""
+    if not isinstance(telemetry, dict):
+        return 0.0
+    smart = telemetry.get("smart")
+    if isinstance(smart, dict) and smart.get("cur_rate") is not None:
+        try:
+            return max(0.0, float(smart["cur_rate"]))
+        except (TypeError, ValueError):
+            pass
+    prog = telemetry.get("progress")
+    if isinstance(prog, dict):
+        try:
+            return max(0.0, float(prog.get("rate_per_sec") or 0.0))
+        except (TypeError, ValueError):
+            pass
+    return 0.0
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}\Z")
 _SCRYPT_N = 16384
 _SCRYPT_R = 8
@@ -939,6 +958,7 @@ class IndukDB:
                 "waf": 0,
                 "waf_solved": 0,
                 "rate_per_sec": 0.0,
+                "cpm": 0,
                 "workers_live": 0,
                 "workers_total": 0,
             }
@@ -974,7 +994,7 @@ class IndukDB:
                     for k in ("checked", "total", "valid", "otp", "invalid", "error", "waf", "waf_solved", "workers_live", "workers_total"):
                         summary[k] += int(prog.get(k) or 0)
                     if eff_state in ("RUNNING", "ROTATING"):
-                        summary["rate_per_sec"] += float(prog.get("rate_per_sec") or 0.0)
+                        summary["rate_per_sec"] += effective_telemetry_rate(telem)
                 if eff_state in ("RUNNING", "ROTATING", "STARTING"):
                     summary["running_nodes"] += 1
                 nodes.append(
@@ -992,7 +1012,9 @@ class IndukDB:
                         "telemetry": telem,
                     }
                 )
-            summary["rate_per_sec"] = round(summary["rate_per_sec"], 2)
+            raw_rate = summary["rate_per_sec"]
+            summary["rate_per_sec"] = round(raw_rate, 2)
+            summary["cpm"] = round(raw_rate * 60)
             return nodes, summary
 
         return await self._run_read(_op)

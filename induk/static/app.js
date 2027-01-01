@@ -77,6 +77,12 @@ const num = (v, d = 0) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : d;
 };
+const nodeRate = (n) => {
+  const t = (n && n.telemetry) || {};
+  const sm = t.smart || {};
+  const p = t.progress || {};
+  return (sm.cur_rate !== undefined && sm.cur_rate !== null) ? Math.max(0, num(sm.cur_rate)) : Math.max(0, num(p.rate_per_sec));
+};
 
 function headers(extra = {}) {
   return state.csrfToken ? { "X-CSRF-Token": state.csrfToken, ...extra } : { ...extra };
@@ -611,7 +617,7 @@ function renderSeeker(scope) {
     peakLvl = Math.max(peakLvl, num(p.peak_lvl));
     maxNodeElapsed = Math.max(maxNodeElapsed, num(p.elapsed_sec));
     if (isRun) {
-      rate += num(p.rate_per_sec);
+      rate += nodeRate(n);
       if (num(p.eta_sec) > 0) maxEta = Math.max(maxEta, num(p.eta_sec));
       if (num(n.job_created_at) > 0) {
         maxNodeElapsed = Math.max(maxNodeElapsed, Math.max(0, Math.floor(Date.now() / 1000 - num(n.job_created_at))));
@@ -815,7 +821,7 @@ function renderAll() {
     return [
       n.vps_id, n.name || "", n.owner_user || "", n.os_info || "", n.effective_state || "", n.default_workers || 4,
       bench.cpu_cores || 0, bench.ram_mb || 0, host.cpu_pct || 0, host.ram_pct || 0,
-      p.checked || 0, p.total || 0, p.rate_per_sec || 0, p.eta_sec || 0,
+      p.checked || 0, p.total || 0, nodeRate(n), p.eta_sec || 0,
       p.valid || 0, p.otp || 0, p.waf_solved || 0, p.waf || 0, p.waf_blocked || 0,
       p.workers_live || 0, p.workers_total || 0,
       vpn.mode || "", vpn.proxy_live || 0, vpn.provider || "", vpn.ovpn || "", vpn.exit_ip || "",
@@ -862,7 +868,7 @@ function renderAll() {
       <td><strong>${esc(n.vps_id)}</strong>${ownerBadge}${n.name && n.name !== n.vps_id ? ` <span class="muted">(${esc(n.name)})</span>` : ""}<div class="muted">${esc(n.os_info || "linux")} · ${esc(benchTxt)}</div></td>
       <td><span class="badge ${esc(n.effective_state)}">${esc(n.effective_state)}</span><div class="muted">CPU ${num(host.cpu_pct)}% · RAM ${num(host.ram_pct)}%</div></td>
       <td><div class="pbar"><span style="width:${pct.toFixed(1)}%"></span></div>${pChecked}/${pTotal} (${pct.toFixed(1)}%)</td>
-      <td>${num(p.rate_per_sec).toFixed(1)}/s<div class="muted">ETA ${num(p.eta_sec)}s</div></td>
+      <td>${nodeRate(n).toFixed(1)}/s<div class="muted">ETA ${num(p.eta_sec)}s</div></td>
       <td><span class="ok">${num(p.valid)}</span> / <span class="warn">${num(p.otp)}</span></td>
       <td>${num(p.waf_solved)}/${num(p.waf)}${num(p.waf_blocked) > 0 ? ` <span class="err">(${num(p.waf_blocked)}×405)</span>` : ""}</td>
       <td>${num(p.workers_live)}/${num(p.workers_total, defW)}</td>

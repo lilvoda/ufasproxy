@@ -29,6 +29,15 @@
     return Number.isFinite(n) ? n : d;
   }
 
+  function nodeRate(n) {
+    const t = (n && n.telemetry) || {};
+    const sm = t.smart || {};
+    const p = t.progress || {};
+    return (sm.cur_rate !== undefined && sm.cur_rate !== null)
+      ? Math.max(0, safeNum(sm.cur_rate, 0))
+      : Math.max(0, safeNum(p.rate_per_sec, 0));
+  }
+
   function clamp(v, lo, hi) {
     return v < lo ? lo : (v > hi ? hi : v);
   }
@@ -267,18 +276,19 @@
         const vpn = (n && n.telemetry && n.telemetry.vpn) || {};
         const host = (n && n.telemetry && n.telemetry.host) || {};
         const st = String((n && n.effective_state) || "OFFLINE").toUpperCase();
+        const r = nodeRate(n);
         addNode({
           id: `vps:${n.vps_id}`,
           vpsId: n.vps_id,
           kind: "vps",
           raw: n,
           title: String(n.vps_id || "vps"),
-          sub: st === "RUNNING" ? `${safeNum(p.cpm)} CPM` : st,
+          sub: st === "RUNNING" ? `${Math.round(r * 60)} CPM` : st,
           x: cx, y: cy, w: vW, h: vH,
           color: vpsColor(n),
           dropWarn: st === "RUNNING" && Boolean(sm.is_drop),
           active: isActiveVps(n),
-          rate: Math.max(0, safeNum(p.rate_per_sec, 0)),
+          rate: r,
           cpuPct: clamp(safeNum(host.cpu_pct, 0), 0, 100),
           proxyLive: Math.max(0, safeNum(vpn.proxy_live, 0)),
           st,
@@ -334,6 +344,7 @@
         const vpn = (n && n.telemetry && n.telemetry.vpn) || {};
         const host = (n && n.telemetry && n.telemetry.host) || {};
         const st = String((n && n.effective_state) || "OFFLINE").toUpperCase();
+        const r = nodeRate(n);
 
         addNode({
           id: `vps:${n.vps_id}`,
@@ -341,12 +352,12 @@
           kind: "vps",
           raw: n,
           title: String(n.vps_id || "vps"),
-          sub: st === "RUNNING" ? `${safeNum(p.cpm)} CPM` : st,
+          sub: st === "RUNNING" ? `${Math.round(r * 60)} CPM` : st,
           x: cx, y: cy, w: vW, h: vH,
           color: vpsColor(n),
           dropWarn: st === "RUNNING" && Boolean(sm.is_drop),
           active: isActiveVps(n),
-          rate: Math.max(0, safeNum(p.rate_per_sec, 0)),
+          rate: r,
           cpuPct: clamp(safeNum(host.cpu_pct, 0), 0, 100),
           proxyLive: Math.max(0, safeNum(vpn.proxy_live, 0)),
           st,
@@ -513,8 +524,9 @@
       const sm = (n.telemetry && n.telemetry.smart) || {};
       const vpn = (n.telemetry && n.telemetry.vpn) || {};
       const host = (n.telemetry && n.telemetry.host) || {};
+      const r = nodeRate(n);
       addKv("State", n.effective_state || "OFFLINE");
-      addKv("Speed", `${safeNum(p.cpm)} CPM (${safeNum(p.rate_per_sec).toFixed(2)}/s)`);
+      addKv("Speed", `${Math.round(r * 60)} CPM (${r.toFixed(2)}/s)`);
       addKv("Progress", `${safeNum(p.checked)} / ${safeNum(p.total)}`);
       addKv("Valid / 2FA", `${safeNum(p.valid)} / ${safeNum(p.otp)}`);
       addKv("WAF / Err", `${safeNum(p.waf)} (${safeNum(p.waf_solved)} ok) / ${safeNum(p.error)}`);
