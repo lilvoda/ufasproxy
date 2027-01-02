@@ -3423,7 +3423,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
             except Exception:
                 pass
 
-    if last_fail_why in ('F001', 'F010', 'short_x') and not getattr(page, '_waf_f011', False):
+    if last_fail_why in ('F001', 'short_x') and not getattr(page, '_waf_f011', False):
         with contextlib.suppress(Exception):
             page._waf_f001 = True
     if not _TUI_ACTIVE:
