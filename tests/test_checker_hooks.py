@@ -1884,9 +1884,15 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         await obv.run_worker(0, [], q3, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
         assert len(rot_calls) == 1 and rot_calls[0][2] == "waf"
 
-        # waf_slider_f001 (kinematics fail) keeps warm slot without rotating on 2 consecutive hits
+        # waf_slider_f001 (kinematics fail) keeps warm slot without rotating on repeated retries
         assert obv._should_rotate_waf_ctx(False, False, 2, 1, 4, is_f001=True) is False
+        assert obv._should_rotate_waf_ctx(False, False, 1, 5, 4, is_f001=True) is False
         assert obv._should_rotate_waf_ctx(False, False, 4, 1, 4, is_f001=True) is True
+        sc_traj = obv.SmartController()
+        sc_traj.reset(now_t=10.0)
+        for j in range(16):
+            sc_traj.on_outcome("TRAJ", resp_dt=2.0, now_t=30.0 + j * 0.5)
+        assert sc_traj.decide_action(avail_mb=3000.0, can_rotate_vpn=True, ctx_age=50, is_recycling=False, now_t=48.0)[0] == "NONE"
         obv._PROXY_FAILS.clear()
         obv._PROXY_WAF_STREAK.clear()
         rot_calls.clear()
