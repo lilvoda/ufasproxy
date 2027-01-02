@@ -5920,6 +5920,7 @@ async def _pull_batch_refill(cb, combo_q, stats_d: dict, lock: asyncio.Lock, vpn
         return -1
 _PROXY_FAILS: dict[tuple[str, str], int] = {}
 _PROXY_WAF_STREAK: dict[tuple[str, str], int] = {}
+_PROXY_F010_HITS: dict[tuple[str, str], int] = {}
 _PROXY_LOAD: dict[str, int] = {}
 
 def _calc_multi_vpn_slots(workers: int) -> int:
@@ -6055,6 +6056,8 @@ def _sync_vpnpool_heartbeat(hres: dict | None, live_pool: list | None = None) ->
                 _PROXY_FAILS.pop(fk, None)
             for wk in [k for k in list(_PROXY_WAF_STREAK) if isinstance(k, tuple) and k[0] == srv]:
                 _PROXY_WAF_STREAK.pop(wk, None)
+            for fk10 in [k for k in list(_PROXY_F010_HITS) if isinstance(k, tuple) and k[0] == srv]:
+                _PROXY_F010_HITS.pop(fk10, None)
             _PROXY_FAILS[pk] = 0
             recovered += 1
             port_lbl = srv.rsplit(':', 1)[-1].split('/', 1)[0] if ':' in srv else srv
@@ -6235,6 +6238,7 @@ async def _rotate_metered_slot_now(proxy, reason: str = '') -> bool:
                     pk = (srv, local_user)
                     _PROXY_FAILS[pk] = 0
                     _PROXY_WAF_STREAK.pop(pk, None)
+                    _PROXY_F010_HITS.pop(pk, None)
                 _LIVE_LOGS.append(f" {c(CYAN)}*{W}  {c(CYAN)}DI slot {local_user} rotated ✓{W}")
                 return True
         else:
@@ -6430,6 +6434,7 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None, force: bool = False, reason: 
                             _VPNPOOL_CFG['dead_until'].pop(srv, None)
                         _PROXY_FAILS[pk] = 0
                         _PROXY_WAF_STREAK.pop(pk, None)
+                        _PROXY_F010_HITS.pop(pk, None)
                         new_raw = res.get('proxy')
                         if is_metered_px and _METER_PROXY is not None and usr and isinstance(new_raw, str) and new_raw:
                             _METER_PROXY.update_slot(usr, new_raw)
@@ -6451,6 +6456,7 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None, force: bool = False, reason: 
                                     _VPNPOOL_CFG['proxy_urls'].pop(pk, None)
                                     _PROXY_FAILS[new_pk] = 0
                                     _PROXY_WAF_STREAK.pop(new_pk, None)
+                                    _PROXY_F010_HITS.pop(new_pk, None)
                                 _VPNPOOL_CFG['proxy_urls'][new_pk] = new_raw
                                 if _PROXY_BRIDGE is not None:
                                     _PROXY_BRIDGE.refresh_upstream(pk[0], pk[1], new_raw)
@@ -6534,6 +6540,7 @@ def _maybe_rotate_vpnpool_slot(proxy: dict | None, force: bool = False, reason: 
                     ok_rot = True
                     _PROXY_FAILS[pk] = 0
                     _PROXY_WAF_STREAK.pop(pk, None)
+                    _PROXY_F010_HITS.pop(pk, None)
                     _LIVE_LOGS.append(f" {c(CYAN)}*{W}  {c(CYAN)}VPN Pool slot #{slot} rotated ✓{W}")
                 else:
                     _LIVE_LOGS.append(f" {c(GOLD)}!{W}  {c(GOLD)}VPN Pool slot #{slot} failed to rotate{W}")
@@ -8903,6 +8910,12 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                 _PROXY_WAF_STREAK.pop(pk, None)
                                 if _PROXY_FAILS.get(pk, 0) > 0:
                                     _PROXY_FAILS[pk] = max(0, _PROXY_FAILS[pk] - 2)
+                                if _PROXY_F010_HITS.get(pk, 0) > 0:
+                                    _f10_rem = _PROXY_F010_HITS[pk] - 1
+                                    if _f10_rem > 0:
+                                        _PROXY_F010_HITS[pk] = _f10_rem
+                                    else:
+                                        _PROXY_F010_HITS.pop(pk, None)
                         _PERF.mark_check()
                         _PERF.on_outcome('OK', time.monotonic() - t_try)
                         if kind == 'VALID' and valid_lookup_q is not None:
@@ -9106,6 +9119,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         _is_post_405 = (err_msg == 'waf_post_405')
                         _repeat_405 = False
                         _waf_blk_deferred = False
+                        _f010_gw_rot = False
                         if _is_waf_blk:
                             stats['waf_blocked'] += 1
                             _PERF.on_outcome('WAF_BLK', 0.0)
@@ -9149,18 +9163,21 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                 # Trajectory F001/short_x is not an IP block; never rotate GW OpenVPN slots for it.
                                 _PROXY_WAF_STREAK[pk] = max(0, _PROXY_WAF_STREAK.get(pk, 1) - 1)
                             elif _is_waf_f010:
-                                # F010 needs >=3 failures before blaming/rotating the GW slot (avoids 2-hit churn).
+                                # Intermittent F010 IP fatigue survives 1-drag INVALIDs (+3 vs -1 decay) and rotates the dirty slot at >=6.
                                 _PROXY_FAILS[pk] = _PROXY_FAILS.get(pk, 0) + 1
-                                if (_PROXY_FAILS[pk] >= 5 or _PROXY_WAF_STREAK[pk] >= 3) and not _is_metered_slot_url(cur_proxy_info) and _usable_gw_slot_count(pool) > 1:
+                                _PROXY_F010_HITS[pk] = _PROXY_F010_HITS.get(pk, 0) + 3
+                                if (_PROXY_F010_HITS[pk] >= 6 or _PROXY_FAILS[pk] >= 5 or _PROXY_WAF_STREAK[pk] >= 3) and not _is_metered_slot_url(cur_proxy_info) and _usable_gw_slot_count(pool) > 1:
                                     _PROXY_WAF_STREAK[pk] = 0
+                                    _PROXY_F010_HITS.pop(pk, None)
                                     _maybe_rotate_vpnpool_slot(cur_proxy_info, reason='waf')
+                                    _f010_gw_rot = True
                             elif ctx_waf_hits >= 2 or _acct_retries[retry_key] >= 3 or _PROXY_WAF_STREAK[pk] >= 2:
                                 _PROXY_FAILS[pk] = _PROXY_FAILS.get(pk, 0) + 1
                                 if (_PROXY_FAILS[pk] >= 4 or _PROXY_WAF_STREAK[pk] >= 2) and not _is_metered_slot_url(cur_proxy_info) and _usable_gw_slot_count(pool) > 1:
                                     _PROXY_WAF_STREAK[pk] = 0
                                     _maybe_rotate_vpnpool_slot(cur_proxy_info, reason='waf')
                         did_vpn = (await vpn_coord.on_waf_or_rate(seen_vpn_ep, 'WAF', browser_state, stats)) if (vpn_coord and _acct_retries[retry_key] in (1, 3)) else False
-                        waf_mode = 'rotate' if _should_rotate_waf_ctx(did_vpn, (_hard_waf or _is_waf_blk or _is_waf_f011 or _repeat_405), ctx_waf_hits, _acct_retries[retry_key], len(pool), is_f001=_is_waf_f001, hit_lim_override=(3 if _is_waf_f010 else 0)) else 'waf_refresh'
+                        waf_mode = 'rotate' if _should_rotate_waf_ctx(did_vpn, (_hard_waf or _is_waf_blk or _is_waf_f011 or _repeat_405 or _f010_gw_rot), ctx_waf_hits, _acct_retries[retry_key], len(pool), is_f001=_is_waf_f001, hit_lim_override=(3 if _is_waf_f010 else 0)) else 'waf_refresh'
                         # Throttle reopening Chrome on a held 405-blocked lone slot while awaiting rotation/recovery
                         if _waf_blk_deferred and len(pool) > 1 and not _VPNPOOL_CFG.get('api_lease_dead'):
                             if _has_gw_slot_in_state(pool, rotating=True, dead=False):
