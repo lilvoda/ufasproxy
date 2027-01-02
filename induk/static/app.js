@@ -705,12 +705,14 @@ function renderSeeker(scope) {
   $("sk-prog-cnt").textContent = `${_fmtNum(ck)}/${_fmtNum(tot)}`;
   $("sk-prog-eta").textContent = etaStr;
 
+  const slTot = wafSolved + waf;
+  const slPct = slTot > 0 ? (wafSolved / slTot) * 100 : 0.0;
   $("sk-acc-results").innerHTML = _renderKvRows([
     { k: "> Valid", kCls: "ok", vHtml: `<span class="ok">${_fmtNum(valid)}</span> <span class="sk-muted">(${vPct.toFixed(1)}%)</span>` },
     { k: "> Invalid", kCls: "err", vHtml: `<span class="err">${_fmtNum(inv)}</span> <span class="sk-muted">(${iPct.toFixed(1)}%)</span>` },
     { k: "* 2FA / OTP", kCls: "warn", vHtml: `<span class="warn">${_fmtNum(otp)}</span> <span class="sk-muted">(${oPct.toFixed(1)}%)</span>` },
     { k: "o Error", kCls: "sk-muted", vHtml: `<span class="sk-muted">${_fmtNum(err)} (${ePct.toFixed(1)}%)</span>` },
-    { k: "* WAF Retries", kCls: "sk-purple", vHtml: `<span class="sk-purple">${_fmtNum(waf)}</span>` },
+    { k: "* Slider Pass Rate", kCls: "sk-purple", vHtml: slTot > 0 ? `<span class="sk-purple">${slPct.toFixed(1)}%</span> <span class="sk-muted">(${_fmtNum(wafSolved)}/${_fmtNum(slTot)})</span>` : `<span class="sk-muted">-</span>` },
     { k: "o Nodes", kCls: "sk-cyan", vHtml: `<span>${runCnt}/${list.length}</span> <span class="warn">${esc(_fmtBytes(bytes))}</span>` },
   ]);
 
