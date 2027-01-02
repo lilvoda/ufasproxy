@@ -1054,7 +1054,7 @@ def test_do_auto_create_owner_only_and_quota(tmp_path: Path):
 
     static_dir = Path(__file__).resolve().parents[1] / "induk" / "static"
     html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
-    for eid in ("do-create-box", "do-create-btn", "do-relay", "do-auto-replace", "do-replace-delay", "do-log", "do-use-all-btn", "do-replace-all-btn", "prov-queue-box", "prov-owner", "vps-owner-filter"):
+    for eid in ("do-create-box", "do-provider", "do-create-btn", "do-relay", "do-auto-replace", "do-replace-delay", "do-log", "do-use-all-btn", "do-replace-all-btn", "prov-queue-box", "prov-owner", "vps-owner-filter"):
         assert eid in html_txt
     assert "Relay: PC (omah)" not in html_txt
     assert "Relay: Auto PC (Windows)" in html_txt
@@ -1151,6 +1151,108 @@ def test_do_relay_requires_pc_online_and_auto_replace_skips_windows(tmp_path: Pa
             ws_win.send_json({"type": "ping"})
             assert ws_win.receive_json()["type"] == "pong"
             assert client.portal.call(app.state.resolve_do_relay_vid, "auto") == "pc-kantor"
+
+
+def test_linode_check_and_create_auto_create_flow(tmp_path: Path):
+    import time as _t
+
+    data_dir = tmp_path / "linode_data"
+    app = create_app(db_path=str(data_dir / "induk.db"), data_dir=str(data_dir), password="OwnerPass123!")
+
+    created_payloads: list[dict] = []
+    polls_by_id: dict[int, int] = {}
+    fail_create = [False]
+
+    async def fake_linode(tok: str, method: str, path: str, payload=None, provider: str = "digitalocean"):
+        assert provider == "linode"
+        if method == "GET" and path == "/account":
+            return 200, {"email": "linode-user@example.com", "balance": 0.0}
+        if method == "GET" and path.startswith("/linode/instances?"):
+            return 200, {"data": [{"id": 99, "label": "existing-1"}], "pages": 1, "results": 1}
+        if method == "POST" and path == "/linode/instances":
+            if fail_create[0]:
+                return 400, {"errors": [{"reason": "Account billing limit reached"}]}
+            created_payloads.append(dict(payload or {}))
+            nid = 500 + len(created_payloads)
+            polls_by_id[nid] = 0
+            return 200, {
+                "id": nid,
+                "label": payload["label"],
+                "status": "provisioning",
+                "ipv4": [f"172.104.50.{nid - 490}"],
+            }
+        if method == "GET" and path.startswith("/linode/instances/"):
+            nid = int(path.rsplit("/", 1)[-1])
+            polls_by_id[nid] = polls_by_id.get(nid, 0) + 1
+            st = "running" if polls_by_id[nid] >= 1 else "booting"
+            return 200, {"id": nid, "status": st, "ipv4": [f"172.104.50.{nid - 490}"]}
+        return 404, {}
+
+    app.state.do_http_call = fake_linode
+
+    with TestClient(app) as client:
+        oh = {"X-UI-Token": client.post("/api/v1/auth/login", json={"username": "lilvoda", "password": "OwnerPass123!"}).json()["token"]}
+        rc = client.post("/api/v1/do/check", json={"provider": "linode", "tokens": ["linode_tok_valid_12345"]}, headers=oh)
+        assert rc.status_code == 200, rc.text
+        cj = rc.json()
+        assert cj["provider"] == "linode"
+        assert cj["existing_count"] == 1
+        assert cj["remaining"] is None
+
+        r_ok = client.post(
+            "/api/v1/do/create",
+            json={
+                "provider": "linode",
+                "tokens": ["linode_tok_valid_12345"],
+                "count": 2,
+                "region": "ap-south",
+                "size": "g6-dedicated-4",
+                "image": "linode/ubuntu22.04",
+                "name_prefix": "linode--ded-4c8g",
+                "delay_s": 0,
+            },
+            headers=oh,
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        jid = r_ok.json()["job_id"]
+        st = {}
+        for _ in range(60):
+            st = client.get(f"/api/v1/do/jobs/{jid}", headers=oh).json()
+            if st.get("status") in ("done", "error"):
+                break
+            _t.sleep(0.05)
+        assert st["status"] == "done", st
+        assert st["provider"] == "linode"
+        assert len(st["droplets"]) == 2
+        assert st["droplets"][0]["ip"] == "172.104.50.11"
+        assert st["droplets"][1]["status"] == "running"
+        assert all("--" not in p["label"] and p["authorized_keys"] and p["root_pass"] and p["booted"] is True for p in created_payloads)
+
+        fail_create[0] = True
+        r_err = client.post(
+            "/api/v1/do/create",
+            json={
+                "provider": "linode",
+                "tokens": ["linode_tok_valid_12345"],
+                "count": 1,
+                "region": "ap-south",
+                "size": "g6-dedicated-4",
+                "image": "linode/ubuntu22.04",
+                "name_prefix": "linode-ded-4c8g",
+                "delay_s": 0,
+            },
+            headers=oh,
+        )
+        assert r_err.status_code == 200
+        ejid = r_err.json()["job_id"]
+        est = {}
+        for _ in range(40):
+            est = client.get(f"/api/v1/do/jobs/{ejid}", headers=oh).json()
+            if est.get("status") in ("done", "error"):
+                break
+            _t.sleep(0.05)
+        assert est["status"] == "error"
+        assert "Account billing limit reached" in est["error"]
 
 
 def test_vip_defaults_and_running_only_state_backup(tmp_path: Path):

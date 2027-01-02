@@ -869,14 +869,16 @@ def test_agent_do_rpc_allowlist_and_relay(tmp_path, monkeypatch):
     posted: list[tuple[str, dict]] = []
     ag._http_request = lambda method, url, payload, timeout=15.0: posted.append((url, payload)) or b"{}"
 
-    # Reject disallowed method and path traversal
+    # Reject disallowed method, path traversal, and unknown cloud provider
     ag._run_do_rpc_sync({"upload_url": "/api/v1/agent/do-rpc/r1", "method": "DELETE", "path": "/droplets/1", "token": "dop_v1_abcdefghij"})
     ag._run_do_rpc_sync({"upload_url": "/api/v1/agent/do-rpc/r2", "method": "GET", "path": "/../../etc/passwd", "token": "dop_v1_abcdefghij"})
-    assert len(posted) == 2
+    ag._run_do_rpc_sync({"upload_url": "/api/v1/agent/do-rpc/r2b", "method": "GET", "path": "/account", "provider": "evil", "token": "dop_v1_abcdefghij"})
+    assert len(posted) == 3
     assert posted[0][1]["status"] == 400
     assert posted[1][1]["status"] == 400
+    assert posted[2][1]["status"] == 400
 
-    # Valid GET /account relays back cleanly
+    # Valid GET /account relays back cleanly (DO default and Linode)
     class _FakeResp(io.BytesIO):
         status = 200
 
@@ -894,11 +896,17 @@ def test_agent_do_rpc_allowlist_and_relay(tmp_path, monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
     ag._run_do_rpc_sync({"upload_url": "/api/v1/agent/do-rpc/r3", "method": "GET", "path": "/account", "token": "dop_v1_abcdefghij"})
-    assert seen_urls == ["https://api.digitalocean.com/v2/account"]
-    assert posted[2] == (
+    ag._run_do_rpc_sync({"upload_url": "/api/v1/agent/do-rpc/r4", "method": "GET", "path": "/account", "provider": "linode", "token": "linode_tok_abcdefghij"})
+    assert seen_urls == [
+        "https://api.digitalocean.com/v2/account",
+        "https://api.linode.com/v4/account",
+    ]
+    assert posted[3] == (
         "/api/v1/agent/do-rpc/r3",
         {"status": 200, "data": {"account": {"email": "pc@example.com", "status": "active", "droplet_limit": 10}}},
     )
+    assert posted[4][0] == "/api/v1/agent/do-rpc/r4"
+    assert posted[4][1]["status"] == 200
 
 
 def test_auto_resume_allows_vpn_lease_lost_and_blocks_aborted(tmp_path):

@@ -4199,10 +4199,58 @@ function _parseDoTokensInput() {
   return out;
 }
 
+const _CLOUD_PRESETS = {
+  digitalocean: {
+    label: "DO",
+    full: "DigitalOcean",
+    unit: "droplet",
+    delay: "300",
+    prefix: "sgp-4c8g-intel",
+    placeholder: "DO API Token (1 per baris, bisa multi akun dop_v1_...)",
+    regions: [["sgp1", "sgp1 (Singapore)"], ["nyc1", "nyc1 (New York)"], ["sfo3", "sfo3 (San Francisco)"], ["lon1", "lon1 (London)"], ["fra1", "fra1 (Frankfurt)"], ["ams3", "ams3 (Amsterdam)"]],
+    sizes: [["s-4vcpu-8gb-intel", "Intel Premium 4c/8G"], ["s-4vcpu-8gb", "Regular 4c/8G"], ["s-2vcpu-4gb-intel", "Intel Premium 2c/4G"], ["s-8vcpu-16gb-intel", "Intel Premium 8c/16G"]],
+    images: [["ubuntu-22-04-x64", "Ubuntu 22.04 x64"], ["ubuntu-24-04-x64", "Ubuntu 24.04 x64"]],
+  },
+  linode: {
+    label: "Linode",
+    full: "Linode",
+    unit: "instance",
+    delay: "15",
+    prefix: "linode-ded-4c8g",
+    placeholder: "Linode Personal Access Token (1 per baris)",
+    regions: [["ap-south", "ap-south (Singapore)"], ["sg-sin-2", "sg-sin-2 (Singapore 2)"], ["id-cgk", "id-cgk (Jakarta)"], ["jp-osa", "jp-osa (Osaka)"], ["jp-tyo-3", "jp-tyo-3 (Tokyo 3)"], ["ap-southeast", "ap-southeast (Sydney)"]],
+    sizes: [["g6-dedicated-4", "Dedicated 4c/8G ($72/mo)"], ["g6-dedicated-8", "Dedicated 8c/16G ($144/mo)"], ["g6-standard-4", "Shared 4c/8G ($48/mo)"], ["g6-standard-8", "Shared 8c/16G ($96/mo)"]],
+    images: [["linode/ubuntu22.04", "Ubuntu 22.04 LTS"], ["linode/ubuntu24.04", "Ubuntu 24.04 LTS"]],
+  },
+};
+
+function _getCloudProvider() {
+  const v = ($("do-provider") && $("do-provider").value) || "digitalocean";
+  return _CLOUD_PRESETS[v] ? v : "digitalocean";
+}
+
+function _fillSelect(el, opts) {
+  if (!el) return;
+  el.innerHTML = opts.map(([val, lbl], i) => `<option value="${esc(val)}"${i === 0 ? " selected" : ""}>${esc(lbl)}</option>`).join("");
+}
+
+function _applyCloudProviderUI() {
+  const cfg = _CLOUD_PRESETS[_getCloudProvider()];
+  _fillSelect($("do-region"), cfg.regions);
+  _fillSelect($("do-size"), cfg.sizes);
+  _fillSelect($("do-image"), cfg.images);
+  if ($("do-prefix")) $("do-prefix").value = cfg.prefix;
+  if ($("do-token")) $("do-token").placeholder = cfg.placeholder;
+  if (!state.doDelayManual && $("do-delay")) $("do-delay").value = cfg.delay;
+  state.doChecked = null;
+  _syncDoBtn();
+}
+
 function _syncDoBtn() {
   const btn = $("do-create-btn");
   const cntEl = $("do-count");
   if (!btn) return;
+  const cfg = _CLOUD_PRESETS[_getCloudProvider()];
   const chk = state.doChecked;
   if (!chk) {
     btn.textContent = "Check Quota";
@@ -4218,9 +4266,9 @@ function _syncDoBtn() {
   }
   const rem = chk.remaining;
   if (chk.tokenCount > 1) {
-    btn.textContent = rem !== null ? `Create DO (${chk.tokenCount} Akun Acak · Sisa ${rem})` : `Create DO (${chk.tokenCount} Akun Acak)`;
+    btn.textContent = rem !== null ? `Create ${cfg.label} (${chk.tokenCount} Akun Acak · Sisa ${rem})` : `Create ${cfg.label} (${chk.tokenCount} Akun Acak)`;
   } else {
-    btn.textContent = rem !== null ? `Create DO Droplets (Sisa ${rem})` : "Create DO Droplets";
+    btn.textContent = rem !== null ? `Create ${cfg.label} Instances (Sisa ${rem})` : `Create ${cfg.label} Instances`;
   }
   btn.disabled = false;
   if (cntEl && rem !== null) {
@@ -4228,6 +4276,10 @@ function _syncDoBtn() {
     cntEl.max = String(cap);
     if (num(cntEl.value, 1) > cap) cntEl.value = String(cap);
   }
+}
+
+if ($("do-provider")) {
+  $("do-provider").addEventListener("change", _applyCloudProviderUI);
 }
 
 if ($("do-delay")) {
@@ -4240,7 +4292,7 @@ if ($("do-token")) {
   $("do-token").addEventListener("input", () => {
     state.doChecked = null;
     if (!state.doDelayManual && $("do-delay")) {
-      $("do-delay").value = "300";
+      $("do-delay").value = _CLOUD_PRESETS[_getCloudProvider()].delay;
     }
     _syncDoBtn();
   });
@@ -4294,20 +4346,22 @@ async function loadDoJobs() {
 
 if ($("do-create-btn")) {
   $("do-create-btn").onclick = async () => {
+    const provider = _getCloudProvider();
+    const cfg = _CLOUD_PRESETS[provider];
     const tokens = _parseDoTokensInput();
-    if (!tokens.length) return alert("Enter DigitalOcean API Token.");
-    const tokenKey = tokens.join("\n");
+    if (!tokens.length) return alert(`Enter ${cfg.full} API Token.`);
+    const tokenKey = `${provider}\n${tokens.join("\n")}`;
     const btn = $("do-create-btn");
     if (!state.doChecked || state.doChecked.tokenKey !== tokenKey) {
       btn.disabled = true;
       btn.textContent = "Checking...";
-      if ($("do-msg")) $("do-msg").textContent = `Checking DigitalOcean quota (${tokens.length} token)...`;
+      if ($("do-msg")) $("do-msg").textContent = `Checking ${cfg.full} quota (${tokens.length} token)...`;
       try {
         const relay_vps_id = ($("do-relay") && $("do-relay").value) || "auto";
         const res = await api("/api/v1/do/check", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tokens, relay_vps_id }),
+          body: JSON.stringify({ provider, tokens, relay_vps_id }),
         });
         const tCnt = res.token_count || tokens.length;
         const relayTag = res.relay_vps_id ? ` · via ${res.relay_vps_id}` : "";
@@ -4326,8 +4380,8 @@ if ($("do-create-btn")) {
         const remTxt = res.remaining === null || res.remaining === undefined ? "∞" : String(res.remaining);
         if ($("do-msg")) {
           $("do-msg").textContent = tCnt > 1
-            ? `${tCnt} akun · ${limTxt} droplet${pendTxt} · Sisa ${remTxt} (acak antar akun)${relayTag}`
-            : `${res.account_email || "-"} · ${limTxt} droplet${pendTxt} · Sisa ${remTxt}${relayTag}`;
+            ? `[${cfg.label}] ${tCnt} akun · ${limTxt} ${cfg.unit}${pendTxt} · Sisa ${remTxt} (acak antar akun)${relayTag}`
+            : `[${cfg.label}] ${res.account_email || "-"} · ${limTxt} ${cfg.unit}${pendTxt} · Sisa ${remTxt}${relayTag}`;
         }
       } catch (e) {
         state.doChecked = null;
@@ -4342,34 +4396,34 @@ if ($("do-create-btn")) {
       return;
     }
     const count = Math.floor(num($("do-count") && $("do-count").value, 1));
-    const delay_s = Math.max(0, Math.min(1800, Math.floor(num($("do-delay") && $("do-delay").value, 300))));
+    const delay_s = Math.max(0, Math.min(1800, Math.floor(num($("do-delay") && $("do-delay").value, Number(cfg.delay)))));
     const relay_vps_id = ($("do-relay") && $("do-relay").value) || "auto";
     const auto_replace = !!($("do-auto-replace") && $("do-auto-replace").checked);
     const replace_delay_s = Math.max(0, Math.min(1800, Math.floor(num($("do-replace-delay") && $("do-replace-delay").value, 180))));
-    const region = ($("do-region") && $("do-region").value) || "sgp1";
-    const size = ($("do-size") && $("do-size").value) || "s-4vcpu-8gb-intel";
-    const image = ($("do-image") && $("do-image").value) || "ubuntu-22-04-x64";
-    const prefix = ($("do-prefix") && $("do-prefix").value.trim()) || "sgp-4c8g-intel";
+    const region = ($("do-region") && $("do-region").value) || cfg.regions[0][0];
+    const size = ($("do-size") && $("do-size").value) || cfg.sizes[0][0];
+    const image = ($("do-image") && $("do-image").value) || cfg.images[0][0];
+    const prefix = ($("do-prefix") && $("do-prefix").value.trim()) || cfg.prefix;
     if (count < 1 || count > 50) return alert("Count must be 1..50.");
     if (state.doChecked.remaining !== null && count > state.doChecked.remaining) {
-      return alert(`Sisa quota hanya ${state.doChecked.remaining} droplet.`);
+      return alert(`Sisa quota hanya ${state.doChecked.remaining} ${cfg.unit}.`);
     }
     btn.disabled = true;
     state.doActiveJobId = "";
     if (state.doPollTimer) { clearTimeout(state.doPollTimer); state.doPollTimer = null; }
     const acctTxt = tokens.length > 1 ? ` across ${tokens.length} accounts (random)` : "";
     const delayTxt = count > 1 && delay_s > 0 ? `, jeda ~${delay_s}s` : "";
-    if ($("do-msg")) $("do-msg").textContent = `Creating ${count} droplet(s)${acctTxt} (${size} in ${region}${delayTxt})...`;
+    if ($("do-msg")) $("do-msg").textContent = `[${cfg.label}] Creating ${count} ${cfg.unit}(s)${acctTxt} (${size} in ${region}${delayTxt})...`;
     if ($("do-log")) {
       $("do-log").classList.remove("hidden");
-      $("do-log").textContent = `Starting ${count} droplet(s)${acctTxt} (${size} in ${region}${delayTxt})...\n`;
+      $("do-log").textContent = `[${cfg.label}] Starting ${count} ${cfg.unit}(s)${acctTxt} (${size} in ${region}${delayTxt})...\n`;
     }
     if ($("do-result")) $("do-result").innerHTML = "";
     try {
       const res = await api("/api/v1/do/create", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tokens, count, region, size, image, name_prefix: prefix, delay_s, relay_vps_id, auto_replace, replace_delay_s }),
+        body: JSON.stringify({ provider, tokens, count, region, size, image, name_prefix: prefix, delay_s, relay_vps_id, auto_replace, replace_delay_s }),
       });
       _startDoPoll(res.job_id, res.remaining_after);
     } catch (e) {

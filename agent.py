@@ -27,6 +27,10 @@ from collections import deque
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _DO_RPC_PATH_RE = re.compile(r"^/[A-Za-z0-9_/?=&.-]{1,256}\Z")
+_CLOUD_RPC_BASES = {
+    "digitalocean": "https://api.digitalocean.com/v2",
+    "linode": "https://api.linode.com/v4",
+}
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -1897,9 +1901,12 @@ class MuseAgent:
         method = str(msg.get("method") or "GET").strip().upper()
         path = str(msg.get("path") or "").strip()
         token = str(msg.get("token") or "").strip()
+        provider = str(msg.get("provider") or "digitalocean").strip().lower()
+        api_base = _CLOUD_RPC_BASES.get(provider, "")
         payload = msg.get("payload")
         if (
-            method not in ("GET", "POST")
+            not api_base
+            or method not in ("GET", "POST")
             or not _DO_RPC_PATH_RE.match(path)
             or ".." in path
             or not token
@@ -1916,7 +1923,7 @@ class MuseAgent:
 
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         req = urllib.request.Request(
-            f"https://api.digitalocean.com/v2{path}",
+            f"{api_base}{path}",
             data=data,
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             method=method,

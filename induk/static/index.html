@@ -875,14 +875,19 @@
           </div>
         </div>
         <details id="do-create-box" style="margin-bottom:10px">
-          <summary>Auto Create DigitalOcean Droplets</summary>
+          <summary>Auto Create Cloud VPS (DO / Linode)</summary>
           <div class="row" style="margin-top:6px">
-            <label class="sr-only" for="do-token">DO API Token(s)</label>
+            <label class="sr-only" for="do-provider">Provider</label>
+            <select id="do-provider" title="Cloud Provider" style="min-width:130px">
+              <option value="digitalocean" selected>DigitalOcean</option>
+              <option value="linode">Linode (Akamai)</option>
+            </select>
+            <label class="sr-only" for="do-token">Cloud API Token(s)</label>
             <textarea id="do-token" rows="2" placeholder="DO API Token (1 per baris, bisa multi akun dop_v1_...)" autocomplete="off" spellcheck="false" style="flex:1;min-height:42px;resize:vertical;font-family:monospace;font-size:12px"></textarea>
             <label class="sr-only" for="do-count">Count</label>
-            <input type="number" id="do-count" min="1" max="50" value="1" title="Droplet Count (1-50)" style="width:72px" />
+            <input type="number" id="do-count" min="1" max="50" value="1" title="Instance Count (1-50)" style="width:72px" />
             <label class="sr-only" for="do-delay">Delay (sec)</label>
-            <input type="number" id="do-delay" min="0" max="1800" value="300" title="Jeda create antar droplet (detik, 0-1800; default 300s = 5 menit)" placeholder="Delay(s)" style="width:76px" />
+            <input type="number" id="do-delay" min="0" max="1800" value="300" title="Jeda create antar instance (detik, 0-1800)" placeholder="Delay(s)" style="width:76px" />
           </div>
           <div class="row">
             <label class="sr-only" for="do-region">Region</label>
@@ -912,8 +917,8 @@
             <input type="text" id="do-prefix" value="sgp-4c8g-intel" placeholder="Hostname prefix" maxlength="40" />
           </div>
           <div class="row">
-            <label class="sr-only" for="do-relay">DO IP Relay</label>
-            <select id="do-relay" title="IP yang dipakai saat call API DigitalOcean">
+            <label class="sr-only" for="do-relay">Cloud IP Relay</label>
+            <select id="do-relay" title="IP yang dipakai saat call Cloud API">
               <option value="auto" selected>Relay: Auto PC (Windows)</option>
               <option value="direct">Direct (IP Induk)</option>
             </select>
