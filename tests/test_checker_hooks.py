@@ -6675,7 +6675,7 @@ def test_cdp_cache_lifetime_beacon_block_shared_xvfb_and_slider_trim(tmp_path, m
         assert _asyncio.run(obv._solve_waf_impl(r3p, None, bring_front=False)) is True
         assert seen_retry_flags == [(True, False), (False, False), (False, True)]
 
-        # F010 keeps exact mult=1.0, triggers retry_slow=True on 3rd attempt, and flags _waf_f001 on 3x F010
+        # F010 probes mult=1.04 on 2nd attempt, resets to 1.0 with retry_slow=True on 3rd attempt, and flags _waf_f001 on 3x F010
         seen_f010 = []
         class _R3F010Page(_TrimPage):
             async def evaluate(self, js, *a):
@@ -6690,7 +6690,7 @@ def test_cdp_cache_lifetime_beacon_block_shared_xvfb_and_slider_trim(tmp_path, m
             return True
         monkeypatch.setattr(obv, "_human_drag", _cap_f010_drag)
         assert _asyncio.run(obv._solve_waf_impl(f10p, None, bring_front=False)) is False
-        assert seen_f010 == [(280, True, False), (280, False, False), (280, False, True)]
+        assert seen_f010 == [(280, True, False), (int(280 * 1.04), False, False), (280, False, True)]
         assert getattr(f10p, "_waf_f001", False) is True
         monkeypatch.setattr(obv.asyncio, "sleep", _orig_asleep)
 

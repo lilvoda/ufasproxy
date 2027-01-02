@@ -3254,7 +3254,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
     try:
         def _next_mult(cur_m: float, vc: str = '') -> float:
             if _USING_PATCHRIGHT:
-                return 1.0 if (vc in ('F001', 'F010') or cur_m > 1.0) else 1.04
+                return 1.0 if (vc == 'F001' or cur_m > 1.0) else 1.04
             if vc == 'F015':
                 return 1.04
             return 1.04 if cur_m < 1.0 else 0.96
