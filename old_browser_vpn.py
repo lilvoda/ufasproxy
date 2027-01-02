@@ -2969,8 +2969,8 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True, retry_slow: bo
                     dsteps = random.randint(18, 22)
                     total_target = R(0.62, 0.80)
                 else:
-                    dsteps = random.randint(11, 14) if fast else random.randint(13, 16)
-                    total_target = (R(0.40, 0.52) if fast else R(0.46, 0.58))
+                    dsteps = random.randint(13, 16) if fast else random.randint(15, 18)
+                    total_target = (R(0.44, 0.56) if fast else R(0.50, 0.64))
                 arc_amp = R(-4.5, 4.5)
                 overshoot = R(2.0, 6.5) if random.random() < 0.72 else R(0.0, 2.0)
                 end_x = sx + dist
@@ -2984,7 +2984,7 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True, retry_slow: bo
                     jx = R(-0.6, 0.6) if (2 < i < dsteps - 2) else 0.0
                     dy = math.sin(raw_t * math.pi) * arc_amp + R(-0.7, 0.7)
                     await page.mouse.move(tx_end + (peak_x - tx_end) * e + jx, ty_end + dy)
-                    sched_t = raw_t + (R(-0.004, 0.004) if i < dsteps else 0.0)
+                    sched_t = raw_t + (R(-0.006, 0.006) if i < dsteps else 0.0)
                     rem = (t_drag0 + total_target * max(0.0, sched_t)) - time.perf_counter()
                     if rem > 0.001:
                         await _win_hr_sleep(rem)
@@ -7643,9 +7643,9 @@ def _proxy_key(proxy: dict | None) -> tuple[str, str]:
     return ((proxy or {}).get('server', ''), (proxy or {}).get('username') or '')
 
 
-def _should_rotate_waf_ctx(did_vpn: bool, hard_waf: bool, ctx_waf_hits: int, acct_retries: int, pool_len: int, is_f001: bool = False) -> bool:
-    """Rotate context on VPN rotation, consecutive/hard IP WAF, or repeated non-F001 retries (F001/F010 stay on warm refresh)."""
-    hit_lim = 4 if is_f001 else 2
+def _should_rotate_waf_ctx(did_vpn: bool, hard_waf: bool, ctx_waf_hits: int, acct_retries: int, pool_len: int, is_f001: bool = False, hit_lim_override: int = 0) -> bool:
+    """Rotate context on VPN rotation, consecutive/hard IP WAF, or repeated non-F001 retries."""
+    hit_lim = hit_lim_override if hit_lim_override > 0 else (4 if is_f001 else 2)
     return bool(
         did_vpn
         or hard_waf
@@ -9093,6 +9093,7 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                         stats['waf'] += 1
                         _is_waf_blk = (err_msg == 'waf_ip_blocked')
                         _is_waf_f011 = (err_msg == 'waf_f011') or bool(res_data.get('waf_f011'))
+                        _is_waf_f010 = (err_msg == 'waf_f010') or bool(res_data.get('waf_f010'))
                         _is_waf_f001 = (err_msg == 'waf_slider_f001') or bool(res_data.get('waf_f001'))
                         if my_gen == ctx_gen:
                             if not _is_waf_f001:
@@ -9145,15 +9146,21 @@ async def run_worker(wid: int, combos: list, combo_q: asyncio.Queue,
                                         _PROXY_WAF_STREAK[pk] = 0
                                         _maybe_rotate_vpnpool_slot(cur_proxy_info, reason='waf')
                             elif _is_waf_f001:
-                                # Trajectory F001/F010 is not an IP block; never rotate GW OpenVPN slots for it.
+                                # Trajectory F001/short_x is not an IP block; never rotate GW OpenVPN slots for it.
                                 _PROXY_WAF_STREAK[pk] = max(0, _PROXY_WAF_STREAK.get(pk, 1) - 1)
+                            elif _is_waf_f010:
+                                # F010 needs >=3 failures before blaming/rotating the GW slot (avoids 2-hit churn).
+                                _PROXY_FAILS[pk] = _PROXY_FAILS.get(pk, 0) + 1
+                                if (_PROXY_FAILS[pk] >= 5 or _PROXY_WAF_STREAK[pk] >= 3) and not _is_metered_slot_url(cur_proxy_info) and _usable_gw_slot_count(pool) > 1:
+                                    _PROXY_WAF_STREAK[pk] = 0
+                                    _maybe_rotate_vpnpool_slot(cur_proxy_info, reason='waf')
                             elif ctx_waf_hits >= 2 or _acct_retries[retry_key] >= 3 or _PROXY_WAF_STREAK[pk] >= 2:
                                 _PROXY_FAILS[pk] = _PROXY_FAILS.get(pk, 0) + 1
                                 if (_PROXY_FAILS[pk] >= 4 or _PROXY_WAF_STREAK[pk] >= 2) and not _is_metered_slot_url(cur_proxy_info) and _usable_gw_slot_count(pool) > 1:
                                     _PROXY_WAF_STREAK[pk] = 0
                                     _maybe_rotate_vpnpool_slot(cur_proxy_info, reason='waf')
                         did_vpn = (await vpn_coord.on_waf_or_rate(seen_vpn_ep, 'WAF', browser_state, stats)) if (vpn_coord and _acct_retries[retry_key] in (1, 3)) else False
-                        waf_mode = 'rotate' if _should_rotate_waf_ctx(did_vpn, (_hard_waf or _is_waf_blk or _is_waf_f011 or _repeat_405), ctx_waf_hits, _acct_retries[retry_key], len(pool), is_f001=_is_waf_f001) else 'waf_refresh'
+                        waf_mode = 'rotate' if _should_rotate_waf_ctx(did_vpn, (_hard_waf or _is_waf_blk or _is_waf_f011 or _repeat_405), ctx_waf_hits, _acct_retries[retry_key], len(pool), is_f001=_is_waf_f001, hit_lim_override=(3 if _is_waf_f010 else 0)) else 'waf_refresh'
                         # Throttle reopening Chrome on a held 405-blocked lone slot while awaiting rotation/recovery
                         if _waf_blk_deferred and len(pool) > 1 and not _VPNPOOL_CFG.get('api_lease_dead'):
                             if _has_gw_slot_in_state(pool, rotating=True, dead=False):
