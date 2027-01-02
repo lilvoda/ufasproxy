@@ -1895,7 +1895,6 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         assert sc_traj.decide_action(avail_mb=3000.0, can_rotate_vpn=True, ctx_age=50, is_recycling=False, now_t=48.0)[0] == "NONE"
         obv._PROXY_FAILS.clear()
         obv._PROXY_WAF_STREAK.clear()
-        obv._PROXY_F010_HITS.clear()
         rot_calls.clear()
         outcomes_f001 = iter([
             ("WAF", {"message": "waf_slider_f001", "waf_f001": True}),
@@ -1910,61 +1909,9 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         await obv.run_worker(0, [], qf, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
         assert rot_calls == []
 
-        # waf_f010 rolling score: single F010 decays to 0 over 3 clean checks without rotation,
-        # while intermittent F010s across INVALID passes accumulate (+3 vs -1) and rotate that slot at >=6.
-        pk_alive = obv._proxy_key(p_alive)
-        obv._PROXY_LOAD.clear()
-        obv._PROXY_FAILS.clear()
-        obv._PROXY_WAF_STREAK.clear()
-        obv._PROXY_F010_HITS.clear()
-        rot_calls.clear()
-        outcomes_f010_ok = iter([
-            ("WAF", {"message": "waf_f010", "waf_f010": True}),
-            ("INVALID", {"code": 1001}),
-            ("INVALID", {"code": 1001}),
-            ("INVALID", {"code": 1001}),
-        ])
-        async def _seq_f010_ok(p, ctx, u, pw, wid, **kw):
-            return next(outcomes_f010_ok)
-        monkeypatch.setattr(obv, "do_login_via_browser", _seq_f010_ok)
-        qf10_a = _Q()
-        qf10_a.put_nowait(("acct_f10a", "pw_f10a"))
-        qf10_a.put_nowait(("acct_f10b", "pw_f10b"))
-        qf10_a.put_nowait(("acct_f10c", "pw_f10c"))
-        await obv.run_worker(0, [], qf10_a, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
-        assert rot_calls == []
-        assert obv._PROXY_F010_HITS.get(pk_alive, 0) == 0
-
-        obv._PROXY_LOAD.clear()
-        obv._PROXY_FAILS.clear()
-        obv._PROXY_WAF_STREAK.clear()
-        obv._PROXY_F010_HITS.clear()
-        rot_calls.clear()
-        outcomes_f010_bad = iter([
-            ("WAF", {"message": "waf_f010", "waf_f010": True}),
-            ("INVALID", {"code": 1001}),
-            ("INVALID", {"code": 1001}),
-            ("WAF", {"message": "waf_f010", "waf_f010": True}),
-            ("INVALID", {"code": 1001}),
-            ("WAF", {"message": "waf_f010", "waf_f010": True}),
-            ("INVALID", {"code": 1001}),
-        ])
-        async def _seq_f010_bad(p, ctx, u, pw, wid, **kw):
-            return next(outcomes_f010_bad)
-        monkeypatch.setattr(obv, "do_login_via_browser", _seq_f010_bad)
-        qf10_b = _Q()
-        qf10_b.put_nowait(("acct_f10d", "pw_f10d"))
-        qf10_b.put_nowait(("acct_f10e", "pw_f10e"))
-        qf10_b.put_nowait(("acct_f10f", "pw_f10f"))
-        qf10_b.put_nowait(("acct_f10g", "pw_f10g"))
-        await obv.run_worker(0, [], qf10_b, _WBrowser(), None, base_proxy_info=p_alive, proxy_pool=[p_alive, p_dead], tabs_per_ctx=1)
-        assert len(rot_calls) == 1 and rot_calls[0][2] == "waf"
-        assert obv._PROXY_F010_HITS.get(pk_alive, 0) == 0
-
     prev_cfg = {k: (v.copy() if isinstance(v, (dict, set, list)) else v) for k, v in obv._VPNPOOL_CFG.items()}
     prev_fails = dict(obv._PROXY_FAILS)
     prev_streak = dict(obv._PROXY_WAF_STREAK)
-    prev_f010 = dict(obv._PROXY_F010_HITS)
     prev_mp = obv._METER_PROXY
     try:
         obv._METER_PROXY = None
@@ -1977,8 +1924,6 @@ def test_waf_post_405_uses_warm_waf_refresh_and_protects_last_slot(monkeypatch):
         obv._PROXY_FAILS.update(prev_fails)
         obv._PROXY_WAF_STREAK.clear()
         obv._PROXY_WAF_STREAK.update(prev_streak)
-        obv._PROXY_F010_HITS.clear()
-        obv._PROXY_F010_HITS.update(prev_f010)
 
 
 def test_waf_ip_blocked_405_fast_skip_rotates_even_last_slot_and_fast_cooldown(monkeypatch):
