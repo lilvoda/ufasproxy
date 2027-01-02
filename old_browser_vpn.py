@@ -1332,7 +1332,7 @@ class SmartController:
         if can_rotate_vpn and cur_r < 0.30 and (t - self.pause_until_t) >= 22.0 and (self.last_heal_t <= 0.0 or (t - self.last_heal_t) >= 75.0):
             bad_stat = (n_out >= 16 and (waf_r + tmo_r) >= 0.70)
             heal_drop, _, _, _ = self.should_auto_heal(t)
-            if bad_stat or (heal_drop and tag != 'LOCK' and not (tag == 'WAF' and (waf_r + tmo_r) < 0.25)):
+            if bad_stat or (heal_drop and tag != 'LOCK' and not (tag == 'WAF' and (waf_r + tmo_r) < 0.40)):
                 why = f"WAF/TMO {int((waf_r+tmo_r)*100)}%" if bad_stat else f"{cur_r:.2f}/{peak_r:.2f}/s ({tag})"
                 return 'ROTATE_VPN', {'tag': tag, 'cur_r': cur_r, 'peak_r': peak_r, 'reason': why}
 
@@ -3160,6 +3160,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
     with contextlib.suppress(Exception):
         page._waf_f011 = False
         page._waf_f001 = False
+        page._waf_f010 = False
     if _USING_PATCHRIGHT:
         with contextlib.suppress(Exception):
             await page.evaluate(_DISMISS_NOTICE_JS)
@@ -3426,6 +3427,7 @@ async def _solve_waf_impl(page, ctx, drag_lock: asyncio.Lock | None = None, brin
     if last_fail_why in ('F001', 'F010', 'short_x') and not getattr(page, '_waf_f011', False):
         with contextlib.suppress(Exception):
             page._waf_f001 = True
+            page._waf_f010 = (last_fail_why == 'F010')
     if not _TUI_ACTIVE:
         clear_line()
         p_out(f"  {c(GOLD)}→ slider failed ({last_fail_why or 'still visible'}){W}")
@@ -5392,9 +5394,12 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                 with contextlib.suppress(Exception):
                     page._waf_f011 = False
                     page._waf_f001 = False
+                    page._waf_f010 = False
                 ok_w = await solve_waf(page, ctx, drag_lock=_eff_drag_lock, bring_front=bring_front)
                 if not ok_w and getattr(page, '_waf_f011', False):
                     return 'WAF', {'message': 'waf_f011', 'waf_f011': True}
+                if not ok_w and getattr(page, '_waf_f010', False):
+                    return 'WAF', {'message': 'waf_f010', 'waf_f010': True}
                 if not ok_w and getattr(page, '_waf_f001', False):
                     return 'WAF', {'message': 'waf_slider_f001', 'waf_f001': True}
                 if not ok_w or LOGIN_PAGE.split('?', 1)[0] not in (page.url or ''):
@@ -5730,10 +5735,13 @@ async def do_login_via_browser(page, ctx, user: str, passw: str, wid: int = 0, w
                 with contextlib.suppress(Exception):
                     page._waf_f011 = False
                     page._waf_f001 = False
+                    page._waf_f010 = False
                 ok_waf = await solve_waf(page, ctx, drag_lock=_eff_drag_lock, bring_front=bring_front)
                 if not ok_waf:
                     if getattr(page, '_waf_f011', False):
                         return 'WAF', {'message': 'waf_f011', 'waf_f011': True}
+                    if getattr(page, '_waf_f010', False):
+                        return 'WAF', {'message': 'waf_f010', 'waf_f010': True}
                     if getattr(page, '_waf_f001', False):
                         return 'WAF', {'message': 'waf_slider_f001', 'waf_f001': True}
                     slider_solve_failed = True
