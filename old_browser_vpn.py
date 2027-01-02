@@ -2969,8 +2969,8 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True, retry_slow: bo
                     dsteps = random.randint(18, 22)
                     total_target = R(0.62, 0.80)
                 else:
-                    dsteps = random.randint(13, 16) if fast else random.randint(15, 18)
-                    total_target = (R(0.44, 0.56) if fast else R(0.50, 0.64))
+                    dsteps = random.randint(11, 14) if fast else random.randint(13, 16)
+                    total_target = (R(0.40, 0.52) if fast else R(0.46, 0.58))
                 arc_amp = R(-4.5, 4.5)
                 overshoot = R(2.0, 6.5) if random.random() < 0.72 else R(0.0, 2.0)
                 end_x = sx + dist
@@ -2984,7 +2984,7 @@ async def _human_drag(page, ctx, sx, sy, dist, fast: bool = True, retry_slow: bo
                     jx = R(-0.6, 0.6) if (2 < i < dsteps - 2) else 0.0
                     dy = math.sin(raw_t * math.pi) * arc_amp + R(-0.7, 0.7)
                     await page.mouse.move(tx_end + (peak_x - tx_end) * e + jx, ty_end + dy)
-                    sched_t = raw_t + (R(-0.008, 0.008) if i < dsteps else 0.0)
+                    sched_t = raw_t + (R(-0.004, 0.004) if i < dsteps else 0.0)
                     rem = (t_drag0 + total_target * max(0.0, sched_t)) - time.perf_counter()
                     if rem > 0.001:
                         await _win_hr_sleep(rem)
